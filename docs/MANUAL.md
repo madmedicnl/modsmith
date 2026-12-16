@@ -198,7 +198,17 @@ Start de GUI zoals gewoonlijk en druk op **Tab** om naar de Weights-modus te gaa
 - De interface gebruikt de ingebedde monospace-font **Courier Prime** (SIL OFL) voor slider-/bone-labels en statusregels.
 - `--paint-shape <naam>` kiest de shape (standaard de eerste shape van de set).
 
-## 7f. Plugins inspecteren en carrier-ESL (Studio)
+## 7f. Kleding vs. setdressing en plugins inspecteren (Studio)
+
+- **Kleding/outfit** = `ARMO` (item) + `ARMA` (addon/model) records; craftbaar via een `COBJ`-recept bij het **chemie-station** met de door jou gekozen naam. Een kleding-mashup zonder deze records is een asset-override, geen nieuw craftbaar item.
+- **Setdressing/settlement** = `STAT`/`MISC`/`FLST` + workshop-COBJ's; dat is een aparte workflow en wordt nooit als kleding gemodelleerd.
+
+```sh
+modsmith --json studio plugin-records --file Data/SomeMod.esp --sig ARMO --limit 3
+modsmith --json studio plugin-records --file Data/SomeMod.esp --sig COBJ --limit 3
+```
+
+## 7g. Plugins inspecteren en carrier-ESL (Studio)
 
 ```sh
 modsmith --json studio plugin-info --file Data/SomeMod.esp

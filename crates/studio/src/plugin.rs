@@ -17,6 +17,22 @@ pub struct PluginInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordField {
+    pub signature: String,
+    pub size: usize,
+    pub hex: String,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginRecord {
+    pub signature: String,
+    pub form_id: u32,
+    pub flags: u32,
+    pub fields: Vec<RecordField>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CarrierEslReport {
     pub path: String,
     pub bytes: usize,
@@ -107,6 +123,109 @@ pub fn inspect_plugin(path: &Path) -> Result<PluginInfo, StudioError> {
         total_records,
         record_signatures: signatures,
     })
+}
+
+fn collect_records(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    signature_filter: &[u8; 4],
+    limit: usize,
+    out: &mut Vec<(u32, usize, usize)>,
+) {
+    let mut offset = start;
+    let limit_end = end.min(bytes.len());
+    while offset + 4 <= limit_end && out.len() < limit {
+        let sig = &bytes[offset..offset + 4];
+        if sig == b"GRUP" {
+            if offset + 24 > limit_end {
+                break;
+            }
+            let Some(group_size) = u32_at(bytes, offset + 4) else {
+                break;
+            };
+            let group_size = group_size as usize;
+            if group_size < 24 || offset + group_size > limit_end {
+                break;
+            }
+            collect_records(bytes, offset + 24, offset + group_size, signature_filter, limit, out);
+            offset += group_size;
+        } else {
+            if offset + 24 > limit_end {
+                break;
+            }
+            let Some(data_size) = u32_at(bytes, offset + 4) else {
+                break;
+            };
+            let data_size = data_size as usize;
+            let form_id = u32_at(bytes, offset + 12).unwrap_or(0);
+            let next = offset + 24 + data_size;
+            if next > limit_end {
+                break;
+            }
+            if sig == signature_filter {
+                out.push((form_id, offset, next));
+            }
+            offset = next;
+        }
+    }
+}
+
+/// Dump raw subrecords of records with `signature` (e.g. `ARMO`, `ARMA`, `COBJ`).
+pub fn dump_plugin_records(
+    path: &Path,
+    signature: &str,
+    limit: usize,
+) -> Result<Vec<PluginRecord>, StudioError> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() < 24 || &bytes[0..4] != b"TES4" {
+        return Err(StudioError::Invalid(format!("{} is not a TES4 plugin", path.display())));
+    }
+    let data_size = u32_at(&bytes, 4).ok_or_else(|| StudioError::Invalid("truncated TES4 header".to_owned()))? as usize;
+    let data_end = 24 + data_size;
+    let sig_bytes: [u8; 4] = signature
+        .as_bytes()
+        .try_into()
+        .map_err(|_| StudioError::Invalid("record signature must be 4 characters".to_owned()))?;
+    let mut raw = Vec::new();
+    collect_records(&bytes, data_end, bytes.len(), &sig_bytes, limit, &mut raw);
+    let mut records = Vec::new();
+    for (form_id, offset, end) in raw {
+        let flags = u32_at(&bytes, offset + 8).unwrap_or(0);
+        let mut fields = Vec::new();
+        let mut field_offset = offset + 24;
+        while field_offset + 6 <= end {
+            let field_sig = String::from_utf8_lossy(&bytes[field_offset..field_offset + 4]).into_owned();
+            let size = u16::from_le_bytes([bytes[field_offset + 4], bytes[field_offset + 5]]) as usize;
+            let data_start = field_offset + 6;
+            if data_start + size > end {
+                break;
+            }
+            let data = &bytes[data_start..data_start + size];
+            let text = if !data.is_empty()
+                && data.iter().all(|b| *b == 0 || (32..127).contains(b))
+            {
+                Some(cstr(data))
+            } else {
+                None
+            };
+            let hex: String = data.iter().take(32).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+            fields.push(RecordField {
+                signature: field_sig,
+                size,
+                hex,
+                text,
+            });
+            field_offset = data_start + size;
+        }
+        records.push(PluginRecord {
+            signature: signature.to_owned(),
+            form_id,
+            flags,
+            fields,
+        });
+    }
+    Ok(records)
 }
 
 /// Write a minimal Fallout 4 light-master carrier plugin (`.esl`). A carrier

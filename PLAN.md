@@ -295,6 +295,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - CLI: `studio plugin-info --file <plugin>` en `studio plugin-carrier ...`.
 - Nog niet: echte recordgeneratie (ARMO/ARMA/constructible) voor een volledig nieuw mashup-item; dat vereist pluginrecord-serialisatie met FormIDs/masters en is de volgende bouwsteen. Carrier-ESL is de eerste stap (plugin-slot/BA2-carrier).
 
+### Fase 4 — resultaten (deel 18: plugin-record inspectie + kleding/setdressing-eis)
+- `studio plugin-records --file <esp> --sig <ARMO|ARMA|COBJ|...> [--limit N]` dumpt ruwe subrecords (signature, size, hex, tekst) uit echte plugins; getest op `2lm_slocums_camping4cc.esp` (ARMO met EDID/OBTN/FULL/MOD2/BOD2/RNAM/KSIZ/KWDA/MODL/...) en COBJ (EDID/YNAM/ZNAM/FVPA/CNAM/BNAM/FNAM/INTV).
+- Vastgelegde eis (zie `AGENTS.md`): kleding is géén setdressing. Kleding-mashup als aparte mod = `ARMO` + `ARMA` + `COBJ` (chemie-station, door gebruiker gekozen craftnaam); setdressing gebruikt `STAT`/`MISC`/`FLST` + workshop-COBJ. Volgende stap: recordgenerator (ARMO/ARMA/COBJ) met masters/FormIDs en in-game test; tot die tijd is een mashup alleen een asset/mod-override en geen nieuw craftbaar item.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

@@ -133,6 +133,15 @@ enum StudioCommand {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Dump raw subrecords of plugin records with a signature (ARMO/ARMA/COBJ/...)
+    PluginRecords {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        sig: String,
+        #[arg(long, default_value_t = 3)]
+        limit: usize,
+    },
     /// Write a minimal Fallout 4 light-master carrier ESL
     PluginCarrier {
         #[arg(long)]
@@ -1084,6 +1093,29 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     data: serde_json::json!({ "presets": presets }),
                     human,
                 })
+            }
+            StudioCommand::PluginRecords { file, sig, limit } => {
+                let records = plugin::dump_plugin_records(file, sig, *limit)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let human = records
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{} {:08X}: {}",
+                            r.signature,
+                            r.form_id,
+                            r.fields
+                                .iter()
+                                .map(|f| format!("{}({})", f.signature, f.size))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut out = json_output(&serde_json::json!({ "records": records }))?;
+                out.human = human;
+                Ok(out)
             }
             StudioCommand::PluginInfo { file } => {
                 let info = plugin::inspect_plugin(file)
