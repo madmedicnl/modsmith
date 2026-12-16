@@ -233,6 +233,11 @@ impl MorphSession {
         &self.base_dir
     }
 
+    /// Base (unmorphed) meshes as loaded from the source NIF.
+    pub fn base_meshes(&self) -> &[Mesh] {
+        &self.base_meshes
+    }
+
     pub fn source_nif(&self) -> &Path {
         &self.source_nif
     }
@@ -428,6 +433,17 @@ impl MorphSession {
     }
 
     fn morphed_meshes_for(&self, small: bool) -> Vec<Mesh> {
+        self.morphed_meshes_internal(small, self.apply_zaps)
+    }
+
+    /// Morphed meshes without applying zap vertex removal (full base vertex
+    /// indexing preserved). Used to transfer morph deltas to related meshes
+    /// such as first-person models.
+    pub fn morphed_meshes_unzapped(&self, small: bool) -> Vec<Mesh> {
+        self.morphed_meshes_internal(small, false)
+    }
+
+    fn morphed_meshes_internal(&self, small: bool, apply_zaps: bool) -> Vec<Mesh> {
         let mut meshes = self.base_meshes.clone();
         let percents: Vec<f32> = (0..self.set.sliders.len())
             .map(|index| self.effective_percent_for(index, small))
@@ -470,7 +486,7 @@ impl MorphSession {
                 }
             }
         }
-        if self.apply_zaps {
+        if apply_zaps {
             let zaps = self.zapped_indices(small);
             for shape in &self.shapes {
                 if let Some(indices) = zaps.get(&shape.shape.name) {
@@ -755,6 +771,151 @@ pub fn output_nif_name_variant(set: &SliderSet, small: bool) -> String {
     }
 }
 
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirstPersonShapeReport {
+    pub shape: String,
+    pub vertices: usize,
+    pub morphed: bool,
+    pub max_displacement: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirstPersonMorphReport {
+    pub source: String,
+    pub output: String,
+    pub morphed: bool,
+    pub shapes: Vec<FirstPersonShapeReport>,
+    pub max_displacement: f32,
+    pub warnings: Vec<String>,
+}
+
+/// Derive a first-person NIF from `source_path` using the morph deltas of the
+/// currently configured build session (preset/values already applied). Each
+/// first-person shape with a matching reference shape name (or the only base
+/// shape) receives the inverse-distance weighted displacement of its nearest
+/// reference vertices, so first-person arms/body follow the same preset as the
+/// third-person build. UVs, normals, weights and all other NIF data are kept.
+pub fn morph_first_person_nif(
+    session: &MorphSession,
+    small: bool,
+    source_path: &Path,
+    output_path: &Path,
+) -> Result<FirstPersonMorphReport, StudioError> {
+    let nif = NifFile::open(source_path)?;
+    let base_meshes = session.base_meshes();
+    let morphed_meshes = session.morphed_meshes_unzapped(small);
+    let mut shapes = Vec::new();
+    let mut warnings = Vec::new();
+    let mut any_morphed = false;
+    let mut overall_max = 0.0f32;
+
+    for index in 0..nif.shape_count() {
+        let Ok(original) = nif.shape_mesh(index) else {
+            continue;
+        };
+        let vertex_count = original.positions.len();
+        // Prefer a reference shape with the same name; otherwise fall back to
+        // the single base shape if the session only has one.
+        let reference = base_meshes
+            .iter()
+            .zip(morphed_meshes.iter())
+            .find(|(base, morphed)| {
+                base.name.eq_ignore_ascii_case(&original.name)
+                    && base.positions.len() == morphed.positions.len()
+            })
+            .or_else(|| {
+                if base_meshes.len() == 1 {
+                    base_meshes.first().zip(morphed_meshes.first())
+                } else {
+                    None
+                }
+            });
+        let Some((base_mesh, morphed_mesh)) = reference else {
+            warnings.push(format!(
+                "shape '{}': no matching reference shape for automatic first-person morph; kept as-is",
+                original.name
+            ));
+            shapes.push(FirstPersonShapeReport {
+                shape: original.name.clone(),
+                vertices: vertex_count,
+                morphed: false,
+                max_displacement: 0.0,
+            });
+            continue;
+        };
+        if base_mesh.positions.len() != morphed_mesh.positions.len() {
+            warnings.push(format!(
+                "shape '{}': reference shape vertex count mismatch; kept as-is",
+                original.name
+            ));
+            shapes.push(FirstPersonShapeReport {
+                shape: original.name.clone(),
+                vertices: vertex_count,
+                morphed: false,
+                max_displacement: 0.0,
+            });
+            continue;
+        }
+        let reference_positions = &base_mesh.positions;
+        let deltas: Vec<Vec3> = base_mesh
+            .positions
+            .iter()
+            .zip(&morphed_mesh.positions)
+            .map(|(base, morphed)| Vec3::from(*morphed) - Vec3::from(*base))
+            .collect();
+        let mut positions = original.positions.clone();
+        let mut shape_max = 0.0f32;
+        for (vertex, position) in original.positions.iter().enumerate() {
+            let neighbors = nearest_body_vertices(reference_positions, *position, 4);
+            let mut total = Vec3::ZERO;
+            let mut inv_total = 0.0f32;
+            for (reference_vertex, inv_dist) in neighbors {
+                if let Some(delta) = deltas.get(reference_vertex as usize) {
+                    total += *delta * inv_dist;
+                    inv_total += inv_dist;
+                }
+            }
+            if inv_total <= 0.0 {
+                continue;
+            }
+            let movement = total / inv_total;
+            let magnitude = movement.length();
+            if magnitude > 0.0 {
+                let moved = Vec3::from(*position) + movement;
+                positions[vertex] = moved.into();
+                shape_max = shape_max.max(magnitude);
+            }
+        }
+        if shape_max > 0.0 {
+            let mut mesh = original.clone();
+            mesh.positions = positions.clone();
+            mesh.recompute_normals();
+            nif.set_shape_positions(index, &positions)?;
+            nif.set_shape_normals(index, &mesh.normals)?;
+            any_morphed = true;
+        }
+        overall_max = overall_max.max(shape_max);
+        shapes.push(FirstPersonShapeReport {
+            shape: original.name.clone(),
+            vertices: vertex_count,
+            morphed: shape_max > 0.0,
+            max_displacement: shape_max,
+        });
+    }
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    nif.save_to(output_path)?;
+    Ok(FirstPersonMorphReport {
+        source: source_path.display().to_string(),
+        output: output_path.display().to_string(),
+        morphed: any_morphed,
+        shapes,
+        max_displacement: overall_max,
+        warnings,
+    })
+}
 
 /// Delete vertices by index (ascending, unique) from a mesh and remap triangles.
 pub fn remove_vertices(mesh: &mut Mesh, zapped: &[u16]) {

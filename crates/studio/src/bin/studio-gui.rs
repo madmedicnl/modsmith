@@ -46,6 +46,9 @@ struct Args {
     /// Where to save painted weights (key S in weights mode)
     #[arg(long)]
     weights_out: Option<PathBuf>,
+    /// Preset name used when saving the current slider values (key S in sliders mode)
+    #[arg(long, default_value = "SavedPreset")]
+    preset_save_name: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -843,9 +846,11 @@ impl App {
             } else {
                 self.status.clone()
             }
+        } else if !self.status.is_empty() {
+            self.status.clone()
         } else {
             format!(
-                "SHOWING {}-{} OF {}  |  LEFT ROTATE  RIGHT PAN  WHEEL ZOOM  F RESET  ESC QUIT",
+                "SHOWING {}-{} OF {}  |  LEFT ROTATE  RIGHT PAN  WHEEL ZOOM  F RESET  S SAVE PRESET  ESC QUIT",
                 self.scroll + 1,
                 (self.scroll + visible).min(count),
                 count
@@ -1281,6 +1286,41 @@ impl App {
                             self.push_history();
                             let value = (self.current_value(self.selected) + 1.0).clamp(0.0, 100.0);
                             self.set_current_value(self.selected, value);
+                        }
+                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("s") => {
+                            let (big_values, small_values) = self.session.values_snapshot();
+                            let set = self.session.set();
+                            let mut values = Vec::new();
+                            for (index, slider) in set.sliders.iter().enumerate() {
+                                if let Some(value) = big_values.get(index) {
+                                    values.push((slider.name.clone(), *value, "big".to_owned()));
+                                }
+                                if set.gen_weights
+                                    && let Some(value) = small_values.get(index)
+                                {
+                                    values.push((slider.name.clone(), *value, "small".to_owned()));
+                                }
+                            }
+                            let preset = slider::Preset {
+                                name: self.args.preset_save_name.clone(),
+                                set: set.name.clone(),
+                                values,
+                            };
+                            let path = slider::preset_save_path(&self.args.dir, &preset.name);
+                            match slider::write_presets_file(&path, std::slice::from_ref(&preset)) {
+                                Ok(()) => {
+                                    self.status = format!(
+                                        "saved preset '{}' ({} values) to {}",
+                                        preset.name,
+                                        preset.values.len(),
+                                        path.display()
+                                    );
+                                    self.presets = slider::load_presets(&self.args.dir);
+                                }
+                                Err(error) => {
+                                    self.status = format!("preset save failed: {error}");
+                                }
+                            }
                         }
                         Key::Character(ref ch) if ch.eq_ignore_ascii_case("r") => {
                             self.push_history();

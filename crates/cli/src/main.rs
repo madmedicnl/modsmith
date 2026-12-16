@@ -104,6 +104,7 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum StudioCommand {
     /// List BodySlide slider sets under a BodySlide directory
     Slidersets {
@@ -127,6 +128,41 @@ enum StudioCommand {
         dir: PathBuf,
         #[arg(long)]
         set: Option<String>,
+    },
+    /// Save a slider preset (from an existing preset, defaults, and/or explicit values)
+    PresetSave {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        name: String,
+        /// Slider set name stored in the preset (default: base preset's set or first set)
+        #[arg(long)]
+        set: Option<String>,
+        /// Existing preset to start from (slider values copied)
+        #[arg(long)]
+        base_preset: Option<String>,
+        /// Start from all slider defaults of --set
+        #[arg(long)]
+        defaults: bool,
+        /// Slider value Name=Percent (big weights; repeatable)
+        #[arg(long = "value")]
+        values: Vec<String>,
+        /// Small-weight slider value Name=Percent (repeatable)
+        #[arg(long = "small-value")]
+        small_values: Vec<String>,
+        /// Overwrite an existing preset file
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Import a preset XML file (e.g. from a mod or old install) into SliderPresets/
+    PresetImport {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+        /// Overwrite an existing preset file with the same name
+        #[arg(long)]
+        yes: bool,
     },
     /// Inspect a Bethesda plugin (ESP/ESM/ESL): flags, masters, record counts
     PluginInfo {
@@ -276,6 +312,9 @@ enum StudioCommand {
         set: String,
         #[arg(long)]
         preset: Option<String>,
+        /// Additional preset XML file (e.g. from a mod archive; repeatable)
+        #[arg(long = "preset-file")]
+        preset_files: Vec<PathBuf>,
         #[arg(long = "value")]
         values: Vec<String>,
         /// Output NIF path (optional when --install-mod is used)
@@ -320,6 +359,9 @@ enum StudioCommand {
         /// Optional separate female first-person NIF for --craft-name (ARMA MOD5)
         #[arg(long)]
         first_person_female_nif: Option<PathBuf>,
+        /// Copy --first-person-nif as-is instead of applying the preset morph to it
+        #[arg(long)]
+        first_person_raw: bool,
         /// Search directory for textures referenced by the built NIF (repeatable)
         #[arg(long = "asset-dir")]
         asset_dirs: Vec<PathBuf>,
@@ -332,6 +374,40 @@ enum StudioCommand {
         width: u32,
         #[arg(long, default_value_t = 600)]
         height: u32,
+    },
+    /// Mass-build all (or selected) slider sets with one preset, like BodySlide batch build
+    #[command(alias = "build-all")]
+    Batch {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        preset: Option<String>,
+        /// Additional preset XML file (e.g. from a mod archive; repeatable)
+        #[arg(long = "preset-file")]
+        preset_files: Vec<PathBuf>,
+        #[arg(long = "value")]
+        values: Vec<String>,
+        /// Only build sets whose name contains this text
+        #[arg(long)]
+        filter: Option<String>,
+        /// Build only this set name (exact, case-insensitive; repeatable)
+        #[arg(long = "set")]
+        sets: Vec<String>,
+        /// Exclude this set name (exact, case-insensitive; repeatable)
+        #[arg(long = "exclude")]
+        excludes: Vec<String>,
+        /// Build into this directory with Data-relative layout (Meshes/...)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Package all built files as a store mod
+        #[arg(long)]
+        install_mod: Option<String>,
+        /// Enable the installed batch mod in this profile (implies --install-mod)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Duplicate OutputPath/OutputFile policy: skip (default: skip all conflicting sets), first, last, error
+        #[arg(long, default_value = "skip")]
+        on_conflict: String,
     },
     /// Apply slider morphs and optionally render an offscreen preview PNG
     Morph {
@@ -559,6 +635,7 @@ type StudioValueMaps = (
     std::collections::BTreeMap<String, f32>,
     std::collections::BTreeMap<String, f32>,
     Option<String>,
+    Vec<String>,
 );
 
 
@@ -607,19 +684,44 @@ fn default_craft_plugin_name(display_name: &str) -> String {
 
 fn collect_studio_values(
     dir: &std::path::Path,
-    _set: &modsmith_studio::slider::SliderSet,
+    set: &modsmith_studio::slider::SliderSet,
     preset: Option<&str>,
+    preset_files: &[PathBuf],
     values: &[String],
 ) -> Result<StudioValueMaps, AppError> {
     let mut big: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
     let mut small: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
     let mut preset_used = None;
+    let mut warnings = Vec::new();
     if let Some(preset_name) = preset {
-        let all_presets = slider::load_presets(dir);
+        let all_presets = slider::load_presets_with_files(dir, preset_files)
+            .map_err(|e| CoreError::Other(e.to_string()))?;
         let found_preset = all_presets
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(preset_name))
             .ok_or_else(|| CoreError::NotFound(format!("preset '{preset_name}' not found")))?;
+        if !found_preset.set.is_empty() && !found_preset.set.eq_ignore_ascii_case(&set.name) {
+            warnings.push(format!(
+                "preset '{}' was saved for set '{}'; applied matching sliders to '{}'",
+                found_preset.name, found_preset.set, set.name
+            ));
+        }
+        let mut missing: Vec<String> = found_preset
+            .values
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .filter(|name| set.slider(name).is_none())
+            .collect();
+        missing.sort_by_key(|name| name.to_ascii_lowercase());
+        missing.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        if !missing.is_empty() {
+            warnings.push(format!(
+                "preset '{}': {} slider(s) not present in this set were ignored: {}",
+                found_preset.name,
+                missing.len(),
+                missing.join(", ")
+            ));
+        }
         for (name, value, size) in &found_preset.values {
             if size.eq_ignore_ascii_case("small") {
                 small.insert(name.clone(), *value);
@@ -628,6 +730,10 @@ fn collect_studio_values(
             }
         }
         preset_used = Some(found_preset.name.clone());
+    } else if !preset_files.is_empty() {
+        // Validate extra preset files even when no preset is selected.
+        let _ = slider::load_presets_with_files(dir, preset_files)
+            .map_err(|e| CoreError::Other(e.to_string()))?;
     }
     for pair in values {
         let Some((name, value)) = pair.split_once('=') else {
@@ -641,7 +747,7 @@ fn collect_studio_values(
             .map_err(|_| CoreError::Invalid(format!("invalid slider value '{value}'")))?;
         big.insert(name.trim().to_owned(), value);
     }
-    Ok((big, small, preset_used))
+    Ok((big, small, preset_used, warnings))
 }
 
 fn small_sibling_path(big: &std::path::Path) -> PathBuf {
@@ -1208,6 +1314,191 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     human,
                 })
             }
+            StudioCommand::PresetSave {
+                dir,
+                name,
+                set,
+                base_preset,
+                defaults,
+                values,
+                small_values,
+                yes,
+            } => {
+                let trimmed_name = name.trim();
+                if trimmed_name.is_empty() {
+                    return Err(CoreError::Invalid("preset name is empty".to_owned()).into());
+                }
+                let sets = slider::load_slider_sets(dir)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let presets = slider::load_presets(dir);
+                let base = match base_preset {
+                    Some(base_name) => Some(
+                        presets
+                            .iter()
+                            .find(|p| p.name.eq_ignore_ascii_case(base_name))
+                            .cloned()
+                            .ok_or_else(|| {
+                                CoreError::NotFound(format!("preset '{base_name}' not found"))
+                            })?,
+                    ),
+                    None => None,
+                };
+                let set_name = set
+                    .clone()
+                    .or_else(|| base.as_ref().map(|p| p.set.clone()))
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| sets.keys().next().cloned())
+                    .unwrap_or_default();
+                let mut entries: Vec<(String, f32, String)> =
+                    base.as_ref().map(|p| p.values.clone()).unwrap_or_default();
+                if *defaults {
+                    let target_set = sets
+                        .values()
+                        .find(|s| s.name.eq_ignore_ascii_case(&set_name))
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "slider set '{set_name}' not found for --defaults"
+                            ))
+                        })?;
+                    for slider in &target_set.sliders {
+                        let big = slider.big_value.unwrap_or(slider.default_value);
+                        if !entries.iter().any(|(n, _, size)| {
+                            n.eq_ignore_ascii_case(&slider.name) && size == "big"
+                        }) {
+                            entries.push((slider.name.clone(), big, "big".to_owned()));
+                        }
+                        if target_set.gen_weights
+                            && let Some(small) = slider.small_value
+                            && !entries.iter().any(|(n, _, size)| {
+                                n.eq_ignore_ascii_case(&slider.name) && size == "small"
+                            })
+                        {
+                            entries.push((slider.name.clone(), small, "small".to_owned()));
+                        }
+                    }
+                }
+                let parse_pairs = |raw_values: &[String], size: &str| -> Result<Vec<(String, f32, String)>, AppError> {
+                    let mut parsed = Vec::new();
+                    for pair in raw_values {
+                        let Some((slider_name, value_text)) = pair.split_once('=') else {
+                            return Err(CoreError::Invalid(format!(
+                                "invalid value '{pair}' (expected Name=Percent)"
+                            ))
+                            .into());
+                        };
+                        let value: f32 = value_text.trim().parse().map_err(|_| {
+                            CoreError::Invalid(format!("invalid slider value '{value_text}'"))
+                        })?;
+                        parsed.push((slider_name.trim().to_owned(), value, size.to_owned()));
+                    }
+                    Ok(parsed)
+                };
+                let mut overrides = parse_pairs(values, "big")?;
+                overrides.extend(parse_pairs(small_values, "small")?);
+                for (slider_name, value, size) in overrides {
+                    if slider_name.is_empty() {
+                        return Err(CoreError::Invalid("slider name is empty".to_owned()).into());
+                    }
+                    if let Some(existing) = entries.iter_mut().find(|(n, _, s)| {
+                        n.eq_ignore_ascii_case(&slider_name)
+                            && s.eq_ignore_ascii_case(&size)
+                    }) {
+                        existing.1 = value;
+                    } else {
+                        entries.push((slider_name, value, size));
+                    }
+                }
+                if entries.is_empty() {
+                    return Err(CoreError::Invalid(
+                        "nothing to save: provide --base-preset, --defaults and/or --value".to_owned(),
+                    )
+                    .into());
+                }
+                let path = slider::preset_save_path(dir, trimmed_name);
+                let overwritten = path.exists();
+                if overwritten && !yes {
+                    return Err(CoreError::Conflict(format!(
+                        "preset file {} already exists (use --yes to overwrite)",
+                        path.display()
+                    ))
+                    .into());
+                }
+                let preset = slider::Preset {
+                    name: trimmed_name.to_owned(),
+                    set: set_name,
+                    values: entries,
+                };
+                slider::write_presets_file(&path, std::slice::from_ref(&preset))
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let human = format!(
+                    "saved preset '{}' ({} value(s), set '{}') to {}{}",
+                    preset.name,
+                    preset.values.len(),
+                    preset.set,
+                    path.display(),
+                    if overwritten { " (overwritten)" } else { "" }
+                );
+                let mut output = json_output(&serde_json::json!({
+                    "preset": preset,
+                    "path": path.display().to_string(),
+                    "overwritten": overwritten,
+                }))?;
+                output.human = human;
+                Ok(output)
+            }
+            StudioCommand::PresetImport { dir, file, yes } => {
+                let text = std::fs::read_to_string(file).map_err(CoreError::from)?;
+                let presets = slider::parse_presets(&text)
+                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
+                if presets.is_empty() {
+                    return Err(CoreError::Invalid(format!(
+                        "preset file {} contains no <Preset> entries",
+                        file.display()
+                    ))
+                    .into());
+                }
+                let file_name = file
+                    .file_name()
+                    .ok_or_else(|| CoreError::Invalid("preset file has no name".to_owned()))?;
+                let dest_dir = dir.join("SliderPresets");
+                let dest = dest_dir.join(file_name);
+                let same_file = file
+                    .canonicalize()
+                    .ok()
+                    .zip(dest.canonicalize().ok())
+                    .is_some_and(|(a, b)| a == b);
+                if same_file {
+                    return Err(CoreError::Invalid(format!(
+                        "preset file {} is already in SliderPresets",
+                        file.display()
+                    ))
+                    .into());
+                }
+                let overwritten = dest.exists();
+                if overwritten && !yes {
+                    return Err(CoreError::Conflict(format!(
+                        "preset file {} already exists (use --yes to overwrite)",
+                        dest.display()
+                    ))
+                    .into());
+                }
+                std::fs::write(&dest, text.as_bytes()).map_err(CoreError::from)?;
+                let names: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
+                let human = format!(
+                    "imported {} preset(s) into {}: {}{}",
+                    presets.len(),
+                    dest.display(),
+                    names.join(", "),
+                    if overwritten { " (overwritten)" } else { "" }
+                );
+                let mut output = json_output(&serde_json::json!({
+                    "path": dest.display().to_string(),
+                    "presets": names,
+                    "overwritten": overwritten,
+                }))?;
+                output.human = human;
+                Ok(output)
+            }
             StudioCommand::PluginRecords { file, sig, limit } => {
                 let records = plugin::dump_plugin_records(file, sig, *limit)
                     .map_err(|e| CoreError::Other(e.to_string()))?;
@@ -1595,6 +1886,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 dir,
                 set,
                 preset,
+                preset_files,
                 values,
                 out,
                 install_mod,
@@ -1610,6 +1902,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 craft_category,
                 first_person_nif,
                 first_person_female_nif,
+                first_person_raw,
                 asset_dirs,
                 asset_ba2s,
                 screenshot,
@@ -1622,8 +1915,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     .values()
                     .find(|s| s.name.eq_ignore_ascii_case(set))
                     .ok_or_else(|| CoreError::NotFound(format!("slider set '{set}' not found")))?;
-                let (explicit, small_explicit, preset_used) =
-                    collect_studio_values(dir, found, preset.as_deref(), values)?;
+                let (explicit, small_explicit, preset_used, preset_warnings) =
+                    collect_studio_values(dir, found, preset.as_deref(), preset_files, values)?;
                 let mut session = morph::MorphSession::load(dir, found)
                     .map_err(|e| CoreError::Other(e.to_string()))?;
                 for (index, slider) in found.sliders.iter().enumerate() {
@@ -1651,6 +1944,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 };
                 let meshes_big = session.morphed_meshes();
                 let mut report = session.report(&meshes_big);
+                report.warnings.extend(preset_warnings);
                 let preset_map = explicit.clone();
                 for slider in &mut report.sliders {
                     slider.preset_value = preset_map
@@ -1712,6 +2006,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 }
                 let mut installed_json = serde_json::Value::Null;
                 let mut craft_json = serde_json::Value::Null;
+                let mut first_person_json = serde_json::Value::Null;
                 let mut human_extra = String::new();
                 let mut written_outputs: Vec<String> = Vec::new();
                 let mut tri_output: Option<String> = None;
@@ -1875,6 +2170,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         spec.description =
                             Some("Craftable clothing generated by ModSmith Studio".to_owned());
                         let mut extra_files: Vec<(String, PathBuf)> = Vec::new();
+                        let mut fp_reports: Vec<morph::FirstPersonMorphReport> = Vec::new();
                         if let Some(male_fp) = first_person_nif.as_ref() {
                             if !male_fp.is_file() {
                                 return Err(CoreError::NotFound(format!(
@@ -1898,7 +2194,21 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             } else {
                                 format!("{mesh_dir_relative}/")
                             };
-                            extra_files.push((format!("{relative_dir}/{male_name}"), male_fp.clone()));
+                            let staged_male = temp_dir.join(format!("fp_male_{male_name}"));
+                            if *first_person_raw {
+                                std::fs::copy(male_fp, &staged_male).map_err(CoreError::from)?;
+                            } else {
+                                let mut fp_report = morph::morph_first_person_nif(
+                                    &session,
+                                    false,
+                                    male_fp,
+                                    &staged_male,
+                                )
+                                .map_err(|e| CoreError::Other(e.to_string()))?;
+                                fp_report.output = format!("Data/{relative_dir}/{male_name}");
+                                fp_reports.push(fp_report);
+                            }
+                            extra_files.push((format!("{relative_dir}/{male_name}"), staged_male));
                             spec.first_person_male = Some(format!("{model_dir}{male_name}"));
                             if let Some(female_fp) = first_person_female_nif.as_ref() {
                                 if !female_fp.is_file() {
@@ -1909,9 +2219,24 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                     .into());
                                 }
                                 let female_name = format!("{base_stem}_1st_f.nif");
+                                let staged_female = temp_dir.join(format!("fp_female_{female_name}"));
+                                if *first_person_raw {
+                                    std::fs::copy(female_fp, &staged_female)
+                                        .map_err(CoreError::from)?;
+                                } else {
+                                    let mut fp_report = morph::morph_first_person_nif(
+                                        &session,
+                                        false,
+                                        female_fp,
+                                        &staged_female,
+                                    )
+                                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                                    fp_report.output = format!("Data/{relative_dir}/{female_name}");
+                                    fp_reports.push(fp_report);
+                                }
                                 extra_files.push((
                                     format!("{relative_dir}/{female_name}"),
-                                    female_fp.clone(),
+                                    staged_female,
                                 ));
                                 spec.first_person_female = Some(format!("{model_dir}{female_name}"));
                             }
@@ -1920,7 +2245,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         let mut report = plugin::write_clothing_plugin(&plugin_path, &spec)
                             .map_err(|e| CoreError::Other(e.to_string()))?;
                         report.path = format!("Data/{filename}");
-                        Some((filename, plugin_path, report, extra_files))
+                        Some((filename, plugin_path, report, extra_files, fp_reports))
                     } else {
                         None
                     };
@@ -1978,7 +2303,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 std::fs::File::open(esl_path).map_err(CoreError::from)?;
                             std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
                         }
-                        if let Some((filename, plugin_path, _, extra_files)) = &craft_entry {
+                        if let Some((filename, plugin_path, _, extra_files, _)) = &craft_entry {
                             writer
                                 .start_file(format!("Data/{filename}"), options)
                                 .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
@@ -2022,8 +2347,26 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         store.enable_mod(profile_name, &record.id)?;
                         enabled_in = Some(profile_name.clone());
                     }
-                    if let Some((filename, _, report, _)) = &craft_entry {
+                    if let Some((filename, _, report, _, fp_reports)) = &craft_entry {
                         craft_json = serde_json::to_value(report).map_err(CoreError::from)?;
+                        first_person_json = serde_json::to_value(fp_reports)
+                            .map_err(CoreError::from)?;
+                        let fp_note = if report.first_person_male.is_some() {
+                            if *first_person_raw {
+                                ", first-person NIF copied".to_owned()
+                            } else {
+                                match fp_reports.first() {
+                                    Some(fp) if fp.morphed => format!(
+                                        ", first-person NIF morphed from preset (max {:.2})",
+                                        fp.max_displacement
+                                    ),
+                                    Some(_) => ", first-person NIF kept as-is".to_owned(),
+                                    None => ", first-person NIF included".to_owned(),
+                                }
+                            }
+                        } else {
+                            ", warning: no first-person NIF".to_owned()
+                        };
                         human_extra = format!(
                             ", installed mod {} '{}'{} and {} plugin {} (craftable '{}' at {:08X}){}",
                             record.id,
@@ -2036,11 +2379,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             filename,
                             report.full_name,
                             report.station_form_id,
-                            if report.first_person_male.is_some() {
-                                ", first-person NIF included"
-                            } else {
-                                ", warning: no first-person NIF"
-                            }
+                            fp_note
                         );
                     } else {
                         human_extra = format!(
@@ -2097,7 +2436,144 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     "weights": weights_json,
                     "carrier_esl": carrier_esl.as_ref().map(|b| format!("Data/{}.esl", b.trim_end_matches(".esl"))),
                     "craft": craft_json,
+                    "first_person": first_person_json,
                     "screenshot": screenshot_str,
+                }))?;
+                output.human = human;
+                Ok(output)
+            }
+            StudioCommand::Batch {
+                dir,
+                preset,
+                preset_files,
+                values,
+                filter,
+                sets,
+                excludes,
+                out_dir,
+                install_mod,
+                profile,
+                on_conflict,
+            } => {
+                let mod_name = install_mod
+                    .clone()
+                    .or_else(|| profile.as_ref().map(|_| "Studio Batch".to_owned()));
+                if out_dir.is_none() && mod_name.is_none() {
+                    return Err(CoreError::Invalid(
+                        "provide --out-dir and/or --install-mod <name>".to_owned(),
+                    )
+                    .into());
+                }
+                if let Some(preset_name) = preset
+                    && !slider::load_presets_with_files(dir, preset_files)
+                        .map_err(|e| CoreError::Other(e.to_string()))?
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(preset_name))
+                {
+                    return Err(CoreError::NotFound(format!(
+                        "preset '{preset_name}' not found in {}",
+                        dir.display()
+                    ))
+                    .into());
+                }
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let staging_temp = std::env::temp_dir().join(format!(
+                    "modsmith-studio-batch-{}-{nonce}",
+                    std::process::id()
+                ));
+                let build_root = match out_dir {
+                    Some(path) => path.clone(),
+                    None => staging_temp.join("out"),
+                };
+                let report = modsmith_studio::batch::batch_build(
+                    dir,
+                    preset.as_deref(),
+                    preset_files,
+                    values,
+                    filter.as_deref(),
+                    sets,
+                    excludes,
+                    on_conflict,
+                    &build_root,
+                )
+                .map_err(|e| CoreError::Other(e.to_string()))?;
+                let mut installed_json = serde_json::Value::Null;
+                if let Some(name) = mod_name {
+                    std::fs::create_dir_all(&staging_temp).map_err(CoreError::from)?;
+                    let zip_path = staging_temp.join("batch.zip");
+                    {
+                        let file = std::fs::File::create(&zip_path).map_err(CoreError::from)?;
+                        let mut writer = zip::ZipWriter::new(file);
+                        let options = zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Deflated);
+                        for rel in &report.files {
+                            writer
+                                .start_file(format!("Data/{rel}"), options)
+                                .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
+                            let source_path = build_root.join(rel);
+                            let mut source =
+                                std::fs::File::open(&source_path).map_err(CoreError::from)?;
+                            std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
+                        }
+                        writer
+                            .finish()
+                            .map_err(|e| CoreError::Other(format!("finish zip: {e}")))?;
+                    }
+                    let store = Store::open_default()?;
+                    let outcome = store.add_archive(&zip_path, Some(&name))?;
+                    let record = store
+                        .set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))?;
+                    let mut enabled_in = None;
+                    if let Some(profile_name) = profile {
+                        let prof = store.load_profile(profile_name)?;
+                        if !matches!(prof.game.as_str(), "fo4" | "cp2077") {
+                            return Err(CoreError::Invalid(format!(
+                                "profile '{profile_name}' has an unsupported game"
+                            ))
+                            .into());
+                        }
+                        store.enable_mod(profile_name, &record.id)?;
+                        enabled_in = Some(profile_name.clone());
+                    }
+                    installed_json = serde_json::json!({
+                        "id": record.id,
+                        "name": record.name,
+                        "category": record.category,
+                        "created": outcome.created,
+                        "enabled_in": enabled_in,
+                        "files": record.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+                    });
+                }
+                if staging_temp.exists() {
+                    let _ = std::fs::remove_dir_all(&staging_temp);
+                }
+                let human = format!(
+                    "batch built {}/{} set(s) from {} with preset {}: {} file(s), {} skipped, {} failed, {} conflict group(s){}",
+                    report.built,
+                    report.selected,
+                    report.dir,
+                    report.preset.as_deref().unwrap_or("(defaults)"),
+                    report.files.len(),
+                    report.skipped,
+                    report.failed,
+                    report.conflicts.len(),
+                    if installed_json.is_null() {
+                        String::new()
+                    } else {
+                        format!(
+                            ", installed mod {} '{}'",
+                            installed_json["id"].as_str().unwrap_or(""),
+                            installed_json["name"].as_str().unwrap_or("")
+                        )
+                    }
+                );
+                let mut output = json_output(&serde_json::json!({
+                    "report": report,
+                    "installed_mod": installed_json,
+                    "output_dir": out_dir.as_ref().map(|p| p.display().to_string()),
                 }))?;
                 output.human = human;
                 Ok(output)

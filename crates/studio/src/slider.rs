@@ -340,6 +340,101 @@ pub fn load_presets(dir: &Path) -> Vec<Preset> {
     out
 }
 
+/// Load presets from `<dir>/SliderPresets` plus extra preset XML files (e.g.
+/// presets shipped by a mod archive). Extra files are validated and errors are
+/// reported instead of silently ignoring them.
+pub fn load_presets_with_files(dir: &Path, extra_files: &[PathBuf]) -> Result<Vec<Preset>, StudioError> {
+    let mut out = load_presets(dir);
+    for path in extra_files {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            StudioError::Io(format!("preset file {}: {e}", path.display()))
+        })?;
+        let presets = parse_presets(&text).map_err(|e| {
+            StudioError::Invalid(format!("preset file {}: {e}", path.display()))
+        })?;
+        if presets.is_empty() {
+            return Err(StudioError::Invalid(format!(
+                "preset file {} contains no <Preset> entries",
+                path.display()
+            )));
+        }
+        out.extend(presets);
+    }
+    Ok(out)
+}
+
+fn xml_attr_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn format_preset_value(value: f32) -> String {
+    if value.is_finite() && value.fract() == 0.0 {
+        format!("{value:.0}")
+    } else {
+        format!("{value}")
+    }
+}
+
+/// Serialize presets to BodySlide-compatible `SliderPresets` XML.
+pub fn presets_to_xml(presets: &[Preset]) -> String {
+    let mut xml = String::from("<SliderPresets>\n");
+    for preset in presets {
+        xml.push_str(&format!(
+            "    <Preset name=\"{}\" set=\"{}\">\n",
+            xml_attr_escape(&preset.name),
+            xml_attr_escape(&preset.set)
+        ));
+        for (name, value, size) in &preset.values {
+            let size = if size.eq_ignore_ascii_case("small") { "small" } else { "big" };
+            xml.push_str(&format!(
+                "        <SetSlider name=\"{}\" size=\"{}\" value=\"{}\"/>\n",
+                xml_attr_escape(name),
+                size,
+                format_preset_value(*value)
+            ));
+        }
+        xml.push_str("    </Preset>\n");
+    }
+    xml.push_str("</SliderPresets>\n");
+    xml
+}
+
+/// Write one or more presets to an XML file, creating parent directories.
+pub fn write_presets_file(path: &Path, presets: &[Preset]) -> Result<(), StudioError> {
+    if presets.is_empty() {
+        return Err(StudioError::Invalid("no presets to write".to_owned()));
+    }
+    for preset in presets {
+        if preset.name.trim().is_empty() {
+            return Err(StudioError::Invalid("preset name is empty".to_owned()));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, presets_to_xml(presets)).map_err(StudioError::from)
+}
+
+/// Safe file name for a preset saved under `<dir>/SliderPresets/<name>.xml`.
+pub fn preset_save_path(dir: &Path, name: &str) -> PathBuf {
+    let mut out = String::new();
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let out = out.trim().trim_matches('.').trim();
+    let base = if out.is_empty() { "Preset" } else { out };
+    dir.join("SliderPresets").join(format!("{base}.xml"))
+}
+
 #[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
@@ -415,6 +510,13 @@ mod tests {
         assert_eq!(presets[0].set, "Test Body");
         assert_eq!(presets[0].values[0], ("Big".to_owned(), 25.0, "big".to_owned()));
         assert_eq!(presets[0].values[1].1, 75.0);
+
+        let written = presets_to_xml(&presets);
+        let reparsed = parse_presets(&written).unwrap();
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].name, "Curvy");
+        assert_eq!(reparsed[0].values, presets[0].values);
+        assert_eq!(preset_save_path(Path::new("/tmp/bs"), "Mijn: Preset!"), Path::new("/tmp/bs/SliderPresets/Mijn_ Preset_.xml"));
     }
 }
 

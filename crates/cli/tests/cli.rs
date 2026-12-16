@@ -431,3 +431,85 @@ fn cli_studio_clothing_plugin() {
     let has_sig = |sig: &str| arma_fields.iter().any(|f| f["signature"] == sig);
     assert!(has_sig("MOD4") && has_sig("MO4T") && has_sig("MOD5") && has_sig("MO5T"));
 }
+
+#[test]
+fn cli_studio_preset_save_and_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let bs = tmp.path().join("bodyslide");
+    std::fs::create_dir_all(bs.join("SliderSets")).unwrap();
+    let bs_s = bs.to_str().unwrap();
+
+    let (code, v) = run(
+        &store,
+        &[
+            "studio",
+            "preset-save",
+            "--dir",
+            bs_s,
+            "--name",
+            "Essie",
+            "--set",
+            "CBBE Body",
+            "--value",
+            "Breasts=80",
+            "--small-value",
+            "Breasts=60",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["preset"]["name"], "Essie");
+    assert_eq!(v["data"]["preset"]["set"], "CBBE Body");
+    assert_eq!(v["data"]["preset"]["values"].as_array().unwrap().len(), 2);
+    assert_eq!(v["data"]["overwritten"], false);
+    let saved = bs.join("SliderPresets/Essie.xml");
+    assert!(saved.is_file());
+
+    // Saving again without --yes is a conflict (exit 4).
+    let (code, v) = run(
+        &store,
+        &[
+            "studio",
+            "preset-save",
+            "--dir",
+            bs_s,
+            "--name",
+            "Essie",
+            "--value",
+            "Breasts=20",
+        ],
+    );
+    assert_eq!(code, 4, "{v}");
+    assert_eq!(v["error"]["code"], "conflict");
+
+    let source = tmp.path().join("Weird.xml");
+    std::fs::write(
+        &source,
+        r#"<SliderPresets><Preset name="Weird" set="3BA Body"><SetSlider name="Breasts" size="big" value="70"/><SetSlider name="3BABreasts" size="big" value="100"/></Preset></SliderPresets>"#,
+    )
+    .unwrap();
+    let (code, v) = run(
+        &store,
+        &[
+            "studio",
+            "preset-import",
+            "--dir",
+            bs_s,
+            "--file",
+            source.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["presets"][0], "Weird");
+    assert!(bs.join("SliderPresets/Weird.xml").is_file());
+
+    let (code, v) = run(&store, &["studio", "presets", "--dir", bs_s]);
+    assert_eq!(code, 0, "{v}");
+    let names: Vec<&str> = v["data"]["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"Essie") && names.contains(&"Weird"));
+}
