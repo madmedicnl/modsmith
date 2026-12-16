@@ -126,6 +126,26 @@ enum StudioCommand {
         #[arg(long)]
         set: Option<String>,
     },
+    /// Build a morphed NIF from a slider set (BodySlide build)
+    Build {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        set: String,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long = "value")]
+        values: Vec<String>,
+        /// Output NIF path
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        screenshot: Option<PathBuf>,
+        #[arg(long, default_value_t = 800)]
+        width: u32,
+        #[arg(long, default_value_t = 600)]
+        height: u32,
+    },
     /// Apply slider morphs and optionally render an offscreen preview PNG
     Morph {
         #[arg(long)]
@@ -345,6 +365,45 @@ fn fomod_notice_text(mod_id: &str, fomod: &modsmith_core::fomod::FomodApplied) -
     } else {
         format!("FOMOD '{}' configured with supplied choices", fomod.module_name)
     }
+}
+
+
+fn collect_studio_values(
+    dir: &std::path::Path,
+    set: &modsmith_studio::slider::SliderSet,
+    preset: Option<&str>,
+    values: &[String],
+) -> Result<(std::collections::BTreeMap<String, f32>, Option<String>), AppError> {
+    let mut explicit: std::collections::BTreeMap<String, f32> =
+        std::collections::BTreeMap::new();
+    let _ = set;
+    let mut preset_used = None;
+    if let Some(preset_name) = preset {
+        let all_presets = slider::load_presets(dir);
+        let found_preset = all_presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(preset_name))
+            .ok_or_else(|| CoreError::NotFound(format!("preset '{preset_name}' not found")))?;
+        for (name, value, size) in &found_preset.values {
+            if !size.eq_ignore_ascii_case("small") {
+                explicit.insert(name.clone(), *value);
+            }
+        }
+        preset_used = Some(found_preset.name.clone());
+    }
+    for pair in values {
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err(CoreError::Invalid(format!(
+                "invalid --value '{pair}' (expected Name=Percent)"
+            ))
+            .into());
+        };
+        let value: f32 = value
+            .parse()
+            .map_err(|_| CoreError::Invalid(format!("invalid slider value '{value}'")))?;
+        explicit.insert(name.trim().to_owned(), value);
+    }
+    Ok((explicit, preset_used))
 }
 
 fn main() {
@@ -827,6 +886,76 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     data: serde_json::json!({ "presets": presets }),
                     human,
                 })
+            }
+            StudioCommand::Build {
+                dir,
+                set,
+                preset,
+                values,
+                out,
+                screenshot,
+                width,
+                height,
+            } => {
+                let sets = slider::load_slider_sets(dir)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let found = sets
+                    .values()
+                    .find(|s| s.name.eq_ignore_ascii_case(set))
+                    .ok_or_else(|| CoreError::NotFound(format!("slider set '{set}' not found")))?;
+                let (explicit, preset_used) = collect_studio_values(dir, found, preset.as_deref(), values)?;
+                let mut session = morph::MorphSession::load(dir, found)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                for (index, slider) in found.sliders.iter().enumerate() {
+                    if let Some(value) = explicit
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(&slider.name))
+                        .map(|(_, v)| *v)
+                    {
+                        session.set_value(index, value);
+                    }
+                }
+                let meshes = session.morphed_meshes();
+                let mut report = session.report(&meshes);
+                let preset_map = explicit.clone();
+                for slider in &mut report.sliders {
+                    slider.preset_value = preset_map
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(&slider.name))
+                        .map(|(_, v)| *v);
+                }
+                morph::write_morphed_nif(dir, found, &meshes, out)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let screenshot_str = if let Some(path) = screenshot {
+                    render::render_meshes_to_png(&meshes, *width, *height, path)
+                        .map_err(|e| CoreError::Other(format!("render failed: {e}")))?;
+                    Some(path.display().to_string())
+                } else {
+                    None
+                };
+                let human = format!(
+                    "built '{}' -> {} ({} shape(s), {} slider(s) set){}",
+                    report.set,
+                    out.display(),
+                    report.shapes.len(),
+                    report
+                        .sliders
+                        .iter()
+                        .filter(|s| s.effective_percent != 0.0)
+                        .count(),
+                    screenshot_str
+                        .as_ref()
+                        .map(|p| format!(", screenshot {p}"))
+                        .unwrap_or_default()
+                );
+                let mut output = json_output(&serde_json::json!({
+                    "report": report,
+                    "preset": preset_used,
+                    "output": out.display().to_string(),
+                    "screenshot": screenshot_str,
+                }))?;
+                output.human = human;
+                Ok(output)
             }
             StudioCommand::Morph {
                 dir,

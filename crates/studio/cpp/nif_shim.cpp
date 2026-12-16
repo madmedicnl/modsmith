@@ -130,4 +130,54 @@ void ms_mesh_free(MsMesh* mesh) {
 	std::memset(mesh, 0, sizeof(*mesh));
 }
 
+
+int ms_nif_set_shape_positions(MsNif* handle, uint32_t index, const float* xyz, uint32_t count, char* err, size_t err_len) {
+	if (!handle || !xyz) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	auto shapes = handle->file.GetShapes();
+	if (index >= shapes.size()) {
+		ms_set_error(err, err_len, "shape index out of range");
+		return -1;
+	}
+	std::vector<Vector3> verts(count);
+	for (uint32_t i = 0; i < count; ++i) {
+		verts[i] = Vector3(xyz[i * 3 + 0], xyz[i * 3 + 1], xyz[i * 3 + 2]);
+	}
+	handle->file.SetVertsForShape(shapes[index], verts);
+	return 0;
+}
+
+int ms_nif_set_shape_normals(MsNif* handle, uint32_t index, const float* xyz, uint32_t count, char* err, size_t err_len) {
+	if (!handle || !xyz) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	auto shapes = handle->file.GetShapes();
+	if (index >= shapes.size()) {
+		ms_set_error(err, err_len, "shape index out of range");
+		return -1;
+	}
+	std::vector<Vector3> norms(count);
+	for (uint32_t i = 0; i < count; ++i) {
+		norms[i] = Vector3(xyz[i * 3 + 0], xyz[i * 3 + 1], xyz[i * 3 + 2]);
+	}
+	handle->file.SetNormalsForShape(shapes[index], norms);
+	return 0;
+}
+
+int ms_nif_save(MsNif* handle, const char* path, char* err, size_t err_len) {
+	if (!handle) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	int result = handle->file.Save(std::filesystem::path(path));
+	if (result != 0) {
+		ms_set_error(err, err_len, "nifly failed to save file");
+		return -1;
+	}
+	return 0;
+}
+
 } // extern "C"

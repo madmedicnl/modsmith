@@ -12,6 +12,8 @@ Fallout 4 is volledig gemod (collectie + Creation Club + Bethesda.net-content) e
 ```sh
 modsmith --json studio slidersets --dir <BodySlide-dir>
 modsmith --json studio morph --dir <BodySlide-dir> --set "CBBE Body" --preset "CBBE Curvy" --screenshot preview.png
+modsmith --json studio build --dir <BodySlide-dir> --set "CBBE Body" --preset "CBBE Curvy" --out FemaleBody.nif
+studio-gui --dir <BodySlide-dir> --set "CBBE Body" --preset "CBBE Curvy"
 ```
 
 ```sh

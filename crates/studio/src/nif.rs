@@ -25,6 +25,23 @@ unsafe extern "C" {
         err_len: usize,
     ) -> c_int;
     fn ms_mesh_free(mesh: *mut RawMesh);
+    fn ms_nif_set_shape_positions(
+        handle: *mut c_void,
+        index: c_uint,
+        xyz: *const f32,
+        count: c_uint,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    fn ms_nif_set_shape_normals(
+        handle: *mut c_void,
+        index: c_uint,
+        xyz: *const f32,
+        count: c_uint,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    fn ms_nif_save(handle: *mut c_void, path: *const c_char, err: *mut c_char, err_len: usize) -> c_int;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +56,14 @@ pub enum NifError {
         index: u32,
         message: String,
     },
+    #[error("failed to modify shape {index} of {path}: {message}")]
+    ShapeOp {
+        path: String,
+        index: u32,
+        message: String,
+    },
+    #[error("failed to save {path}: {message}")]
+    Save { path: String, message: String },
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +75,32 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// Recompute area-weighted smooth vertex normals from the current positions
+    /// and triangles (used after morphing).
+    pub fn recompute_normals(&mut self) {
+        if self.positions.is_empty() {
+            return;
+        }
+        let mut normals = vec![Vec3::ZERO; self.positions.len()];
+        for tri in self.indices.as_chunks::<3>().0 {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if a >= normals.len() || b >= normals.len() || c >= normals.len() {
+                continue;
+            }
+            let pa = Vec3::from(self.positions[a]);
+            let pb = Vec3::from(self.positions[b]);
+            let pc = Vec3::from(self.positions[c]);
+            let face = (pb - pa).cross(pc - pa);
+            normals[a] += face;
+            normals[b] += face;
+            normals[c] += face;
+        }
+        self.normals.resize(self.positions.len(), [0.0, 0.0, 0.0]);
+        for (slot, normal) in self.normals.iter_mut().zip(&normals) {
+            *slot = normal.try_normalize().unwrap_or(Vec3::Y).into();
+        }
+    }
+
     /// Compute smooth vertex normals for vertices whose NIF normals are missing.
     pub fn fill_missing_normals(&mut self) {
         if self.normals.iter().any(|n| n != &[0.0, 0.0, 0.0]) {
@@ -162,6 +213,72 @@ impl NifFile {
             }
         };
         Ok(mesh)
+    }
+
+    /// Replace all vertex positions of a renderable shape by index.
+    pub fn set_shape_positions(&self, index: u32, positions: &[[f32; 3]]) -> Result<(), NifError> {
+        let flat: Vec<f32> = positions.iter().flat_map(|p| p.iter().copied()).collect();
+        let mut err = error_buffer();
+        // SAFETY: flat has 3*positions.len() floats; handle is valid.
+        let rc = unsafe {
+            ms_nif_set_shape_positions(
+                self.handle,
+                index,
+                flat.as_ptr(),
+                positions.len() as u32,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::ShapeOp {
+                path: self.path.clone(),
+                index,
+                message: message_from(&err),
+            });
+        }
+        Ok(())
+    }
+
+    /// Replace vertex normals of a renderable shape by index.
+    pub fn set_shape_normals(&self, index: u32, normals: &[[f32; 3]]) -> Result<(), NifError> {
+        let flat: Vec<f32> = normals.iter().flat_map(|n| n.iter().copied()).collect();
+        let mut err = error_buffer();
+        // SAFETY: flat has 3*normals.len() floats; handle is valid.
+        let rc = unsafe {
+            ms_nif_set_shape_normals(
+                self.handle,
+                index,
+                flat.as_ptr(),
+                normals.len() as u32,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::ShapeOp {
+                path: self.path.clone(),
+                index,
+                message: message_from(&err),
+            });
+        }
+        Ok(())
+    }
+
+    /// Save the NIF (in place, i.e. to the same path it was opened from).
+    pub fn save_to(&self, path: &Path) -> Result<(), NifError> {
+        let c_path =
+            CString::new(path.to_string_lossy().as_bytes()).map_err(|_| NifError::BadPath)?;
+        let mut err = error_buffer();
+        // SAFETY: c_path is valid NUL-terminated; handle is valid.
+        let rc = unsafe { ms_nif_save(self.handle, c_path.as_ptr(), err.as_mut_ptr(), err.len()) };
+        if rc != 0 {
+            return Err(NifError::Save {
+                path: path.display().to_string(),
+                message: message_from(&err),
+            });
+        }
+        Ok(())
     }
 
     pub fn meshes(&self) -> Result<Vec<Mesh>, NifError> {

@@ -201,6 +201,12 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Live geverifieerd met echte CBBE 2.7.2-fixture (`CBBE.osp`, `CBBEBody.nif`, `CBBEBody.osd`): 5 sets / 84-87 sliders / 19 presets geparsed; preset `CBBE Curvy` + `--value Breasts=100` op `CBBE Body` -> 22.708 vertices, 26 sliders toegepast, max displacement 2.23, 0 ontbrekende data; preview-PNG gerenderd zonder DISPLAY.
 - Nog niet: interactieve Wayland-GUI met slider-panel, zap-vertexverwijdering, UV-diffs, normaal-herberekening, NIF/TRIA-opslag, outfit-projecten (`.osp` opslaan, conforming/weight paint), Outfit Studio-bewerkingen.
 
+### Fase 4 — resultaten (deel 2: MorphSession, build en GUI)
+- `MorphSession`: laadt bron-NIF + alle benodigde OSD-data eenmalig, houdt sliderwaarden/effectieve percent bij en herberekent posities + smooth normals snel per wijziging.
+- NIF-opslag via uitgebreide `nifly`-FFI (`SetVertsForShape`, `SetNormalsForShape`, `Save`); `modsmith --json studio build --dir ... --set ... [--preset] [--value] --out out.nif` bouwt een gemorpte NIF. Live: CBBE 2.7.2 `CBBE Body` + `CBBE Curvy` -> `CBBE_Curvy_FemaleBody.nif` (996.874 bytes), herladen met nifly: 1 shape, 22.708 vertices, 43.150 triangles.
+- `studio-gui` (winit Wayland + wgpu, geen XWayland): venster met 3D-preview, scrollbare sliderlijst (muis-drag, pijltjes, PgUp/PgDn, muiswiel), `R` reset, `P` preset-cyclus, muis-drag rechts om te roteren; eigen 5x7 pixelfont voor labels (geen GTK/egui-dependency). Smoke-test met `--max-frames 20` en `DISPLAY`/`XAUTHORITY` leeg: exit 0, 0 X11-socketverbindingen, alleen Wayland.
+- Nog niet: zaps/vertexverwijdering, UV-diffs, preset-opslaan, NIF-output naar game/TRIA, Outfit Studio-bewerkingen (conforming/weight paint), texturen/materials in preview.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

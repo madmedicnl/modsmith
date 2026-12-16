@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "nifview"
 path = "src/bin/nifview.rs"
 
+[[bin]]
+name = "studio-gui"
+path = "src/bin/studio-gui.rs"
+
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
