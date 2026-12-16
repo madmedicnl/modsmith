@@ -113,19 +113,25 @@ fn parse_data_ref(node: roxmltree::Node<'_, '_>, slider_name: &str) -> SliderDat
     }
 }
 
-fn parse_slider(node: roxmltree::Node<'_, '_>, version: i32) -> Slider {
+fn parse_slider(node: roxmltree::Node<'_, '_>, version: i32, gen_weights: bool) -> Slider {
     let name = node.attribute("name").unwrap_or("").to_owned();
     let data_tag = if version >= 1 { "Data" } else { "datafile" };
     let mut data = Vec::new();
     for child in node.children().filter(|c| c.is_element() && c.has_tag_name(data_tag)) {
         data.push(parse_data_ref(child, &name));
     }
-    let default_value = node
+    let default_attr = node
         .attribute("default")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(0.0);
     let big_value = node.attribute("big").and_then(|v| v.parse::<f32>().ok());
     let small_value = node.attribute("small").and_then(|v| v.parse::<f32>().ok());
+    // BodySlide reads `<big>/<small>` defaults for GenWeights sets and `<default>` otherwise.
+    let default_value = if gen_weights {
+        big_value.unwrap_or(default_attr)
+    } else {
+        default_attr
+    };
     Slider {
         name,
         invert: node.attribute("invert").is_some_and(|v| v.eq_ignore_ascii_case("true")),
@@ -184,7 +190,7 @@ fn parse_slider_set(node: roxmltree::Node<'_, '_>, version: i32) -> SliderSet {
     let sliders = node
         .children()
         .filter(|c| c.is_element() && c.has_tag_name("Slider"))
-        .map(|slider_node| parse_slider(slider_node, version))
+        .map(|slider_node| parse_slider(slider_node, version, gen_weights))
         .collect();
     SliderSet {
         name,
@@ -356,6 +362,21 @@ mod tests {
         assert_eq!(set.sliders[1].data[0].data_name, "InvData");
         assert!(set.sliders[2].zap && set.sliders[2].hidden);
         assert_eq!(set.sliders[2].default_value, 100.0);
+
+        let gen_xml = r#"<SliderSetInfo version="1">
+          <SliderSet name="Weights Set">
+            <DataFolder>W</DataFolder><SourceFile>Body.nif</SourceFile><OutputPath>Meshes</OutputPath>
+            <OutputFile GenWeights="true">OutBody</OutputFile>
+            <Shape target="Base">Base</Shape>
+            <Slider name="Shape" big="30" small="10" default="0">
+              <Data name="D" target="Base" local="true">Body.osd\D</Data>
+            </Slider>
+          </SliderSet></SliderSetInfo>"#;
+        let sets = parse_slider_sets(gen_xml).unwrap();
+        assert!(sets[0].gen_weights);
+        assert_eq!(sets[0].sliders[0].default_value, 30.0);
+        assert_eq!(sets[0].sliders[0].big_value, Some(30.0));
+        assert_eq!(sets[0].sliders[0].small_value, Some(10.0));
     }
 
     #[test]

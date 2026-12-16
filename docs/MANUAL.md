@@ -128,7 +128,8 @@ modsmith --json deploy --profile fallout4
 modsmith --json plugins sync --profile fallout4   # alleen nodig als de mod plugins heeft
 ```
 
-- Het NIF komt op `Data/<OutputPath>/<OutputFile>.nif` (bij `GenWeights` `_1.nif`) en de mod krijgt automatisch categorie `OUTFITS & APPEARANCE` (laatste in die groep, dus overschrijft outfit-mods).
+- Het NIF komt op `Data/<OutputPath>/<OutputFile>.nif`; bij `GenWeights` worden zowel `_1.nif` (big weights) als `_0.nif` (small weights) gebouwd en samen in de mod gezet. De mod krijgt automatisch categorie `OUTFITS & APPEARANCE` (laatste in die groep, dus overschrijft outfit-mods).
+- Outfit-OSP's (CBBE Automatron e.d.) werken met dezelfde commando's; `--dir` moet de BodySlide-map zijn met `SliderSets/`, `ShapeData/` en `SliderPresets/`.
 - Zonder `--install-mod` schrijft `--out <pad>.nif` het bestand naar een los pad; `--screenshot preview.png` rendert een preview.
 - Interactief aanpassen: `studio-gui --dir <BodySlide-map> --set "CBBE Body" --preset "CBBE Curvy"` (Wayland, pijltjes/muis, `R` reset, `P` preset, Esc sluit).
 - Nog niet ondersteund: zaps (vertexverwijdering), UV-diffs, TRIA-export en Outfit Studio-bewerkingen (conforming/weight paint).

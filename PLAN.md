@@ -212,6 +212,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Live getest met CBBE Curvy: mod `39315e4fe32143e1` (1 bestand `Meshes/Actors/Character/CharacterAssets/FemaleBody.nif`, 996.874 bytes) geïnstalleerd in teststore, gedeployd als hardlink naar een fake FO4-install en weer te purgeren.
 - Nog niet: zaps/vertexverwijdering (vereist skin-partition-bewuste vertex deletion), UV-diffs, TRIA/morph-export, kleine-weight `_0.nif` bij GenWeights, Outfit Studio-bewerkingen.
 
+### Fase 4 — resultaten (deel 4: outfits en GenWeights)
+- Outfit-OSP's worden ondersteund via dezelfde SliderSet-parser/morph-engine (meerdere shapes/targets per set). Live geverifieerd met echte CBBE Automatron-outfits (`19 Outfits BodySlide - Automatron`): 16 sets geparsed; `CBBE Automatron - Mechanist` gemorpht met `--value Breasts=80` -> shape `MechanistBody:0`, 12.706 vertices, 19.201 triangles, 0 ontbrekende OSD-data, 0 warnings; preview-PNG gerenderd.
+- GenWeights-ondersteuning: `big`/`small` defaults uit `<Slider>` worden gelezen; `MorphSession` houdt aparte big/small-waarden bij; presets met `size="small"` vullen de small-variant; `studio build` schrijft bij `GenWeights="true"` zowel `<OutputFile>_1.nif` (big) als `<OutputFile>_0.nif` (small), en `--install-mod` verpakt beide. Getest met een gewogen testset: big max displacement 1.679, small 0.420, twee verschillende NIF's.
+- `studio morph` (enkelvoudig morphen/preview) gebruikt de big-variant; presets worden uit `<dir>/SliderPresets` geladen (bij een volledige BodySlide-map).
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

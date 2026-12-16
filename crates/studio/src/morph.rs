@@ -96,6 +96,7 @@ pub struct MorphSession {
     base_meshes: Vec<Mesh>,
     shapes: Vec<ShapeEffects>,
     values: Vec<f32>,
+    small_values: Vec<f32>,
     warnings: Vec<String>,
     source_nif: PathBuf,
 }
@@ -197,13 +198,25 @@ impl MorphSession {
             });
         }
 
-        let values = set.sliders.iter().map(|s| s.default_value).collect();
+        let values: Vec<f32> = set.sliders.iter().map(|s| s.default_value).collect();
+        let small_values: Vec<f32> = set
+            .sliders
+            .iter()
+            .map(|s| {
+                if set.gen_weights {
+                    s.small_value.unwrap_or(s.default_value)
+                } else {
+                    s.default_value
+                }
+            })
+            .collect();
         Ok(Self {
             base_dir: base_dir.to_path_buf(),
             set: set.clone(),
             base_meshes,
             shapes,
             values,
+            small_values,
             warnings,
             source_nif: source_path,
         })
@@ -235,6 +248,16 @@ impl MorphSession {
         }
     }
 
+    pub fn small_value(&self, index: usize) -> f32 {
+        self.small_values.get(index).copied().unwrap_or(0.0)
+    }
+
+    pub fn set_small_value(&mut self, index: usize, value: f32) {
+        if let Some(slot) = self.small_values.get_mut(index) {
+            *slot = value;
+        }
+    }
+
     pub fn set_value_by_name(&mut self, name: &str, value: f32) -> bool {
         if let Some(index) = self
             .set
@@ -250,8 +273,13 @@ impl MorphSession {
     }
 
     pub fn reset_defaults(&mut self) {
-        for (slot, slider) in self.values.iter_mut().zip(&self.set.sliders) {
-            *slot = slider.default_value;
+        for (index, slider) in self.set.sliders.iter().enumerate() {
+            self.values[index] = slider.default_value;
+            self.small_values[index] = if self.set.gen_weights {
+                slider.small_value.unwrap_or(slider.default_value)
+            } else {
+                slider.default_value
+            };
         }
     }
 
@@ -264,11 +292,39 @@ impl MorphSession {
         percent
     }
 
+    fn effective_percent_for(&self, index: usize, small: bool) -> f32 {
+        let value = if small {
+            self.small_value(index)
+        } else {
+            self.value(index)
+        };
+        let mut percent = value / 100.0;
+        if self
+            .set
+            .sliders
+            .get(index)
+            .is_some_and(|slider| slider.invert)
+        {
+            percent = 1.0 - percent;
+        }
+        percent
+    }
+
     /// Compute the morphed meshes from cached base geometry and diffs.
     pub fn morphed_meshes(&self) -> Vec<Mesh> {
+        self.morphed_meshes_for(false)
+    }
+
+    /// Small-weight mesh variant (`_0.nif`) for GenWeights sets; identical to big
+    /// when the set does not generate weights.
+    pub fn morphed_meshes_small(&self) -> Vec<Mesh> {
+        self.morphed_meshes_for(true)
+    }
+
+    fn morphed_meshes_for(&self, small: bool) -> Vec<Mesh> {
         let mut meshes = self.base_meshes.clone();
         let percents: Vec<f32> = (0..self.set.sliders.len())
-            .map(|index| self.effective_percent(index))
+            .map(|index| self.effective_percent_for(index, small))
             .collect();
         for shape in &self.shapes {
             let vertex_count = meshes[shape.mesh_index].positions.len();
@@ -297,8 +353,16 @@ impl MorphSession {
     }
 
     pub fn report(&self, meshes: &[Mesh]) -> MorphReport {
+        self.report_for(meshes, false)
+    }
+
+    pub fn report_small(&self, meshes: &[Mesh]) -> MorphReport {
+        self.report_for(meshes, true)
+    }
+
+    fn report_for(&self, meshes: &[Mesh], small: bool) -> MorphReport {
         let percents: Vec<f32> = (0..self.set.sliders.len())
-            .map(|index| self.effective_percent(index))
+            .map(|index| self.effective_percent_for(index, small))
             .collect();
         let sliders = self
             .set
@@ -307,7 +371,11 @@ impl MorphSession {
             .enumerate()
             .map(|(index, slider)| AppliedSlider {
                 name: slider.name.clone(),
-                value: self.values[index],
+                value: if small {
+                    self.small_value(index)
+                } else {
+                    self.values[index]
+                },
                 effective_percent: percents[index],
                 preset_value: None,
             })
@@ -419,12 +487,16 @@ pub fn write_morphed_nif(
 /// BodySlide output file name for the built NIF (big weight variant when
 /// `GenWeights` is enabled).
 pub fn output_nif_name(set: &SliderSet) -> String {
+    output_nif_name_variant(set, false)
+}
+
+pub fn output_nif_name_variant(set: &SliderSet, small: bool) -> String {
     let base = set
         .output_file
         .trim_end_matches(".nif")
         .trim_end_matches(".NIF");
     if set.gen_weights {
-        format!("{base}_1.nif")
+        format!("{base}_{}.nif", if small { 0 } else { 1 })
     } else {
         format!("{base}.nif")
     }

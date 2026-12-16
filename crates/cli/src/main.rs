@@ -374,15 +374,20 @@ fn fomod_notice_text(mod_id: &str, fomod: &modsmith_core::fomod::FomodApplied) -
 }
 
 
+type StudioValueMaps = (
+    std::collections::BTreeMap<String, f32>,
+    std::collections::BTreeMap<String, f32>,
+    Option<String>,
+);
+
 fn collect_studio_values(
     dir: &std::path::Path,
-    set: &modsmith_studio::slider::SliderSet,
+    _set: &modsmith_studio::slider::SliderSet,
     preset: Option<&str>,
     values: &[String],
-) -> Result<(std::collections::BTreeMap<String, f32>, Option<String>), AppError> {
-    let mut explicit: std::collections::BTreeMap<String, f32> =
-        std::collections::BTreeMap::new();
-    let _ = set;
+) -> Result<StudioValueMaps, AppError> {
+    let mut big: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
+    let mut small: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
     let mut preset_used = None;
     if let Some(preset_name) = preset {
         let all_presets = slider::load_presets(dir);
@@ -391,8 +396,10 @@ fn collect_studio_values(
             .find(|p| p.name.eq_ignore_ascii_case(preset_name))
             .ok_or_else(|| CoreError::NotFound(format!("preset '{preset_name}' not found")))?;
         for (name, value, size) in &found_preset.values {
-            if !size.eq_ignore_ascii_case("small") {
-                explicit.insert(name.clone(), *value);
+            if size.eq_ignore_ascii_case("small") {
+                small.insert(name.clone(), *value);
+            } else {
+                big.insert(name.clone(), *value);
             }
         }
         preset_used = Some(found_preset.name.clone());
@@ -407,9 +414,26 @@ fn collect_studio_values(
         let value: f32 = value
             .parse()
             .map_err(|_| CoreError::Invalid(format!("invalid slider value '{value}'")))?;
-        explicit.insert(name.trim().to_owned(), value);
+        big.insert(name.trim().to_owned(), value);
     }
-    Ok((explicit, preset_used))
+    Ok((big, small, preset_used))
+}
+
+fn small_sibling_path(big: &std::path::Path) -> PathBuf {
+    let stem = big
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let small_stem = if let Some(prefix) = stem.strip_suffix("_1") {
+        format!("{prefix}_0")
+    } else {
+        format!("{stem}_0")
+    };
+    let name = format!("{small_stem}.nif");
+    match big.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
 }
 
 fn main() {
@@ -911,7 +935,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     .values()
                     .find(|s| s.name.eq_ignore_ascii_case(set))
                     .ok_or_else(|| CoreError::NotFound(format!("slider set '{set}' not found")))?;
-                let (explicit, preset_used) = collect_studio_values(dir, found, preset.as_deref(), values)?;
+                let (explicit, small_explicit, preset_used) =
+                    collect_studio_values(dir, found, preset.as_deref(), values)?;
                 let mut session = morph::MorphSession::load(dir, found)
                     .map_err(|e| CoreError::Other(e.to_string()))?;
                 for (index, slider) in found.sliders.iter().enumerate() {
@@ -922,9 +947,17 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     {
                         session.set_value(index, value);
                     }
+                    if found.gen_weights
+                        && let Some(value) = small_explicit
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(&slider.name))
+                            .map(|(_, v)| *v)
+                    {
+                        session.set_small_value(index, value);
+                    }
                 }
-                let meshes = session.morphed_meshes();
-                let mut report = session.report(&meshes);
+                let meshes_big = session.morphed_meshes();
+                let mut report = session.report(&meshes_big);
                 let preset_map = explicit.clone();
                 for slider in &mut report.sliders {
                     slider.preset_value = preset_map
@@ -932,7 +965,31 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         .find(|(name, _)| name.eq_ignore_ascii_case(&slider.name))
                         .map(|(_, v)| *v);
                 }
-                let mod_name = install_mod.clone().or_else(|| profile.as_ref().map(|_| "Studio Build".to_owned()));
+                let (meshes_small, report_small) = if found.gen_weights {
+                    let ms = session.morphed_meshes_small();
+                    let rs = session.report_small(&ms);
+                    (Some(ms), Some(rs))
+                } else {
+                    (None, None)
+                };
+                let variant_names: Vec<(bool, String)> = if found.gen_weights {
+                    vec![
+                        (false, morph::output_nif_name_variant(found, false)),
+                        (true, morph::output_nif_name_variant(found, true)),
+                    ]
+                } else {
+                    vec![(false, morph::output_nif_name(found))]
+                };
+                let meshes_for = |small: bool| -> &Vec<modsmith_studio::nif::Mesh> {
+                    if small {
+                        meshes_small.as_ref().expect("small meshes")
+                    } else {
+                        &meshes_big
+                    }
+                };
+                let mod_name = install_mod
+                    .clone()
+                    .or_else(|| profile.as_ref().map(|_| "Studio Build".to_owned()));
                 if out.is_none() && mod_name.is_none() {
                     return Err(CoreError::Invalid(
                         "provide --out <file.nif> and/or --install-mod <name>".to_owned(),
@@ -941,43 +998,58 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 }
                 let mut installed_json = serde_json::Value::Null;
                 let mut human_extra = String::new();
+                let mut written_outputs: Vec<String> = Vec::new();
+                if let Some(out_path) = out {
+                    morph::write_morphed_nif(dir, found, meshes_for(false), out_path)
+                        .map_err(|e| CoreError::Other(e.to_string()))?;
+                    written_outputs.push(out_path.display().to_string());
+                    if found.gen_weights {
+                        let small_path = small_sibling_path(out_path);
+                        morph::write_morphed_nif(dir, found, meshes_for(true), &small_path)
+                            .map_err(|e| CoreError::Other(e.to_string()))?;
+                        written_outputs.push(small_path.display().to_string());
+                    }
+                }
                 if let Some(name) = mod_name {
                     let temp_dir = std::env::temp_dir().join(format!(
                         "modsmith-studio-build-{}",
                         std::process::id()
                     ));
                     std::fs::create_dir_all(&temp_dir).map_err(CoreError::from)?;
-                    let built_nif = temp_dir.join(morph::output_nif_name(found));
-                    morph::write_morphed_nif(dir, found, &meshes, &built_nif)
-                        .map_err(|e| CoreError::Other(e.to_string()))?;
-                    if let Some(out) = out {
-                        morph::write_morphed_nif(dir, found, &meshes, out)
+                    for (small, filename) in &variant_names {
+                        let built = temp_dir.join(filename);
+                        morph::write_morphed_nif(dir, found, meshes_for(*small), &built)
                             .map_err(|e| CoreError::Other(e.to_string()))?;
                     }
                     let output_path = found.output_path.trim_matches('/');
-                    let entry = if output_path.is_empty() {
-                        format!("Data/{}", morph::output_nif_name(found))
-                    } else {
-                        format!("Data/{output_path}/{}", morph::output_nif_name(found))
-                    };
                     let zip_path = temp_dir.join("studio-build.zip");
                     {
                         let file = std::fs::File::create(&zip_path).map_err(CoreError::from)?;
                         let mut writer = zip::ZipWriter::new(file);
                         let options = zip::write::SimpleFileOptions::default()
                             .compression_method(zip::CompressionMethod::Deflated);
-                        writer
-                            .start_file(entry, options)
-                            .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
-                        let mut source = std::fs::File::open(&built_nif).map_err(CoreError::from)?;
-                        std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
+                        for (_, filename) in &variant_names {
+                            let entry = if output_path.is_empty() {
+                                format!("Data/{filename}")
+                            } else {
+                                format!("Data/{output_path}/{filename}")
+                            };
+                            writer
+                                .start_file(entry, options)
+                                .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
+                            let built = temp_dir.join(filename);
+                            let mut source =
+                                std::fs::File::open(&built).map_err(CoreError::from)?;
+                            std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
+                        }
                         writer
                             .finish()
                             .map_err(|e| CoreError::Other(format!("finish zip: {e}")))?;
                     }
                     let store = Store::open_default()?;
                     let outcome = store.add_archive(&zip_path, Some(&name))?;
-                    let record = store.set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))?;
+                    let record =
+                        store.set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))?;
                     let mut enabled_in = None;
                     if let Some(profile_name) = profile {
                         let prof = store.load_profile(profile_name)?;
@@ -1006,13 +1078,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         "category": record.category,
                         "created": outcome.created,
                         "enabled_in": enabled_in,
+                        "files": record.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
                     });
-                } else if let Some(out) = out {
-                    morph::write_morphed_nif(dir, found, &meshes, out)
-                        .map_err(|e| CoreError::Other(e.to_string()))?;
                 }
                 let screenshot_str = if let Some(path) = screenshot {
-                    render::render_meshes_to_png(&meshes, *width, *height, path)
+                    render::render_meshes_to_png(&meshes_big, *width, *height, path)
                         .map_err(|e| CoreError::Other(format!("render failed: {e}")))?;
                     Some(path.display().to_string())
                 } else {
@@ -1035,7 +1105,9 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 );
                 let mut output = json_output(&serde_json::json!({
                     "report": report,
+                    "report_small": report_small,
                     "preset": preset_used,
+                    "outputs": written_outputs,
                     "output": out.as_ref().map(|p| p.display().to_string()),
                     "installed_mod": installed_json,
                     "screenshot": screenshot_str,
