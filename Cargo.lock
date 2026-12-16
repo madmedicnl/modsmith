@@ -670,6 +670,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "esl-writer"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbfcb2ee2c76bafcdb539d82c62f819f76ec0c85e184ca30b207770205beee91"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1555,6 +1564,7 @@ dependencies = [
  "bytemuck",
  "cc",
  "clap",
+ "esl-writer",
  "glam",
  "png",
  "pollster",

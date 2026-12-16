@@ -10,7 +10,7 @@ use modsmith_core::nxm;
 use modsmith_core::plugins;
 use modsmith_core::store::Store;
 use modsmith_studio::weights::{self, VertexSelection};
-use modsmith_studio::{assets, morph, render, slider};
+use modsmith_studio::{assets, morph, plugin, render, slider};
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -25,6 +25,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Nexus Mods account and API checks
     Nexus {
@@ -127,6 +128,20 @@ enum StudioCommand {
         #[arg(long)]
         set: Option<String>,
     },
+    /// Inspect a Bethesda plugin (ESP/ESM/ESL): flags, masters, record counts
+    PluginInfo {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Write a minimal Fallout 4 light-master carrier ESL
+    PluginCarrier {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
     /// Show skinning bones and weight coverage of a NIF's shapes
     WeightsInfo {
         #[arg(long)]
@@ -223,6 +238,9 @@ enum StudioCommand {
         /// Copy bone weights from this painted NIF (studio-gui S / weights-paint) into the build
         #[arg(long)]
         weights_nif: Option<PathBuf>,
+        /// Also include a Fallout 4 carrier ESL with this base name (Data/<name>.esl) in the mod
+        #[arg(long)]
+        carrier_esl: Option<String>,
         /// Search directory for textures referenced by the built NIF (repeatable)
         #[arg(long = "asset-dir")]
         asset_dirs: Vec<PathBuf>,
@@ -1067,6 +1085,37 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     human,
                 })
             }
+            StudioCommand::PluginInfo { file } => {
+                let info = plugin::inspect_plugin(file)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let human = format!(
+                    "{}: master={} light={} records={} masters={:?} signatures={:?}",
+                    info.path,
+                    info.is_master,
+                    info.is_light,
+                    info.total_records,
+                    info.masters,
+                    info.record_signatures
+                );
+                let mut out = json_output(&info)?;
+                out.human = human;
+                Ok(out)
+            }
+            StudioCommand::PluginCarrier {
+                out,
+                author,
+                description,
+            } => {
+                let report = plugin::write_carrier_esl(out, author.as_deref(), description.as_deref())
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let human = format!(
+                    "wrote carrier ESL {} ({} bytes, master={}, light={})",
+                    report.path, report.bytes, report.is_master, report.is_light
+                );
+                let mut output = json_output(&report)?;
+                output.human = human;
+                Ok(output)
+            }
             StudioCommand::WeightsInfo { nif, shape } => {
                 let report = weights::weights_info(nif, shape.as_deref())
                     .map_err(|e| CoreError::Other(e.to_string()))?;
@@ -1328,6 +1377,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 install_mod,
                 profile,
                 weights_nif,
+                carrier_esl,
                 asset_dirs,
                 asset_ba2s,
                 screenshot,
@@ -1513,6 +1563,15 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             "missing": report.missing,
                         });
                     }
+                    let carrier_entry = if let Some(base) = carrier_esl {
+                        let safe = base.trim_end_matches(".esl");
+                        let esl_path = temp_dir.join(format!("{safe}.esl"));
+                        plugin::write_carrier_esl(&esl_path, None, None)
+                            .map_err(|e| CoreError::Other(e.to_string()))?;
+                        Some((safe.to_owned(), esl_path))
+                    } else {
+                        None
+                    };
                     let zip_path = temp_dir.join("studio-build.zip");
                     {
                         let file = std::fs::File::create(&zip_path).map_err(CoreError::from)?;
@@ -1558,6 +1617,14 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                     .map_err(CoreError::from)?;
                                 std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
                             }
+                        }
+                        if let Some((safe, esl_path)) = &carrier_entry {
+                            writer
+                                .start_file(format!("Data/{safe}.esl"), options)
+                                .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
+                            let mut source =
+                                std::fs::File::open(esl_path).map_err(CoreError::from)?;
+                            std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
                         }
                         writer
                             .finish()
@@ -1630,6 +1697,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     "installed_mod": installed_json,
                     "assets": assets_json,
                     "weights": weights_json,
+                    "carrier_esl": carrier_esl.as_ref().map(|b| format!("Data/{}.esl", b.trim_end_matches(".esl"))),
                     "screenshot": screenshot_str,
                 }))?;
                 output.human = human;

@@ -289,6 +289,12 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Loose `--asset-dir` heeft voorrang; ontbrekende textures worden in `assets.missing` gemeld. Unittest maakt een BA2, extraheert een DDS-entry en controleert de bytes.
 - Nog niet: ESP-recordbundeling (pluginrecords/FormIDs) voor een volledig los speelbaar item.
 
+### Fase 4 — resultaten (deel 17: plugin-inspectie en carrier-ESL)
+- Nieuwe `plugin.rs`: read-only TES4-plugininspector (ESP/ESM/ESL) die flags (master/light), masters (MAST) en recordaantallen per signature (GRUP/record-recursie) leest; live getest op `unofficial fallout 4 patch.esp` (master=true, 16 masters, 31.748 records, o.a. ACHR/ACTI/ARMA).
+- Carrier-ESL-writer via `esl-writer` (MIT/Apache): `studio plugin-carrier --out <naam.esl> [--author] [--description]` schrijft een minimale Fallout 4 light-master zonder records (57 bytes); `studio build --install-mod ... --carrier-esl <naam>` neemt `Data/<naam>.esl` op in de mod-zip.
+- CLI: `studio plugin-info --file <plugin>` en `studio plugin-carrier ...`.
+- Nog niet: echte recordgeneratie (ARMO/ARMA/constructible) voor een volledig nieuw mashup-item; dat vereist pluginrecord-serialisatie met FormIDs/masters en is de volgende bouwsteen. Carrier-ESL is de eerste stap (plugin-slot/BA2-carrier).
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

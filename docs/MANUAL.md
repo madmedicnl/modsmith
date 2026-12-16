@@ -198,6 +198,18 @@ Start de GUI zoals gewoonlijk en druk op **Tab** om naar de Weights-modus te gaa
 - De interface gebruikt de ingebedde monospace-font **Courier Prime** (SIL OFL) voor slider-/bone-labels en statusregels.
 - `--paint-shape <naam>` kiest de shape (standaard de eerste shape van de set).
 
+## 7f. Plugins inspecteren en carrier-ESL (Studio)
+
+```sh
+modsmith --json studio plugin-info --file Data/SomeMod.esp
+modsmith --json studio plugin-carrier --out MyMod.esl --author "ModSmith"
+modsmith --json studio build ... --install-mod "My Mod" --carrier-esl MyMod
+```
+
+- `plugin-info` toont master/light-vlaggen, masters en recordaantallen per signature (read-only).
+- `plugin-carrier` schrijft een minimale Fallout 4 light-master ESL zonder records (bv. voor een plugin-slot of BA2-carrier); `--carrier-esl <naam>` neemt `Data/<naam>.esl` mee in een gegenereerde mod.
+- Echte nieuwe itemrecords (ARMO/ARMA) worden nog niet gegenereerd; een mashup-item gebruikt voorlopig bestaande plugins of losse asset-overrides.
+
 ## 8. Commando-overzicht
 
 ```sh
