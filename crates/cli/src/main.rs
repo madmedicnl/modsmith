@@ -999,6 +999,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 let mut installed_json = serde_json::Value::Null;
                 let mut human_extra = String::new();
                 let mut written_outputs: Vec<String> = Vec::new();
+                let mut tri_output: Option<String> = None;
                 if let Some(out_path) = out {
                     morph::write_morphed_nif(dir, found, meshes_for(false), out_path)
                         .map_err(|e| CoreError::Other(e.to_string()))?;
@@ -1008,6 +1009,21 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         morph::write_morphed_nif(dir, found, meshes_for(true), &small_path)
                             .map_err(|e| CoreError::Other(e.to_string()))?;
                         written_outputs.push(small_path.display().to_string());
+                    }
+                    if !found.prevent_morph_file {
+                        let tri_path = match out_path.file_stem().and_then(|s| s.to_str()) {
+                            Some(stem) if stem.ends_with("_1") => {
+                                let parent = out_path.parent().unwrap_or_else(|| std::path::Path::new(""));
+                                parent.join(format!("{}.tri", &stem[..stem.len() - 2]))
+                            }
+                            _ => out_path.with_extension("tri"),
+                        };
+                        session
+                            .tri_file()
+                            .write(&tri_path)
+                            .map_err(|e| CoreError::Other(e.to_string()))?;
+                        written_outputs.push(tri_path.display().to_string());
+                        tri_output = Some(tri_path.display().to_string());
                     }
                 }
                 if let Some(name) = mod_name {
@@ -1021,6 +1037,20 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         morph::write_morphed_nif(dir, found, meshes_for(*small), &built)
                             .map_err(|e| CoreError::Other(e.to_string()))?;
                     }
+                    let tri_filename = format!(
+                        "{}.tri",
+                        found.output_file.trim_end_matches(".nif").trim_end_matches(".NIF")
+                    );
+                    let temp_tri = if found.prevent_morph_file {
+                        None
+                    } else {
+                        let p = temp_dir.join(&tri_filename);
+                        session
+                            .tri_file()
+                            .write(&p)
+                            .map_err(|e| CoreError::Other(e.to_string()))?;
+                        Some(p)
+                    };
                     let output_path = found.output_path.trim_matches('/');
                     let zip_path = temp_dir.join("studio-build.zip");
                     {
@@ -1040,6 +1070,19 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             let built = temp_dir.join(filename);
                             let mut source =
                                 std::fs::File::open(&built).map_err(CoreError::from)?;
+                            std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
+                        }
+                        if let Some(tri_path) = &temp_tri {
+                            let entry = if output_path.is_empty() {
+                                format!("Data/{tri_filename}")
+                            } else {
+                                format!("Data/{output_path}/{tri_filename}")
+                            };
+                            writer
+                                .start_file(entry, options)
+                                .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
+                            let mut source =
+                                std::fs::File::open(tri_path).map_err(CoreError::from)?;
                             std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
                         }
                         writer
@@ -1108,6 +1151,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     "report_small": report_small,
                     "preset": preset_used,
                     "outputs": written_outputs,
+                    "tri": tri_output,
                     "output": out.as_ref().map(|p| p.display().to_string()),
                     "installed_mod": installed_json,
                     "screenshot": screenshot_str,

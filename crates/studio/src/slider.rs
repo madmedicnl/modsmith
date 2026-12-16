@@ -50,6 +50,8 @@ pub struct SliderSet {
     pub output_path: String,
     pub output_file: String,
     pub gen_weights: bool,
+    #[serde(default)]
+    pub prevent_morph_file: bool,
     pub shapes: Vec<ShapeAttribute>,
     pub sliders: Vec<Slider>,
 }
@@ -170,6 +172,10 @@ fn parse_slider_set(node: roxmltree::Node<'_, '_>, version: i32) -> SliderSet {
         .and_then(|c| c.attribute("GenWeights"))
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
+    let prevent_morph_file = output_file_node
+        .and_then(|c| c.attribute("PreventMorphFile"))
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let mut shapes = Vec::new();
     for shape_node in node.children().filter(|c| c.is_element() && c.has_tag_name(shape_tag)) {
         let shape_name = shape_node.text().unwrap_or("").trim().to_owned();
@@ -199,6 +205,7 @@ fn parse_slider_set(node: roxmltree::Node<'_, '_>, version: i32) -> SliderSet {
         output_path,
         output_file,
         gen_weights,
+        prevent_morph_file,
         shapes,
         sliders,
     }

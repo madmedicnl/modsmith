@@ -8,6 +8,7 @@ use crate::StudioError;
 use crate::nif::{Mesh, NifFile};
 use crate::osd::OsdFile;
 use crate::slider::{ShapeAttribute, SliderSet};
+use crate::tri::{TriFile, TriMorph, TriShape};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppliedSlider {
@@ -350,6 +351,48 @@ impl MorphSession {
             meshes[shape.mesh_index].recompute_normals();
         }
         meshes
+    }
+
+    /// Build the LooksMenu/RaceMenu morph file for this session: one position
+    /// morph per non-clamp/non-zap/non-UV slider with non-empty offsets per shape.
+    pub fn tri_file(&self) -> TriFile {
+        let mut shapes = Vec::new();
+        for shape in &self.shapes {
+            let mut morphs = Vec::new();
+            for (slider_index, slider) in self.set.sliders.iter().enumerate() {
+                if slider.clamp || slider.zap || slider.uv {
+                    continue;
+                }
+                let mut combined: std::collections::BTreeMap<u16, Vec3> =
+                    std::collections::BTreeMap::new();
+                for &(vertex, offset) in &shape.effects[slider_index] {
+                    if offset.x == 0.0 && offset.y == 0.0 && offset.z == 0.0 {
+                        continue;
+                    }
+                    *combined.entry(vertex).or_insert(Vec3::ZERO) += offset;
+                }
+                let offsets: Vec<(u16, Vec3)> = combined
+                    .into_iter()
+                    .filter(|(_, v)| v.x != 0.0 || v.y != 0.0 || v.z != 0.0)
+                    .collect();
+                if !offsets.is_empty() {
+                    morphs.push(TriMorph {
+                        name: slider.name.clone(),
+                        offsets,
+                    });
+                }
+            }
+            if !morphs.is_empty() {
+                shapes.push(TriShape {
+                    name: shape.shape.name.clone(),
+                    morphs,
+                });
+            }
+        }
+        TriFile {
+            shapes,
+            uv_shapes: Vec::new(),
+        }
     }
 
     pub fn report(&self, meshes: &[Mesh]) -> MorphReport {

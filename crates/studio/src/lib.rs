@@ -3,6 +3,7 @@ pub mod nif;
 pub mod osd;
 pub mod render;
 pub mod slider;
+pub mod tri;
 
 use std::path::Path;
 

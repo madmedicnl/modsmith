@@ -217,6 +217,13 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - GenWeights-ondersteuning: `big`/`small` defaults uit `<Slider>` worden gelezen; `MorphSession` houdt aparte big/small-waarden bij; presets met `size="small"` vullen de small-variant; `studio build` schrijft bij `GenWeights="true"` zowel `<OutputFile>_1.nif` (big) als `<OutputFile>_0.nif` (small), en `--install-mod` verpakt beide. Getest met een gewogen testset: big max displacement 1.679, small 0.420, twee verschillende NIF's.
 - `studio morph` (enkelvoudig morphen/preview) gebruikt de big-variant; presets worden uit `<dir>/SliderPresets` geladen (bij een volledige BodySlide-map).
 
+### Fase 4 — resultaten (deel 5: TRIA/morph-export)
+- Nieuwe `TriFile`-parser/writer (`tri.rs`): BodySlide/RaceMenu `.tri` (`PIRT`-magic), positie- en UV-secties, 16-bit gekwantiseerde offsets, round-trip getest.
+- `MorphSession::tri_file()` bouwt per shape een morph per niet-clamp/niet-zap/niet-UV slider uit de OSD-diffs.
+- `studio build` schrijft automatisch `<OutputFile>.tri` naast de NIF(s) (tenzij `PreventMorphFile="true"` in de OSP) en neemt de TRI mee in `--install-mod` (entry `Data/<OutputPath>/<OutputFile>.tri`). `--out x.nif` schrijft `x.tri` (bij GenWeights `OutBody_1.nif` -> `OutBody.tri`, zonder weight-suffix).
+- Live met CBBE Body + Curvy: `CurvyBody.tri` 2.543.989 bytes, shape `CBBE`, 84 morphs; install-mod bevat `FemaleBody.nif` + `FemaleBody.tri`.
+- Nog niet: UV-morphs in TRI (alleen positie), zap-vertexverwijdering, NIF `SetTriData` dynamic/TRI-pad en small-weight preset-selectie in GUI, Outfit Studio-bewerkingen.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
