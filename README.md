@@ -26,6 +26,8 @@ modsmith --json mods configure <mod-id> --fomod-choices choices.json
 
 Standaard laadvolgorde (laag → hoog, latere mod wint): UNCATEGORIZED, FOUNDATION, PATCHES & FIXES, FRAMEWORKS, UI / HUD, AUDIO, VISUALS, GAMEPLAY, WEAPONS & ARMOR, OUTFITS & APPEARANCE, WORLD CHANGES, PATCHES, OVERWRITE. Zie `modsmith profiles order <profiel>` en `modsmith mods categorize <mod-id> <categorie>`.
 
+DLL's van een uitgezette mod blijven nooit actief: `profiles disable` verplaatst ze direct naar `parked-dlls/<profiel>/<pad>.off`; `deploy` en `purge` doen hetzelfde voor stale DLL's.
+
 FOMODs worden bij automatische installatie altijd met de default-optie geïnstalleerd; de output meldt welke mods je achteraf met `mods configure` kunt aanpassen als de mod geen eigen settingsmenu heeft.
 
 ## Agent-gebruik

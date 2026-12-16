@@ -30,6 +30,12 @@ pub struct DeployManifest {
     pub updated_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ParkedDll {
+    pub target: String,
+    pub parked_path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct OperationReport {
     pub profile: String,
@@ -46,6 +52,9 @@ pub struct OperationReport {
     pub skipped_modified: Vec<String>,
     /// Effective deploy/load order after applying category ranks (lowest first).
     pub load_order: Vec<LoadOrderEntry>,
+    /// DLLs that were moved out of the game directory with a `.off` extension
+    /// because their mod was disabled, removed or purged.
+    pub parked_dlls: Vec<ParkedDll>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -100,6 +109,89 @@ fn unique_backup_path(store: &Store, profile: &str, target: &str) -> PathBuf {
         }
     }
     base
+}
+
+pub fn is_dll_target(target: &str) -> bool {
+    Path::new(target)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+}
+
+fn parked_rel_path(profile: &str, target: &str) -> String {
+    format!("parked-dlls/{profile}/{target}.off")
+}
+
+/// Move a deployed DLL out of the game directory into the store's parked folder
+/// with an additional `.off` extension so it can never be loaded. Renames in place
+/// when possible, falls back to copy+remove across filesystems.
+fn park_dll(store: &Store, profile: &str, data_dir: &Path, target: &str) -> Result<Option<ParkedDll>> {
+    let source = data_dir.join(target);
+    match std::fs::symlink_metadata(&source) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => return Ok(None),
+    }
+    let parked = store.root().join(parked_rel_path(profile, target));
+    if let Some(parent) = parked.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // A previous parked copy can be a hardlink to the same store inode as the
+    // newly redeployed DLL; rename() onto the same inode is a no-op and would
+    // leave the active DLL in place, so drop the old parked copy first.
+    if parked.exists() {
+        std::fs::remove_file(&parked)?;
+    }
+    if std::fs::rename(&source, &parked).is_err() {
+        std::fs::copy(&source, &parked)?;
+        std::fs::remove_file(&source)?;
+    }
+    Ok(Some(ParkedDll {
+        target: target.to_owned(),
+        parked_path: parked.display().to_string(),
+    }))
+}
+
+/// Immediately deactivate any deployed DLLs belonging to `mod_id` for a profile:
+/// move them to the parked `.off` location and drop them from the deploy manifest.
+/// Non-DLL files stay deployed until the next deploy/purge.
+pub fn deactivate_mod_dlls(
+    store: &Store,
+    profile_name: &str,
+    mod_id: &str,
+) -> Result<Vec<ParkedDll>> {
+    let Some(manifest) = load_manifest(store, profile_name)? else {
+        return Ok(Vec::new());
+    };
+    let data_dir = PathBuf::from(&manifest.data_dir);
+    let mut parked = Vec::new();
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for entry in &manifest.entries {
+        if entry.mod_id == mod_id && is_dll_target(&entry.target) {
+            if let Some(item) = park_dll(store, profile_name, &data_dir, &entry.target)? {
+                parked.push(item);
+            }
+            changed = true;
+        } else {
+            kept.push(entry.clone());
+        }
+    }
+    if changed {
+        let path = manifest_path(store, profile_name);
+        if kept.is_empty() {
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
+        } else {
+            let updated = DeployManifest {
+                entries: kept,
+                updated_at: config::now_unix(),
+                ..manifest
+            };
+            write_json_atomic(&path, &updated)?;
+        }
+    }
+    Ok(parked)
 }
 
 fn same_device(a: &Path, b: &Path) -> bool {
@@ -420,8 +512,16 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     for entry in &stale_remove {
         let target_path = data_dir.join(&entry.target);
         if file_hash_if_regular(&target_path).as_deref() == Some(entry.sha256.as_str()) {
-            std::fs::remove_file(&target_path)?;
-            report.removed += 1;
+            if is_dll_target(&entry.target) {
+                if let Some(parked) =
+                    park_dll(store, &profile.name, &data_dir, &entry.target)?
+                {
+                    report.parked_dlls.push(parked);
+                }
+            } else {
+                std::fs::remove_file(&target_path)?;
+                report.removed += 1;
+            }
         }
     }
     let mut all_entries = new_entries;
@@ -477,10 +577,25 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
         match file_hash_if_regular(&target_path) {
             None => {}
             Some(hash) if hash == entry.sha256 => {
-                if !dry_run {
-                    std::fs::remove_file(&target_path)?;
+                if is_dll_target(&entry.target) {
+                    if dry_run {
+                        let parked =
+                            store.root().join(parked_rel_path(&profile.name, &entry.target));
+                        report.parked_dlls.push(ParkedDll {
+                            target: entry.target.clone(),
+                            parked_path: parked.display().to_string(),
+                        });
+                    } else if let Some(parked) =
+                        park_dll(store, &profile.name, &data_dir, &entry.target)?
+                    {
+                        report.parked_dlls.push(parked);
+                    }
+                } else {
+                    if !dry_run {
+                        std::fs::remove_file(&target_path)?;
+                    }
+                    report.removed += 1;
                 }
-                report.removed += 1;
             }
             Some(_) => {
                 report.skipped_modified.push(entry.target.clone());

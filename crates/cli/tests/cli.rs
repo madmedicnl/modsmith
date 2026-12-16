@@ -241,3 +241,44 @@ fn cli_categories_and_profile_order() {
     assert_eq!(code, 2);
     assert_eq!(v["error"]["code"], "invalid_input");
 }
+
+#[test]
+fn cli_disable_parks_dll_immediately() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let game = tmp.path().join("game");
+    let data = game.join("Data");
+    std::fs::create_dir_all(&data).unwrap();
+    let archive = tmp.path().join("dllmod.zip");
+    make_zip(
+        &archive,
+        &[
+            ("Data/F4SE/Plugins/Test.dll", b"dll"),
+            ("Data/meshes/a.nif", b"nif"),
+        ],
+    );
+    let (_, v) = run(&store, &["mods", "add", archive.to_str().unwrap()]);
+    let mod_id = v["data"]["record"]["id"].as_str().unwrap().to_owned();
+    run(&store, &["profiles", "create", "main", "--game", "fo4"]);
+    run(&store, &["profiles", "enable", "main", &mod_id]);
+    let (code, v) = run(
+        &store,
+        &["deploy", "--profile", "main", "--game-path", game.to_str().unwrap()],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert!(data.join("F4SE/Plugins/Test.dll").is_file());
+
+    let (code, v) = run(&store, &["profiles", "disable", "main", &mod_id]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["parked_dlls"].as_array().unwrap().len(), 1);
+    let parked = v["data"]["parked_dlls"][0]["parked_path"].as_str().unwrap();
+    assert!(parked.ends_with("Test.dll.off"));
+    assert!(!data.join("F4SE/Plugins/Test.dll").exists());
+    assert_eq!(std::fs::read(parked).unwrap(), b"dll");
+    assert!(data.join("meshes/a.nif").is_file(), "non-DLL waits for purge/deploy");
+
+    let (code, v) = run(&store, &["purge", "--profile", "main", "--yes"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["removed"], 1);
+    assert!(!data.join("meshes/a.nif").exists());
+}

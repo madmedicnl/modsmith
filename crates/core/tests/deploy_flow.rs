@@ -514,3 +514,91 @@ fn default_category_order_controls_which_mod_wins_conflicts() {
     assert_eq!(report.load_order.last().unwrap().category, "PATCHES");
     assert_eq!(std::fs::read(f.data.join("meshes/shared.nif")).unwrap(), b"gameplay");
 }
+
+#[test]
+fn disabling_a_mod_parks_deployed_dlls_with_off_extension() {
+    let f = fixture();
+    let archive = f.game.join("dllmod.zip");
+    make_zip(
+        &archive,
+        &[
+            ("Data/F4SE/Plugins/Test.dll", b"dll-bytes"),
+            ("Data/meshes/body.nif", b"mesh"),
+        ],
+    );
+    let record = f.store.add_archive(&archive, Some("DLL Mod")).unwrap().record;
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &record.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+    let deployed_dll = f.data.join("F4SE/Plugins/Test.dll");
+    assert!(deployed_dll.is_file());
+
+    // A mod without DLLs stays untouched when another mod is disabled.
+    let archive2 = f.game.join("other.zip");
+    make_zip(&archive2, &[("Data/meshes/other.nif", b"other")]);
+    let other = f.store.add_archive(&archive2, Some("Other")).unwrap().record;
+    f.store.enable_mod("main", &other.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert!(f.data.join("meshes/other.nif").is_file());
+
+    // Disabling the DLL mod immediately deactivates its DLL, before any redeploy.
+    f.store.disable_mod("main", &record.id).unwrap();
+    let parked = modsmith_core::deploy::deactivate_mod_dlls(&f.store, "main", &record.id).unwrap();
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].target, "F4SE/Plugins/Test.dll");
+    assert!(parked[0].parked_path.ends_with("Test.dll.off"));
+    assert!(!deployed_dll.exists(), "active DLL must be gone from the game dir");
+    assert_eq!(std::fs::read(&parked[0].parked_path).unwrap(), b"dll-bytes");
+    assert!(f.data.join("meshes/other.nif").is_file(), "others stay deployed");
+    // Manifest no longer tracks the parked DLL; the unrelated mod stays tracked.
+    let manifest = load_manifest(&f.store, "main").unwrap().unwrap();
+    assert!(manifest.entries.iter().all(|e| e.target != "F4SE/Plugins/Test.dll"));
+    assert!(manifest.entries.iter().any(|e| e.target == "meshes/other.nif"));
+
+    // Re-enabling and deploying restores an active DLL.
+    f.store.enable_mod("main", &record.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(std::fs::read(&deployed_dll).unwrap(), b"dll-bytes");
+}
+
+#[test]
+fn deploy_stale_removal_and_purge_park_dlls_instead_of_leaving_them_active() {
+    let f = fixture();
+    let archive = f.game.join("dll.zip");
+    make_zip(
+        &archive,
+        &[
+            ("Data/F4SE/Plugins/Plugin.DLL", b"upper-dll"),
+            ("Data/meshes/a.nif", b"a"),
+        ],
+    );
+    let record = f.store.add_archive(&archive, None).unwrap().record;
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &record.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert!(f.data.join("F4SE/Plugins/Plugin.DLL").is_file());
+
+    // Disable without calling deactivate_mod_dlls; the next deploy must park the DLL.
+    f.store.disable_mod("main", &record.id).unwrap();
+    let report = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(report.parked_dlls.len(), 1);
+    assert_eq!(report.parked_dlls[0].target, "F4SE/Plugins/Plugin.DLL");
+    assert!(report.parked_dlls[0].parked_path.ends_with(".DLL.off"));
+    assert!(!f.data.join("F4SE/Plugins/Plugin.DLL").exists());
+    assert!(!f.data.join("meshes/a.nif").exists());
+    assert_eq!(std::fs::read(&report.parked_dlls[0].parked_path).unwrap(), b"upper-dll");
+
+    // Deploy again with the mod enabled, then purge: DLL is parked, not left active.
+    f.store.enable_mod("main", &record.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+    let dry = purge(&f.store, "main", true, false).unwrap();
+    assert_eq!(dry.parked_dlls.len(), 1);
+    assert_eq!(dry.removed, 1);
+    assert!(f.data.join("F4SE/Plugins/Plugin.DLL").is_file());
+    let report = purge(&f.store, "main", false, true).unwrap();
+    assert_eq!(report.parked_dlls.len(), 1);
+    assert_eq!(report.removed, 1);
+    assert!(!f.data.join("F4SE/Plugins/Plugin.DLL").exists());
+    assert!(!f.data.join("meshes/a.nif").exists());
+    assert_eq!(std::fs::read(&report.parked_dlls[0].parked_path).unwrap(), b"upper-dll");
+}

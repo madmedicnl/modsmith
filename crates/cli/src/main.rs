@@ -483,7 +483,25 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 }
                 ProfilesCommand::Disable { profile, mod_id } => {
                     let updated = store.disable_mod(profile, mod_id)?;
-                    json_output(&updated)
+                    let parked = deploy::deactivate_mod_dlls(&store, profile, mod_id)?;
+                    let mut data = serde_json::to_value(&updated).map_err(CoreError::from)?;
+                    data["parked_dlls"] = serde_json::to_value(&parked).map_err(CoreError::from)?;
+                    let human = if parked.is_empty() {
+                        format!("disabled mod {mod_id} in profile '{profile}'")
+                    } else {
+                        let mut text = format!(
+                            "disabled mod {mod_id} in profile '{profile}'; parked {} DLL(s) as .off:",
+                            parked.len()
+                        );
+                        for item in &parked {
+                            text.push_str(&format!(
+                                "\n  {} -> {}",
+                                item.target, item.parked_path
+                            ));
+                        }
+                        text
+                    };
+                    Ok(Output { data, human })
                 }
                 ProfilesCommand::Order { profile } => {
                     let profile = store.load_profile(profile)?;

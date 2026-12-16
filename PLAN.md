@@ -16,6 +16,7 @@ Werktitel: **ModSmith**. Licentie: **GPL-3.0-or-later**.
 | Deck | Desktop Mode eerst; controller/Game Mode in fase 5 |
 | Repo | `~/Projects/modsmith` |
 | Laadvolgorde | Vaste kategoriereeks als default deploy-/laadprioriteit (zie sectie 3a) |
+| DLL's bij uitzetten | Actieve DLL's worden direct uit de game-map verplaatst naar `parked-dlls/<profiel>/<pad>.off` (nooit actief achterlaten) |
 | Bediening | Volledig headless per CLI te besturen door AI-agents, zonder TTY-prompts of GUI-dialogen |
 
 ## 2. Architectuur
@@ -143,6 +144,12 @@ Categorie zetten: `modsmith mods categorize <mod-id> "<categorie>"` (of `--clear
 - `mods add --fomod-choices <file>`, `mods show <mod-id>`, `mods configure <mod-id> [--fomod-choices <file>]`; collectie-`choices` (Nexus-formaat) worden automatisch doorgegeven; `collections install` rapporteert `fomod_defaulted` met hints.
 - Live getest op CP2077-mod 906/9719 (UTF-16LE FOMOD, twee stappen): correct geparsed, defaults gekozen, alleen `archive/pc/mod/basegame_clean.archive` in de root.
 - Tests: 9 fomod-unittests + 3 integratietests (defaults, expliciete keuzes, onparsebaar).
+
+### Fase 1 — aanvulling: DLL-deactivatie
+- `profiles disable <profiel> <mod>` parkeert onmiddellijk alle actieve DLL's van die mod in de game-map: ze worden verplaatst naar `<data>/parked-dlls/<profiel>/<doelpad>.off` en uit het deploy-manifest gehaald. Niet-DLL-bestanden blijven tot de volgende deploy/purge.
+- Ook stale-opruiming bij `deploy` (mod uitgezet/verwijderd) en `purge` verplaatsen DLL's naar de `.off`-parkeerplek in plaats van ze te laten staan of stil te verwijderen; rapporten hebben `parked_dlls`.
+- Extensiecheck is case-insensitive (`.dll`, `.DLL`). Bug gevonden en gefixt: een oude parked `.off` was een hardlink naar dezelfde store-inode als de opnieuw gedeployde DLL, waardoor `rename()` een no-op was; de oude parkeerplek wordt nu eerst verwijderd.
+- In-game gedrag onder Proton nog niet live getest; dit is op bestandsniveau getest.
 
 ### Fase 2 — nog open
 - Collectie `modRules`/`fbLoadOrders` toepassen op load order en bestandsconflicten.
