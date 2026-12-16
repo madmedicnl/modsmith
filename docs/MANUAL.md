@@ -190,7 +190,7 @@ modsmith --json studio weights-paint --nif FemaleBody.nif --out FemaleBody_paint
 Start de GUI zoals gewoonlijk en druk op **Tab** om naar de Weights-modus te gaan:
 
 - Links: bone-lijst (klik of pijltjes/PgUp/PgDn om te kiezen).
-- In de 3D-view: links-slepen schildert de gekozen bone; rechts-slepen roteert.
+- In de 3D-view: links-slepen schildert de gekozen bone; rechts-slepen roteert; middelste muisknop pant; muiswiel zoomt; `F` reset de camera. In Sliders-modus: links roteert, rechts pant, wiel zoomt.
 - `[` / `]` brush-radius, Left/Right brush-sterkte, `M` wisselt add/subtract/set.
 - `S` slaat de gewichten op naar `--weights-out <pad>` (standaard `studio_painted.nif`); Tab wisselt terug naar Sliders.
 - De mesh kleurt rood/oranje op basis van de gewichten van de gekozen bone; zaps werken live in de preview (indexbuffers worden dynamisch herbouwd).

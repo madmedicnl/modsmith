@@ -274,6 +274,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Wayland-smoke `CBBE NeverNude` (zaps actief) en `CBBE Body`: beide 20 frames, exit 0, geen foutlog.
 - Nog open: ESP-recordbundeling voor een los speelbaar item, undo in de GUI, small-weight-variant in de GUI, en het koppelen van projectopslag aan de GUI.
 
+### Fase 4 — resultaten (deel 14: camera-besturing in de GUI)
+- 3D-preview in `studio-gui` heeft nu orbit, pan en zoom: links-slepen roteert (X/Y-as), rechts-slepen pant in Sliders-modus (in Weights-modus roteert rechts en pant de middelste muisknop), muiswiel in de 3D-view zoomt (0.25x-6x), muiswiel op het linkerpaneel scrollt de lijst, `F` reset de camera (yaw/pitch/pan/zoom).
+- Pan werkt in cameraruimte (pan_x/pan_y) en zoom via afstand (eye z = 2.6/zoom); dezelfde MVP wordt gebruikt voor renderen en voor de screen-space weight-paint brush, dus schilderen blijft kloppen na roteren/pannen/zoomen.
+- Wayland-smoke (NeverNude + Curvy, 20 frames): exit 0.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

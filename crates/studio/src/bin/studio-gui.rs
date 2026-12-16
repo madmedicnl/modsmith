@@ -509,10 +509,14 @@ struct App {
     scroll: usize,
     yaw: f32,
     pitch: f32,
+    pan_x: f32,
+    pan_y: f32,
+    zoom: f32,
     cursor: PhysicalPosition<f64>,
     dragging_slider: bool,
     dragging_paint: bool,
     dragging_mesh: bool,
+    dragging_pan: bool,
     state: Option<WindowState>,
     mode: Mode,
     editor: Option<WeightEditor>,
@@ -595,8 +599,10 @@ impl App {
     fn compute_mvp(&self, state: &WindowState) -> Mat4 {
         let model = self.compute_model();
         let camera_aspect = (state.width - PANEL_WIDTH).max(1.0) / state.height.max(1.0);
-        let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 2.6), Vec3::ZERO, Vec3::Y);
-        let projection = Mat4::perspective_rh(45f32.to_radians(), camera_aspect, 0.05, 20.0);
+        let eye = Vec3::new(0.0, 0.0, 2.6 / self.zoom);
+        let look = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+        let view = Mat4::from_translation(Vec3::new(-self.pan_x, -self.pan_y, 0.0)) * look;
+        let projection = Mat4::perspective_rh(45f32.to_radians(), camera_aspect, 0.05, 40.0);
         let panel_ndc = (PANEL_WIDTH / state.width) * 2.0;
         let offset = Mat4::from_translation(Vec3::new(panel_ndc * 0.5, 0.0, 0.0));
         offset * projection * view * model
@@ -783,13 +789,13 @@ impl App {
         }
         let footer = if self.mode == Mode::Weights {
             if self.status.is_empty() {
-                "LEFT DRAG PAINTS  RIGHT DRAG ROTATES  ESC QUIT".to_owned()
+                "LEFT PAINT  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  F RESET  ESC QUIT".to_owned()
             } else {
                 self.status.clone()
             }
         } else {
             format!(
-                "SHOWING {}-{} OF {}  |  DRAG SLIDER OR RIGHT SIDE TO ROTATE  ESC QUIT",
+                "SHOWING {}-{} OF {}  |  LEFT ROTATE  RIGHT PAN  WHEEL ZOOM  F RESET  ESC QUIT",
                 self.scroll + 1,
                 (self.scroll + visible).min(count),
                 count
@@ -977,7 +983,13 @@ impl App {
                     let dx = (position.x - previous.x) as f32;
                     let dy = (position.y - previous.y) as f32;
                     self.yaw += dx * 0.01;
-                    self.pitch = (self.pitch + dy * 0.01).clamp(-1.4, 1.4);
+                    self.pitch = (self.pitch + dy * 0.01).clamp(-1.5, 1.5);
+                } else if self.dragging_pan {
+                    let dx = (position.x - previous.x) as f32;
+                    let dy = (position.y - previous.y) as f32;
+                    let scale = 0.0026 / self.zoom;
+                    self.pan_x -= dx * scale;
+                    self.pan_y += dy * scale;
                 }
             }
             WindowEvent::MouseInput { state: button_state, button, .. } => {
@@ -1005,8 +1017,14 @@ impl App {
                             }
                         } else if button == MouseButton::Right && x > PANEL_WIDTH {
                             self.dragging_mesh = true;
+                        } else if button == MouseButton::Middle && x > PANEL_WIDTH {
+                            self.dragging_pan = true;
                         }
-                    } else if x <= PANEL_WIDTH && y >= LIST_TOP {
+                    } else if (button == MouseButton::Middle || button == MouseButton::Right)
+                        && x > PANEL_WIDTH
+                    {
+                        self.dragging_pan = true;
+                    } else if button == MouseButton::Left && x <= PANEL_WIDTH && y >= LIST_TOP {
                         let row = ((y - LIST_TOP) / ROW_HEIGHT).floor() as usize;
                         let index = self.scroll + row;
                         if index < self.session.slider_count() {
@@ -1019,13 +1037,14 @@ impl App {
                             let st = &mut *state;
                             self.apply_values_from_session(st);
                         }
-                    } else if x > PANEL_WIDTH {
+                    } else if button == MouseButton::Left && x > PANEL_WIDTH {
                         self.dragging_mesh = true;
                     }
                 } else {
                     self.dragging_slider = false;
                     self.dragging_paint = false;
                     self.dragging_mesh = false;
+                    self.dragging_pan = false;
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -1033,6 +1052,11 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.cursor.x as f32 > PANEL_WIDTH {
+                    let factor = if dy > 0.0 { 1.1 } else if dy < 0.0 { 0.9 } else { 1.0 };
+                    self.zoom = (self.zoom * factor).clamp(0.25, 6.0);
+                    return;
+                }
                 let step = 3usize;
                 if dy < 0.0 {
                     self.scroll = self.scroll.saturating_add(step);
@@ -1054,6 +1078,14 @@ impl App {
                     }
                     Key::Character(ch) if ch.eq_ignore_ascii_case("q") => {
                         event_loop.exit();
+                        return;
+                    }
+                    Key::Character(ch) if ch.eq_ignore_ascii_case("f") => {
+                        self.yaw = 0.55;
+                        self.pitch = -0.25;
+                        self.pan_x = 0.0;
+                        self.pan_y = 0.0;
+                        self.zoom = 1.0;
                         return;
                     }
                     Key::Named(NamedKey::Tab) => {
@@ -1275,10 +1307,14 @@ fn main() {
         scroll: 0,
         yaw: 0.55,
         pitch: -0.25,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        zoom: 1.0,
         cursor: PhysicalPosition::new(0.0, 0.0),
         dragging_slider: false,
         dragging_paint: false,
         dragging_mesh: false,
+        dragging_pan: false,
         state: None,
         mode: Mode::Sliders,
         editor,
