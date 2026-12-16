@@ -255,6 +255,13 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Live getest op de gebouwde CBBE-body: 58 bones, 22.708/22.708 vertices gewogen; `LBreast_skin` (bone-index 17) op vertices 0-9 gezet met gewicht 0,75; uitvoer-NIF herlaadt in nifview (22.708 vertices, 43.150 triangles), 0 unweighted.
 - Nog niet: interactieve weight-paint brush in `studio-gui` (core/CLI staat), GUI live buffers voor zaps/small weights, en ESP-recordbundeling.
 
+### Fase 4 — resultaten (deel 11: weight-paint brush in de GUI)
+- `studio-gui` heeft nu twee modi (Tab): Sliders en Weights. In Weights-modus toont het linkerpaneel de bones van de gekozen shape; pijltjes/PgUp/PgDn of klik selecteert de bone; `[`/`]` = brush-radius, Left/Right = sterkte, `M` = add/subtract/set, `S` slaat de gewichten op (`--weights-out`, default `studio_painted.nif`).
+- Brush werkt screen-space: bij links-slepen in de 3D-view worden alle vertices van de paint-shape binnen de brush-cirkel geselecteerd (projectie met dezelfde MVP als de renderer) en via `WeightEditor::paint_indices` aangepast; vertexbuffer krijgt een weight-attribuut en de shader kleurt de mesh rood/oranje op basis van de bone-weight (heatmap). Rechts-slepen roteert zoals voorheen.
+- `WeightEditor` (in-memory weights, open/paint/save) in `modsmith-studio`; GUI start met de bron-NIF en eerste shape (of `--paint-shape`), `--paint-bone` niet nodig (selectie in GUI).
+- Smoke-test Wayland (`DISPLAY`/`XAUTHORITY` leeg, CBBE Body + Curvy, 20 frames): exit 0 in ~0,7 s; weight-editor laadt op de bron-NIF (geen waarschuwing).
+- Nog niet: gecombineerd opslaan van morph-resultaat + painted weights in één build (painter schrijft de bron-NIF met gewichten; build schrijft morph-NIF), undo in de GUI, GUI-indexbuffer voor live zaps/small-weights, en ESP-recordbundeling.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use clap::Parser;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use modsmith_studio::morph::MorphSession;
 use modsmith_studio::slider;
+use modsmith_studio::weights::WeightEditor;
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -38,6 +39,18 @@ struct Args {
     /// Quit after N frames (0 = run until closed; useful for smoke tests)
     #[arg(long, default_value_t = 0)]
     max_frames: u32,
+    /// Shape to paint weights on (defaults to the first shape of the set)
+    #[arg(long)]
+    paint_shape: Option<String>,
+    /// Where to save painted weights (key S in weights mode)
+    #[arg(long)]
+    weights_out: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Sliders,
+    Weights,
 }
 
 #[repr(C)]
@@ -45,6 +58,7 @@ struct Args {
 struct MeshVertex {
     position: [f32; 3],
     normal: [f32; 3],
+    weight: f32,
 }
 
 #[repr(C)]
@@ -196,11 +210,16 @@ struct Gpu {
 const MESH_SHADER: &str = r#"
 struct Uniforms { mvp: mat4x4<f32>, model: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> u: Uniforms;
-struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) normal: vec3<f32> };
-@vertex fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>) -> VsOut {
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) weight: f32,
+};
+@vertex fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) weight: f32) -> VsOut {
     var out: VsOut;
     out.clip = u.mvp * vec4<f32>(position, 1.0);
     out.normal = (u.model * vec4<f32>(normal, 0.0)).xyz;
+    out.weight = weight;
     return out;
 }
 @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
@@ -209,7 +228,9 @@ struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) normal: vec3<f32
     let diffuse = max(dot(n, light), 0.0);
     let rim = pow(1.0 - abs(n.z), 2.0);
     let base = vec3<f32>(0.32, 0.60, 0.70);
-    let color = base * (0.16 + 0.84 * diffuse) + vec3<f32>(0.95, 0.48, 0.18) * rim * 0.3;
+    let shaded = base * (0.16 + 0.84 * diffuse) + vec3<f32>(0.95, 0.48, 0.18) * rim * 0.3;
+    let w = clamp(in.weight, 0.0, 1.0);
+    let color = mix(shaded, vec3<f32>(0.95, 0.22, 0.10), w * 0.85);
     return vec4<f32>(color, 1.0);
 }
 "#;
@@ -243,15 +264,14 @@ fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textur
         .create_view(&Default::default())
 }
 
-fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, session: &MorphSession) -> Gpu {
+fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, session: &MorphSession, initial_vertices: &[MeshVertex]) -> Gpu {
     let meshes = session.morphed_meshes();
-    let mut vertices: Vec<MeshVertex> = Vec::new();
+    let vertices: Vec<MeshVertex> = initial_vertices.to_vec();
     let mut indices: Vec<u32> = Vec::new();
+    let mut vertex_base = 0u32;
     for mesh in &meshes {
-        let base = vertices.len() as u32;
-        for (p, n) in mesh.positions.iter().zip(&mesh.normals) {
-            vertices.push(MeshVertex { position: *p, normal: *n });
-        }
+        let base = vertex_base;
+        vertex_base += mesh.positions.len() as u32;
         indices.extend(mesh.indices.iter().map(|i| i + base));
     }
     let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -297,7 +317,7 @@ fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFor
             buffers: &[wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<MeshVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32],
             }],
         },
         fragment: Some(wgpu::FragmentState {
@@ -421,100 +441,59 @@ struct App {
     pitch: f32,
     cursor: PhysicalPosition<f64>,
     dragging_slider: bool,
+    dragging_paint: bool,
     dragging_mesh: bool,
     state: Option<WindowState>,
+    mode: Mode,
+    editor: Option<WeightEditor>,
+    paint_bone: usize,
+    brush_radius: f32,
+    brush_strength: f32,
+    paint_mode: String,
+    weights_out: PathBuf,
+    status: String,
 }
 
 impl App {
-    fn apply_values_from_session(&mut self, state: &mut WindowState) {
+    fn vertex_data(&self) -> Vec<MeshVertex> {
         let meshes = self.session.morphed_meshes();
-        let mut vertices: Vec<MeshVertex> = Vec::new();
+        let mut vertices = Vec::new();
         for mesh in &meshes {
-            for (p, n) in mesh.positions.iter().zip(&mesh.normals) {
-                vertices.push(MeshVertex { position: *p, normal: *n });
+            let paint_this = self.mode == Mode::Weights
+                && self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.shape_name().eq_ignore_ascii_case(&mesh.name))
+                && mesh.positions.len()
+                    == self.editor.as_ref().map(|e| e.vertex_count()).unwrap_or(0);
+            for (index, (p, n)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
+                let weight = if paint_this {
+                    self.editor
+                        .as_ref()
+                        .map(|e| e.bone_weight(self.paint_bone as u8, index))
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                vertices.push(MeshVertex {
+                    position: *p,
+                    normal: *n,
+                    weight,
+                });
             }
         }
-        state.gpu.queue.write_buffer(&state.gpu.mesh.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-        let s = &self.session.set().sliders[self.selected];
-        state.window.set_title(&format!(
-            "ModSmith Studio — {} — {}: {:.0}%",
-            self.session.set().name,
-            s.name,
-            self.session.value(self.selected)
-        ));
+        vertices
     }
 
-    fn update_scroll(&mut self, state: &WindowState) {
-        let visible = ((state.height - LIST_TOP - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + visible {
-            self.scroll = self.selected + 1 - visible;
-        }
-        let count = self.session.slider_count();
-        let max_scroll = count.saturating_sub(visible);
-        if self.scroll > max_scroll {
-            self.scroll = max_scroll;
-        }
+    fn refresh_vertices(&self, state: &WindowState) {
+        let vertices = self.vertex_data();
+        state
+            .gpu
+            .queue
+            .write_buffer(&state.gpu.mesh.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
     }
 
-    fn build_ui(&self, state: &WindowState) -> Vec<UiVertex> {
-        let mut ui = UiBuilder::new();
-        let screen = (state.width, state.height);
-        let count = self.session.slider_count();
-        let visible = ((state.height - LIST_TOP - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
-        // Panel background
-        ui.rect(0.0, 0.0, PANEL_WIDTH, state.height, [0.07, 0.08, 0.10], screen);
-        ui.rect(PANEL_WIDTH - 2.0, 0.0, 2.0, state.height, [0.22, 0.26, 0.32], screen);
-        // Header
-        let title = format!("{}  {}/{}", self.session.set().name, self.selected + 1, count);
-        ui.text(&title, 10.0, 10.0, 1.6, [0.95, 0.95, 0.95], screen);
-        let sub = format!("VALUE {:.0}%  UP/DN SELECT  LT/RT ADJ  R RESET  P PRESET", self.session.value(self.selected));
-        ui.text(&sub, 10.0, 34.0, 1.2, [0.65, 0.72, 0.78], screen);
-        for row in 0..visible {
-            let index = self.scroll + row;
-            if index >= count {
-                break;
-            }
-            let y = LIST_TOP + row as f32 * ROW_HEIGHT;
-            let slider = &self.session.set().sliders[index];
-            let selected = index == self.selected;
-            if selected {
-                ui.rect(4.0, y - 2.0, PANEL_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.16, 0.20, 0.26], screen);
-            }
-            let label: String = slider.name.chars().take(22).collect();
-            let label_color = if slider.zap {
-                [1.0, 0.6, 0.3]
-            } else if selected {
-                [1.0, 1.0, 1.0]
-            } else {
-                [0.78, 0.82, 0.86]
-            };
-            ui.text(&label, 10.0, y + 5.0, 1.4, label_color, screen);
-            // Track
-            let track_y = y + 11.0;
-            let value = self.session.value(index).clamp(0.0, 100.0);
-            ui.rect(TRACK_LEFT, track_y, TRACK_RIGHT - TRACK_LEFT, 6.0, [0.22, 0.25, 0.30], screen);
-            let fill = (TRACK_RIGHT - TRACK_LEFT) * value / 100.0;
-            ui.rect(TRACK_LEFT, track_y, fill, 6.0, [0.25, 0.75, 0.85], screen);
-            ui.rect(TRACK_LEFT + fill - 2.0, track_y - 3.0, 4.0, 12.0, [1.0, 0.85, 0.35], screen);
-        }
-        // Footer hint
-        ui.text(
-            &format!("SHOWING {}-{} OF {}  |  DRAG SLIDER OR RIGHT SIDE TO ROTATE  ESC QUIT", self.scroll + 1, (self.scroll + visible).min(count), count),
-            10.0,
-            state.height - 22.0,
-            1.2,
-            [0.55, 0.62, 0.68],
-            screen,
-        );
-        ui.vertices
-    }
-
-    fn render(&mut self, state: &mut WindowState) {
-        let size = (state.width, state.height);
-        let camera_aspect = (size.0 - PANEL_WIDTH).max(1.0) / size.1.max(1.0);
-        // Fit mesh into the right-hand viewport.
+    fn compute_model(&self) -> Mat4 {
         let meshes = self.session.morphed_meshes();
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
@@ -527,24 +506,224 @@ impl App {
         }
         let center = (min + max) * 0.5;
         let radius = ((max - min).length() * 0.5).max(1e-3);
-        let model = Mat4::from_scale(Vec3::splat(1.0 / radius))
+        Mat4::from_scale(Vec3::splat(1.0 / radius))
             * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
             * Mat4::from_rotation_y(self.yaw)
             * Mat4::from_rotation_x(self.pitch)
-            * Mat4::from_translation(-center);
+            * Mat4::from_translation(-center)
+    }
+
+    fn compute_mvp(&self, state: &WindowState) -> Mat4 {
+        let model = self.compute_model();
+        let camera_aspect = (state.width - PANEL_WIDTH).max(1.0) / state.height.max(1.0);
         let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 2.6), Vec3::ZERO, Vec3::Y);
         let projection = Mat4::perspective_rh(45f32.to_radians(), camera_aspect, 0.05, 20.0);
-        // Shift viewport to the right of the panel in NDC.
         let panel_ndc = (PANEL_WIDTH / state.width) * 2.0;
         let offset = Mat4::from_translation(Vec3::new(panel_ndc * 0.5, 0.0, 0.0));
-        let mvp = offset * projection * view * model;
+        offset * projection * view * model
+    }
+
+    fn paint_at_cursor(&mut self, state: &mut WindowState) {
+        if self.mode != Mode::Weights {
+            return;
+        }
+        let Some(editor) = self.editor.as_ref() else {
+            self.status = "no weight editor for this shape".to_owned();
+            return;
+        };
+        if self.paint_bone >= editor.bones().len() {
+            return;
+        }
+        let mvp = self.compute_mvp(state);
+        let cursor_x = self.cursor.x as f32;
+        let cursor_y = self.cursor.y as f32;
+        let radius_sq = self.brush_radius * self.brush_radius;
+        let mut indices: Vec<u16> = Vec::new();
+        for (index, position) in editor.positions().iter().enumerate() {
+            let clip = mvp * Vec4::new(position[0], position[1], position[2], 1.0);
+            if clip.w <= 1e-5 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            let sx = (ndc.x * 0.5 + 0.5) * state.width;
+            let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * state.height;
+            if sx < PANEL_WIDTH {
+                continue;
+            }
+            let dx = sx - cursor_x;
+            let dy = sy - cursor_y;
+            if dx * dx + dy * dy <= radius_sq {
+                indices.push(index as u16);
+            }
+        }
+        if indices.is_empty() {
+            return;
+        }
+        let changed = {
+            let editor = self.editor.as_mut().unwrap();
+            editor.paint_indices(
+                self.paint_bone as u8,
+                &indices,
+                self.brush_strength * 0.15,
+                self.paint_mode.as_str(),
+            )
+        };
+        if changed > 0 {
+            self.refresh_vertices(state);
+            self.status = format!("painted {} vertices", changed);
+        }
+    }
+
+    fn apply_values_from_session(&mut self, state: &mut WindowState) {
+        let vertices = self.vertex_data();
+        state
+            .gpu
+            .queue
+            .write_buffer(&state.gpu.mesh.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        let title = match self.mode {
+            Mode::Sliders => {
+                let s = &self.session.set().sliders[self.selected];
+                format!(
+                    "ModSmith Studio — {} — {}: {:.0}%",
+                    self.session.set().name,
+                    s.name,
+                    self.session.value(self.selected)
+                )
+            }
+            Mode::Weights => {
+                let bone = self
+                    .editor
+                    .as_ref()
+                    .and_then(|e| e.bones().get(self.paint_bone))
+                    .map(String::as_str)
+                    .unwrap_or("-");
+                format!("ModSmith Studio — weights — {} ({})", bone, self.paint_mode)
+            }
+        };
+        state.window.set_title(&title);
+    }
+
+    fn update_scroll(&mut self, state: &WindowState) {
+        let visible = ((state.height - LIST_TOP - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
+        let selected = match self.mode {
+            Mode::Sliders => self.selected,
+            Mode::Weights => self.paint_bone,
+        };
+        if selected < self.scroll {
+            self.scroll = selected;
+        } else if selected >= self.scroll + visible {
+            self.scroll = selected + 1 - visible;
+        }
+        let count = match self.mode {
+            Mode::Sliders => self.session.slider_count(),
+            Mode::Weights => self.editor.as_ref().map(|e| e.bones().len()).unwrap_or(0),
+        };
+        let max_scroll = count.saturating_sub(visible);
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+        }
+    }
+
+    fn build_ui(&self, state: &WindowState) -> Vec<UiVertex> {
+        let mut ui = UiBuilder::new();
+        let screen = (state.width, state.height);
+        let count = self.session.slider_count();
+        let visible = ((state.height - LIST_TOP - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
+        ui.rect(0.0, 0.0, PANEL_WIDTH, state.height, [0.07, 0.08, 0.10], screen);
+        ui.rect(PANEL_WIDTH - 2.0, 0.0, 2.0, state.height, [0.22, 0.26, 0.32], screen);
+        if self.mode == Mode::Weights {
+            let bone_count = self.editor.as_ref().map(|e| e.bones().len()).unwrap_or(0);
+            let shape = self.editor.as_ref().map(|e| e.shape_name()).unwrap_or("-");
+            let title = format!("WEIGHTS {}  {}/{}", shape, self.paint_bone + 1, bone_count);
+            ui.text(&title, 10.0, 10.0, 1.5, [0.95, 0.95, 0.95], screen);
+            let sub = format!(
+                "MODE {}  STR {:.2}  RAD {:.0}  ARROWS/[] ADJ  M MODE  S SAVE  TAB",
+                self.paint_mode, self.brush_strength, self.brush_radius
+            );
+            ui.text(&sub, 10.0, 34.0, 1.1, [0.95, 0.72, 0.58], screen);
+            let bones = self.editor.as_ref().map(|e| e.bones().to_vec()).unwrap_or_default();
+            for row in 0..visible {
+                let index = self.scroll + row;
+                if index >= bones.len() {
+                    break;
+                }
+                let y = LIST_TOP + row as f32 * ROW_HEIGHT;
+                if index == self.paint_bone {
+                    ui.rect(4.0, y - 2.0, PANEL_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.24, 0.14, 0.12], screen);
+                }
+                let label: String = bones[index].chars().take(30).collect();
+                ui.text(
+                    &label,
+                    10.0,
+                    y + 5.0,
+                    1.4,
+                    if index == self.paint_bone { [1.0, 0.9, 0.8] } else { [0.8, 0.8, 0.82] },
+                    screen,
+                );
+            }
+        } else {
+            let title = format!("{}  {}/{}", self.session.set().name, self.selected + 1, count);
+            ui.text(&title, 10.0, 10.0, 1.6, [0.95, 0.95, 0.95], screen);
+            let sub = format!(
+                "VALUE {:.0}%  UP/DN SELECT  LT/RT ADJ  R RESET  P PRESET  TAB WEIGHTS",
+                self.session.value(self.selected)
+            );
+            ui.text(&sub, 10.0, 34.0, 1.2, [0.65, 0.72, 0.78], screen);
+            for row in 0..visible {
+                let index = self.scroll + row;
+                if index >= count {
+                    break;
+                }
+                let y = LIST_TOP + row as f32 * ROW_HEIGHT;
+                let slider = &self.session.set().sliders[index];
+                let selected = index == self.selected;
+                if selected {
+                    ui.rect(4.0, y - 2.0, PANEL_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.16, 0.20, 0.26], screen);
+                }
+                let label: String = slider.name.chars().take(22).collect();
+                let label_color = if slider.zap {
+                    [1.0, 0.6, 0.3]
+                } else if selected {
+                    [1.0, 1.0, 1.0]
+                } else {
+                    [0.78, 0.82, 0.86]
+                };
+                ui.text(&label, 10.0, y + 5.0, 1.4, label_color, screen);
+                let track_y = y + 11.0;
+                let value = self.session.value(index).clamp(0.0, 100.0);
+                ui.rect(TRACK_LEFT, track_y, TRACK_RIGHT - TRACK_LEFT, 6.0, [0.22, 0.25, 0.30], screen);
+                let fill = (TRACK_RIGHT - TRACK_LEFT) * value / 100.0;
+                ui.rect(TRACK_LEFT, track_y, fill, 6.0, [0.25, 0.75, 0.85], screen);
+                ui.rect(TRACK_LEFT + fill - 2.0, track_y - 3.0, 4.0, 12.0, [1.0, 0.85, 0.35], screen);
+            }
+        }
+        let footer = if self.mode == Mode::Weights {
+            if self.status.is_empty() {
+                "LEFT DRAG PAINTS  RIGHT DRAG ROTATES  ESC QUIT".to_owned()
+            } else {
+                self.status.clone()
+            }
+        } else {
+            format!(
+                "SHOWING {}-{} OF {}  |  DRAG SLIDER OR RIGHT SIDE TO ROTATE  ESC QUIT",
+                self.scroll + 1,
+                (self.scroll + visible).min(count),
+                count
+            )
+        };
+        ui.text(&footer, 10.0, state.height - 22.0, 1.2, [0.55, 0.62, 0.68], screen);
+        ui.vertices
+    }
+
+    fn render(&mut self, state: &mut WindowState) {
+        let mvp = self.compute_mvp(state);
+        let model = self.compute_model();
         let uniforms = Uniforms { mvp: mvp.to_cols_array_2d(), model: model.to_cols_array_2d() };
         state.gpu.queue.write_buffer(&state.gpu.mesh.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         let ui_vertices = self.build_ui(state);
         if ui_vertices.len() * std::mem::size_of::<UiVertex>() <= 8 * 1024 * 1024 {
             state.gpu.queue.write_buffer(&state.gpu.ui.buffer, 0, bytemuck::cast_slice(&ui_vertices));
         }
-
         let frame = match state.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(_) => return,
@@ -635,7 +814,8 @@ impl ApplicationHandler for App {
             view_formats: vec![],
         };
         surface.configure(&device, &config);
-        let gpu = create_gpu(device, queue, format, &self.session);
+        let initial_vertices = self.vertex_data();
+        let gpu = create_gpu(device, queue, format, &self.session, &initial_vertices);
         let depth = depth_texture(&gpu.device, config.width, config.height);
         let width = config.width as f32;
         let height = config.height as f32;
@@ -688,7 +868,9 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 let previous = self.cursor;
                 self.cursor = position;
-                if self.dragging_slider {
+                if self.dragging_paint && self.mode == Mode::Weights {
+                    self.paint_at_cursor(state);
+                } else if self.dragging_slider {
                     let x = position.x as f32;
                     let state = &mut *state;
                     if (TRACK_LEFT - 8.0..=TRACK_RIGHT + 8.0).contains(&x) {
@@ -703,11 +885,33 @@ impl App {
                     self.pitch = (self.pitch + dy * 0.01).clamp(-1.4, 1.4);
                 }
             }
-            WindowEvent::MouseInput { state: button_state, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput { state: button_state, button, .. } => {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
-                    if x <= PANEL_WIDTH && y >= LIST_TOP {
+                    if self.mode == Mode::Weights {
+                        if button == MouseButton::Left {
+                            if x <= PANEL_WIDTH && y >= LIST_TOP {
+                                let row = ((y - LIST_TOP) / ROW_HEIGHT).floor() as usize;
+                                let index = self.scroll + row;
+                                let bone_count = self
+                                    .editor
+                                    .as_ref()
+                                    .map(|e| e.bones().len())
+                                    .unwrap_or(0);
+                                if index < bone_count {
+                                    self.paint_bone = index;
+                                    let st = &mut *state;
+                                    self.apply_values_from_session(st);
+                                }
+                            } else if x > PANEL_WIDTH {
+                                self.dragging_paint = true;
+                                self.paint_at_cursor(state);
+                            }
+                        } else if button == MouseButton::Right && x > PANEL_WIDTH {
+                            self.dragging_mesh = true;
+                        }
+                    } else if x <= PANEL_WIDTH && y >= LIST_TOP {
                         let row = ((y - LIST_TOP) / ROW_HEIGHT).floor() as usize;
                         let index = self.scroll + row;
                         if index < self.session.slider_count() {
@@ -725,6 +929,7 @@ impl App {
                     }
                 } else {
                     self.dragging_slider = false;
+                    self.dragging_paint = false;
                     self.dragging_mesh = false;
                 }
             }
@@ -746,62 +951,155 @@ impl App {
                 if event.state != ElementState::Pressed {
                     return;
                 }
-                let count = self.session.slider_count();
-                let step = 1.0;
-                match event.logical_key {
-                    Key::Named(NamedKey::Escape) => event_loop.exit(),
-                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("q") => event_loop.exit(),
-                    Key::Named(NamedKey::ArrowUp) => {
-                        if self.selected > 0 {
-                            self.selected -= 1;
-                        }
+                let key = event.logical_key.clone();
+                match &key {
+                    Key::Named(NamedKey::Escape) => {
+                        event_loop.exit();
+                        return;
                     }
-                    Key::Named(NamedKey::ArrowDown) => {
-                        if self.selected + 1 < count {
-                            self.selected += 1;
-                        }
+                    Key::Character(ch) if ch.eq_ignore_ascii_case("q") => {
+                        event_loop.exit();
+                        return;
                     }
-                    Key::Named(NamedKey::PageUp) => {
-                        self.selected = self.selected.saturating_sub(5);
-                    }
-                    Key::Named(NamedKey::PageDown) => {
-                        self.selected = (self.selected + 5).min(count.saturating_sub(1));
-                    }
-                    Key::Named(NamedKey::ArrowLeft) => {
-                        let value = (self.session.value(self.selected) - step).clamp(0.0, 100.0);
-                        self.session.set_value(self.selected, value);
-                    }
-                    Key::Named(NamedKey::ArrowRight) => {
-                        let value = (self.session.value(self.selected) + step).clamp(0.0, 100.0);
-                        self.session.set_value(self.selected, value);
-                    }
-                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("r") => {
-                        self.session.reset_defaults();
-                    }
-                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("p") && !self.presets.is_empty() => {
-                        let next = match self.preset_index {
-                            Some(i) => (i + 1) % self.presets.len(),
-                            None => 0,
+                    Key::Named(NamedKey::Tab) => {
+                        self.mode = if self.mode == Mode::Sliders {
+                            Mode::Weights
+                        } else {
+                            Mode::Sliders
                         };
-                        self.preset_index = Some(next);
-                        // Reset all non-toggle sliders to default, then apply preset values.
-                        self.session.reset_defaults();
-                        let names: Vec<String> = self.session.set().sliders.iter().map(|s| s.name.clone()).collect();
-                        for (name, value, size) in &self.presets[next].values {
-                            if size.eq_ignore_ascii_case("small") {
-                                continue;
-                            }
-                            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                                self.session.set_value_by_name(name, *value);
-                            }
-                        }
+                        self.scroll = 0;
+                        self.dragging_slider = false;
+                        self.dragging_paint = false;
+                        self.status.clear();
+                        let st = &*state;
+                        self.update_scroll(st);
+                        let st = &mut *state;
+                        self.refresh_vertices(st);
+                        self.apply_values_from_session(st);
+                        return;
                     }
                     _ => {}
                 }
-                let state = &mut *state;
-                self.update_scroll(state);
-                let state = &mut *state;
-                self.apply_values_from_session(state);
+                if self.mode == Mode::Weights {
+                    let bone_count = self
+                        .editor
+                        .as_ref()
+                        .map(|e| e.bones().len())
+                        .unwrap_or(0);
+                    match key {
+                        Key::Named(NamedKey::ArrowUp) => {
+                            if self.paint_bone > 0 {
+                                self.paint_bone -= 1;
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            if self.paint_bone + 1 < bone_count {
+                                self.paint_bone += 1;
+                            }
+                        }
+                        Key::Named(NamedKey::PageUp) => {
+                            self.paint_bone = self.paint_bone.saturating_sub(5);
+                        }
+                        Key::Named(NamedKey::PageDown) => {
+                            self.paint_bone = (self.paint_bone + 5).min(bone_count.saturating_sub(1));
+                        }
+                        Key::Named(NamedKey::ArrowLeft) => {
+                            self.brush_strength = (self.brush_strength - 0.05).clamp(0.05, 1.0);
+                        }
+                        Key::Named(NamedKey::ArrowRight) => {
+                            self.brush_strength = (self.brush_strength + 0.05).clamp(0.05, 1.0);
+                        }
+                        Key::Character(ref ch) if ch == "[" => {
+                            self.brush_radius = (self.brush_radius - 5.0).clamp(5.0, 200.0);
+                        }
+                        Key::Character(ref ch) if ch == "]" => {
+                            self.brush_radius = (self.brush_radius + 5.0).clamp(5.0, 200.0);
+                        }
+                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("m") => {
+                            self.paint_mode = match self.paint_mode.as_str() {
+                                "add" => "subtract".to_owned(),
+                                "subtract" => "set".to_owned(),
+                                _ => "add".to_owned(),
+                            };
+                        }
+                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("s") => {
+                            if let Some(editor) = &self.editor {
+                                match editor.save(&self.weights_out) {
+                                    Ok(report) => {
+                                        self.status = format!(
+                                            "saved {} ({} weighted verts)",
+                                            self.weights_out.display(),
+                                            report.weighted_vertices_after
+                                        );
+                                    }
+                                    Err(error) => self.status = format!("save failed: {error}"),
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let count = self.session.slider_count();
+                    match key {
+                        Key::Named(NamedKey::ArrowUp) => {
+                            if self.selected > 0 {
+                                self.selected -= 1;
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            if self.selected + 1 < count {
+                                self.selected += 1;
+                            }
+                        }
+                        Key::Named(NamedKey::PageUp) => {
+                            self.selected = self.selected.saturating_sub(5);
+                        }
+                        Key::Named(NamedKey::PageDown) => {
+                            self.selected = (self.selected + 5).min(count.saturating_sub(1));
+                        }
+                        Key::Named(NamedKey::ArrowLeft) => {
+                            let value = (self.session.value(self.selected) - 1.0).clamp(0.0, 100.0);
+                            self.session.set_value(self.selected, value);
+                        }
+                        Key::Named(NamedKey::ArrowRight) => {
+                            let value = (self.session.value(self.selected) + 1.0).clamp(0.0, 100.0);
+                            self.session.set_value(self.selected, value);
+                        }
+                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("r") => {
+                            self.session.reset_defaults();
+                        }
+                        Key::Character(ref ch)
+                            if ch.eq_ignore_ascii_case("p") && !self.presets.is_empty() =>
+                        {
+                            let next = match self.preset_index {
+                                Some(i) => (i + 1) % self.presets.len(),
+                                None => 0,
+                            };
+                            self.preset_index = Some(next);
+                            self.session.reset_defaults();
+                            let names: Vec<String> = self
+                                .session
+                                .set()
+                                .sliders
+                                .iter()
+                                .map(|s| s.name.clone())
+                                .collect();
+                            for (name, value, size) in &self.presets[next].values {
+                                if size.eq_ignore_ascii_case("small") {
+                                    continue;
+                                }
+                                if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                                    self.session.set_value_by_name(name, *value);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let st = &*state;
+                self.update_scroll(st);
+                let st = &mut *state;
+                self.apply_values_from_session(st);
             }
             WindowEvent::RedrawRequested => {
                 let state = &mut *state;
@@ -858,6 +1156,22 @@ fn main() {
         });
         session.set_value_by_name(name.trim(), value);
     }
+    let paint_shape = args
+        .paint_shape
+        .clone()
+        .or_else(|| set.shapes.first().map(|s| s.name.clone()))
+        .unwrap_or_default();
+    let editor = match WeightEditor::open(session.source_nif(), &paint_shape) {
+        Ok(editor) => Some(editor),
+        Err(error) => {
+            eprintln!("weight painting unavailable: {error}");
+            None
+        }
+    };
+    let weights_out = args
+        .weights_out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("studio_painted.nif"));
     let event_loop = EventLoop::new().expect("create event loop");
     let mut app = App {
         args,
@@ -870,8 +1184,17 @@ fn main() {
         pitch: -0.25,
         cursor: PhysicalPosition::new(0.0, 0.0),
         dragging_slider: false,
+        dragging_paint: false,
         dragging_mesh: false,
         state: None,
+        mode: Mode::Sliders,
+        editor,
+        paint_bone: 0,
+        brush_radius: 40.0,
+        brush_strength: 0.5,
+        paint_mode: "add".to_owned(),
+        weights_out,
+        status: String::new(),
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");

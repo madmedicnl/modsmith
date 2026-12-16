@@ -184,6 +184,17 @@ modsmith --json studio weights-paint --nif FemaleBody.nif --out FemaleBody_paint
 - `--mode set|add|subtract`, gewicht 0..1; daarna worden de gewichten per vertex genormaliseerd en tot de 4 sterkste invloeden beperkt (FO4 `BSTriShape`, via `nifly::SetShapeVertWeights`).
 - Werkt op de gebouwde/gedeployde FO4-NIF's; de interactieve brush in `studio-gui` volgt later.
 
+## 7e. Interactief gewichten schilderen (studio-gui)
+
+Start de GUI zoals gewoonlijk en druk op **Tab** om naar de Weights-modus te gaan:
+
+- Links: bone-lijst (klik of pijltjes/PgUp/PgDn om te kiezen).
+- In de 3D-view: links-slepen schildert de gekozen bone; rechts-slepen roteert.
+- `[` / `]` brush-radius, Left/Right brush-sterkte, `M` wisselt add/subtract/set.
+- `S` slaat de gewichten op naar `--weights-out <pad>` (standaard `studio_painted.nif`); Tab wisselt terug naar Sliders.
+- De mesh kleurt rood/oranje op basis van de gewichten van de gekozen bone.
+- `--paint-shape <naam>` kiest de shape (standaard de eerste shape van de set).
+
 ## 8. Commando-overzicht
 
 ```sh

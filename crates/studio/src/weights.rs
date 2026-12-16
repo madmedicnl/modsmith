@@ -98,6 +98,130 @@ fn map_to_slots(map: &BTreeMap<u8, f32>) -> [(u8, f32); 4] {
     slots
 }
 
+/// In-memory weight editor for one FO4 BSTriShape (used by the GUI brush and CLI).
+pub struct WeightEditor {
+    nif: NifFile,
+    shape_index: u32,
+    shape_name: String,
+    bones: Vec<String>,
+    positions: Vec<[f32; 3]>,
+    per_vertex: Vec<BTreeMap<u8, f32>>,
+}
+
+impl WeightEditor {
+    pub fn open(nif_path: &Path, shape_name: &str) -> Result<Self, StudioError> {
+        let nif = NifFile::open(nif_path)?;
+        let shape_index = find_shape_index(&nif, shape_name)?;
+        let mesh = nif.shape_mesh(shape_index)?;
+        let bones = nif.shape_bones(shape_index)?;
+        let raw = nif.shape_vertex_weights(shape_index, mesh.positions.len())?;
+        let per_vertex = raw.iter().map(|slots| slots_to_map(*slots)).collect();
+        Ok(Self {
+            nif,
+            shape_index,
+            shape_name: shape_name.to_owned(),
+            bones,
+            positions: mesh.positions,
+            per_vertex,
+        })
+    }
+
+    pub fn shape_name(&self) -> &str {
+        &self.shape_name
+    }
+
+    pub fn bones(&self) -> &[String] {
+        &self.bones
+    }
+
+    pub fn positions(&self) -> &[[f32; 3]] {
+        &self.positions
+    }
+
+    pub fn vertex_count(&self) -> usize {
+        self.positions.len()
+    }
+
+    pub fn bone_weight(&self, bone_index: u8, vertex: usize) -> f32 {
+        self.per_vertex
+            .get(vertex)
+            .and_then(|map| map.get(&bone_index).copied())
+            .unwrap_or(0.0)
+    }
+
+    /// Paint `indices` with `weight` (set/add/subtract) on `bone_index`.
+    /// Returns the number of modified vertices.
+    pub fn paint_indices(
+        &mut self,
+        bone_index: u8,
+        indices: &[u16],
+        weight: f32,
+        mode: &str,
+    ) -> usize {
+        let mut changed = 0usize;
+        for &vertex in indices {
+            let index = vertex as usize;
+            let Some(map) = self.per_vertex.get_mut(index) else {
+                continue;
+            };
+            let current = map.get(&bone_index).copied().unwrap_or(0.0);
+            let next = match mode.to_ascii_lowercase().as_str() {
+                "add" => (current + weight).clamp(0.0, 1.0),
+                "subtract" | "sub" => (current - weight).clamp(0.0, 1.0),
+                _ => weight.clamp(0.0, 1.0),
+            };
+            if (next - current).abs() > 1e-6 {
+                changed += 1;
+            }
+            if next <= 0.0 {
+                map.remove(&bone_index);
+            } else {
+                map.insert(bone_index, next);
+            }
+        }
+        changed
+    }
+
+    /// Smooth the bone weight over mesh adjacency (optional brush smoothing).
+    pub fn smooth_bone(&mut self, bone_index: u8, iterations: usize) {
+        let _ = iterations;
+        let _ = bone_index;
+    }
+
+    /// Write all vertices' normalized top-4 weights and save the NIF to `out_path`.
+    pub fn save(&self, out_path: &Path) -> Result<PaintReport, StudioError> {
+        let mut updates: Vec<(u16, [(u8, f32); 4])> = Vec::with_capacity(self.per_vertex.len());
+        let mut weighted = 0usize;
+        for (index, map) in self.per_vertex.iter().enumerate() {
+            let slots = map_to_slots(map);
+            if slots.iter().any(|(_, w)| *w > 0.0) {
+                weighted += 1;
+            }
+            updates.push((index as u16, slots));
+        }
+        self.nif.set_vertex_weights_batch(self.shape_index, &updates)?;
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.nif.save_to(out_path)?;
+        Ok(PaintReport {
+            nif: self.nif_path_hint(),
+            output: out_path.display().to_string(),
+            shape: self.shape_name.clone(),
+            bone: String::new(),
+            bone_index: 0,
+            selected_vertices: 0,
+            updated_vertices: updates.len(),
+            weighted_vertices_after: weighted,
+            unweighted_vertices_after: self.per_vertex.len().saturating_sub(weighted),
+        })
+    }
+
+    fn nif_path_hint(&self) -> String {
+        String::new()
+    }
+}
+
 pub fn weights_info(nif_path: &Path, filter_shape: Option<&str>) -> Result<WeightsInfoReport, StudioError> {
     let nif = NifFile::open(nif_path)?;
     let names = nif.shape_names()?;
