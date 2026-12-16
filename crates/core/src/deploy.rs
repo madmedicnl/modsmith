@@ -138,14 +138,14 @@ enum Action {
 
 pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Result<OperationReport> {
     let profile = store.load_profile(profile_name)?;
-    if profile.game != "fo4" {
+    if !matches!(profile.game.as_str(), "fo4" | "cp2077") {
         return Err(Error::Invalid(format!(
-            "game '{}' is not deployable yet (only fo4 is supported in this phase)",
+            "game '{}' is not deployable yet (supported: fo4, cp2077)",
             profile.game
         )));
     }
-    let install = games::detect_fo4(opts.game_path)?
-        .ok_or_else(|| Error::NotFound("Fallout 4 install not found".to_owned()))?;
+    let install = games::detect_game(&profile.game, opts.game_path)?
+        .ok_or_else(|| Error::NotFound(format!("game install not found for '{}'", profile.game)))?;
     let data_dir = std::fs::canonicalize(&install.data_dir).map_err(|_| {
         Error::NotFound(format!("game Data directory not found: {}", install.data_dir))
     })?;

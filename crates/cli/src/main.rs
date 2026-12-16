@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use modsmith_core::collections;
 use modsmith_core::deploy::{self, DeployOptions};
 use modsmith_core::error::Error as CoreError;
 use modsmith_core::games;
 use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
+use modsmith_core::nxm;
 use modsmith_core::store::Store;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -75,12 +77,61 @@ enum Command {
         #[arg(long)]
         game_path: Option<PathBuf>,
     },
+    /// Nexus collections (inspect and install)
+    Collections {
+        #[command(subcommand)]
+        command: CollectionsCommand,
+    },
+    /// Handle nxm:// links from Nexus Mods
+    Nxm {
+        #[command(subcommand)]
+        command: NxmCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum CollectionsCommand {
+    /// Show collection revision metadata and pinned mod files
+    Inspect {
+        slug: String,
+        #[arg(long)]
+        revision: Option<u32>,
+        #[arg(long)]
+        domain: Option<String>,
+    },
+    /// Download and install all required mods of a collection into a profile
+    Install {
+        slug: String,
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        revision: Option<u32>,
+        /// Show the plan without downloading
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum NxmCommand {
+    /// Download/import a mod or install a collection from an nxm:// link
+    Handle {
+        url: String,
+        /// Enable the mod in, or install the collection into, this profile
+        #[arg(long)]
+        profile: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
 enum NexusCommand {
     /// Validate the configured API key against the Nexus API
     Status,
+    /// List the files of a Nexus mod (game accepts domain or internal id)
+    Files {
+        game: String,
+        mod_id: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -144,6 +195,7 @@ impl AppError {
         match self {
             AppError::Core(error) => error.code(),
             AppError::Nexus(NexusError::MissingKey(_) | NexusError::KeyFile { .. }) => "config",
+            AppError::Nexus(NexusError::Http { status: 404, .. }) => "not_found",
             AppError::Nexus(_) => "error",
         }
     }
@@ -152,6 +204,7 @@ impl AppError {
         match self {
             AppError::Core(error) => error.exit_code(),
             AppError::Nexus(NexusError::MissingKey(_) | NexusError::KeyFile { .. }) => 2,
+            AppError::Nexus(NexusError::Http { status: 404, .. }) => 3,
             AppError::Nexus(_) => 1,
         }
     }
@@ -206,25 +259,45 @@ fn json_output<T: serde::Serialize>(value: &T) -> Result<Output, AppError> {
 
 fn run(cli: &Cli) -> Result<Output, AppError> {
     match &cli.command {
-        Command::Nexus {
-            command: NexusCommand::Status,
-        } => {
-            let client = NexusClient::from_config()?;
-            let user: UserValidation = client.validate_user()?;
-            let name = user.name.as_deref().unwrap_or("(no name)").to_owned();
-            Ok(Output {
-                data: serde_json::to_value(&user).map_err(CoreError::from)?,
-                human: format!(
-                    "user: {name} (id {})\npremium: {}\nsupporter: {}",
-                    user.user_id, user.is_premium, user.is_supporter
-                ),
-            })
-        }
+        Command::Nexus { command } => match command {
+            NexusCommand::Status => {
+                let client = NexusClient::from_config()?;
+                let user: UserValidation = client.validate_user()?;
+                let name = user.name.as_deref().unwrap_or("(no name)").to_owned();
+                Ok(Output {
+                    data: serde_json::to_value(&user).map_err(CoreError::from)?,
+                    human: format!(
+                        "user: {name} (id {})\npremium: {}\nsupporter: {}",
+                        user.user_id, user.is_premium, user.is_supporter
+                    ),
+                })
+            }
+            NexusCommand::Files { game, mod_id } => {
+                let domain = games::nexus_domain(game).unwrap_or(game.as_str());
+                let client = NexusClient::from_config()?;
+                let files = client.mod_files(domain, *mod_id)?;
+                let human = files
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            "{}  {}  [{}]",
+                            f.file_id,
+                            f.file_name,
+                            f.category_name.as_deref().unwrap_or("?")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(Output {
+                    data: serde_json::to_value(&files).map_err(CoreError::from)?,
+                    human,
+                })
+            }
+        },
         Command::Games {
             command: GamesCommand::Detect { game_path },
         } => {
-            let fo4 = games::detect_fo4(game_path.as_deref())?;
-            let list: Vec<_> = fo4.into_iter().collect();
+            let list = games::detect_all(game_path.as_deref())?;
             let human = if list.is_empty() {
                 "no supported games detected".to_owned()
             } else {
@@ -336,10 +409,75 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
             let report = deploy::purge(&store, profile, *dry_run, *yes)?;
             json_output(&report)
         }
+        Command::Collections { command } => {
+            let store = Store::open_default()?;
+            match command {
+                CollectionsCommand::Inspect {
+                    slug,
+                    revision,
+                    domain,
+                } => {
+                    let client = NexusClient::from_config()?;
+                    let info = collections::inspect_collection(
+                        &client,
+                        slug,
+                        domain.as_deref(),
+                        *revision,
+                    )?;
+                    let human = format!(
+                        "{} ({}): revision {} of collection {} ({} mods)",
+                        info.collection.name,
+                        info.collection.slug,
+                        info.revision_number,
+                        info.collection_id,
+                        info.mod_count
+                    );
+                    let mut out = json_output(&info)?;
+                    out.human = human;
+                    Ok(out)
+                }
+                CollectionsCommand::Install {
+                    slug,
+                    profile,
+                    revision,
+                    dry_run,
+                } => {
+                    let client = NexusClient::from_config()?;
+                    let report = collections::install_collection(
+                        &store,
+                        &client,
+                        slug,
+                        *revision,
+                        profile,
+                        *dry_run,
+                    )?;
+                    let human = format!(
+                        "{} revision {}: {} installed, {} reused, {} skipped (optional), {} skipped (unsupported), {} errors",
+                        report.name,
+                        report.revision,
+                        report.mods_installed,
+                        report.mods_reused,
+                        report.mods_skipped_optional,
+                        report.mods_skipped_unsupported,
+                        report.errors.len()
+                    );
+                    let mut out = json_output(&report)?;
+                    out.human = human;
+                    Ok(out)
+                }
+            }
+        }
+        Command::Nxm { command } => match command {
+            NxmCommand::Handle { url, profile } => {
+                let store = Store::open_default()?;
+                let value = nxm::handle_nxm(&store, url, profile.as_deref())?;
+                let human = serde_json::to_string_pretty(&value).unwrap_or_default();
+                Ok(Output { data: value, human })
+            }
+        },
         Command::Status { game_path } => {
             let store = Store::open_default()?;
-            let fo4 = games::detect_fo4(game_path.as_deref())?;
-            let games: Vec<_> = fo4.into_iter().collect();
+            let games = games::detect_all(game_path.as_deref())?;
             let profiles = store.list_profiles()?;
             let manifests = deploy::list_manifests(&store)?;
             let human = format!(

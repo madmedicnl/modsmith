@@ -1,12 +1,16 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config;
 
 const API_BASE: &str = "https://api.nexusmods.com/v1";
+const API_ROOT: &str = "https://api.nexusmods.com";
+const GRAPHQL_URL: &str = "https://api.nexusmods.com/v2/graphql";
 const APPLICATION_NAME: &str = "ModSmith";
 const APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NexusError {
@@ -22,6 +26,10 @@ pub enum NexusError {
     Request(#[from] reqwest::Error),
     #[error("Nexus API returned HTTP {status}: {body}")]
     Http { status: u16, body: String },
+    #[error("Nexus API error: {0}")]
+    Api(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -30,6 +38,82 @@ pub struct UserValidation {
     pub is_premium: bool,
     pub is_supporter: bool,
     pub user_id: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DownloadLink {
+    #[serde(rename = "URI")]
+    pub uri: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub short_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NexusFileInfo {
+    pub file_id: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub mod_version: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub size_kb: Option<u64>,
+    #[serde(default)]
+    pub md5: Option<String>,
+    #[serde(default)]
+    pub category_name: Option<String>,
+    #[serde(default)]
+    pub is_primary: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FilesResponse {
+    #[serde(default)]
+    files: Vec<NexusFileInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionRevisionInfo {
+    #[serde(rename = "revisionNumber")]
+    pub revision_number: u32,
+    pub id: u64,
+    #[serde(rename = "collectionId")]
+    pub collection_id: u64,
+    #[serde(rename = "downloadLink")]
+    pub download_link: String,
+    #[serde(rename = "modCount")]
+    pub mod_count: u32,
+    #[serde(default)]
+    pub latest: Option<bool>,
+    pub collection: CollectionSummary,
+    #[serde(rename = "modFiles", default)]
+    pub mod_files: Vec<CollectionModFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionSummary {
+    pub name: String,
+    pub slug: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionModFile {
+    #[serde(rename = "fileId")]
+    pub file_id: u64,
+    #[serde(default)]
+    pub optional: bool,
+    pub file: CollectionModFileRef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionModFileRef {
+    #[serde(rename = "modId")]
+    pub mod_id: u64,
 }
 
 /// Read the Nexus API key from `MODSMITH_NEXUS_KEY`, then from the key file.
@@ -74,27 +158,235 @@ impl NexusClient {
         Self::with_api_key(read_api_key()?)
     }
 
-    fn get(&self, path: &str) -> Result<reqwest::blocking::Response, NexusError> {
-        let url = format!("{API_BASE}{path}");
-        let response = self
-            .http
-            .get(&url)
+    fn auth_headers(&self, request: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
+        request
             .header("apikey", &self.api_key)
             .header("Application-Name", APPLICATION_NAME)
             .header("Application-Version", APPLICATION_VERSION)
-            .send()?;
+    }
+
+    fn get_raw(&self, url: &str, query: &[(&str, String)]) -> Result<reqwest::blocking::Response, NexusError> {
+        let mut last_error = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            let mut request = self.auth_headers(self.http.get(url));
+            if !query.is_empty() {
+                request = request.query(query);
+            }
+            match request.send() {
+                Ok(response) => {
+                    let status = response.status();
+                    if status.is_success() {
+                        return Ok(response);
+                    }
+                    let retryable = status.as_u16() == 429 || status.is_server_error();
+                    let body: String = response.text().unwrap_or_default().chars().take(600).collect();
+                    last_error = Some(NexusError::Http {
+                        status: status.as_u16(),
+                        body,
+                    });
+                    if !retryable || attempt + 1 == MAX_ATTEMPTS {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    last_error = Some(NexusError::Request(error));
+                    if attempt + 1 == MAX_ATTEMPTS {
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500 * u64::from(attempt + 1)));
+        }
+        Err(last_error.unwrap_or_else(|| NexusError::Api("request failed".to_owned())))
+    }
+
+    fn get(&self, path: &str) -> Result<reqwest::blocking::Response, NexusError> {
+        self.get_raw(&format!("{API_BASE}{path}"), &[])
+    }
+
+    pub fn validate_user(&self) -> Result<UserValidation, NexusError> {
+        Ok(self.get("/users/validate.json")?.json()?)
+    }
+
+    pub fn mod_files(
+        &self,
+        game_domain: &str,
+        mod_id: u64,
+    ) -> Result<Vec<NexusFileInfo>, NexusError> {
+        let response: FilesResponse = self
+            .get(&format!("/games/{game_domain}/mods/{mod_id}/files.json"))?
+            .json()?;
+        Ok(response.files)
+    }
+
+    pub fn file_info(
+        &self,
+        game_domain: &str,
+        mod_id: u64,
+        file_id: u64,
+    ) -> Result<NexusFileInfo, NexusError> {
+        let files = self.mod_files(game_domain, mod_id)?;
+        files
+            .into_iter()
+            .find(|f| f.file_id == file_id)
+            .ok_or_else(|| {
+                NexusError::Api(format!(
+                    "file {file_id} not found for {game_domain} mod {mod_id}"
+                ))
+            })
+    }
+
+    /// Resolve a CDN download link for a mod file. `key`/`expires`/`user_id` are the
+    /// parameters from an `nxm://` link and are needed for free accounts.
+    pub fn download_links(
+        &self,
+        game_domain: &str,
+        mod_id: u64,
+        file_id: u64,
+        nxm: Option<(&str, &str, &str)>,
+    ) -> Result<Vec<DownloadLink>, NexusError> {
+        let url = format!("{API_BASE}/games/{game_domain}/mods/{mod_id}/files/{file_id}/download_link.json");
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some((key, expires, user_id)) = nxm {
+            query.push(("key", key.to_owned()));
+            query.push(("expires", expires.to_owned()));
+            query.push(("user_id", user_id.to_owned()));
+        }
+        let links: Vec<DownloadLink> = self.get_raw(&url, &query)?.json()?;
+        if links.is_empty() {
+            return Err(NexusError::Api("Nexus returned no download links".to_owned()));
+        }
+        Ok(links)
+    }
+
+    fn graphql(&self, query: &str, variables: serde_json::Value) -> Result<serde_json::Value, NexusError> {
+        let payload = serde_json::json!({"query": query, "variables": variables});
+        let mut last_error = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            let request = self
+                .auth_headers(self.http.post(GRAPHQL_URL))
+                .json(&payload);
+            match request.send() {
+                Ok(response) => {
+                    let status = response.status();
+                    let text = response.text().unwrap_or_default();
+                    if !status.is_success() {
+                        last_error = Some(NexusError::Http {
+                            status: status.as_u16(),
+                            body: text.chars().take(600).collect(),
+                        });
+                        if (status.as_u16() == 429 || status.is_server_error())
+                            && attempt + 1 < MAX_ATTEMPTS
+                        {
+                            std::thread::sleep(Duration::from_millis(500 * u64::from(attempt + 1)));
+                            continue;
+                        }
+                        break;
+                    }
+                    let parsed: serde_json::Value = serde_json::from_str(&text)
+                        .map_err(|e| NexusError::Api(format!("invalid GraphQL response: {e}")))?;
+                    if let Some(errors) = parsed.get("errors") {
+                        return Err(NexusError::Api(format!("GraphQL errors: {errors}")));
+                    }
+                    return parsed
+                        .get("data")
+                        .cloned()
+                        .ok_or_else(|| NexusError::Api("GraphQL response has no data".to_owned()));
+                }
+                Err(error) => {
+                    last_error = Some(NexusError::Request(error));
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(500 * u64::from(attempt + 1)));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| NexusError::Api("GraphQL request failed".to_owned())))
+    }
+
+    /// Fetch a collection revision by slug, optionally pinned to a revision number.
+    pub fn collection_revision(
+        &self,
+        slug: &str,
+        game_domain: Option<&str>,
+        revision: Option<u32>,
+    ) -> Result<CollectionRevisionInfo, NexusError> {
+        let query = r#"query($slug:String,$domainName:String,$revision:Int){
+            collectionRevision(slug:$slug, domainName:$domainName, revision:$revision){
+                revisionNumber id collectionId downloadLink modCount latest
+                collection { name slug }
+                modFiles { fileId optional file { modId } }
+            }
+        }"#;
+        let data = self.graphql(
+            query,
+            serde_json::json!({"slug": slug, "domainName": game_domain, "revision": revision}),
+        )?;
+        let revision_value = data
+            .get("collectionRevision")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| NexusError::Api(format!("collection '{slug}' not found")))?;
+        serde_json::from_value(revision_value)
+            .map_err(|e| NexusError::Api(format!("unexpected collection revision payload: {e}")))
+    }
+
+    /// Download the curator archive (7z with `collection.json`) for a collection revision.
+    pub fn download_collection_archive(
+        &self,
+        revision: &CollectionRevisionInfo,
+        dest: &Path,
+    ) -> Result<PathBuf, NexusError> {
+        let link_url = if revision.download_link.starts_with("http") {
+            revision.download_link.clone()
+        } else {
+            format!("{API_ROOT}{}", revision.download_link)
+        };
+        let response = self.get_raw(&link_url, &[])?;
+        let body: serde_json::Value = response.json()?;
+        let uri = body
+            .get("download_links")
+            .and_then(|v| v.as_array())
+            .and_then(|links| links.first())
+            .and_then(|link| link.get("URI"))
+            .and_then(|uri| uri.as_str())
+            .or_else(|| {
+                body.get("download_link")
+                    .and_then(|d| d.get("URI"))
+                    .and_then(|uri| uri.as_str())
+            })
+            .ok_or_else(|| NexusError::Api("collection download_link response has no URI".to_owned()))?
+            .to_owned();
+        self.download_to_file(&uri, dest)?;
+        Ok(dest.to_path_buf())
+    }
+
+    /// Stream an HTTP URL to `dest` via a temporary `.part` file.
+    pub fn download_to_file(&self, url: &str, dest: &Path) -> Result<(), NexusError> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let part = dest.with_extension(format!(
+            "part-{}",
+            std::process::id()
+        ));
+        let mut response = self.http.get(url).send()?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().unwrap_or_default();
+            let body: String = response.text().unwrap_or_default().chars().take(300).collect();
             return Err(NexusError::Http {
                 status: status.as_u16(),
                 body,
             });
         }
-        Ok(response)
-    }
-
-    pub fn validate_user(&self) -> Result<UserValidation, NexusError> {
-        Ok(self.get("/users/validate.json")?.json()?)
+        let mut file = std::fs::File::create(&part)?;
+        std::io::copy(&mut response, &mut file)?;
+        use std::io::Write;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&part, dest)?;
+        Ok(())
     }
 }

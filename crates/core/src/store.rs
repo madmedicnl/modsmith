@@ -18,6 +18,17 @@ pub struct ModFile {
     pub size: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NexusRef {
+    pub game: String,
+    pub mod_id: u64,
+    pub file_id: u64,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub collection: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModRecord {
     pub id: String,
@@ -27,6 +38,8 @@ pub struct ModRecord {
     pub archive_size: u64,
     pub added_at: u64,
     pub files: Vec<ModFile>,
+    #[serde(default)]
+    pub nexus: Option<NexusRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +94,8 @@ impl Store {
             store.profiles_dir(),
             store.deploy_dir(),
             store.backups_dir(),
+            store.downloads_dir(),
+            store.collections_dir(),
             store.tmp_dir(),
         ] {
             std::fs::create_dir_all(dir)?;
@@ -112,6 +127,14 @@ impl Store {
 
     pub fn backups_dir(&self) -> PathBuf {
         self.root.join("backups")
+    }
+
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.root.join("downloads")
+    }
+
+    pub fn collections_dir(&self) -> PathBuf {
+        self.root.join("state").join("collections")
     }
 
     pub fn tmp_dir(&self) -> PathBuf {
@@ -160,6 +183,15 @@ impl Store {
     /// Import an archive into the content-addressed store. Idempotent: the same
     /// archive yields the same mod id and is not re-extracted.
     pub fn add_archive(&self, archive_path: &Path, name: Option<&str>) -> Result<AddOutcome> {
+        self.add_archive_with_source(archive_path, name, None)
+    }
+
+    pub fn add_archive_with_source(
+        &self,
+        archive_path: &Path,
+        name: Option<&str>,
+        nexus: Option<NexusRef>,
+    ) -> Result<AddOutcome> {
         let archive_path = if archive_path.is_absolute() {
             archive_path.to_path_buf()
         } else {
@@ -212,6 +244,7 @@ impl Store {
                 archive_size,
                 added_at: config::now_unix(),
                 files,
+                nexus: nexus.clone(),
             };
             let final_dir = self.mods_dir().join(&id);
             let final_root = final_dir.join("root");
@@ -372,6 +405,14 @@ const DATA_FOLDERS: &[&str] = &[
     "facegen",
     "f4se",
     "creationkitplatformextended",
+    // Cyberpunk 2077 top-level data folders.
+    "archive",
+    "bin",
+    "r6",
+    "mods",
+    "engine",
+    "red4ext",
+    "redmod",
 ];
 
 fn non_junk_entries(dir: &Path) -> Vec<PathBuf> {

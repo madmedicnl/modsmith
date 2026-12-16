@@ -1,8 +1,11 @@
 pub mod archive;
+pub mod collections;
 pub mod config;
 pub mod deploy;
+pub mod download;
 pub mod error;
 pub mod games;
 pub mod hash;
 pub mod nexus;
+pub mod nxm;
 pub mod store;

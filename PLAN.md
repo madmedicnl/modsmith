@@ -108,6 +108,20 @@ Elke functie is vanaf de commandline te bedienen zonder menselijke tussenkomst. 
 - CLI volgens agent-contract: `games detect`, `mods add|list`, `profiles create|list|enable|disable`, `deploy`, `purge`, `status`, alle met `--json`, stabiele exitcodes en `--dry-run`.
 - Integratietests (core + CLI) draaien groen; clippy schoon.
 
+### Fase 2 — resultaten (deel 1)
+- Nexus-client: accountvalidatie, modbestanden (`nexus files`), CDN-downloadlinks (Premium of nxm-key), GraphQL `collectionRevision`, collectie-archiefdownload.
+- Downloader: streaming naar `.part`, md5-verificatie, hergebruik van geverifieerde downloads, sha256-registratie.
+- `nxm://`-parser en `nxm handle <url> [--profile P]` voor modbestanden en collecties; live getest met een CP2077-mod (md5 klopte, geïmporteerd en ge-enablet).
+- Collecties: `collections inspect`, `collections install --profile P [--revision N] [--dry-run]`; downloadt curator-archief, parseert `collection.json`, downloadt pinned `modId`/`fileId` per mod, verifieert md5, importeert in de store, enablet in fasevolgorde, slaat manifest + `modRules`/`fbLoadOrders` op in `state/collections/<profile>.json`. Dry-run live getest op `iszwwe` (364 mods).
+- CP2077-detectie via Steam en `--game-path`; deploy/purge werkt nu voor `fo4` en `cp2077` (game-root als data-dir, `archive/`, `bin/`, `r6/`, `mods/` blijven behouden bij layout-normalisatie).
+- Unit- en integratietests voor nxm-parser, collectiemanifest, CP2077-deploy en mapnormalisatie.
+
+### Fase 2 — nog open
+- FOMOD-installer (keuzes toepassen, collectie-`choices`).
+- Collectie `modRules`/`fbLoadOrders` toepassen op load order en bestandsconflicten.
+- Externe (niet-Nexus) collectiebronnen en optionele mods selecteren.
+- Volledige live collectie-install (364 mods) nog niet gedraaid; alleen dry-run en losse mod.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

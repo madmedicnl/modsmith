@@ -266,3 +266,63 @@ fn detection_accepts_install_or_data_dir_override() {
         Err(Error::NotFound(_))
     ));
 }
+
+#[test]
+fn cp2077_mods_deploy_to_game_root_and_keep_archive_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("store")).unwrap();
+    let game = tmp.path().join("Cyberpunk 2077");
+    std::fs::create_dir_all(game.join("bin/x64")).unwrap();
+    std::fs::write(game.join("bin/x64/Cyberpunk2077.exe"), b"exe").unwrap();
+    let archive = tmp.path().join("cpmod.zip");
+    make_zip(
+        &archive,
+        &[
+            ("archive/pc/mod/test.archive", b"archive"),
+            ("r6/scripts/test.reds", b"script"),
+        ],
+    );
+    let mod1 = store.add_archive(&archive, Some("CP Mod")).unwrap().record;
+    let paths: Vec<&str> = mod1.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["archive/pc/mod/test.archive", "r6/scripts/test.reds"]);
+
+    store.create_profile("cp", "cp2077").unwrap();
+    store.enable_mod("cp", &mod1.id).unwrap();
+    let report = deploy(
+        &store,
+        "cp",
+        DeployOptions {
+            game_path: Some(&game),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.game, "cp2077");
+    assert_eq!(report.linked, 2);
+    assert_eq!(
+        std::fs::read(game.join("archive/pc/mod/test.archive")).unwrap(),
+        b"archive"
+    );
+    assert_eq!(
+        std::fs::read(game.join("r6/scripts/test.reds")).unwrap(),
+        b"script"
+    );
+    let purge_report = purge(&store, "cp", false, true).unwrap();
+    assert_eq!(purge_report.removed, 2);
+    assert!(!game.join("archive/pc/mod/test.archive").exists());
+    assert!(game.join("bin/x64/Cyberpunk2077.exe").exists());
+}
+
+#[test]
+fn cp2077_mod_with_wrapper_folder_is_normalised() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("store")).unwrap();
+    let archive = tmp.path().join("wrapped.zip");
+    make_zip(
+        &archive,
+        &[("MyCoolMod/archive/pc/mod/cool.archive", b"x")],
+    );
+    let record = store.add_archive(&archive, None).unwrap().record;
+    let paths: Vec<&str> = record.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["archive/pc/mod/cool.archive"]);
+}

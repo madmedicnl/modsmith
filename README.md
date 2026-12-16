@@ -17,6 +17,9 @@ modsmith --json profiles enable main <mod-id>
 modsmith --json deploy --profile main
 modsmith --json purge --profile main --yes
 modsmith --json status
+modsmith --json nxm handle "nxm://cyberpunk2077/mods/36600/files/171246" --profile cp
+modsmith --json collections inspect iszwwe --domain cyberpunk2077
+modsmith --json collections install iszwwe --profile cp --dry-run
 ```
 
 ## Agent-gebruik

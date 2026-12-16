@@ -48,3 +48,36 @@ pub fn ensure_regular_file(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn md5_bytes(bytes: &[u8]) -> String {
+    use md5::Digest as _;
+    let digest = md5::Md5::digest(bytes);
+    let mut out = String::with_capacity(32);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+pub fn md5_file(path: &Path) -> Result<String> {
+    use md5::Digest as _;
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = md5::Md5::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(32);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
+}
