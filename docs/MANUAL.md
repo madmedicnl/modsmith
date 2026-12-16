@@ -171,6 +171,19 @@ modsmith --json studio conform --dir <outfit-BodySlide-map> \
 - Schrijft een nieuw `<Naam>_conform.osd` in `ShapeData/<DataFolder>/` en herschrijft de OSP (overige sets in hetzelfde OSP-bestand blijven behouden). `--out-dir` maakt een kopie; `--in-place` past het bronproject aan.
 - Daarna werkt `studio morph`/`studio build`/`studio-gui` op de gekopieerde map met de nieuwe sliders.
 
+## 7d. Bone-weights bekijken en schilderen (Studio, CLI)
+
+```sh
+modsmith --json studio weights-info --nif FemaleBody.nif --shape CBBE
+modsmith --json studio weights-paint --nif FemaleBody.nif --out FemaleBody_painted.nif \
+    --shape CBBE --bone LBreast_skin --center 2.5,8.0,15.0 --radius 2.5 \
+    --weight 0.75 --mode add --smooth 2
+```
+
+- Selectie via `--vertices 0-9,20,30-40` of een bol in modelruimte (`--center x,y,z --radius r`).
+- `--mode set|add|subtract`, gewicht 0..1; daarna worden de gewichten per vertex genormaliseerd en tot de 4 sterkste invloeden beperkt (FO4 `BSTriShape`, via `nifly::SetShapeVertWeights`).
+- Werkt op de gebouwde/gedeployde FO4-NIF's; de interactieve brush in `studio-gui` volgt later.
+
 ## 8. Commando-overzicht
 
 ```sh

@@ -82,6 +82,25 @@ unsafe extern "C" {
         err_len: usize,
     ) -> c_int;
     fn ms_nif_set_dynamic_all(handle: *mut c_void) -> c_int;
+    fn ms_nif_shape_bones(handle: *mut c_void, index: c_uint, out: *mut c_char, out_len: usize) -> c_int;
+    fn ms_nif_get_vert_weights(
+        handle: *mut c_void,
+        index: c_uint,
+        out_bones: *mut u8,
+        out_weights: *mut f32,
+        max_vertices: c_uint,
+        out_count: *mut c_uint,
+    ) -> c_int;
+    fn ms_nif_set_vert_weights_batch(
+        handle: *mut c_void,
+        index: c_uint,
+        verts: *const u16,
+        bones4: *const u8,
+        weights4: *const f32,
+        count: c_uint,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
     fn ms_nif_delete_verts(
         handle: *mut c_void,
         index: c_uint,
@@ -469,6 +488,109 @@ impl NifFile {
             }
         }
         Ok(out)
+    }
+
+    /// Skinning bone names used by shape `index` (weight bone ids index this list).
+    pub fn shape_bones(&self, index: u32) -> Result<Vec<String>, NifError> {
+        let mut buf = [0i8; 16384];
+        // SAFETY: buf is valid for buf.len() bytes; handle is valid.
+        let rc = unsafe {
+            ms_nif_shape_bones(
+                self.handle,
+                index,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Ok(Vec::new());
+        }
+        let text = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .into_owned();
+        Ok(text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Raw 4-slot bone weights per vertex (FO4 `BSTriShape` vertex data).
+    pub fn shape_vertex_weights(
+        &self,
+        index: u32,
+        max_vertices: usize,
+    ) -> Result<Vec<[(u8, f32); 4]>, NifError> {
+        let mut bones = vec![0u8; max_vertices * 4];
+        let mut weights = vec![0.0f32; max_vertices * 4];
+        let mut count = 0u32;
+        // SAFETY: output buffers have room for max_vertices*4 entries.
+        let rc = unsafe {
+            ms_nif_get_vert_weights(
+                self.handle,
+                index,
+                bones.as_mut_ptr(),
+                weights.as_mut_ptr(),
+                max_vertices as u32,
+                &mut count,
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::ShapeOp {
+                path: self.path.clone(),
+                index,
+                message: "weight editing is only supported for FO4 BSTriShape meshes".to_owned(),
+            });
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for vertex in 0..count as usize {
+            let mut slots = [(0u8, 0.0f32); 4];
+            for k in 0..4 {
+                slots[k] = (bones[vertex * 4 + k], weights[vertex * 4 + k]);
+            }
+            out.push(slots);
+        }
+        Ok(out)
+    }
+
+    /// Replace bone weights for a batch of vertices.
+    pub fn set_vertex_weights_batch(
+        &self,
+        index: u32,
+        updates: &[(u16, [(u8, f32); 4])],
+    ) -> Result<(), NifError> {
+        let verts: Vec<u16> = updates.iter().map(|(v, _)| *v).collect();
+        let mut bones = Vec::with_capacity(updates.len() * 4);
+        let mut weights = Vec::with_capacity(updates.len() * 4);
+        for (_, slots) in updates {
+            for (bone, weight) in slots {
+                bones.push(*bone);
+                weights.push(*weight);
+            }
+        }
+        let mut err = error_buffer();
+        // SAFETY: arrays lengths match updates.len()*4; handle is valid.
+        let rc = unsafe {
+            ms_nif_set_vert_weights_batch(
+                self.handle,
+                index,
+                verts.as_ptr(),
+                bones.as_ptr(),
+                weights.as_ptr(),
+                updates.len() as u32,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::ShapeOp {
+                path: self.path.clone(),
+                index,
+                message: message_from(&err),
+            });
+        }
+        Ok(())
     }
 
     /// Delete vertices by index from a shape (updates geometry, normals, UVs,

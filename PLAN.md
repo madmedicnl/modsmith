@@ -248,6 +248,13 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Live getest: CBBE Automatron - Mechanist gekonformeerd naar CBBE Body: 18 ontbrekende body-sliders toegevoegd (o.a. NipBGone, Nipple*, BreastsCleavage), 5.757 offset-punten, nieuwe OSD; 16 sets in de gekopieerde OSP bleven intact; daarna `studio morph` op de kopie met `NipBGone=100 Breasts=50` -> 2 sliders toegepast, max displacement 1.021, 0 ontbrekende data. Debug-runtime ~4,6 s voor 12.706 x 22.708 kNN (release sneller).
 - Nog open: weight painting (interactieve brush + botgewichten schrijven), GUI-indexbuffer-verversing voor live zaps/small weights, en ESP-recordbundeling voor volledig los speelbare items.
 
+### Fase 4 — resultaten (deel 10: weight painting-core)
+- `nifly`-FFI voor FO4 `BSTriShape`-gewichten: bone-lijst lezen (`GetShapeBoneList`), ruwe 4-slot weights per vertex lezen/schrijven via `SetShapeVertWeights` (genormaliseerd, max 4 invloeden).
+- `weights_info` en `paint_weights` in `modsmith-studio`: selectie via vertex-indexen/ranges of bol (`--center x,y,z --radius r`), modi `set`/`add`/`subtract`, optionele Laplacian-smoothing over mesh-adjacentie, normalisatie en top-4; schrijft nieuwe NIF.
+- CLI: `studio weights-info --nif <file> [--shape]` en `studio weights-paint --nif <in> --out <out> --shape <shape> --bone <bone> (--vertices 0-9 | --center x,y,z --radius r) --weight W [--mode set|add|subtract] [--smooth N]`.
+- Live getest op de gebouwde CBBE-body: 58 bones, 22.708/22.708 vertices gewogen; `LBreast_skin` (bone-index 17) op vertices 0-9 gezet met gewicht 0,75; uitvoer-NIF herlaadt in nifview (22.708 vertices, 43.150 triangles), 0 unweighted.
+- Nog niet: interactieve weight-paint brush in `studio-gui` (core/CLI staat), GUI live buffers voor zaps/small weights, en ESP-recordbundeling.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

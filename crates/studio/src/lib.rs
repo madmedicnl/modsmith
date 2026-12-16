@@ -6,6 +6,7 @@ pub mod osd;
 pub mod render;
 pub mod slider;
 pub mod tri;
+pub mod weights;
 
 use std::path::Path;
 

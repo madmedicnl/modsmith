@@ -356,4 +356,83 @@ int ms_nif_delete_verts(MsNif* handle, uint32_t index, const uint16_t* indices, 
 	return 0;
 }
 
+
+int ms_nif_shape_bones(MsNif* handle, uint32_t index, char* out, size_t out_len) {
+	if (!handle || !out || out_len == 0) {
+		return -1;
+	}
+	out[0] = '\0';
+	auto shapes = handle->file.GetShapes();
+	if (index >= shapes.size()) {
+		return -1;
+	}
+	std::vector<std::string> bones;
+	handle->file.GetShapeBoneList(shapes[index], bones);
+	size_t used = 0;
+	for (auto& bone : bones) {
+		size_t need = bone.size() + 1;
+		if (used + need >= out_len) {
+			break;
+		}
+		std::memcpy(out + used, bone.c_str(), bone.size());
+		used += bone.size();
+		out[used++] = '\n';
+	}
+	out[used] = '\0';
+	return 0;
+}
+
+int ms_nif_get_vert_weights(MsNif* handle, uint32_t index, uint8_t* outBones, float* outWeights, uint32_t maxVertices, uint32_t* outCount) {
+	if (!handle || !outBones || !outWeights || !outCount) {
+		return -1;
+	}
+	auto shapes = handle->file.GetShapes();
+	if (index >= shapes.size()) {
+		return -1;
+	}
+	auto* triShape = dynamic_cast<BSTriShape*>(shapes[index]);
+	if (!triShape) {
+		return -2;
+	}
+	uint32_t count = static_cast<uint32_t>(triShape->vertData.size());
+	if (count > maxVertices) {
+		count = maxVertices;
+	}
+	for (uint32_t v = 0; v < count; ++v) {
+		auto& data = triShape->vertData[v];
+		for (int k = 0; k < 4; ++k) {
+			outBones[v * 4 + k] = data.weightBones[k];
+			outWeights[v * 4 + k] = data.weights[k];
+		}
+	}
+	*outCount = count;
+	return 0;
+}
+
+int ms_nif_set_vert_weights_batch(MsNif* handle, uint32_t index, const uint16_t* verts, const uint8_t* bones4, const float* weights4, uint32_t count, char* err, size_t err_len) {
+	if (!handle || !verts || !bones4 || !weights4) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	auto shapes = handle->file.GetShapes();
+	if (index >= shapes.size()) {
+		ms_set_error(err, err_len, "shape index out of range");
+		return -1;
+	}
+	std::string shapeName = shapes[index]->name.get();
+	for (uint32_t i = 0; i < count; ++i) {
+		std::vector<uint8_t> boneIds;
+		std::vector<float> weights;
+		for (int k = 0; k < 4; ++k) {
+			float w = weights4[i * 4 + k];
+			if (w > 0.0f) {
+				boneIds.push_back(bones4[i * 4 + k]);
+				weights.push_back(w);
+			}
+		}
+		handle->file.SetShapeVertWeights(shapeName, verts[i], boneIds, weights);
+	}
+	return 0;
+}
+
 } // extern "C"

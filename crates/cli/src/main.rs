@@ -9,6 +9,7 @@ use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
 use modsmith_core::nxm;
 use modsmith_core::plugins;
 use modsmith_core::store::Store;
+use modsmith_studio::weights::{self, VertexSelection};
 use modsmith_studio::{assets, morph, render, slider};
 
 const SCHEMA_VERSION: u32 = 1;
@@ -125,6 +126,40 @@ enum StudioCommand {
         dir: PathBuf,
         #[arg(long)]
         set: Option<String>,
+    },
+    /// Show skinning bones and weight coverage of a NIF's shapes
+    WeightsInfo {
+        #[arg(long)]
+        nif: PathBuf,
+        #[arg(long)]
+        shape: Option<String>,
+    },
+    /// Paint/set/add/subtract bone weights on a FO4 NIF (non-interactive brush)
+    WeightsPaint {
+        #[arg(long)]
+        nif: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        shape: String,
+        #[arg(long)]
+        bone: String,
+        /// Vertex indices / ranges, e.g. "0,1,10-20"
+        #[arg(long)]
+        vertices: Option<String>,
+        /// Sphere selector center "x,y,z" in model space (with --radius)
+        #[arg(long)]
+        center: Option<String>,
+        #[arg(long)]
+        radius: Option<f32>,
+        #[arg(long, default_value_t = 1.0)]
+        weight: f32,
+        /// set (default), add, or subtract
+        #[arg(long, default_value = "set")]
+        mode: String,
+        /// Smoothing iterations on the target bone weight
+        #[arg(long, default_value_t = 0)]
+        smooth: usize,
     },
     /// Conform an outfit set to a body set (derive missing slider data from the body)
     Conform {
@@ -1025,6 +1060,105 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     data: serde_json::json!({ "presets": presets }),
                     human,
                 })
+            }
+            StudioCommand::WeightsInfo { nif, shape } => {
+                let report = weights::weights_info(nif, shape.as_deref())
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let human = report
+                    .shapes
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{}: {} vertices, {} bones, weighted {}/{}, unweighted {}",
+                            s.shape,
+                            s.vertices,
+                            s.bones.len(),
+                            s.weighted_vertices,
+                            s.vertices,
+                            s.unweighted_vertices
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut out = json_output(&report)?;
+                out.human = human;
+                Ok(out)
+            }
+            StudioCommand::WeightsPaint {
+                nif,
+                out,
+                shape,
+                bone,
+                vertices,
+                center,
+                radius,
+                weight,
+                mode,
+                smooth,
+            } => {
+                let selection = if let Some(spec) = vertices {
+                    let mut indices = Vec::new();
+                    for part in spec.split(',') {
+                        let part = part.trim();
+                        if part.is_empty() {
+                            continue;
+                        }
+                        if let Some((a, b)) = part.split_once('-') {
+                            let a: u16 = a.trim().parse().map_err(|_| {
+                                CoreError::Invalid(format!("invalid vertex '{part}'"))
+                            })?;
+                            let b: u16 = b.trim().parse().map_err(|_| {
+                                CoreError::Invalid(format!("invalid vertex '{part}'"))
+                            })?;
+                            for i in a..=b {
+                                indices.push(i);
+                            }
+                        } else {
+                            indices.push(part.parse().map_err(|_| {
+                                CoreError::Invalid(format!("invalid vertex '{part}'"))
+                            })?);
+                        }
+                    }
+                    VertexSelection::Indices(indices)
+                } else if let (Some(center_spec), Some(radius)) = (center, radius) {
+                    let parts: Vec<f32> = center_spec
+                        .split(',')
+                        .map(|v| v.trim().parse::<f32>())
+                        .collect::<Result<_, _>>()
+                        .map_err(|_| CoreError::Invalid(format!("invalid center '{center_spec}'")))?;
+                    if parts.len() != 3 {
+                        return Err(CoreError::Invalid(
+                            "--center expects x,y,z".to_owned(),
+                        )
+                        .into());
+                    }
+                    VertexSelection::Sphere {
+                        center: [parts[0], parts[1], parts[2]],
+                        radius: *radius,
+                    }
+                } else {
+                    return Err(CoreError::Invalid(
+                        "pass --vertices or --center with --radius".to_owned(),
+                    )
+                    .into());
+                };
+                let report = weights::paint_weights(
+                    nif, out, shape, bone, &selection, *weight, mode, *smooth,
+                )
+                .map_err(|e| CoreError::Other(e.to_string()))?;
+                let human = format!(
+                    "painted '{}' on {}: {} bone, {} vertices selected/updated, weighted {}/{}, output {}",
+                    report.shape,
+                    report.nif,
+                    report.bone,
+                    report.updated_vertices,
+                    report.weighted_vertices_after,
+                    report.weighted_vertices_after + report.unweighted_vertices_after,
+                    report.output
+                );
+                let mut out = json_output(&report)?;
+                out.human = human;
+                Ok(out)
             }
             StudioCommand::Conform {
                 dir,
