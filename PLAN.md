@@ -268,6 +268,12 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - GUI-tekstgroottes: headers ~19 px, labels ~17 px, sub/footer ~14 px; monospace-uitlijning van sliderlijsten blijft behouden.
 - Unittest controleert rasterisatie, monospace-advance en witruimte-glyph; Wayland-smoke 20 frames exit 0.
 
+### Fase 4 — resultaten (deel 13: weights in build + live zaps in GUI)
+- `studio build --weights-nif <geschilderde.nif>` kopieert bone-weights (shape-naam + gelijk vertexaantal) in de gebouwde NIF(s), inclusief GenWeights-varianten en `--install-mod`; shapes met afwijkend vertexaantal (bijv. actieve zaps) worden gerapporteerd in `weights.shapes_skipped`. Live: CBBE Curvy + painted NIF -> 22.708 gewichten gekopieerd, NIF herlaadt.
+- `studio-gui` gebruikt nu dynamische vertex-/indexbuffers (capaciteit = onge-zapte basis): `refresh_meshes` schrijft posities/normals/weights én indices opnieuw en werkt `index_count` bij, zodat zaps live in de preview verwijderd/teruggezet worden bij sliderwijzigingen. `MorphSession::max_mesh_counts()` levert de buffer-capaciteit.
+- Wayland-smoke `CBBE NeverNude` (zaps actief) en `CBBE Body`: beide 20 frames, exit 0, geen foutlog.
+- Nog open: ESP-recordbundeling voor een los speelbaar item, undo in de GUI, small-weight-variant in de GUI, en het koppelen van projectopslag aan de GUI.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

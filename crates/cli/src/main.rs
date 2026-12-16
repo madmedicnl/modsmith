@@ -220,6 +220,9 @@ enum StudioCommand {
         /// Enable the generated mod in this profile (implies --install-mod)
         #[arg(long)]
         profile: Option<String>,
+        /// Copy bone weights from this painted NIF (studio-gui S / weights-paint) into the build
+        #[arg(long)]
+        weights_nif: Option<PathBuf>,
         /// Search directory for textures referenced by the built NIF (repeatable)
         #[arg(long = "asset-dir")]
         asset_dirs: Vec<PathBuf>,
@@ -1321,6 +1324,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 out,
                 install_mod,
                 profile,
+                weights_nif,
                 asset_dirs,
                 screenshot,
                 width,
@@ -1404,6 +1408,18 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 let mut written_outputs: Vec<String> = Vec::new();
                 let mut tri_output: Option<String> = None;
                 let mut assets_json = serde_json::Value::Null;
+                let mut weights_json = serde_json::Value::Null;
+                let apply_weights = |path: &std::path::Path| -> Result<Option<weights::WeightCopyReport>, AppError> {
+                    if let Some(painted) = weights_nif {
+                        let tmp = path.with_extension("weights_tmp.nif");
+                        let report = weights::apply_weights_from_nif(painted, path, &tmp)
+                            .map_err(|e| CoreError::Other(e.to_string()))?;
+                        std::fs::rename(&tmp, path).map_err(CoreError::from)?;
+                        Ok(Some(report))
+                    } else {
+                        Ok(None)
+                    }
+                };
                 let tri_meta = if found.prevent_morph_file {
                     None
                 } else {
@@ -1412,11 +1428,17 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 if let Some(out_path) = out {
                     morph::write_morphed_nif(dir, found, meshes_for(false), out_path, tri_meta.as_deref(), &zaps_big)
                         .map_err(|e| CoreError::Other(e.to_string()))?;
+                    if let Some(report) = apply_weights(out_path)? {
+                        weights_json = serde_json::to_value(&report).map_err(CoreError::from)?;
+                    }
                     written_outputs.push(out_path.display().to_string());
                     if found.gen_weights {
                         let small_path = small_sibling_path(out_path);
                         morph::write_morphed_nif(dir, found, meshes_for(true), &small_path, tri_meta.as_deref(), &zaps_small)
                             .map_err(|e| CoreError::Other(e.to_string()))?;
+                        if let Some(report) = apply_weights(&small_path)? {
+                            weights_json = serde_json::to_value(&report).map_err(CoreError::from)?;
+                        }
                         written_outputs.push(small_path.display().to_string());
                     }
                     if !found.prevent_morph_file {
@@ -1445,6 +1467,9 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         let built = temp_dir.join(filename);
                         morph::write_morphed_nif(dir, found, meshes_for(*small), &built, tri_meta.as_deref(), if *small { &zaps_small } else { &zaps_big })
                             .map_err(|e| CoreError::Other(e.to_string()))?;
+                        if let Some(report) = apply_weights(&built)? {
+                            weights_json = serde_json::to_value(&report).map_err(CoreError::from)?;
+                        }
                     }
                     let tri_filename = format!(
                         "{}.tri",
@@ -1594,6 +1619,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     "output": out.as_ref().map(|p| p.display().to_string()),
                     "installed_mod": installed_json,
                     "assets": assets_json,
+                    "weights": weights_json,
                     "screenshot": screenshot_str,
                 }))?;
                 output.human = human;

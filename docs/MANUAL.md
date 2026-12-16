@@ -153,6 +153,7 @@ modsmith --json studio build --dir ~/Projects/modsmith-studio/MechanistArm \
 
 - `--part` is `<BodySlide-map>::<set-naam>::<shape1,shape2>`; laat het shapes-deel weg voor alle shapes van de set.
 - De uitvoermap bevat een zelfstandige `SliderSets/`, `ShapeData/` (samengesteld NIF + alleen de benodigde OSD-bestanden) en `SliderPresets/`; de oorspronkelijke sets zijn niet meer nodig voor Studio/BodySlide.
+- `--weights-nif <geschilderde.nif>` neemt de bone-weights uit een met de GUI/`weights-paint` bewerkte NIF over in de build (shape-naam + gelijk vertexaantal; anders gemeld in `weights.shapes_skipped`).
 - `--install-mod` maakt een mod in OUTFITS & APPEARANCE met het gebouwde NIF + TRI op `Data/<OutputPath>/<OutputFile>.nif/.tri`. De NIF krijgt `BODYTRI`-extra-data en dynamic-vlaggen; UV-morphs gaan mee in de TRI. Met `--asset-dir <map>` (herhaalbaar, bijv. de bronmod-map of game-`Data`) worden de texturen die de NIF noemt case-insensitief opgezocht en mee in de mod gezet; ontbrekende textures staan in `assets.missing`.
 - Let op: in-game itemrecords (ESP) en textures/materials van de bronmods worden nog niet meegekopieerd; voor een volledig losstaand speelbaar item moeten die nog worden gebundeld.
 
@@ -192,7 +193,7 @@ Start de GUI zoals gewoonlijk en druk op **Tab** om naar de Weights-modus te gaa
 - In de 3D-view: links-slepen schildert de gekozen bone; rechts-slepen roteert.
 - `[` / `]` brush-radius, Left/Right brush-sterkte, `M` wisselt add/subtract/set.
 - `S` slaat de gewichten op naar `--weights-out <pad>` (standaard `studio_painted.nif`); Tab wisselt terug naar Sliders.
-- De mesh kleurt rood/oranje op basis van de gewichten van de gekozen bone.
+- De mesh kleurt rood/oranje op basis van de gewichten van de gekozen bone; zaps werken live in de preview (indexbuffers worden dynamisch herbouwd).
 - De interface gebruikt de ingebedde monospace-font **Courier Prime** (SIL OFL) voor slider-/bone-labels en statusregels.
 - `--paint-shape <naam>` kiest de shape (standaard de eerste shape van de set).
 

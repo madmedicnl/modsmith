@@ -8,7 +8,6 @@ use modsmith_studio::morph::MorphSession;
 use modsmith_studio::slider;
 use modsmith_studio::font::{FontAtlas, BASE_PX};
 use modsmith_studio::weights::WeightEditor;
-use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -251,16 +250,17 @@ fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textur
         .create_view(&Default::default())
 }
 
-fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, session: &MorphSession, initial_vertices: &[MeshVertex], font: &FontAtlas) -> Gpu {
-    let meshes = session.morphed_meshes();
-    let vertices: Vec<MeshVertex> = initial_vertices.to_vec();
-    let mut indices: Vec<u32> = Vec::new();
-    let mut vertex_base = 0u32;
-    for mesh in &meshes {
-        let base = vertex_base;
-        vertex_base += mesh.positions.len() as u32;
-        indices.extend(mesh.indices.iter().map(|i| i + base));
-    }
+#[allow(clippy::too_many_arguments)]
+fn create_gpu(
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    format: wgpu::TextureFormat,
+    initial_vertices: &[MeshVertex],
+    initial_indices: &[u32],
+    max_vertices: usize,
+    max_indices: usize,
+    font: &FontAtlas,
+) -> Gpu {
     let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("studio uniforms"),
         size: std::mem::size_of::<Uniforms>() as u64,
@@ -329,16 +329,20 @@ fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFor
         multiview: None,
         cache: None,
     });
-    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("studio vertices"),
-        contents: bytemuck::cast_slice(&vertices),
+        size: (max_vertices.max(1) * std::mem::size_of::<MeshVertex>()) as u64,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
-    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(initial_vertices));
+    let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("studio indices"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::INDEX,
+        size: (max_indices.max(1) * std::mem::size_of::<u32>()) as u64,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
+    queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(initial_indices));
 
     let ui_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("studio ui shader"),
@@ -475,7 +479,7 @@ fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFor
             uniform_buffer,
             vertex_buffer,
             index_buffer,
-            index_count: indices.len() as u32,
+            index_count: initial_indices.len() as u32,
         },
         ui: GpuUi {
             pipeline: ui_pipeline,
@@ -522,10 +526,12 @@ struct App {
 }
 
 impl App {
-    fn vertex_data(&self) -> Vec<MeshVertex> {
+    fn mesh_data(&self) -> (Vec<MeshVertex>, Vec<u32>) {
         let meshes = self.session.morphed_meshes();
         let mut vertices = Vec::new();
+        let mut indices = Vec::new();
         for mesh in &meshes {
+            let base = vertices.len() as u32;
             let paint_this = self.mode == Mode::Weights
                 && self
                     .editor
@@ -548,16 +554,22 @@ impl App {
                     weight,
                 });
             }
+            indices.extend(mesh.indices.iter().map(|index| index + base));
         }
-        vertices
+        (vertices, indices)
     }
 
-    fn refresh_vertices(&self, state: &WindowState) {
-        let vertices = self.vertex_data();
+    fn refresh_meshes(&self, state: &mut WindowState) {
+        let (vertices, indices) = self.mesh_data();
         state
             .gpu
             .queue
             .write_buffer(&state.gpu.mesh.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        state
+            .gpu
+            .queue
+            .write_buffer(&state.gpu.mesh.index_buffer, 0, bytemuck::cast_slice(&indices));
+        state.gpu.mesh.index_count = indices.len() as u32;
     }
 
     fn compute_model(&self) -> Mat4 {
@@ -636,17 +648,22 @@ impl App {
             )
         };
         if changed > 0 {
-            self.refresh_vertices(state);
+            self.refresh_meshes(state);
             self.status = format!("painted {} vertices", changed);
         }
     }
 
     fn apply_values_from_session(&mut self, state: &mut WindowState) {
-        let vertices = self.vertex_data();
+        let (vertices, indices) = self.mesh_data();
         state
             .gpu
             .queue
             .write_buffer(&state.gpu.mesh.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        state
+            .gpu
+            .queue
+            .write_buffer(&state.gpu.mesh.index_buffer, 0, bytemuck::cast_slice(&indices));
+        state.gpu.mesh.index_count = indices.len() as u32;
         let title = match self.mode {
             Mode::Sliders => {
                 let s = &self.session.set().sliders[self.selected];
@@ -882,8 +899,18 @@ impl ApplicationHandler for App {
             view_formats: vec![],
         };
         surface.configure(&device, &config);
-        let initial_vertices = self.vertex_data();
-        let gpu = create_gpu(device, queue, format, &self.session, &initial_vertices, &self.font);
+        let (initial_vertices, initial_indices) = self.mesh_data();
+        let (max_vertices, max_indices) = self.session.max_mesh_counts();
+        let gpu = create_gpu(
+            device,
+            queue,
+            format,
+            &initial_vertices,
+            &initial_indices,
+            max_vertices,
+            max_indices,
+            &self.font,
+        );
         let depth = depth_texture(&gpu.device, config.width, config.height);
         let width = config.width as f32;
         let height = config.height as f32;
@@ -1042,7 +1069,7 @@ impl App {
                         let st = &*state;
                         self.update_scroll(st);
                         let st = &mut *state;
-                        self.refresh_vertices(st);
+                        self.refresh_meshes(st);
                         self.apply_values_from_session(st);
                         return;
                     }
@@ -1197,8 +1224,6 @@ fn main() {
         .clone();
     let presets = slider::load_presets(&dir);
     let mut session = MorphSession::load(&dir, &set).expect("load source NIF/OSD");
-    // The GUI keeps a fixed vertex/index buffer; zaps are applied by builds/TRI.
-    session.set_zap_removal(false);
     if let Some(preset_name) = &args.preset {
         let found = presets
             .iter()

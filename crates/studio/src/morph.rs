@@ -245,6 +245,14 @@ impl MorphSession {
         self.values.get(index).copied().unwrap_or(0.0)
     }
 
+    /// Maximum vertex/index counts across the base meshes (un-zapped), used to
+    /// size GPU buffers for live zap updates in the GUI.
+    pub fn max_mesh_counts(&self) -> (usize, usize) {
+        let vertices = self.base_meshes.iter().map(|m| m.positions.len()).sum();
+        let indices = self.base_meshes.iter().map(|m| m.indices.len()).sum();
+        (vertices, indices)
+    }
+
     pub fn set_zap_removal(&mut self, enabled: bool) {
         self.apply_zaps = enabled;
     }

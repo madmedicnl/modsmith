@@ -386,3 +386,72 @@ pub fn paint_weights(
         unweighted_vertices_after: vertex_count.saturating_sub(weighted_after),
     })
 }
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeightCopyReport {
+    pub painted_nif: String,
+    pub target_nif: String,
+    pub output: String,
+    pub shapes_copied: Vec<String>,
+    pub shapes_skipped: Vec<String>,
+    pub vertices_copied: usize,
+}
+
+/// Copy bone weights from a painted NIF onto a target/build NIF. Shapes are
+/// matched by name; shapes whose vertex count differs (e.g. zaps removed
+/// vertices) are skipped and reported.
+pub fn apply_weights_from_nif(
+    painted_path: &Path,
+    target_path: &Path,
+    out_path: &Path,
+) -> Result<WeightCopyReport, StudioError> {
+    let painted = NifFile::open(painted_path)?;
+    let target = NifFile::open(target_path)?;
+    let painted_names = painted.shape_names()?;
+    let target_names = target.shape_names()?;
+    let mut copied = Vec::new();
+    let mut skipped = Vec::new();
+    let mut vertices_copied = 0usize;
+    for (target_index, target_name) in target_names.iter().enumerate() {
+        let Some(painted_index) = painted_names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(target_name))
+        else {
+            skipped.push(format!("{target_name} (not in painted NIF)"));
+            continue;
+        };
+        let target_mesh = target.shape_mesh(target_index as u32)?;
+        let painted_mesh = painted.shape_mesh(painted_index as u32)?;
+        if target_mesh.positions.len() != painted_mesh.positions.len() {
+            skipped.push(format!(
+                "{target_name} (vertex count {} != {})",
+                target_mesh.positions.len(),
+                painted_mesh.positions.len()
+            ));
+            continue;
+        }
+        let count = target_mesh.positions.len();
+        let raw = painted.shape_vertex_weights(painted_index as u32, count)?;
+        let updates: Vec<(u16, [(u8, f32); 4])> = raw
+            .iter()
+            .enumerate()
+            .map(|(index, slots)| (index as u16, map_to_slots(&slots_to_map(*slots))))
+            .collect();
+        target.set_vertex_weights_batch(target_index as u32, &updates)?;
+        vertices_copied += count;
+        copied.push(target_name.clone());
+    }
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    target.save_to(out_path)?;
+    Ok(WeightCopyReport {
+        painted_nif: painted_path.display().to_string(),
+        target_nif: target_path.display().to_string(),
+        output: out_path.display().to_string(),
+        shapes_copied: copied,
+        shapes_skipped: skipped,
+        vertices_copied,
+    })
+}
