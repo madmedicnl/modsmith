@@ -351,3 +351,63 @@ fn cli_plugins_sync() {
     assert_eq!(code, 2);
     assert_eq!(v["error"]["code"], "invalid_input");
 }
+
+#[test]
+fn cli_studio_clothing_plugin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let out = tmp.path().join("MijnOutfit.esl");
+    let out_s = out.to_str().unwrap();
+    let (code, v) = run(
+        &store,
+        &[
+            "studio",
+            "plugin-clothing",
+            "--out",
+            out_s,
+            "--name",
+            "Mijn Outfit",
+            "--model",
+            "Meshes/Armor/MyOutfit/outfit.nif",
+            "--component",
+            "001223C7:4",
+            "--value",
+            "60",
+            "--weight",
+            "1.5",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["full_name"], "Mijn Outfit");
+    assert_eq!(v["data"]["is_light"], true);
+    assert_eq!(v["data"]["masters"][0], "Fallout4.esm");
+    assert_eq!(v["data"]["model_male"], r"Armor\MyOutfit\outfit.nif");
+    assert_eq!(v["data"]["station_form_id"], 0x0010_2158u32);
+    assert_eq!(v["data"]["record_signatures"]["ARMO"], 1);
+    assert_eq!(v["data"]["record_signatures"]["ARMA"], 1);
+    assert_eq!(v["data"]["record_signatures"]["COBJ"], 1);
+    assert!(out.is_file());
+
+    let (code, v) = run(&store, &["studio", "plugin-info", "--file", out_s]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["total_records"], 4);
+    assert_eq!(v["data"]["record_signatures"]["KYWD"], 1);
+
+    let (code, v) = run(
+        &store,
+        &["studio", "plugin-records", "--file", out_s, "--sig", "COBJ", "--limit", "1"],
+    );
+    assert_eq!(code, 0, "{v}");
+    let fields = v["data"]["records"][0]["fields"].as_array().unwrap();
+    let field_hex = |sig: &str| {
+        fields
+            .iter()
+            .find(|f| f["signature"] == sig)
+            .and_then(|f| f["hex"].as_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    assert_eq!(field_hex("CNAM"), "02 08 00 01");
+    assert_eq!(field_hex("BNAM"), "58 21 10 00");
+    assert_eq!(field_hex("FNAM"), "00 08 00 01");
+}

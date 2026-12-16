@@ -151,6 +151,43 @@ enum StudioCommand {
         #[arg(long)]
         description: Option<String>,
     },
+    /// Generate a Fallout 4 plugin with a craftable clothing item (ARMO+ARMA+COBJ at chemistry station)
+    PluginClothing {
+        /// Output plugin path; .esl writes a light master, .esp a regular plugin
+        #[arg(long)]
+        out: PathBuf,
+        /// Display name shown in-game for the crafted clothing item
+        #[arg(long)]
+        name: String,
+        /// Male/third-person NIF path relative to Data/Meshes (leading Meshes/ is stripped)
+        #[arg(long)]
+        model: String,
+        /// Female NIF path relative to Data/Meshes (defaults to --model)
+        #[arg(long)]
+        model_female: Option<String>,
+        /// Base editor ID (default ModSmith_<sanitized name>)
+        #[arg(long)]
+        editor_id: Option<String>,
+        /// Item value in caps
+        #[arg(long, default_value_t = 50)]
+        value: u32,
+        /// Item weight
+        #[arg(long, default_value_t = 1.0)]
+        weight: f32,
+        /// ARMO slot mask (BOD2) in hex
+        #[arg(long, default_value = "7c8")]
+        slot_mask: String,
+        /// Recipe ingredient <hex-formid>:<count>, repeatable (default 001223C7:4 = 4 cloth)
+        #[arg(long = "component")]
+        components: Vec<String>,
+        /// Recipe category display name shown at the chemistry station
+        #[arg(long, default_value = "Clothing")]
+        category: String,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
     /// Show skinning bones and weight coverage of a NIF's shapes
     WeightsInfo {
         #[arg(long)]
@@ -250,6 +287,27 @@ enum StudioCommand {
         /// Also include a Fallout 4 carrier ESL with this base name (Data/<name>.esl) in the mod
         #[arg(long)]
         carrier_esl: Option<String>,
+        /// Make the built item craftable at the Fallout 4 chemistry station under this name (adds ARMO+ARMA+COBJ plugin)
+        #[arg(long)]
+        craft_name: Option<String>,
+        /// Plugin file name for --craft-name (e.g. MyOutfit.esl or MyOutfit.esp; default <craft name>.esl)
+        #[arg(long)]
+        craft_plugin: Option<String>,
+        /// Recipe ingredient <hex-formid>:<count> for --craft-name (repeatable; default 001223C7:4 cloth)
+        #[arg(long = "craft-component")]
+        craft_components: Vec<String>,
+        /// Base editor ID for generated clothing records
+        #[arg(long)]
+        craft_editor_id: Option<String>,
+        /// Item value in caps for --craft-name
+        #[arg(long, default_value_t = 50)]
+        craft_value: u32,
+        /// Item weight for --craft-name
+        #[arg(long, default_value_t = 1.0)]
+        craft_weight: f32,
+        /// Recipe category display name at the chemistry station
+        #[arg(long, default_value = "Clothing")]
+        craft_category: String,
         /// Search directory for textures referenced by the built NIF (repeatable)
         #[arg(long = "asset-dir")]
         asset_dirs: Vec<PathBuf>,
@@ -490,6 +548,50 @@ type StudioValueMaps = (
     std::collections::BTreeMap<String, f32>,
     Option<String>,
 );
+
+
+fn normalize_craft_plugin_name(raw: &str) -> Result<String, AppError> {
+    let base = raw.trim();
+    if base.is_empty()
+        || base.contains('/')
+        || base.contains('\\')
+        || base.contains("..")
+    {
+        return Err(CoreError::Invalid(format!(
+            "invalid --craft-plugin '{raw}' (expected a file name such as MyOutfit.esl or MyOutfit.esp)"
+        ))
+        .into());
+    }
+    let name = if base.to_ascii_lowercase().ends_with(".esl")
+        || base.to_ascii_lowercase().ends_with(".esp")
+    {
+        base.to_owned()
+    } else {
+        format!("{base}.esl")
+    };
+    if name.len() > 80 {
+        return Err(CoreError::Invalid(format!(
+            "plugin file name '{name}' is too long (max 80 characters)"
+        ))
+        .into());
+    }
+    Ok(name)
+}
+
+fn default_craft_plugin_name(display_name: &str) -> String {
+    let mut base = String::new();
+    for ch in display_name.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_') {
+            base.push(ch);
+        } else if !base.ends_with('_') {
+            base.push('_');
+        }
+    }
+    let base = base.trim_matches(|c| c == '.' || c == '_');
+    let base = if base.is_empty() { "CraftedClothing" } else { base };
+    let base: String = base.chars().take(60).collect();
+    format!("{base}.esl")
+}
 
 fn collect_studio_values(
     dir: &std::path::Path,
@@ -1133,6 +1235,74 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 out.human = human;
                 Ok(out)
             }
+            StudioCommand::PluginClothing {
+                out,
+                name,
+                model,
+                model_female,
+                editor_id,
+                value,
+                weight,
+                slot_mask,
+                components,
+                category,
+                author,
+                description,
+            } => {
+                let extension = out
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                let light = match extension.as_deref() {
+                    Some("esl") => true,
+                    Some("esp") => false,
+                    _ => {
+                        return Err(CoreError::Invalid(
+                            "output plugin path must end in .esl (light master) or .esp"
+                                .to_owned(),
+                        )
+                        .into());
+                    }
+                };
+                let slot_text = slot_mask.trim().trim_start_matches("0x").trim_start_matches("0X");
+                let slot_mask_value = u32::from_str_radix(slot_text, 16).map_err(|_| {
+                    CoreError::Invalid(format!("invalid slot mask '{slot_mask}' (expected hex, e.g. 7c8)"))
+                })?;
+                let parsed_components = components
+                    .iter()
+                    .map(|raw| {
+                        plugin::parse_recipe_component(raw)
+                            .map_err(|e| CoreError::Invalid(e.to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut spec = plugin::ClothingPluginSpec::new(name, model);
+                spec.model_female = model_female.clone();
+                spec.editor_id = editor_id.clone();
+                spec.value = *value;
+                spec.weight = *weight;
+                spec.slot_mask = slot_mask_value;
+                spec.components = parsed_components;
+                spec.category_name = category.clone();
+                spec.light = light;
+                spec.author = author.clone();
+                spec.description = description.clone();
+                let report = plugin::write_clothing_plugin(out, &spec)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let human = format!(
+                    "wrote {} clothing plugin for '{}': ARMO {:08X}, ARMA {:08X}, COBJ {:08X} at {} ({}) — {} bytes",
+                    if report.is_light { "light ESL" } else { "ESP" },
+                    report.full_name,
+                    report.armor_form_id,
+                    report.armor_addon_form_id,
+                    report.recipe_form_id,
+                    report.station,
+                    report.station_form_id,
+                    report.bytes
+                );
+                let mut output = json_output(&report)?;
+                output.human = human;
+                Ok(output)
+            }
             StudioCommand::PluginCarrier {
                 out,
                 author,
@@ -1410,6 +1580,13 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 profile,
                 weights_nif,
                 carrier_esl,
+                craft_name,
+                craft_plugin,
+                craft_components,
+                craft_editor_id,
+                craft_value,
+                craft_weight,
+                craft_category,
                 asset_dirs,
                 asset_ba2s,
                 screenshot,
@@ -1489,7 +1666,14 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     )
                     .into());
                 }
+                if craft_name.is_some() && mod_name.is_none() {
+                    return Err(CoreError::Invalid(
+                        "--craft-name requires --install-mod <name> (or --profile)".to_owned(),
+                    )
+                    .into());
+                }
                 let mut installed_json = serde_json::Value::Null;
+                let mut craft_json = serde_json::Value::Null;
                 let mut human_extra = String::new();
                 let mut written_outputs: Vec<String> = Vec::new();
                 let mut tri_output: Option<String> = None;
@@ -1604,6 +1788,61 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     } else {
                         None
                     };
+                    let craft_entry = if let Some(craft_display) = craft_name.as_deref() {
+                        let filename = match craft_plugin.as_deref() {
+                            Some(base) => normalize_craft_plugin_name(base)?,
+                            None => default_craft_plugin_name(craft_display),
+                        };
+                        if let Some((safe, _)) = &carrier_entry
+                            && format!("{safe}.esl").eq_ignore_ascii_case(&filename)
+                        {
+                            return Err(CoreError::Invalid(format!(
+                                "carrier ESL and crafted clothing plugin both target '{filename}'"
+                            ))
+                            .into());
+                        }
+                        let normalized_output_path = output_path.replace('\\', "/");
+                        let normalized_output_path = normalized_output_path.trim_matches('/');
+                        let mesh_relative = if normalized_output_path
+                            .get(..7)
+                            .is_some_and(|head| head.eq_ignore_ascii_case("meshes/"))
+                        {
+                            format!(
+                                "{}/{}",
+                                &normalized_output_path[7..],
+                                variant_names[0].1
+                            )
+                        } else {
+                            return Err(CoreError::Invalid(format!(
+                                "--craft-name requires the slider set's OutputPath to be under Meshes/ (got '{output_path}')"
+                            ))
+                            .into());
+                        };
+                        let parsed_components = craft_components
+                            .iter()
+                            .map(|raw| {
+                                plugin::parse_recipe_component(raw)
+                                    .map_err(|e| CoreError::Invalid(e.to_string()))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let mut spec = plugin::ClothingPluginSpec::new(craft_display, mesh_relative);
+                        spec.editor_id = craft_editor_id.clone();
+                        spec.value = *craft_value;
+                        spec.weight = *craft_weight;
+                        spec.category_name = craft_category.clone();
+                        spec.components = parsed_components;
+                        spec.light = filename.to_ascii_lowercase().ends_with(".esl");
+                        spec.author = Some("ModSmith".to_owned());
+                        spec.description =
+                            Some("Craftable clothing generated by ModSmith Studio".to_owned());
+                        let plugin_path = temp_dir.join(&filename);
+                        let mut report = plugin::write_clothing_plugin(&plugin_path, &spec)
+                            .map_err(|e| CoreError::Other(e.to_string()))?;
+                        report.path = format!("Data/{filename}");
+                        Some((filename, plugin_path, report))
+                    } else {
+                        None
+                    };
                     let zip_path = temp_dir.join("studio-build.zip");
                     {
                         let file = std::fs::File::create(&zip_path).map_err(CoreError::from)?;
@@ -1658,6 +1897,14 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 std::fs::File::open(esl_path).map_err(CoreError::from)?;
                             std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
                         }
+                        if let Some((filename, plugin_path, _)) = &craft_entry {
+                            writer
+                                .start_file(format!("Data/{filename}"), options)
+                                .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
+                            let mut source =
+                                std::fs::File::open(plugin_path).map_err(CoreError::from)?;
+                            std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
+                        }
                         writer
                             .finish()
                             .map_err(|e| CoreError::Other(format!("finish zip: {e}")))?;
@@ -1675,19 +1922,43 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             ))
                             .into());
                         }
+                        if craft_entry.is_some() && prof.game != "fo4" {
+                            return Err(CoreError::Invalid(format!(
+                                "--craft-name is only supported for Fallout 4 profiles (profile '{profile_name}' is '{}')",
+                                prof.game
+                            ))
+                            .into());
+                        }
                         store.enable_mod(profile_name, &record.id)?;
                         enabled_in = Some(profile_name.clone());
                     }
+                    if let Some((filename, _, report)) = &craft_entry {
+                        craft_json = serde_json::to_value(report).map_err(CoreError::from)?;
+                        human_extra = format!(
+                            ", installed mod {} '{}'{} and {} plugin {} (craftable '{}' at {:08X})",
+                            record.id,
+                            record.name,
+                            enabled_in
+                                .as_ref()
+                                .map(|p| format!(" and enabled in profile '{p}'"))
+                                .unwrap_or_default(),
+                            if report.is_light { "light ESL" } else { "ESP" },
+                            filename,
+                            report.full_name,
+                            report.station_form_id
+                        );
+                    } else {
+                        human_extra = format!(
+                            ", installed mod {} '{}'{}",
+                            record.id,
+                            record.name,
+                            enabled_in
+                                .as_ref()
+                                .map(|p| format!(" and enabled in profile '{p}'"))
+                                .unwrap_or_default()
+                        );
+                    }
                     let _ = std::fs::remove_dir_all(&temp_dir);
-                    human_extra = format!(
-                        ", installed mod {} '{}'{}",
-                        record.id,
-                        record.name,
-                        enabled_in
-                            .as_ref()
-                            .map(|p| format!(" and enabled in profile '{p}'"))
-                            .unwrap_or_default()
-                    );
                     installed_json = serde_json::json!({
                         "id": record.id,
                         "name": record.name,
@@ -1730,6 +2001,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     "assets": assets_json,
                     "weights": weights_json,
                     "carrier_esl": carrier_esl.as_ref().map(|b| format!("Data/{}.esl", b.trim_end_matches(".esl"))),
+                    "craft": craft_json,
                     "screenshot": screenshot_str,
                 }))?;
                 output.human = human;

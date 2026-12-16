@@ -264,9 +264,509 @@ pub fn write_carrier_esl(
     })
 }
 
+
+/// Fallout 4 chemistry station workbench keyword (`WorkbenchChemlab`).
+pub const FO4_WORKBENCH_CHEMLAB: u32 = 0x0010_2158;
+
+/// A crafting ingredient in a Fallout 4 COBJ recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipeComponent {
+    pub form_id: u32,
+    pub count: u32,
+}
+
+/// Parse a recipe component such as `001223C7:4` (FormID in hex, count after `:`).
+pub fn parse_recipe_component(spec: &str) -> Result<RecipeComponent, StudioError> {
+    let (id_text, count_text) = spec
+        .split_once(':')
+        .or_else(|| spec.split_once('='))
+        .ok_or_else(|| {
+            StudioError::Invalid(format!(
+                "invalid recipe component '{spec}' (expected <hex-formid>:<count>, e.g. 001223C7:4)"
+            ))
+        })?;
+    let id_text = id_text.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let form_id = u32::from_str_radix(id_text, 16)
+        .map_err(|_| StudioError::Invalid(format!("invalid component FormID in '{spec}'")))?;
+    if form_id == 0 {
+        return Err(StudioError::Invalid("component FormID cannot be 00000000".to_owned()));
+    }
+    let count: u32 = count_text
+        .trim()
+        .parse()
+        .map_err(|_| StudioError::Invalid(format!("invalid component count in '{spec}'")))?;
+    if count == 0 {
+        return Err(StudioError::Invalid("component count must be at least 1".to_owned()));
+    }
+    Ok(RecipeComponent { form_id, count })
+}
+
+fn encode_win1252(value: &str, field: &str) -> Result<Vec<u8>, StudioError> {
+    // Windows-1252 characters in 0x80..=0x9F that differ from Unicode Latin-1.
+    const EXTRA: [(char, u8); 27] = [
+        ('\u{20AC}', 0x80),
+        ('\u{201A}', 0x82),
+        ('\u{0192}', 0x83),
+        ('\u{201E}', 0x84),
+        ('\u{2026}', 0x85),
+        ('\u{2020}', 0x86),
+        ('\u{2021}', 0x87),
+        ('\u{02C6}', 0x88),
+        ('\u{2030}', 0x89),
+        ('\u{0160}', 0x8A),
+        ('\u{2039}', 0x8B),
+        ('\u{0152}', 0x8C),
+        ('\u{017D}', 0x8E),
+        ('\u{2018}', 0x91),
+        ('\u{2019}', 0x92),
+        ('\u{201C}', 0x93),
+        ('\u{201D}', 0x94),
+        ('\u{2022}', 0x95),
+        ('\u{2013}', 0x96),
+        ('\u{2014}', 0x97),
+        ('\u{02DC}', 0x98),
+        ('\u{2122}', 0x99),
+        ('\u{0161}', 0x9A),
+        ('\u{203A}', 0x9B),
+        ('\u{0153}', 0x9C),
+        ('\u{017E}', 0x9E),
+        ('\u{0178}', 0x9F),
+    ];
+    let mut out = Vec::with_capacity(value.len() + 1);
+    for ch in value.chars() {
+        if ch == '\0' {
+            return Err(StudioError::Invalid(format!(
+                "{field} contains an interior NUL byte"
+            )));
+        }
+        if let Some(byte) = EXTRA.iter().find(|(c, _)| *c == ch).map(|(_, b)| *b) {
+            out.push(byte);
+            continue;
+        }
+        let code = ch as u32;
+        if code <= 0xFF && !(0x80..0xA0).contains(&code) {
+            out.push(code as u8);
+        } else {
+            return Err(StudioError::Invalid(format!(
+                "{field} contains character '{ch}' which cannot be stored in a Fallout 4 Windows-1252 string"
+            )));
+        }
+    }
+    out.push(0);
+    Ok(out)
+}
+
+fn zstring_field(sig: &[u8; 4], value: &str, field: &str) -> Result<([u8; 4], Vec<u8>), StudioError> {
+    Ok((*sig, encode_win1252(value, field)?))
+}
+
+/// Normalize a NIF model path for an ARMO/ARMA record: backslashes, relative to
+/// `Data\Meshes` (a leading `Data\Meshes\` or `Meshes\` prefix is stripped).
+pub fn normalize_armor_model_path(input: &str) -> Result<String, StudioError> {
+    let mut normalized = input.trim().replace('\\', "/");
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_owned();
+    }
+    while let Some(rest) = normalized.strip_prefix('/') {
+        normalized = rest.to_owned();
+    }
+    for prefix in ["data/meshes/", "meshes/"] {
+        if normalized
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
+            normalized = normalized[prefix.len()..].to_owned();
+            break;
+        }
+    }
+    if normalized.is_empty() {
+        return Err(StudioError::Invalid("model path is empty".to_owned()));
+    }
+    if normalized.starts_with('/') || normalized.split('/').any(|part| part == "..") {
+        return Err(StudioError::Invalid(format!(
+            "invalid model path '{input}' (must stay inside Data/Meshes)"
+        )));
+    }
+    Ok(normalized.replace('/', "\\"))
+}
+
+fn sanitize_editor_fragment(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_owned()
+}
+
+fn fnv1a_hex(text: &str) -> String {
+    let mut hash: u32 = 0x811C_9DC5;
+    for byte in text.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08X}")
+}
+
+fn default_editor_root(name: &str) -> String {
+    let fragment = sanitize_editor_fragment(name);
+    let fragment = if fragment.is_empty() {
+        format!("Outfit_{}", fnv1a_hex(name))
+    } else if fragment.len() > 40 {
+        format!("{}_{}", &fragment[..32], fnv1a_hex(name))
+    } else {
+        fragment
+    };
+    format!("ModSmith_{fragment}")
+}
+
+fn validate_editor_root(editor_id: &str) -> Result<String, StudioError> {
+    if editor_id.is_empty()
+        || editor_id.len() > 64
+        || !editor_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(StudioError::Invalid(format!(
+            "invalid editor ID '{editor_id}' (use 1-64 ASCII letters, digits and underscores)"
+        )));
+    }
+    Ok(editor_id.to_owned())
+}
+
+/// Specification for a standalone Fallout 4 craftable clothing plugin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClothingPluginSpec {
+    /// Display name shown in-game (FULL), chosen by the user.
+    pub name: String,
+    /// Base editor ID (defaults to `ModSmith_<sanitized name>`).
+    pub editor_id: Option<String>,
+    /// Male/third-person mesh path relative to `Data\Meshes` (also used for ground model).
+    pub model_male: String,
+    /// Female mesh path relative to `Data\Meshes` (defaults to `model_male`).
+    pub model_female: Option<String>,
+    /// Item value in caps.
+    pub value: u32,
+    /// Item weight.
+    pub weight: f32,
+    /// ARMO armor slot mask (`BOD2`), default `0x7C8` (full outfit slots).
+    pub slot_mask: u32,
+    /// Crafting ingredients (defaults to 4 cloth when empty).
+    pub components: Vec<RecipeComponent>,
+    /// Recipe category display name shown at the chemistry station.
+    pub category_name: String,
+    /// Write a light-master ESL (true) or a regular ESP (false).
+    pub light: bool,
+    pub author: Option<String>,
+    pub description: Option<String>,
+}
+
+impl ClothingPluginSpec {
+    pub fn new(name: impl Into<String>, model_male: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            editor_id: None,
+            model_male: model_male.into(),
+            model_female: None,
+            value: 50,
+            weight: 1.0,
+            slot_mask: 0x7C8,
+            components: Vec::new(),
+            category_name: "Clothing".to_owned(),
+            light: true,
+            author: Some("ModSmith".to_owned()),
+            description: None,
+        }
+    }
+}
+
+/// Result of generating a Fallout 4 clothing plugin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClothingPluginReport {
+    pub path: String,
+    pub bytes: usize,
+    pub is_master: bool,
+    pub is_light: bool,
+    pub masters: Vec<String>,
+    pub full_name: String,
+    pub editor_id: String,
+    pub model_male: String,
+    pub model_female: String,
+    pub armor_form_id: u32,
+    pub armor_addon_form_id: u32,
+    pub recipe_form_id: u32,
+    pub recipe_category_form_id: u32,
+    pub station: String,
+    pub station_form_id: u32,
+    pub components: Vec<RecipeComponent>,
+    pub record_signatures: BTreeMap<String, usize>,
+}
+
+/// Minimal 20-byte FO4 model texture-data block used by ARMO/ARMA subrecords
+/// (`MO2T`, `MO3T`, ...).
+fn fo4_model_extra_data() -> Vec<u8> {
+    let mut data = vec![0u8; 20];
+    data[0..4].copy_from_slice(&4u32.to_le_bytes());
+    data
+}
+
+/// Generate a standalone Fallout 4 plugin that adds a craftable clothing item:
+/// `ARMA` (worn model), `ARMO` (inventory item with user-given name) and a
+/// `COBJ` recipe at the chemistry station (`WorkbenchChemlab`), plus a recipe
+/// category keyword (`KYWD`). Masters: `Fallout4.esm` only.
+pub fn write_clothing_plugin(
+    out_path: &Path,
+    spec: &ClothingPluginSpec,
+) -> Result<ClothingPluginReport, StudioError> {
+    use esl_writer::{Game, Group, Plugin, Record};
+
+    let name = spec.name.trim();
+    if name.is_empty() {
+        return Err(StudioError::Invalid("clothing name is empty".to_owned()));
+    }
+    if !spec.weight.is_finite() || spec.weight < 0.0 {
+        return Err(StudioError::Invalid(format!(
+            "invalid weight {} (must be finite and >= 0)",
+            spec.weight
+        )));
+    }
+    let model_male = normalize_armor_model_path(&spec.model_male)?;
+    let model_female = match spec.model_female.as_deref() {
+        Some(path) if !path.trim().is_empty() => normalize_armor_model_path(path)?,
+        _ => model_male.clone(),
+    };
+    let editor_root = match spec.editor_id.as_deref() {
+        Some(id) => validate_editor_root(id.trim())?,
+        None => default_editor_root(name),
+    };
+    let category_name = spec.category_name.trim();
+    let category_name = if category_name.is_empty() {
+        "Clothing"
+    } else {
+        category_name
+    };
+    let components: Vec<RecipeComponent> = if spec.components.is_empty() {
+        // 4 x vanilla cloth (`c_Cloth`), craftable at a chemistry station.
+        vec![RecipeComponent {
+            form_id: 0x0012_23C7,
+            count: 4,
+        }]
+    } else {
+        spec.components.clone()
+    };
+
+    // Light-master object IDs live in 0x0100_0800..=0x0100_0FFF (one master:
+    // Fallout4.esm, own mod index = 1). Regular ESPs use the same own index.
+    const FID_CATEGORY: u32 = 0x0100_0800;
+    const FID_ARMA: u32 = 0x0100_0801;
+    const FID_ARMO: u32 = 0x0100_0802;
+    const FID_COBJ: u32 = 0x0100_0803;
+    const HUMAN_RACE: u32 = 0x0001_3746;
+    const TRANS_ARMOR_TEMPLATE: u32 = 0x0001_9039; // xTranArmor
+    const INNR_CLOTHES: u32 = 0x0020_DE44; // dn_Clothes
+    const ARMOR_KEYWORDS: [u32; 3] = [0x0004_F42C, 0x0007_820B, 0x0020_DE40]; // Armor_NoFirstTimeLoot, DogmeatNoVisualsOnRetrieve, ma_Railroad_ClothingArmor
+    const ATTACH_KEYWORDS: [u32; 1] = [0x0020_DE3E]; // ap_Railroad_ClothingArmor
+
+    let edid_arma = format!("{editor_root}_ARMA");
+    let edid_armo = format!("{editor_root}_ARMO");
+    let edid_cobj = format!("{editor_root}_Recipe");
+    let edid_category = format!("{editor_root}_RecipeCategory");
+
+    let mut arma = Record::new(b"ARMA", FID_ARMA);
+    let (sig, data) = zstring_field(b"EDID", &edid_arma, "armor addon editor ID")?;
+    arma = arma.field(&sig, data);
+    arma = arma.field(b"BOD2", 8u32.to_le_bytes());
+    arma = arma.field(b"RNAM", HUMAN_RACE.to_le_bytes());
+    arma = arma.field(b"DNAM", [0u8, 0, 0, 0, 2, 0, 0, 0x17, 0, 0, 0, 0]);
+    let (sig, data) = zstring_field(b"MOD2", &model_male, "male model path")?;
+    arma = arma.field(&sig, data).field(b"MO2T", fo4_model_extra_data());
+    let (sig, data) = zstring_field(b"MOD3", &model_female, "female model path")?;
+    arma = arma.field(&sig, data).field(b"MO3T", fo4_model_extra_data());
+
+    let mut armo = Record::new(b"ARMO", FID_ARMO);
+    let (sig, data) = zstring_field(b"EDID", &edid_armo, "armor editor ID")?;
+    armo = armo.field(&sig, data);
+    armo = armo.field(b"OBND", [0u8; 12]);
+    armo = armo.field(b"PTRN", TRANS_ARMOR_TEMPLATE.to_le_bytes());
+    let (sig, data) = zstring_field(b"FULL", name, "clothing name")?;
+    armo = armo.field(&sig, data);
+    let (sig, data) = zstring_field(b"MOD2", &model_male, "armor world model path")?;
+    armo = armo.field(&sig, data).field(b"MO2T", fo4_model_extra_data());
+    armo = armo.field(b"BOD2", spec.slot_mask.to_le_bytes());
+    armo = armo.field(b"RNAM", HUMAN_RACE.to_le_bytes());
+    armo = armo.field(b"KSIZ", (ARMOR_KEYWORDS.len() as u32).to_le_bytes());
+    let mut kwda = Vec::with_capacity(ARMOR_KEYWORDS.len() * 4);
+    for keyword in ARMOR_KEYWORDS {
+        kwda.extend_from_slice(&keyword.to_le_bytes());
+    }
+    armo = armo.field(b"KWDA", kwda);
+    armo = armo.field(b"DESC", [0u8]);
+    armo = armo.field(b"INRD", INNR_CLOTHES.to_le_bytes());
+    armo = armo.field(b"INDX", [0u8; 2]);
+    armo = armo.field(b"MODL", FID_ARMA.to_le_bytes());
+    let mut item_data = Vec::with_capacity(12);
+    item_data.extend_from_slice(&spec.value.to_le_bytes());
+    item_data.extend_from_slice(&spec.weight.to_le_bytes());
+    item_data.extend_from_slice(&0u32.to_le_bytes());
+    armo = armo.field(b"DATA", item_data);
+    armo = armo.field(b"FNAM", [0u8; 8]);
+    let mut appr = Vec::with_capacity(ATTACH_KEYWORDS.len() * 4);
+    for keyword in ATTACH_KEYWORDS {
+        appr.extend_from_slice(&keyword.to_le_bytes());
+    }
+    armo = armo.field(b"APPR", appr);
+
+    let mut cobj = Record::new(b"COBJ", FID_COBJ);
+    let (sig, data) = zstring_field(b"EDID", &edid_cobj, "recipe editor ID")?;
+    cobj = cobj.field(&sig, data);
+    let mut fvpa = Vec::with_capacity(components.len() * 8);
+    for component in &components {
+        if component.count == 0 {
+            return Err(StudioError::Invalid(
+                "recipe component count must be at least 1".to_owned(),
+            ));
+        }
+        fvpa.extend_from_slice(&component.form_id.to_le_bytes());
+        fvpa.extend_from_slice(&component.count.to_le_bytes());
+    }
+    cobj = cobj.field(b"FVPA", fvpa);
+    cobj = cobj.field(b"DESC", [0u8]);
+    cobj = cobj.field(b"CNAM", FID_ARMO.to_le_bytes());
+    cobj = cobj.field(b"BNAM", FO4_WORKBENCH_CHEMLAB.to_le_bytes());
+    cobj = cobj.field(b"FNAM", FID_CATEGORY.to_le_bytes());
+    cobj = cobj.field(b"INTV", 1u32.to_le_bytes());
+
+    let mut kywd = Record::new(b"KYWD", FID_CATEGORY);
+    let (sig, data) = zstring_field(b"EDID", &edid_category, "recipe category editor ID")?;
+    kywd = kywd.field(&sig, data);
+    kywd = kywd.field(b"CNAM", [0xFF, 0xFF, 0xFF, 0x00]);
+    kywd = kywd.field(b"TNAM", 9u32.to_le_bytes());
+    let (sig, data) = zstring_field(b"FULL", category_name, "recipe category name")?;
+    kywd = kywd.field(&sig, data);
+
+    let mut plugin = Plugin::new(Game::Fallout4)
+        .light(spec.light)
+        .master_flag(spec.light)
+        .master("Fallout4.esm")
+        .next_object_id(0x0806);
+    if let Some(author) = &spec.author {
+        plugin = plugin.author(author);
+    }
+    if let Some(description) = &spec.description {
+        plugin = plugin.description(description);
+    }
+    plugin = plugin
+        .group(Group::top(b"KYWD").record(kywd))
+        .group(Group::top(b"ARMO").record(armo))
+        .group(Group::top(b"ARMA").record(arma))
+        .group(Group::top(b"COBJ").record(cobj));
+    let bytes = plugin
+        .to_bytes()
+        .map_err(|e| StudioError::Invalid(format!("clothing plugin write failed: {e}")))?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, &bytes)?;
+    let info = inspect_plugin(out_path)?;
+    let report = ClothingPluginReport {
+        path: out_path.display().to_string(),
+        bytes: bytes.len(),
+        is_master: info.is_master,
+        is_light: info.is_light,
+        masters: info.masters,
+        full_name: name.to_owned(),
+        editor_id: editor_root,
+        model_male,
+        model_female,
+        armor_form_id: FID_ARMO,
+        armor_addon_form_id: FID_ARMA,
+        recipe_form_id: FID_COBJ,
+        recipe_category_form_id: FID_CATEGORY,
+        station: "WorkbenchChemlab".to_owned(),
+        station_form_id: FO4_WORKBENCH_CHEMLAB,
+        components,
+        record_signatures: info.record_signatures,
+    };
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clothing_plugin_has_arma_armo_and_chem_recipe() {
+        let tmp = std::env::temp_dir().join(format!("modsmith-clothing-test-{}.esl", std::process::id()));
+        let mut spec = ClothingPluginSpec::new("My Mashup Outfit", r"Meshes\Armor\MyOutfit\outfit.nif");
+        spec.weight = 1.5;
+        spec.value = 75;
+        let report = write_clothing_plugin(&tmp, &spec).unwrap();
+        assert!(report.is_light && report.is_master);
+        assert_eq!(report.masters, vec!["Fallout4.esm".to_owned()]);
+        assert_eq!(report.model_male, r"Armor\MyOutfit\outfit.nif");
+        assert_eq!(report.model_female, report.model_male);
+        assert_eq!(report.station_form_id, FO4_WORKBENCH_CHEMLAB);
+        assert_eq!(report.record_signatures.get("ARMA"), Some(&1));
+        assert_eq!(report.record_signatures.get("ARMO"), Some(&1));
+        assert_eq!(report.record_signatures.get("COBJ"), Some(&1));
+        assert_eq!(report.record_signatures.get("KYWD"), Some(&1));
+
+        let armos = dump_plugin_records(&tmp, "ARMO", 1).unwrap();
+        let fields = &armos[0].fields;
+        let full = fields.iter().find(|f| f.signature == "FULL").unwrap();
+        assert_eq!(full.text.as_deref(), Some("My Mashup Outfit"));
+        let modl = fields.iter().find(|f| f.signature == "MODL").unwrap();
+        assert_eq!(modl.hex, "01 08 00 01");
+        let mod2 = fields.iter().find(|f| f.signature == "MOD2").unwrap();
+        assert_eq!(mod2.text.as_deref(), Some(r"Armor\MyOutfit\outfit.nif"));
+
+        let cobj = dump_plugin_records(&tmp, "COBJ", 1).unwrap();
+        let fields = &cobj[0].fields;
+        let bnam = fields.iter().find(|f| f.signature == "BNAM").unwrap();
+        assert_eq!(bnam.hex, "58 21 10 00");
+        let cnam = fields.iter().find(|f| f.signature == "CNAM").unwrap();
+        assert_eq!(cnam.hex, "02 08 00 01");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn clothing_plugin_esp_is_not_light() {
+        let tmp = std::env::temp_dir().join(format!("modsmith-clothing-test-{}.esp", std::process::id()));
+        let mut spec = ClothingPluginSpec::new("Café Outfit", "Armor/My/outfit.nif");
+        spec.light = false;
+        spec.components = vec![parse_recipe_component("001223C7:2").unwrap()];
+        let report = write_clothing_plugin(&tmp, &spec).unwrap();
+        assert!(!report.is_light && !report.is_master);
+        let info = inspect_plugin(&tmp).unwrap();
+        assert!(!info.is_light);
+        assert_eq!(info.masters, vec!["Fallout4.esm".to_owned()]);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn recipe_component_and_model_path_parsing() {
+        assert_eq!(
+            parse_recipe_component("0x001223C7:4").unwrap(),
+            RecipeComponent { form_id: 0x0012_23C7, count: 4 }
+        );
+        assert!(parse_recipe_component("bad").is_err());
+        assert_eq!(
+            normalize_armor_model_path(r"Data\Meshes\Armor\X.nif").unwrap(),
+            r"Armor\X.nif"
+        );
+        assert!(normalize_armor_model_path("Meshes/../evil.nif").is_err());
+    }
+
+    #[test]
+    fn clothing_plugin_rejects_unencodable_name() {
+        let tmp = std::env::temp_dir().join(format!("modsmith-clothing-bad-{}.esl", std::process::id()));
+        let spec = ClothingPluginSpec::new("Bad 😀 Name", "Armor/X.nif");
+        assert!(write_clothing_plugin(&tmp, &spec).is_err());
+        let _ = std::fs::remove_file(&tmp);
+    }
 
     #[test]
     fn carrier_esl_roundtrip() {

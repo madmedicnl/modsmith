@@ -297,7 +297,13 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 
 ### Fase 4 — resultaten (deel 18: plugin-record inspectie + kleding/setdressing-eis)
 - `studio plugin-records --file <esp> --sig <ARMO|ARMA|COBJ|...> [--limit N]` dumpt ruwe subrecords (signature, size, hex, tekst) uit echte plugins; getest op `2lm_slocums_camping4cc.esp` (ARMO met EDID/OBTN/FULL/MOD2/BOD2/RNAM/KSIZ/KWDA/MODL/...) en COBJ (EDID/YNAM/ZNAM/FVPA/CNAM/BNAM/FNAM/INTV).
-- Vastgelegde eis (zie `AGENTS.md`): kleding is géén setdressing. Kleding-mashup als aparte mod = `ARMO` + `ARMA` + `COBJ` (chemie-station, door gebruiker gekozen craftnaam); setdressing gebruikt `STAT`/`MISC`/`FLST` + workshop-COBJ. Volgende stap: recordgenerator (ARMO/ARMA/COBJ) met masters/FormIDs en in-game test; tot die tijd is een mashup alleen een asset/mod-override en geen nieuw craftbaar item.
+- Vastgelegde eis (zie `AGENTS.md`): kleding is géén setdressing. Kleding-mashup als aparte mod = `ARMO` + `ARMA` + `COBJ` (chemie-station, door gebruiker gekozen craftnaam); setdressing gebruikt `STAT`/`MISC`/`FLST` + workshop-COBJ. De recordgenerator (ARMO/ARMA/COBJ) staat in deel 19; zonder `--craft-name` is een mashup nog steeds alleen een asset/mod-override.
+
+### Fase 4 — resultaten (deel 19: kleding-recordgenerator ARMO/ARMA/COBJ)
+- `modsmith-studio::plugin::write_clothing_plugin` schrijft een complete Fallout 4-kledingplugin met master `Fallout4.esm`: `ARMA` (EDID, BOD2, RNAM HumanRace, DNAM, MOD2/MO2T + MOD3/MO3T met NIF-pad), `ARMO` (EDID, OBND, PTRN, FULL = gebruikersnaam, MOD2/MO2T, BOD2 slotmask, RNAM, KSIZ/KWDA, DESC, INRD, INDX, MODL = ARMA-FormID, DATA value/weight, FNAM, APPR) en `COBJ` (EDID, FVPA-ingrediënten, DESC, CNAM = ARMO, BNAM = `WorkbenchChemlab` `00102158` (chemie-station), FNAM = recept-categorie-`KYWD`, INTV=1). Light ESL: eigen FormIDs `01000800+`, flags ESM|light; `.esp`-variant zonder light/ESM-vlag.
+- CLI: `studio plugin-clothing --out <file.esl|.esp> --name "<naam>" --model <pad-onder-Meshes> [--model-female] [--component <hex>:<n>] [--value] [--weight] [--slot-mask] [--category] [--editor-id]`.
+- `studio build ... --install-mod <mod> --craft-name "<naam>"` genereert en verpakt de plugin automatisch in de mod (`Data/<naam>.esl` of `--craft-plugin <naam>.esp`), met het gebouwde NIF-pad (relatief t.o.v. `Data/Meshes`) in ARMA/ARMO; JSON-rapport `craft` met FormIDs/station/ingrediënten. Getest met mashup CBBE Body + Automatron Mechanist in geïsoleerde store: mod bevat `FemaleBody.nif`, `FemaleBody.tri`, `Mijn_Outfit.esl`; plugin-info: master/light, 1× ARMA/ARMO/COBJ/KYWD; `plugin-records` toont `FULL="Mijn Outfit"`, `CNAM` naar ARMO, `BNAM=00102158`, `FNAM` naar eigen KYWD.
+- Nog niet: aparte first-person NIF-varianten in ARMA (MOD4/MOD5), BGSM-materialen, in-game craft/test door Roy; setdressing-generator (STAT/MISC + workshop-COBJ).
 
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.

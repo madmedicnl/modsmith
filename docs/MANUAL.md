@@ -132,7 +132,7 @@ modsmith --json plugins sync --profile fallout4   # alleen nodig als de mod plug
 - Outfit-OSP's (CBBE Automatron e.d.) werken met dezelfde commando's; `--dir` moet de BodySlide-map zijn met `SliderSets/`, `ShapeData/` en `SliderPresets/`.
 - Zonder `--install-mod` schrijft `--out <pad>.nif` het bestand naar een los pad; `--screenshot preview.png` rendert een preview.
 - Interactief aanpassen: `studio-gui --dir <BodySlide-map> --set "CBBE Body" --preset "CBBE Curvy"` (Wayland, pijltjes/muis, `R` reset, `P` preset, Esc sluit).
-- Zaps (`zap="true"`-sliders, inclusief `zaptoggles`) verwijderen vertices uit de gebouwde NIF/TRI; UV-morphs gaan mee in de TRI. `studio-gui` toont zaps nog niet in de preview (en gebruikt de big-variant). Nog niet ondersteund: Outfit Studio-bewerkingen (conforming/weight paint) en ESP-recordbundeling.
+- Zaps (`zap="true"`-sliders, inclusief `zaptoggles`) verwijderen vertices uit de gebouwde NIF/TRI; UV-morphs gaan mee in de TRI. `studio-gui` toont zaps nog niet in de preview (en gebruikt de big-variant). Outfit Studio-bewerkingen (conforming/weight paint) en kleding-records (ARMO/ARMA/COBJ) zijn beschikbaar via de commando's in 7b/7c/7d/7f; een `--craft-name` bij `studio build` maakt een mashup craftbaar in de chemie-station.
 
 ## 7b. Mashup maken van kledingstukken (Studio)
 
@@ -155,7 +155,8 @@ modsmith --json studio build --dir ~/Projects/modsmith-studio/MechanistArm \
 - De uitvoermap bevat een zelfstandige `SliderSets/`, `ShapeData/` (samengesteld NIF + alleen de benodigde OSD-bestanden) en `SliderPresets/`; de oorspronkelijke sets zijn niet meer nodig voor Studio/BodySlide.
 - `--weights-nif <geschilderde.nif>` neemt de bone-weights uit een met de GUI/`weights-paint` bewerkte NIF over in de build (shape-naam + gelijk vertexaantal; anders gemeld in `weights.shapes_skipped`).
 - `--install-mod` maakt een mod in OUTFITS & APPEARANCE met het gebouwde NIF + TRI op `Data/<OutputPath>/<OutputFile>.nif/.tri`. De NIF krijgt `BODYTRI`-extra-data en dynamic-vlaggen; UV-morphs gaan mee in de TRI. Met `--asset-dir <map>` (herhaalbaar, bijv. de bronmod-map of game-`Data`) worden de texturen die de NIF noemt case-insensitief opgezocht en mee in de mod gezet; met `--asset-ba2 <bestand.ba2>` (herhaalbaar) worden ze ook uit FO4 BA2-archieven geëxtraheerd (`assets.copied_from_ba2`). Ontbrekende textures staan in `assets.missing`.
-- Let op: in-game itemrecords (ESP) en textures/materials van de bronmods worden nog niet meegekopieerd; voor een volledig losstaand speelbaar item moeten die nog worden gebundeld.
+- **Craftbare kleding (chemie-station)**: voeg `--craft-name "<naam>"` toe aan `studio build` (met `--install-mod`) om naast het NIF/TRI ook een Fallout 4-plugin (`<naam>.esl` of `--craft-plugin <naam>.esp`) te genereren. Die bevat een `ARMO`-item met `FULL` = de opgegeven naam, een `ARMA`-record voor het gebouwde NIF en een `COBJ`-recept bij `WorkbenchChemlab` (chemie-station) dat het item maakt. Standaard kost het recept 4× cloth (`--craft-component 001223C7:4`; herhaalbaar, hex-FormID: aantal); `--craft-value`, `--craft-weight`, `--craft-category` en `--craft-editor-id` zijn optioneel. De plugin wordt automatisch als master `Fallout4.esm` geschreven (light ESL of gewone ESP) en in `Data/` van de mod gezet; na `deploy` + `plugins sync` staat hij in `Plugins.txt`.
+- Nog niet: aparte first-person NIF-varianten in het ARMA-record (hetzelfde NIF wordt voor male/female gebruikt), BGSM-materialen en geavanceerde armor-mods; de plugin-records zijn gevalideerd tegen echte FO4-records maar de crafting in-game moet nog worden getest. Zonder `--craft-name` is `--install-mod` nog steeds een asset-override (geen nieuw item).
 
 ## 7c. Conforming: outfit laten volgen op de body (Studio)
 
@@ -203,9 +204,32 @@ Start de GUI zoals gewoonlijk en druk op **Tab** om naar de Weights-modus te gaa
 - **Kleding/outfit** = `ARMO` (item) + `ARMA` (addon/model) records; craftbaar via een `COBJ`-recept bij het **chemie-station** met de door jou gekozen naam. Een kleding-mashup zonder deze records is een asset-override, geen nieuw craftbaar item.
 - **Setdressing/settlement** = `STAT`/`MISC`/`FLST` + workshop-COBJ's; dat is een aparte workflow en wordt nooit als kleding gemodelleerd.
 
+Een kleding-mashup craftbaar maken als aparte mod:
+
+```sh
+modsmith --json studio build --dir ~/Projects/modsmith-studio/MijnOutfit \
+    --set "Mijn Outfit" --install-mod "Mijn Outfit" --profile fallout4 \
+    --craft-name "Mijn Outfit" --craft-component 001223C7:4
+modsmith --json deploy --profile fallout4
+modsmith --json plugins sync --profile fallout4
+```
+
+Losse plugin-generatie (zonder Studio-build):
+
+```sh
+modsmith --json studio plugin-clothing --out MijnOutfit.esl \
+    --name "Mijn Outfit" --model "Armor/MyOutfit/outfit.nif" \
+    --value 60 --weight 1.5 --component 001223C7:4
+```
+
+- `ARMO` krijgt `FULL="<naam>"`, `ARMA` verwijst naar het NIF onder `Data\Meshes`; het `COBJ`-recept gebruikt `BNAM=00102158` (`WorkbenchChemlab`, chemie-station) en maakt het zojuist aangemaakte `ARMO`-item. `.esl` schrijft een light master (eigen FormIDs `01000800+`), `.esp` een gewone plugin; master is alleen `Fallout4.esm`.
+- Recept-ingrediënten zijn hex-FormIDs met aantal, bijvoorbeeld `--component 001223C7:4` (4× cloth); default is 4× cloth.
+- Roep voor inspectie aan:
+
 ```sh
 modsmith --json studio plugin-records --file Data/SomeMod.esp --sig ARMO --limit 3
 modsmith --json studio plugin-records --file Data/SomeMod.esp --sig COBJ --limit 3
+modsmith --json studio plugin-info --file Data/MijnOutfit.esl
 ```
 
 ## 7g. Plugins inspecteren en carrier-ESL (Studio)
@@ -217,8 +241,8 @@ modsmith --json studio build ... --install-mod "My Mod" --carrier-esl MyMod
 ```
 
 - `plugin-info` toont master/light-vlaggen, masters en recordaantallen per signature (read-only).
-- `plugin-carrier` schrijft een minimale Fallout 4 light-master ESL zonder records (bv. voor een plugin-slot of BA2-carrier); `--carrier-esl <naam>` neemt `Data/<naam>.esl` mee in een gegenereerde mod.
-- Echte nieuwe itemrecords (ARMO/ARMA) worden nog niet gegenereerd; een mashup-item gebruikt voorlopig bestaande plugins of losse asset-overrides.
+- `plugin-carrier` schrijft een minimale Fallout 4 light-master ESL zonder records (bv. voor een plugin-slot of BA2-carrier); `--carrier-esl <naam>` neemt `Data/<naam>.esl` mee in een gegenereerde mod. Voor kleding met records gebruik je `studio plugin-clothing` of `studio build --craft-name` (zie 7f); combineer die niet met dezelfde bestandsnaam als `--carrier-esl`.
+- Nieuwe kledingrecords (`ARMA`/`ARMO`/`COBJ` + recept-categorie `KYWD`) worden gegenereerd door `plugin-clothing`/`--craft-name`; setdressing (`STAT`/`MISC`/workshop-COBJ) heeft nog geen generator.
 
 ## 8. Commando-overzicht
 
