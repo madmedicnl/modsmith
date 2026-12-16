@@ -414,3 +414,18 @@ pub fn write_morphed_nif(
     nif.save_to(output)?;
     Ok(())
 }
+
+
+/// BodySlide output file name for the built NIF (big weight variant when
+/// `GenWeights` is enabled).
+pub fn output_nif_name(set: &SliderSet) -> String {
+    let base = set
+        .output_file
+        .trim_end_matches(".nif")
+        .trim_end_matches(".NIF");
+    if set.gen_weights {
+        format!("{base}_1.nif")
+    } else {
+        format!("{base}.nif")
+    }
+}

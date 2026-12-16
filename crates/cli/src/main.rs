@@ -136,9 +136,15 @@ enum StudioCommand {
         preset: Option<String>,
         #[arg(long = "value")]
         values: Vec<String>,
-        /// Output NIF path
+        /// Output NIF path (optional when --install-mod is used)
         #[arg(long)]
-        out: PathBuf,
+        out: Option<PathBuf>,
+        /// Also package the built NIF as a store mod (Data/<OutputPath>/<OutputFile>.nif)
+        #[arg(long)]
+        install_mod: Option<String>,
+        /// Enable the generated mod in this profile (implies --install-mod)
+        #[arg(long)]
+        profile: Option<String>,
         #[arg(long)]
         screenshot: Option<PathBuf>,
         #[arg(long, default_value_t = 800)]
@@ -893,6 +899,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 preset,
                 values,
                 out,
+                install_mod,
+                profile,
                 screenshot,
                 width,
                 height,
@@ -924,8 +932,85 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         .find(|(name, _)| name.eq_ignore_ascii_case(&slider.name))
                         .map(|(_, v)| *v);
                 }
-                morph::write_morphed_nif(dir, found, &meshes, out)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let mod_name = install_mod.clone().or_else(|| profile.as_ref().map(|_| "Studio Build".to_owned()));
+                if out.is_none() && mod_name.is_none() {
+                    return Err(CoreError::Invalid(
+                        "provide --out <file.nif> and/or --install-mod <name>".to_owned(),
+                    )
+                    .into());
+                }
+                let mut installed_json = serde_json::Value::Null;
+                let mut human_extra = String::new();
+                if let Some(name) = mod_name {
+                    let temp_dir = std::env::temp_dir().join(format!(
+                        "modsmith-studio-build-{}",
+                        std::process::id()
+                    ));
+                    std::fs::create_dir_all(&temp_dir).map_err(CoreError::from)?;
+                    let built_nif = temp_dir.join(morph::output_nif_name(found));
+                    morph::write_morphed_nif(dir, found, &meshes, &built_nif)
+                        .map_err(|e| CoreError::Other(e.to_string()))?;
+                    if let Some(out) = out {
+                        morph::write_morphed_nif(dir, found, &meshes, out)
+                            .map_err(|e| CoreError::Other(e.to_string()))?;
+                    }
+                    let output_path = found.output_path.trim_matches('/');
+                    let entry = if output_path.is_empty() {
+                        format!("Data/{}", morph::output_nif_name(found))
+                    } else {
+                        format!("Data/{output_path}/{}", morph::output_nif_name(found))
+                    };
+                    let zip_path = temp_dir.join("studio-build.zip");
+                    {
+                        let file = std::fs::File::create(&zip_path).map_err(CoreError::from)?;
+                        let mut writer = zip::ZipWriter::new(file);
+                        let options = zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Deflated);
+                        writer
+                            .start_file(entry, options)
+                            .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
+                        let mut source = std::fs::File::open(&built_nif).map_err(CoreError::from)?;
+                        std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
+                        writer
+                            .finish()
+                            .map_err(|e| CoreError::Other(format!("finish zip: {e}")))?;
+                    }
+                    let store = Store::open_default()?;
+                    let outcome = store.add_archive(&zip_path, Some(&name))?;
+                    let record = store.set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))?;
+                    let mut enabled_in = None;
+                    if let Some(profile_name) = profile {
+                        let prof = store.load_profile(profile_name)?;
+                        if !matches!(prof.game.as_str(), "fo4" | "cp2077") {
+                            return Err(CoreError::Invalid(format!(
+                                "profile '{profile_name}' has an unsupported game"
+                            ))
+                            .into());
+                        }
+                        store.enable_mod(profile_name, &record.id)?;
+                        enabled_in = Some(profile_name.clone());
+                    }
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    human_extra = format!(
+                        ", installed mod {} '{}'{}",
+                        record.id,
+                        record.name,
+                        enabled_in
+                            .as_ref()
+                            .map(|p| format!(" and enabled in profile '{p}'"))
+                            .unwrap_or_default()
+                    );
+                    installed_json = serde_json::json!({
+                        "id": record.id,
+                        "name": record.name,
+                        "category": record.category,
+                        "created": outcome.created,
+                        "enabled_in": enabled_in,
+                    });
+                } else if let Some(out) = out {
+                    morph::write_morphed_nif(dir, found, &meshes, out)
+                        .map_err(|e| CoreError::Other(e.to_string()))?;
+                }
                 let screenshot_str = if let Some(path) = screenshot {
                     render::render_meshes_to_png(&meshes, *width, *height, path)
                         .map_err(|e| CoreError::Other(format!("render failed: {e}")))?;
@@ -934,15 +1019,15 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     None
                 };
                 let human = format!(
-                    "built '{}' -> {} ({} shape(s), {} slider(s) set){}",
+                    "built '{}' ({} shape(s), {} slider(s) set){}{}",
                     report.set,
-                    out.display(),
                     report.shapes.len(),
                     report
                         .sliders
                         .iter()
                         .filter(|s| s.effective_percent != 0.0)
                         .count(),
+                    human_extra,
                     screenshot_str
                         .as_ref()
                         .map(|p| format!(", screenshot {p}"))
@@ -951,7 +1036,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 let mut output = json_output(&serde_json::json!({
                     "report": report,
                     "preset": preset_used,
-                    "output": out.display().to_string(),
+                    "output": out.as_ref().map(|p| p.display().to_string()),
+                    "installed_mod": installed_json,
                     "screenshot": screenshot_str,
                 }))?;
                 output.human = human;

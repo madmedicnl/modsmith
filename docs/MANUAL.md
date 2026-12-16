@@ -117,6 +117,22 @@ Beide zijn nu gewone ModSmith-mods, zodat je ze via het profiel aan/uit zet:
 | Game heeft `Plugins.txt`/`UserDownloadedContent.txt` herschreven | Opnieuw `deploy` en `plugins sync`; onbeheerde regels blijven behouden. |
 | In-game settingsmenu ontbreekt na FOMOD-install | `mods configure <id> --fomod-choices keuzes.json`; defaults zijn altijd geïnstalleerd. |
 
+## 7a. BodySlide-builds als mod (Studio)
+
+Een gemorpte body/outfit bouw je als een gewone ModSmith-mod:
+
+```sh
+modsmith --json studio build --dir <BodySlide-map> --set "CBBE Body" \
+    --preset "CBBE Curvy" --install-mod "CBBE Curvy Body" --profile fallout4
+modsmith --json deploy --profile fallout4
+modsmith --json plugins sync --profile fallout4   # alleen nodig als de mod plugins heeft
+```
+
+- Het NIF komt op `Data/<OutputPath>/<OutputFile>.nif` (bij `GenWeights` `_1.nif`) en de mod krijgt automatisch categorie `OUTFITS & APPEARANCE` (laatste in die groep, dus overschrijft outfit-mods).
+- Zonder `--install-mod` schrijft `--out <pad>.nif` het bestand naar een los pad; `--screenshot preview.png` rendert een preview.
+- Interactief aanpassen: `studio-gui --dir <BodySlide-map> --set "CBBE Body" --preset "CBBE Curvy"` (Wayland, pijltjes/muis, `R` reset, `P` preset, Esc sluit).
+- Nog niet ondersteund: zaps (vertexverwijdering), UV-diffs, TRIA-export en Outfit Studio-bewerkingen (conforming/weight paint).
+
 ## 8. Commando-overzicht
 
 ```sh

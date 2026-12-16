@@ -207,6 +207,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - `studio-gui` (winit Wayland + wgpu, geen XWayland): venster met 3D-preview, scrollbare sliderlijst (muis-drag, pijltjes, PgUp/PgDn, muiswiel), `R` reset, `P` preset-cyclus, muis-drag rechts om te roteren; eigen 5x7 pixelfont voor labels (geen GTK/egui-dependency). Smoke-test met `--max-frames 20` en `DISPLAY`/`XAUTHORITY` leeg: exit 0, 0 X11-socketverbindingen, alleen Wayland.
 - Nog niet: zaps/vertexverwijdering, UV-diffs, preset-opslaan, NIF-output naar game/TRIA, Outfit Studio-bewerkingen (conforming/weight paint), texturen/materials in preview.
 
+### Fase 4 — resultaten (deel 3: Studio-build als mod)
+- `studio build` kan het gebouwde NIF direct als store-mod verpakken (`--install-mod <naam> [--profile <profiel>]`): bestand op `Data/<OutputPath>/<OutputFile>.nif` (of `_1.nif` bij GenWeights), categorie automatisch `OUTFITS & APPEARANCE`, optioneel ge-enabled in het profiel. Daarna gewoon `deploy` + (voor FO4) `plugins sync`.
+- Live getest met CBBE Curvy: mod `39315e4fe32143e1` (1 bestand `Meshes/Actors/Character/CharacterAssets/FemaleBody.nif`, 996.874 bytes) geïnstalleerd in teststore, gedeployd als hardlink naar een fake FO4-install en weer te purgeren.
+- Nog niet: zaps/vertexverwijdering (vereist skin-partition-bewuste vertex deletion), UV-diffs, TRIA/morph-export, kleine-weight `_0.nif` bij GenWeights, Outfit Studio-bewerkingen.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
