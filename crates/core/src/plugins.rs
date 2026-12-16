@@ -47,9 +47,30 @@ pub struct PluginsSyncReport {
     pub final_lines: Vec<String>,
 }
 
-fn plugins_txt_path(prefix: &Path) -> PathBuf {
-    prefix
-        .join("drive_c/users/steamuser/AppData/Local/Fallout4/plugins.txt")
+/// Fallout 4 reads and rewrites `Plugins.txt` (capital P) in the prefix. Linux is
+/// case-sensitive, so always use that exact name; migrate a legacy lowercase
+/// `plugins.txt` if one exists.
+fn plugins_txt_path(prefix: &Path) -> Result<PathBuf> {
+    let dir = prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4");
+    std::fs::create_dir_all(&dir)?;
+    let canonical = dir.join("Plugins.txt");
+    let mut legacy: Option<PathBuf> = None;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.eq_ignore_ascii_case("plugins.txt") && name != "Plugins.txt" {
+                legacy = Some(entry.path());
+            }
+        }
+    }
+    if let Some(legacy) = legacy {
+        if !canonical.exists() {
+            std::fs::rename(&legacy, &canonical)?;
+        } else {
+            std::fs::remove_file(&legacy)?;
+        }
+    }
+    Ok(canonical)
 }
 
 fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
@@ -107,7 +128,7 @@ pub fn sync_plugins(
                 games::FO4_APP_ID
             )))?,
     };
-    let plugins_txt = plugins_txt_path(&prefix);
+    let plugins_txt = plugins_txt_path(&prefix)?;
 
     let existing_text = if plugins_txt.is_file() {
         std::fs::read_to_string(&plugins_txt)?

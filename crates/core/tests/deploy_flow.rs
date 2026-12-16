@@ -610,7 +610,7 @@ fn plugins_sync_orders_managed_plugins_by_category_and_preserves_others() {
     let prefix = f.game.join("pfx");
     let plugins_dir = prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4");
     std::fs::create_dir_all(&plugins_dir).unwrap();
-    let plugins_txt = plugins_dir.join("plugins.txt");
+    let plugins_txt = plugins_dir.join("Plugins.txt");
     std::fs::write(
         &plugins_txt,
         "# user comment\nFallout4.esm\n*DLCRobot.esm\n*GameplayA.esp\nUnmanagedOld.esp\n",

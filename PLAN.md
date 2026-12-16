@@ -168,6 +168,7 @@ Categorie zetten: `modsmith mods categorize <mod-id> "<categorie>"` (of `--clear
 - Live `plugins sync`: 19 plugins in collectievolgorde geschreven naar `plugins.txt` (incl. `ArmorKeywords.esm`, `ConcealedArmor.esm`, `TransferSettlements.esp`, optionele plugins).
 - Linux-fix: deploy resolveert doelpad-componenten case-insensitief (bestaande map wint), zodat `scripts/` + `Scripts/` en `interface/` + `Interface/` samenvoegen zoals op Windows. Transfer Settlements-diagnostic (25 scripts + 2 swf's "missing") kwam doordat Proton aparte `Data/scripts` en `Data/Data/../Interface`-mappen naast de hoofdlettervarianten had; na purge/redeploy staan alle 26 scripts in `Data/Scripts` en beide swf's in `Data/Interface`.
 - xSE PluginPreloader: collectie-bundelconfig (`OnThreadAttach`) crashte de preloader (0.3 kent die modus niet); bundelmod uitgezet zodat de originele `ImportAddressHook`-config van mod 33946 actief is.
+- Fix plugins.txt: game schrijft/leest `Plugins.txt` (hoofdletter P); onze sync schreef `plugins.txt` en werd op Linux genegeerd, waardoor de game bij nieuwe start alleen officiële plugins laadde (SKK Fast Start en alle andere mods inactief). `plugins sync` gebruikt nu exact `Plugins.txt`, migreert een lowercase bestaand bestand en back-upt naar `Plugins.txt.modsmith.bak`.
 - Open: in-game test door Roy; ReShade-installer in `Data/Tools/ReShade_Setup_6.7.1.exe` moet eenmalig handmatig (F4SE-lancering via Steam-launchoptie). FOMOD-configuratie voor mods zonder settingsmenu blijft via `mods configure`.
 
 ### Algemene regels

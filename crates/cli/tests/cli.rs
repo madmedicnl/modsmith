@@ -293,7 +293,7 @@ fn cli_plugins_sync() {
     let prefix = tmp.path().join("pfx");
     let pdir = prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4");
     std::fs::create_dir_all(&pdir).unwrap();
-    std::fs::write(pdir.join("plugins.txt"), "Fallout4.esm\n").unwrap();
+    std::fs::write(pdir.join("Plugins.txt"), "Fallout4.esm\n").unwrap();
     let archive = tmp.path().join("m.zip");
     make_zip(&archive, &[("Data/MyMod.esp", b"esp")]);
     let (_, v) = run(&store, &["mods", "add", archive.to_str().unwrap()]);
@@ -323,7 +323,7 @@ fn cli_plugins_sync() {
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["data"]["written"], false);
     assert_eq!(v["data"]["managed"][0]["name"], "MyMod.esp");
-    assert_eq!(std::fs::read_to_string(pdir.join("plugins.txt")).unwrap(), "Fallout4.esm\n");
+    assert_eq!(std::fs::read_to_string(pdir.join("Plugins.txt")).unwrap(), "Fallout4.esm\n");
 
     let (code, v) = run(
         &store,
@@ -341,7 +341,7 @@ fn cli_plugins_sync() {
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["data"]["written"], true);
     assert_eq!(
-        std::fs::read_to_string(pdir.join("plugins.txt")).unwrap(),
+        std::fs::read_to_string(pdir.join("Plugins.txt")).unwrap(),
         "# Managed by ModSmith; unmanaged entries preserved\nFallout4.esm\n*MyMod.esp\n"
     );
 
