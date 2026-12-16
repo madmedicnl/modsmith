@@ -7,7 +7,12 @@ Zie [docs/MANUAL.md](docs/MANUAL.md) voor de workflow na installatie, [PLAN.md](
 
 ## Status
 
-Fase 1 afgerond: Fallout 4-store, profielen, deploy/purge en CLI werken headless.
+Fallout 4 is volledig gemod (collectie + Creation Club + Bethesda.net-content) en beheerd via de CLI. Studio-core (BodySlide-formaten + morph-engine + wgpu-preview) is gestart.
+
+```sh
+modsmith --json studio slidersets --dir <BodySlide-dir>
+modsmith --json studio morph --dir <BodySlide-dir> --set "CBBE Body" --preset "CBBE Curvy" --screenshot preview.png
+```
 
 ```sh
 modsmith --json games detect

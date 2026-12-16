@@ -193,6 +193,14 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - 19 nieuwe Bethesda.net-mods als eigen store-mods geadopteerd en in volgorde ge-enabled; 4 nieuwe CC-items (BFG + 3 VR-workshops) aan de CC-mod toegevoegd (nu 135 bestanden / 45 CC-items). `cclub - slocum joe's.esl` wordt herkend als Bethesda-mod, niet als CC (patroon `cc<org>f[o0]<cijfer>`).
 - Eindstand fallout4-profiel: 83 enabled mods, 939 gedeployde bestanden, `Plugins.txt` 65 plugins, `UserDownloadedContent.txt` 6 DLC + 45 CC + 65 plugins. 40 tests groen.
 
+### Fase 4 — resultaten (deel 1: BodySlide-core)
+- Native Rust-parsers in `modsmith-studio`: `.osd` shape data v1 (diff-lijsten per data-naam), `.osp` SliderSetInfo (meerdere sets, `<Shape>`, `<Slider>` met invert/zap/hidden/clamp/uv/default, `<Data>` lokale OSD-verwijzingen), SliderPresets en SliderGroups.
+- Morph-engine: laadt de bron-NIF via `nifly`, past per-slider vertex-offsets toe (percent 0..100, `invert` -> 1-percent, zap/uv gemarkeerd), rapport per shape (vertices, triangles, toegepaste sliders, max displacement, ontbrekende data).
+- CLI: `modsmith --json studio slidersets --dir <BodySlide-dir>`, `studio show --dir ... --set ... [--filter]`, `studio presets`, `studio morph --dir ... --set ... [--preset] [--value Name=Percent] [--screenshot out.png] [--width/--height]` (agent-contract, JSON).
+- Offscreen wgpu-renderer in de studio-lib; werkt zonder DISPLAY/XWayland.
+- Live geverifieerd met echte CBBE 2.7.2-fixture (`CBBE.osp`, `CBBEBody.nif`, `CBBEBody.osd`): 5 sets / 84-87 sliders / 19 presets geparsed; preset `CBBE Curvy` + `--value Breasts=100` op `CBBE Body` -> 22.708 vertices, 26 sliders toegepast, max displacement 2.23, 0 ontbrekende data; preview-PNG gerenderd zonder DISPLAY.
+- Nog niet: interactieve Wayland-GUI met slider-panel, zap-vertexverwijdering, UV-diffs, normaal-herberekening, NIF/TRIA-opslag, outfit-projecten (`.osp` opslaan, conforming/weight paint), Outfit Studio-bewerkingen.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
