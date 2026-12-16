@@ -1,0 +1,138 @@
+# ModSmith — handleiding (Fallout 4 workflow na installatie)
+
+Deze handleiding beschrijft wat je doet ná de eerste installatie: mods toevoegen, keuzes maken, deployen, plugins synchroniseren en de game starten. Alles kan met de CLI; `--json` geeft machine-leesbare output voor agents.
+
+## 1. Eenmalig: Steam-launchoptie voor Fallout 4
+
+Fallout 4 moet via F4SE starten (en gebruikt de xSE PluginPreloader via `WinHTTP.dll`). Zet in Steam → Fallout 4 → Eigenschappen → Launchopties:
+
+```
+WINEDLLOVERRIDES="winhttp=n,b" bash -c 'args=("$@"); for i in "${!args[@]}"; do case "${args[$i]}" in *Fallout4Launcher.exe|*Fallout4.exe) args[$i]="${args[$i]%/*}/f4se_loader.exe";; esac; done; exec "${args[@]}"' -- %command%
+```
+
+- Het startvenster (`Fallout4Launcher.exe`) hoort te verdwijnen; F4SE start direct.
+- Controle: `~/.local/share/Steam/steamapps/compatdata/377160/pfx/drive_c/users/steamuser/Documents/My Games/Fallout4/F4SE/f4se.log` moet bestaan en gevuld zijn.
+
+## 2. Wat waar staat
+
+| Pad | Inhoud |
+|---|---|
+| `~/.local/share/modsmith/store` | gedeelde mods (`mods/<id>/root`), downloads, profielen, deploy-manifests, collectiestate, backups, parked-dlls, duplicates |
+| `~/.config/modsmith/nexus_api_key` | Nexus API-key (0600, nooit in git) |
+| `~/.local/share/Steam/steamapps/common/Fallout 4/Data` | gedeployde data-bestanden (hardlinks naar de store) |
+| `.../common/Fallout 4/` (game-root) | F4SE-loader, `f4se_*.dll`, `WinHTTP.dll`, `xSE PluginPreloader.xml`, e.d. |
+| `compatdata/377160/pfx/.../Documents/My Games/Fallout4` | `Fallout4Custom.ini`, `Fallout4.ini`, saves, F4SE-logs |
+| `compatdata/377160/pfx/.../AppData/Local/Fallout4` | `Plugins.txt`, `UserDownloadedContent.txt` |
+| `/mnt/Reserve/modsmith-reinstall-...` | volledige back-up van vóór de schone herinstallatie |
+
+## 3. Standaardworkflow na elke wijziging
+
+1. **Status bekijken**
+   ```sh
+   modsmith --json status
+   modsmith --json profiles order fallout4
+   ```
+2. **Mod toevoegen**
+   - Lokaal archief: `modsmith --json mods add /pad/mod.zip --name "Naam"`
+   - Nexus-link: `modsmith --json nxm handle "nxm://..." --profile fallout4`
+   - Collectie: `modsmith --json collections install <slug> --profile <profiel> [--include-optional] [--dry-run]`
+3. **FOMOD controleren**
+   - Bij automatische installatie wordt nooit een mod overgeslagen: ongeldige/ontbrekende keuzes vallen terug op de default-optie en dat staat in `fomod.auto_selected` / `fomod.reason`, of in `fomod_defaulted` bij collecties.
+   - Keuzes bekijken: `modsmith --json mods show <mod-id>`
+   - Opnieuw kiezen (alleen nodig als de mod géén in-game settingsmenu heeft):
+     ```sh
+     modsmith --json mods configure <mod-id> --fomod-choices keuzes.json
+     ```
+     `keuzes.json` mag het Nexus-collectieformaat hebben (`{"options":[{"name":"Step","groups":[{"name":"Group","choices":[{"name":"Option","idx":0}]}]}]}`) of `{"Step/Group":["Option"]}`. Ongeldige opties vallen terug op default met melding.
+4. **Categorie / laadvolgorde instellen** (laag → hoog, latere mod wint bestandsconflicten):
+   `UNCATEGORIZED`, `FOUNDATION`, `PATCHES & FIXES`, `FRAMEWORKS`, `UI / HUD`, `AUDIO`, `VISUALS`, `GAMEPLAY`, `WEAPONS & ARMOR`, `OUTFITS & APPEARANCE`, `WORLD CHANGES`, `PATCHES`, `OVERWRITE`.
+   ```sh
+   modsmith --json mods categorize <mod-id> "OUTFITS & APPEARANCE"
+   modsmith --json mods categorize <mod-id> --clear
+   ```
+   Binnen dezelfde categorie geldt de enable-volgorde (`profiles enable` voegt achteraan toe). Bij collecties gaan de expliciete pluginvolgorde en `enabled`-vlaggen van de collectie vóór.
+5. **Aan/uit zetten**
+   ```sh
+   modsmith --json profiles enable fallout4 <mod-id>
+   modsmith --json profiles disable fallout4 <mod-id>
+   ```
+   DLL's van een uitgezette mod worden direct uit de game-map verplaatst naar `<data>/parked-dlls/fallout4/<pad>.off` en blijven dus nooit actief.
+6. **Deployen** (altijd na wijzigingen):
+   ```sh
+   modsmith --json deploy --profile fallout4 --dry-run
+   modsmith --json deploy --profile fallout4
+   ```
+   - 0 conflicten = klaar. Exitcode 4 betekent dat een bestand buiten het deploy-manifest overschreven zou worden; alleen met `--force --yes` (maakt eerst een back-up in de store; purge herstelt die).
+   - Door de game aangepaste runtime-bestanden (bijv. `F4SE/Plugins/BetterConsole.mem`) blokkeren een deploy niet zolang de mod zelf ongewijzigd is.
+   - Mapnamen worden case-insensitief samengevoegd (`scripts` + `Scripts` → één map).
+7. **Plugins synchroniseren (FO4)**
+   ```sh
+   modsmith --json plugins sync --profile fallout4 --dry-run
+   modsmith --json plugins sync --profile fallout4
+   ```
+   - Schrijft `Plugins.txt` (exact die spelling; de game negeert lowercase op Linux). Alleen mods uit het deploy-manifest van dit profiel worden beheerd; onbeheerde regels en commentaar blijven staan. Back-up: `Plugins.txt.modsmith.bak`.
+   - Schrijft ook `UserDownloadedContent.txt`: DLC-regels blijven staan, Creation Club-regels zijn aanwezig met `*` zolang de CC-mod gedeployd is, en de overige plugins weerspiegelen `Plugins.txt`. Back-up: `UserDownloadedContent.txt.modsmith.bak`.
+8. **Spelen** via de F4SE-launchoptie. Na een wijziging in de game (bijv. het in-game Mod-menu dat `Plugins.txt` herschrijft) gewoon opnieuw `deploy` en `plugins sync` draaien.
+
+## 4. Creation Club en Bethesda.net-downloads
+
+Beide zijn nu gewone ModSmith-mods, zodat je ze via het profiel aan/uit zet:
+
+- **Creation Club Content** (`682b6e6fd1813b0e`): 123 bestanden voor de 41 CC-items die in `UserDownloadedContent.txt` actief waren (plugins + eigen BA2's). Uitzetten: `profiles disable fallout4 682b6e6fd1813b0e` → `deploy` → `plugins sync`. De CC-bestanden verdwijnen uit `Data/` en de CC-regels uit `UserDownloadedContent.txt`; weer aanzetten draait alles terug.
+- **27 Bethesda.net-mods** zijn elk een eigen store-mod (`<naam>`, o.a. `2lmcamping`, `3dscopes`, `broadwaydiner`, `dinoshelf`, `msf`, `v111canteen_s4vc02`, enz.), ge-enabled in de volgorde zoals de game ze had. Ze staan na de collectie-plugins in `Plugins.txt`. Individueel uit te zetten met `profiles disable fallout4 <mod-id>`; daarna `deploy` + `plugins sync`.
+- **Dubbel**: de Bethesda-download van Settlement Management Software overschreef `mso_sms.esp`. De collectie levert `mso_sms.esp` + losse scripts; die versie is leidend. De Bethesda-bestanden (`mso_sms.esp`, `mso_sms - main.ba2`) staan veilig in `~/.local/share/modsmith/duplicates/mso_sms-bethesda/` en worden niet gedeployd.
+- **Onbeheerd gelaten**: 25 CC-BA2's die niet bij de 41 actieve CC-items horen (o.a. VR-varianten) en `Scripts/TS_Diagnostics/Fallback.pex` (runtime-bestand van Transfer Settlements). ModSmith raakt die niet aan.
+
+## 5. Huidige Fallout 4-profielstand
+
+- Profiel `fallout4`: 64 enabled mods = collectie `is2qjo` revisie 6 (36 mods na uitzetten van de bundel-PluginPreloader-config) + Creation Club Content + 27 Bethesda.net-mods.
+- 891 gedeployde bestanden (hardlinks), 0 conflicten.
+- `Plugins.txt`: 46 plugins met `*` (collectie eerst, daarna de Bethesda-mods in hun oorspronkelijke volgorde; `SKKFastStartNewGame.esp` actief).
+- `UserDownloadedContent.txt`: 6 DLC + 41 CC + 46 plugins.
+- xSE PluginPreloader gebruikt de `ImportAddressHook`-config van mod 33946; de collectie-bundel `[Module 01 - Settings] PluginPreloader.zip` staat uit omdat de `OnThreadAttach`-variant de preloader liet crashen.
+- ReShade is nog niet actief; de installer staat in `Data/Tools/ReShade_Setup_6.7.1.exe` en moet eenmalig handmatig.
+
+## 6. Opruimen, terugdraaien en back-ups
+
+- **Purge** (alles van een profiel uit de game halen; DLL's worden geparkeerd als `.off`):
+  ```sh
+  modsmith --json purge --profile fallout4 --dry-run
+  modsmith --json purge --profile fallout4 --yes
+  ```
+  Gewijzigde bestanden worden niet verwijderd maar gerapporteerd in `skipped_modified` en blijven in het manifest staan.
+- **Back-ups** in de store: `backups/<profiel>/...` (overschreven gamebestanden), `parked-dlls/<profiel>/...`, `duplicates/...`.
+- **Schone herinstallatie**: back-up saves (of gebruik `/mnt/Reserve/...`), Steam afsluiten, game-map + `compatdata/377160` verwijderen, opnieuw installeren, `mods add`/collectie opnieuw, `deploy`, `plugins sync`.
+- **Nexus-key roteren** na gebruik; nooit in git of logs.
+
+## 7. Problemen oplossen
+
+| Symptoom | Oorzaak / oplossing |
+|---|---|
+| Fallout-startvenster verschijnt | Launchoptie vervangt alleen `Fallout4.exe`; gebruik de versie hierboven die ook `Fallout4Launcher.exe` vervangt. |
+| F4SE start en stopt direct | `F4SE/xSE PluginPreloader.log` bekijken; bij `Unknown initialization method` gebruikt de XML `OnThreadAttach` i.p.v. `ImportAddressHook`. |
+| Mods/plugins niet actief, Fast Start werkt niet | `Plugins.txt` (hoofdletter P) ontbreekt of heeft geen `*`; `plugins sync` draaien. |
+| Scripts/SWF's "missing" terwijl ze bestaan | Case-split tussen `scripts/` en `Scripts/`; deploy lost dit op (case-insensitieve maptoewijzing). Niet handmatig mappen hernoemen. |
+| Collectie-bundel gedownload maar niet geïnstalleerd | `collections install ... --include-optional`; bundels en INI-tweaks worden dan meegenomen. |
+| Game heeft `Plugins.txt`/`UserDownloadedContent.txt` herschreven | Opnieuw `deploy` en `plugins sync`; onbeheerde regels blijven behouden. |
+| In-game settingsmenu ontbreekt na FOMOD-install | `mods configure <id> --fomod-choices keuzes.json`; defaults zijn altijd geïnstalleerd. |
+
+## 8. Commando-overzicht
+
+```sh
+modsmith --json games detect
+modsmith --json status
+modsmith --json mods add <archief> [--name N] [--fomod-choices keuzes.json]
+modsmith --json mods list
+modsmith --json mods show <mod-id>
+modsmith --json mods configure <mod-id> [--fomod-choices keuzes.json]
+modsmith --json mods categorize <mod-id> "<categorie>" | --clear
+modsmith --json profiles create <naam> --game <fo4|cp2077|starfield>
+modsmith --json profiles enable|disable <profiel> <mod-id>
+modsmith --json profiles order <profiel>
+modsmith --json deploy --profile <profiel> [--dry-run] [--force --yes]
+modsmith --json purge --profile <profiel> [--dry-run] [--yes]
+modsmith --json plugins sync --profile <profiel> [--dry-run]
+modsmith --json collections inspect <slug> [--domain <domein>] [--revision N]
+modsmith --json collections install <slug> --profile <profiel> [--include-optional] [--revision N] [--dry-run]
+modsmith --json nxm handle "<nxm-url>" [--profile <profiel>]
+```

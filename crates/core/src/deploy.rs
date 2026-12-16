@@ -529,6 +529,9 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
                             Action::Replace
                         }
                     }
+                    // Tracked file changed at runtime (e.g. BetterConsole.mem) while
+                    // the mod's own content is unchanged: leave it in place.
+                    Some(old_entry) if old_entry.sha256 == planned.sha256 => Action::Unchanged,
                     _ => {
                         if can_overwrite {
                             match old.and_then(|e| e.backup.clone()) {

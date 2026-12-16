@@ -181,6 +181,14 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Vorige beheerde plugins worden uit `state/plugins/<profiel>.json` gehaald, zodat plugins van uitgezette mods verdwijnen in plaats van als onbeheerd te blijven staan.
 - Nog niet: masters/LOOT-regels, ESL-flag-detectie, `Fallout4Custom.ini` loose files, Starfield.
 
+### Fase 3 — resultaten (deel 2: CC/Bethesda-content en UDC)
+- CC-content is een eigen store-mod (`Creation Club Content`, 123 bestanden / 41 actieve CC-items) en is via `profiles enable/disable` + `deploy` + `plugins sync` te schakelen. `plugins sync` schrijft naast `Plugins.txt` ook `UserDownloadedContent.txt` (DLC behouden, CC aanwezig zolang de CC-mod gedeployd is, overige plugins gespiegeld aan `Plugins.txt`), met `.modsmith.bak`-back-ups.
+- 27 Bethesda.net-mods zijn elk een eigen store-mod, ge-enabled in de oorspronkelijke volgorde; collectie-plugins blijven ervoor in `Plugins.txt`.
+- Duplicate `mso_sms` (Bethesda-download overschreef de collectieversie) is apart gezet in `duplicates/mso_sms-bethesda/`; de collectieversie (losse scripts + `mso_sms.esp`) is leidend en opnieuw gedeployd.
+- Runtime-gewijzigde bestanden (zoals `BetterConsole.mem`) blokkeren een deploy niet zolang de mod zelf ongewijzigd is.
+- Handleiding na installatie: `docs/MANUAL.md`.
+- Tests: 5 CLI + 12 unit + 22 integratie groen; clippy schoon.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

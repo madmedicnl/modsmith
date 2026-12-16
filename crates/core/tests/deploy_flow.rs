@@ -916,3 +916,98 @@ fn cp2077_game_root_folders_are_deployed_lowercase() {
     purge(&store, "cp", false, true).unwrap();
     assert!(!game.join("archive/pc/mod/Test.archive").exists());
 }
+
+#[test]
+fn plugins_sync_manages_cc_content_in_user_downloaded_content() {
+    let f = fixture();
+    let prefix = f.game.join("pfx");
+    let appdata = prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4");
+    std::fs::create_dir_all(&appdata).unwrap();
+    std::fs::write(
+        appdata.join("UserDownloadedContent.txt"),
+        "# This file is used by Fallout4 to keep track of your downloaded content.\n# Please do not modify this file.\n*DLCRobot.esm\n*ccOldMissing.esl\n*ccTest.esl\n",
+    )
+    .unwrap();
+
+    let cc = f.game.join("cc.zip");
+    make_zip(
+        &cc,
+        &[
+            ("Data/ccTest.esl", b"cc"),
+            ("Data/ccTest - main.ba2", b"ba2"),
+            ("Data/ccHelper.esm", b"helper"),
+        ],
+    );
+    let cc_mod = f.store.add_archive(&cc, Some("Creation Club Content")).unwrap().record;
+    let normal = f.game.join("normal.zip");
+    make_zip(&normal, &[("Data/Normal.esp", b"esp")]);
+    let normal_mod = f.store.add_archive(&normal, Some("Normal Mod")).unwrap().record;
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &normal_mod.id).unwrap();
+    f.store.enable_mod("main", &cc_mod.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+
+    let report = modsmith_core::plugins::sync_plugins(&f.store, "main", Some(&f.game), Some(&prefix), false).unwrap();
+    let plugins_txt = std::fs::read_to_string(&report.plugins_txt).unwrap();
+    assert!(plugins_txt.contains("*Normal.esp"));
+    assert!(!plugins_txt.contains("ccTest.esl"), "CC plugins must not be in Plugins.txt");
+    assert_eq!(report.cc_plugins.len(), 2);
+    assert!(report.user_content_written);
+    let udc = std::fs::read_to_string(appdata.join("UserDownloadedContent.txt")).unwrap();
+    assert!(udc.contains("*DLCRobot.esm"));
+    assert!(udc.contains("*ccTest.esl"));
+    assert!(udc.contains("*ccHelper.esm"));
+    assert!(udc.contains("*Normal.esp"));
+    assert!(!udc.contains("ccOldMissing.esl"));
+    assert!(appdata.join("UserDownloadedContent.txt.modsmith.bak").is_file());
+
+    // Disable the CC mod, redeploy (files removed), sync: CC lines disappear.
+    f.store.disable_mod("main", &cc_mod.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+    let report = modsmith_core::plugins::sync_plugins(&f.store, "main", Some(&f.game), Some(&prefix), false).unwrap();
+    let udc = std::fs::read_to_string(appdata.join("UserDownloadedContent.txt")).unwrap();
+    assert!(!udc.contains("ccTest.esl"));
+    assert!(!udc.contains("ccHelper.esm"));
+    assert!(udc.contains("*DLCRobot.esm"));
+    assert!(udc.contains("*Normal.esp"));
+    assert!(report.cc_plugins.is_empty());
+}
+
+#[test]
+fn locally_modified_tracked_file_does_not_block_redeploy_when_mod_unchanged() {
+    let f = fixture();
+    let archive = f.game.join("mod.zip");
+    make_zip(
+        &archive,
+        &[
+            ("Data/F4SE/Plugins/State.mem", b""),
+            ("Data/Mod.esp", b"esp"),
+        ],
+    );
+    let record = f.store.add_archive(&archive, Some("State Mod")).unwrap().record;
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &record.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+    // Game writes runtime state into the deployed .mem file.
+    let mem = f.data.join("F4SE/Plugins/State.mem");
+    std::fs::remove_file(&mem).unwrap();
+    std::fs::write(&mem, b"runtime state").unwrap();
+
+    // Same mod content: deploy succeeds, file stays untouched.
+    let report = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(report.unchanged, 2);
+    assert_eq!(std::fs::read(&mem).unwrap(), b"runtime state");
+
+    // Mod update changes the file: conflict without --force --yes.
+    let archive2 = f.game.join("mod2.zip");
+    make_zip(&archive2, &[("Data/F4SE/Plugins/State.mem", b"new store content")]);
+    let record2 = f.store.add_archive(&archive2, Some("State Mod v2")).unwrap().record;
+    let profile = f.store.load_profile("main").unwrap();
+    for id in profile.mods {
+        f.store.disable_mod("main", &id).unwrap();
+    }
+    f.store.enable_mod("main", &record2.id).unwrap();
+    let err = deploy(&f.store, "main", opts(&f.game)).unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+    assert_eq!(std::fs::read(&mem).unwrap(), b"runtime state");
+}

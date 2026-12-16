@@ -45,6 +45,12 @@ pub struct PluginsSyncReport {
     pub preserved: Vec<String>,
     pub managed: Vec<ManagedPlugin>,
     pub final_lines: Vec<String>,
+    #[serde(default)]
+    pub user_content_path: Option<String>,
+    #[serde(default)]
+    pub user_content_written: bool,
+    #[serde(default)]
+    pub cc_plugins: Vec<String>,
 }
 
 /// Fallout 4 reads and rewrites `Plugins.txt` (capital P) in the prefix. Linux is
@@ -140,14 +146,23 @@ pub fn sync_plugins(
     let manifest = deploy::load_manifest(store, profile_name)?;
     let mut entries_by_mod: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
+    // Creation Club plugins are tracked in UserDownloadedContent.txt, not Plugins.txt.
+    let mut cc_present: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     if let Some(manifest) = &manifest {
         for entry in &manifest.entries {
-            if !entry.target.contains('/') && is_plugin_name(&entry.target) {
-                entries_by_mod
-                    .entry(entry.mod_id.clone())
-                    .or_default()
-                    .push(entry.target.clone());
+            if entry.target.contains('/') || !is_plugin_name(&entry.target) {
+                continue;
             }
+            let lower = entry.target.to_ascii_lowercase();
+            if lower.starts_with("cc") {
+                cc_present.insert(lower, entry.target.clone());
+                continue;
+            }
+            entries_by_mod
+                .entry(entry.mod_id.clone())
+                .or_default()
+                .push(entry.target.clone());
         }
     }
     let mut ordered_mods = loadorder::sort_mod_ids(&profile.mods, |id| {
@@ -269,7 +284,18 @@ pub fn sync_plugins(
         preserved,
         managed,
         final_lines,
+        user_content_path: None,
+        user_content_written: false,
+        cc_plugins: Vec::new(),
     };
+    let user_content_path = sync_user_downloaded_content(
+        &prefix,
+        &report.final_lines,
+        &cc_present,
+        dry_run,
+    )?;
+    report.cc_plugins = cc_present.values().cloned().collect();
+    report.user_content_path = Some(user_content_path.display().to_string());
     if !dry_run {
         if plugins_txt.is_file() {
             let backup = plugins_txt.with_extension("txt.modsmith.bak");
@@ -286,6 +312,87 @@ pub fn sync_plugins(
             }),
         )?;
         report.written = true;
+        report.user_content_written = user_content_path.is_file();
     }
     Ok(report)
+}
+
+/// Keep `UserDownloadedContent.txt` consistent with the deployed content:
+/// DLC lines are preserved, Creation Club lines are present (starred) only while
+/// the CC mod is deployed, and all other plugin lines mirror `Plugins.txt`.
+fn sync_user_downloaded_content(
+    prefix: &Path,
+    final_plugin_lines: &[String],
+    cc_present: &std::collections::BTreeMap<String, String>,
+    dry_run: bool,
+) -> Result<PathBuf> {
+    let path = prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4/UserDownloadedContent.txt");
+    let existing = if path.is_file() {
+        std::fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    let mut comments: Vec<String> = Vec::new();
+    let mut dlc_lines: Vec<String> = Vec::new();
+    let mut cc_order: Vec<String> = Vec::new();
+    let mut seen_cc: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for raw in existing.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if !comments.iter().any(|c| c == trimmed) {
+                comments.push(trimmed.to_owned());
+            }
+            continue;
+        }
+        let name = trimmed.strip_prefix('*').unwrap_or(trimmed).trim();
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("dlc") {
+            dlc_lines.push(raw.trim().to_owned());
+        } else if lower.starts_with("cc")
+            && is_plugin_name(name)
+            && let Some(actual) = cc_present.get(&lower)
+        {
+            cc_order.push(format!("*{actual}"));
+            seen_cc.insert(lower);
+        }
+    }
+    if comments.is_empty() {
+        comments.push("# This file is used by Fallout4 to keep track of your downloaded content.".to_owned());
+        comments.push("# Please do not modify this file.".to_owned());
+    }
+    for (lower, actual) in cc_present {
+        if !seen_cc.contains(lower) {
+            cc_order.push(format!("*{actual}"));
+        }
+    }
+    let mut out = String::new();
+    for line in &comments {
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &dlc_lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &cc_order {
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in final_plugin_lines {
+        if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !dry_run {
+        if path.is_file() {
+            let backup = path.with_extension("txt.modsmith.bak");
+            std::fs::copy(&path, &backup)?;
+        }
+        atomic_write_text(&path, &out)?;
+    }
+    Ok(path)
 }
