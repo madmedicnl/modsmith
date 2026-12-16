@@ -15,6 +15,7 @@ Werktitel: **ModSmith**. Licentie: **GPL-3.0-or-later**.
 | Nexus | Persoonlijke API-key; Premium-flow en free-flow (`nxm://` via browser) allebei ondersteunen |
 | Deck | Desktop Mode eerst; controller/Game Mode in fase 5 |
 | Repo | `~/Projects/modsmith` |
+| Laadvolgorde | Vaste kategoriereeks als default deploy-/laadprioriteit (zie sectie 3a) |
 | Bediening | Volledig headless per CLI te besturen door AI-agents, zonder TTY-prompts of GUI-dialogen |
 
 ## 2. Architectuur
@@ -60,6 +61,26 @@ Elke functie is vanaf de commandline te bedienen zonder menselijke tussenkomst. 
 - **Geen eerste-run-wizard**: config via env (`MODSMITH_NEXUS_KEY`, `MODSMITH_CONFIG_DIR`, `MODSMITH_DATA_DIR`), keybestand of CLI-vlaggen; paden naar games via `--game-path` of config. Geen D-Bus/portal nodig in headless modus.
 - **Volledige dekking**: detectie, downloads, `nxm://`-verwerking, install, FOMOD-keuzes, collecties, profielen, load order, deploy/purge, save-snapshots, studio-builds en renders (PNG-offscreen) hebben alle een CLI-commando. `modsmith help --json` documenteert ze.
 - **Inspectie**: `modsmith status --json` geeft de volledige toestand (games, profielen, actieve deploy, lopende taken) zodat een agent kan plannen zonder de UI te lezen.
+
+## 3a. Default laadvolgorde (vast)
+
+Van laag naar hoog prioriteit; bij conflicten wint de latere mod. Binnen dezelfde categorie geldt de enable-volgorde. Mods zonder categorie sorteren onderaan (vóór FOUNDATION). Deze volgorde geldt voor deploy-prioriteit en wordt in fase 3 ook de standaardgroepering voor plugins.txt; LOOT-regels kunnen later per plugin afwijken.
+
+1. UNCATEGORIZED (alleen mods zonder categorie)
+2. FOUNDATION
+3. PATCHES & FIXES
+4. FRAMEWORKS
+5. UI / HUD
+6. AUDIO
+7. VISUALS
+8. GAMEPLAY
+9. WEAPONS & ARMOR
+10. OUTFITS & APPEARANCE
+11. WORLD CHANGES
+12. PATCHES
+13. OVERWRITE
+
+Categorie zetten: `modsmith mods categorize <mod-id> "<categorie>"` (of `--clear`); bekijken: `modsmith profiles order <profiel>`. BodySlide-output zal later standaard in OUTFITS & APPEARANCE landen, achteraan binnen die groep zodat builds outfits overschrijven.
 
 ## 4. Fasen
 

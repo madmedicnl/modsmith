@@ -43,6 +43,9 @@ pub struct ModRecord {
     pub nexus: Option<NexusRef>,
     #[serde(default)]
     pub fomod: Option<FomodApplied>,
+    /// Load-order category (one of [`crate::loadorder::DEFAULT_CATEGORIES`]).
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +350,7 @@ impl Store {
                 files,
                 nexus: nexus.clone(),
                 fomod: fomod_applied,
+                category: None,
             };
             // Metadata is written last so a partially imported mod is never listed.
             write_json_atomic(&self.mod_meta_path(&id), &record)?;
@@ -359,6 +363,26 @@ impl Store {
             archive_kind: kind.as_str().to_owned(),
             record,
         })
+    }
+
+    /// Assign a load-order category to a mod. Unknown categories are rejected
+    /// with the list of accepted values.
+    pub fn set_category(&self, mod_id: &str, category: Option<&str>) -> Result<ModRecord> {
+        let mut record = self.load_mod(mod_id)?;
+        match category {
+            None => record.category = None,
+            Some(input) => {
+                let canonical = crate::loadorder::canonical_category(input).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "unknown category '{input}' (known: {})",
+                        crate::loadorder::DEFAULT_CATEGORIES.join(", ")
+                    ))
+                })?;
+                record.category = Some(canonical.to_owned());
+            }
+        }
+        write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
+        Ok(record)
     }
 
     /// Re-run FOMOD selection for an already imported FOMOD mod and rebuild its

@@ -7,6 +7,7 @@ pub mod error;
 pub mod fomod;
 pub mod games;
 pub mod hash;
+pub mod loadorder;
 pub mod nexus;
 pub mod nxm;
 pub mod store;

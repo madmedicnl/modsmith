@@ -196,3 +196,48 @@ fn cli_fomod_defaults_and_configure() {
     assert_eq!(code, 2);
     assert_eq!(v["error"]["code"], "invalid_input");
 }
+
+#[test]
+fn cli_categories_and_profile_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let mut ids = Vec::new();
+    for (name, body) in [("A", b"a".as_slice()), ("B", b"b".as_slice()), ("C", b"c".as_slice())] {
+        let archive = tmp.path().join(format!("{name}.zip"));
+        make_zip(&archive, &[("Data/meshes/x.nif", body)]);
+        let (code, v) = run(&store, &["mods", "add", archive.to_str().unwrap()]);
+        assert_eq!(code, 0);
+        ids.push(v["data"]["record"]["id"].as_str().unwrap().to_owned());
+    }
+    run(&store, &["profiles", "create", "main", "--game", "fo4"]);
+    for id in &ids {
+        run(&store, &["profiles", "enable", "main", id]);
+    }
+    let (code, v) = run(&store, &["mods", "categorize", &ids[0], "visuals"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["data"]["category"], "VISUALS");
+    let (code, v) = run(&store, &["mods", "categorize", &ids[1], "foundation"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["data"]["category"], "FOUNDATION");
+    let (code, v) = run(&store, &["mods", "categorize", &ids[2], "not a category"]);
+    assert_eq!(code, 2);
+    assert_eq!(v["error"]["code"], "invalid_input");
+
+    let (code, v) = run(&store, &["profiles", "order", "main"]);
+    assert_eq!(code, 0);
+    let cats: Vec<&str> = v["data"]["order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["category"].as_str().unwrap())
+        .collect();
+    // C is uncategorized, B is FOUNDATION, A is VISUALS
+    assert_eq!(cats, vec!["UNCATEGORIZED", "FOUNDATION", "VISUALS"]);
+
+    let (code, v) = run(&store, &["mods", "categorize", &ids[2], "--clear"]);
+    assert_eq!(code, 0);
+    assert!(v["data"]["category"].is_null());
+    let (code, v) = run(&store, &["mods", "categorize", &ids[2]]);
+    assert_eq!(code, 2);
+    assert_eq!(v["error"]["code"], "invalid_input");
+}

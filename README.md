@@ -24,6 +24,8 @@ modsmith --json mods show <mod-id>
 modsmith --json mods configure <mod-id> --fomod-choices choices.json
 ```
 
+Standaard laadvolgorde (laag → hoog, latere mod wint): UNCATEGORIZED, FOUNDATION, PATCHES & FIXES, FRAMEWORKS, UI / HUD, AUDIO, VISUALS, GAMEPLAY, WEAPONS & ARMOR, OUTFITS & APPEARANCE, WORLD CHANGES, PATCHES, OVERWRITE. Zie `modsmith profiles order <profiel>` en `modsmith mods categorize <mod-id> <categorie>`.
+
 FOMODs worden bij automatische installatie altijd met de default-optie geïnstalleerd; de output meldt welke mods je achteraf met `mods configure` kunt aanpassen als de mod geen eigen settingsmenu heeft.
 
 ## Agent-gebruik

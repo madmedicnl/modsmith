@@ -167,6 +167,16 @@ enum ModsCommand {
         #[arg(long)]
         fomod_choices: Option<PathBuf>,
     },
+    /// Set (or clear with --clear) the load-order category of a mod
+    Categorize {
+        mod_id: String,
+        /// Category: FOUNDATION, PATCHES & FIXES, FRAMEWORKS, UI / HUD, AUDIO,
+        /// VISUALS, GAMEPLAY, WEAPONS & ARMOR, OUTFITS & APPEARANCE, WORLD CHANGES,
+        /// PATCHES, OVERWRITE
+        category: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -183,6 +193,8 @@ enum ProfilesCommand {
     Enable { profile: String, mod_id: String },
     /// Disable a mod in a profile
     Disable { profile: String, mod_id: String },
+    /// Show the effective deploy order of a profile's mods
+    Order { profile: String },
 }
 
 enum AppError {
@@ -379,6 +391,21 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     let record = store.load_mod(mod_id)?;
                     json_output(&record)
                 }
+                ModsCommand::Categorize {
+                    mod_id,
+                    category,
+                    clear,
+                } => {
+                    let value = if *clear { None } else { category.as_deref() };
+                    if value.is_none() && !*clear {
+                        return Err(CoreError::Invalid(
+                            "provide a category or pass --clear".to_owned(),
+                        )
+                        .into());
+                    }
+                    let record = store.set_category(mod_id, value)?;
+                    json_output(&record)
+                }
                 ModsCommand::Configure {
                     mod_id,
                     fomod_choices,
@@ -405,7 +432,15 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         "no mods in store".to_owned()
                     } else {
                         mods.iter()
-                            .map(|m| format!("{}  {}  ({} files)", m.id, m.name, m.files.len()))
+                            .map(|m| {
+                                format!(
+                                    "{}  {}  [{}]  ({} files)",
+                                    m.id,
+                                    m.name,
+                                    m.category.as_deref().unwrap_or("UNCATEGORIZED"),
+                                    m.files.len()
+                                )
+                            })
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
@@ -449,6 +484,48 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 ProfilesCommand::Disable { profile, mod_id } => {
                     let updated = store.disable_mod(profile, mod_id)?;
                     json_output(&updated)
+                }
+                ProfilesCommand::Order { profile } => {
+                    let profile = store.load_profile(profile)?;
+                    let mut records = std::collections::BTreeMap::new();
+                    for mod_id in &profile.mods {
+                        records.insert(mod_id.clone(), store.load_mod(mod_id)?);
+                    }
+                    let ordered = modsmith_core::loadorder::sort_mod_ids(&profile.mods, |id| {
+                        records.get(id).and_then(|r| r.category.clone())
+                    });
+                    let entries: Vec<modsmith_core::loadorder::LoadOrderEntry> = ordered
+                        .iter()
+                        .enumerate()
+                        .map(|(index, id)| {
+                            let record = &records[id];
+                            modsmith_core::loadorder::LoadOrderEntry {
+                                position: index + 1,
+                                mod_id: id.clone(),
+                                name: record.name.clone(),
+                                category: modsmith_core::loadorder::category_label(
+                                    record.category.as_deref(),
+                                )
+                                .to_owned(),
+                                rank: modsmith_core::loadorder::category_rank(
+                                    record.category.as_deref(),
+                                ),
+                            }
+                        })
+                        .collect();
+                    let human = entries
+                        .iter()
+                        .map(|e| format!("{:>3}  {:<21}  {}  {}", e.position, e.category, e.mod_id, e.name))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Ok(Output {
+                        data: serde_json::json!({
+                            "profile": profile.name,
+                            "game": profile.game,
+                            "order": entries,
+                        }),
+                        human,
+                    })
                 }
             }
         }

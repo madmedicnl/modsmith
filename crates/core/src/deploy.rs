@@ -8,6 +8,7 @@ use crate::config;
 use crate::error::{Error, Result};
 use crate::games;
 use crate::hash::sha256_file;
+use crate::loadorder::{self, LoadOrderEntry};
 use crate::store::{Store, read_json, safe_target_path, write_json_atomic};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +44,8 @@ pub struct OperationReport {
     pub backed_up: usize,
     pub files: usize,
     pub skipped_modified: Vec<String>,
+    /// Effective deploy/load order after applying category ranks (lowest first).
+    pub load_order: Vec<LoadOrderEntry>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -198,10 +201,34 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         })
         .unwrap_or_default();
 
-    // Build the desired file set: later enabled mods win conflicts.
-    let mut desired: BTreeMap<String, (String, String, u64, PathBuf)> = BTreeMap::new();
+    // Effective load order: default category order (uncategorised first, then
+    // FOUNDATION .. OVERWRITE), preserving enable order inside each bucket.
+    // Later mods win file conflicts.
+    let mut records: BTreeMap<String, crate::store::ModRecord> = BTreeMap::new();
     for mod_id in &profile.mods {
-        let record = store.load_mod(mod_id)?;
+        records.insert(mod_id.clone(), store.load_mod(mod_id)?);
+    }
+    let ordered_ids = loadorder::sort_mod_ids(&profile.mods, |id| {
+        records.get(id).and_then(|record| record.category.clone())
+    });
+    let load_order: Vec<LoadOrderEntry> = ordered_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let record = &records[id];
+            LoadOrderEntry {
+                position: index + 1,
+                mod_id: id.clone(),
+                name: record.name.clone(),
+                category: loadorder::category_label(record.category.as_deref()).to_owned(),
+                rank: loadorder::category_rank(record.category.as_deref()),
+            }
+        })
+        .collect();
+
+    let mut desired: BTreeMap<String, (String, String, u64, PathBuf)> = BTreeMap::new();
+    for mod_id in &ordered_ids {
+        let record = &records[mod_id];
         for file in &record.files {
             let _ = safe_target_path(&file.path)?;
             let source = store.mod_content_path(&record.id, &file.path);
@@ -313,6 +340,7 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         skipped_modified: skipped_modified.clone(),
         files: desired.len(),
         backed_up: new_backups.len(),
+        load_order,
         ..Default::default()
     };
 

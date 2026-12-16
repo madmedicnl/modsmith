@@ -459,3 +459,58 @@ fn unparseable_fomod_installs_tree_and_reports_reason() {
     assert!(fomod.reason.as_deref().unwrap_or("").contains("could not be parsed"));
     assert!(f.store.mod_content_path(&record.id, "meshes/a.nif").is_file());
 }
+
+#[test]
+fn default_category_order_controls_which_mod_wins_conflicts() {
+    let f = fixture();
+    let mut ids = Vec::new();
+    for (name, category, content) in [
+        ("UI", Some("UI / HUD"), b"ui".as_slice()),
+        ("Foundation", Some("FOUNDATION"), b"foundation".as_slice()),
+        ("Overwrite", Some("OVERWRITE"), b"overwrite".as_slice()),
+        ("Uncat", None, b"uncat".as_slice()),
+        ("Gameplay", Some("GAMEPLAY"), b"gameplay".as_slice()),
+    ] {
+        let archive = f.game.join(format!("{name}.zip"));
+        make_zip(&archive, &[("Data/meshes/shared.nif", content)]);
+        let record = f.store.add_archive(&archive, Some(name)).unwrap().record;
+        if let Some(cat) = category {
+            let updated = f.store.set_category(&record.id, Some(cat)).unwrap();
+            assert_eq!(updated.category.as_deref(), Some(cat));
+        }
+        ids.push(record.id);
+    }
+    f.store.create_profile("main", "fo4").unwrap();
+    for id in &ids {
+        f.store.enable_mod("main", id).unwrap(); // order: UI, Foundation, Overwrite, Uncat, Gameplay
+    }
+    let report = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    let order: Vec<(&str, &str)> = report
+        .load_order
+        .iter()
+        .map(|e| (e.name.as_str(), e.category.as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("Uncat", "UNCATEGORIZED"),
+            ("Foundation", "FOUNDATION"),
+            ("UI", "UI / HUD"),
+            ("Gameplay", "GAMEPLAY"),
+            ("Overwrite", "OVERWRITE"),
+        ]
+    );
+    assert_eq!(std::fs::read(f.data.join("meshes/shared.nif")).unwrap(), b"overwrite");
+
+    // Disabling OVERWRITE makes GAMEPLAY the winner, even though UI was enabled first.
+    f.store.disable_mod("main", &ids[2]).unwrap();
+    let report = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(std::fs::read(f.data.join("meshes/shared.nif")).unwrap(), b"gameplay");
+    assert_eq!(report.load_order.last().unwrap().name, "Gameplay");
+
+    // Recategorising GAMEPLAY to PATCHES still beats UI/HUD.
+    f.store.set_category(&ids[4], Some("PATCHES")).unwrap();
+    let report = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(report.load_order.last().unwrap().category, "PATCHES");
+    assert_eq!(std::fs::read(f.data.join("meshes/shared.nif")).unwrap(), b"gameplay");
+}
