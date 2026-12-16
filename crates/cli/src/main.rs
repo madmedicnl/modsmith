@@ -226,6 +226,9 @@ enum StudioCommand {
         /// Search directory for textures referenced by the built NIF (repeatable)
         #[arg(long = "asset-dir")]
         asset_dirs: Vec<PathBuf>,
+        /// FO4 BA2 archive to search for referenced textures (repeatable)
+        #[arg(long = "asset-ba2")]
+        asset_ba2s: Vec<PathBuf>,
         #[arg(long)]
         screenshot: Option<PathBuf>,
         #[arg(long, default_value_t = 800)]
@@ -1326,6 +1329,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 profile,
                 weights_nif,
                 asset_dirs,
+                asset_ba2s,
                 screenshot,
                 width,
                 height,
@@ -1486,20 +1490,26 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         Some(p)
                     };
                     let output_path = found.output_path.trim_matches('/');
-                    let asset_report = if asset_dirs.is_empty() {
+                    let asset_report = if asset_dirs.is_empty() && asset_ba2s.is_empty() {
                         None
                     } else {
                         let built_big = temp_dir.join(&variant_names[0].1);
                         let assets_root = temp_dir.join("assets_data");
                         Some(
-                            assets::bundle_nif_textures(&built_big, &assets_root, asset_dirs)
-                                .map_err(|e| CoreError::Other(e.to_string()))?,
+                            assets::bundle_nif_textures(
+                                &built_big,
+                                &assets_root,
+                                asset_dirs,
+                                asset_ba2s,
+                            )
+                            .map_err(|e| CoreError::Other(e.to_string()))?,
                         )
                     };
                     if let Some(report) = &asset_report {
                         assets_json = serde_json::json!({
                             "referenced": report.referenced,
                             "copied": report.copied,
+                            "copied_from_ba2": report.copied_from_ba2,
                             "missing": report.missing,
                         });
                     }

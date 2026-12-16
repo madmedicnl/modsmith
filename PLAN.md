@@ -284,6 +284,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - `Z`/`Y` = undo/redo van slider/preset-wijzigingen (snapshot van big- en small-waarden, max 100 stappen); `R` reset defaults en is zelf ook ongedaan te maken.
 - Wayland-smoke op CBBE NeverNude en op de synthetic GenWeights-testset (`weighted-bs`): beide 20 frames, exit 0.
 
+### Fase 4 — resultaten (deel 16: BA2-bronnen voor assetbundeling)
+- `assets.rs` kan textures nu ook uit FO4 BA2-archieven halen (`--asset-ba2 <file.ba2>`, herhaalbaar) via de `ba2`-crate (GNRL/DX10): BA2's worden eenmalig gemapt/geïndexeerd, keys case-insensitief gematcht (met directe hash-fallback), en gevonden bestanden worden naar `Data/<relpad>` geëxtraheerd. `assets.copied_from_ba2` in het rapport toont welke uit BA2 kwamen.
+- Loose `--asset-dir` heeft voorrang; ontbrekende textures worden in `assets.missing` gemeld. Unittest maakt een BA2, extraheert een DDS-entry en controleert de bytes.
+- Nog niet: ESP-recordbundeling (pluginrecords/FormIDs) voor een volledig los speelbaar item.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

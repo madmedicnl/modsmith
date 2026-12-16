@@ -2,6 +2,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use std::collections::HashMap;
+
+use ba2::fo4::{Archive, ArchiveKey, FileWriteOptions};
+use ba2::prelude::*;
+use ba2::ByteSlice;
+
 use crate::StudioError;
 use crate::nif::NifFile;
 
@@ -9,7 +15,57 @@ use crate::nif::NifFile;
 pub struct AssetBundleReport {
     pub referenced: usize,
     pub copied: Vec<String>,
+    pub copied_from_ba2: Vec<String>,
     pub missing: Vec<String>,
+}
+
+struct Ba2Source {
+    archive: Archive<'static>,
+    options: FileWriteOptions,
+    keys: HashMap<String, ArchiveKey<'static>>,
+}
+
+impl Ba2Source {
+    fn open(path: &Path) -> Result<Self, StudioError> {
+        let (archive, meta) = Archive::read(path)
+            .map_err(|e| StudioError::Invalid(format!("cannot read BA2 {}: {e}", path.display())))?;
+        let options: FileWriteOptions = meta.into();
+        let mut keys = HashMap::new();
+        for key in archive.keys() {
+            let name = key.name().to_str_lossy().replace('\\', "/").to_ascii_lowercase();
+            keys.insert(name, key.clone());
+        }
+        Ok(Self {
+            archive,
+            options,
+            keys,
+        })
+    }
+
+    fn extract(&self, rel: &str, dest: &Path) -> Result<bool, StudioError> {
+        let lower = rel.to_ascii_lowercase();
+        let key = if let Some(key) = self.keys.get(&lower) {
+            key.clone()
+        } else {
+            ArchiveKey::from(rel.as_bytes())
+        };
+        let Some(file) = self.archive.get(&key) else {
+            return Ok(false);
+        };
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = std::fs::File::create(dest)?;
+        file.write(&mut out, &self.options)
+            .map_err(|e| StudioError::Io(format!("writing {} from BA2: {e}", dest.display())))?;
+        Ok(true)
+    }
+}
+
+/// Extract one Data-relative file from a FO4 BA2 archive (GNRL/DX10).
+pub fn extract_asset_from_ba2(ba2_path: &Path, rel: &str, dest: &Path) -> Result<bool, StudioError> {
+    let source = Ba2Source::open(ba2_path)?;
+    source.extract(rel, dest)
 }
 
 /// Resolve a relative path under `base` matching existing directory/file names
@@ -46,9 +102,14 @@ pub fn bundle_nif_textures(
     nif_path: &Path,
     dest_data_root: &Path,
     search_dirs: &[PathBuf],
+    ba2_paths: &[PathBuf],
 ) -> Result<AssetBundleReport, StudioError> {
     let nif = NifFile::open(nif_path)?;
     let textures = nif.all_texture_paths()?;
+    let ba2_sources: Vec<Ba2Source> = ba2_paths
+        .iter()
+        .map(|path| Ba2Source::open(path))
+        .collect::<Result<_, _>>()?;
     let mut report = AssetBundleReport {
         referenced: textures.len(),
         ..Default::default()
@@ -88,10 +149,26 @@ pub fn bundle_nif_textures(
                 std::fs::copy(&source, &dest)?;
                 report.copied.push(rel);
             }
-            None => report.missing.push(rel),
+            None => {
+                let dest = dest_data_root.join(&rel);
+                let mut extracted = false;
+                for source in &ba2_sources {
+                    if source.extract(&rel, &dest)? {
+                        extracted = true;
+                        break;
+                    }
+                }
+                if extracted {
+                    report.copied.push(rel.clone());
+                    report.copied_from_ba2.push(rel);
+                } else {
+                    report.missing.push(rel);
+                }
+            }
         }
     }
     report.copied.sort();
+    report.copied_from_ba2.sort();
     report.missing.sort();
     Ok(report)
 }
@@ -109,6 +186,35 @@ mod tests {
         let found = resolve_ci(&tmp, "textures/actors/body.dds").unwrap();
         assert!(found.is_file());
         assert!(resolve_ci(&tmp, "textures/missing.dds").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+
+#[cfg(test)]
+mod ba2_tests {
+    use super::*;
+    use ba2::fo4::{ArchiveOptions, Chunk, File};
+
+    #[test]
+    fn extracts_asset_from_generated_ba2() {
+        let tmp = std::env::temp_dir().join(format!("modsmith-ba2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let ba2_path = tmp.join("test.ba2");
+        let chunk = Chunk::from_decompressed(b"DDS-test-bytes");
+        let file: File = [chunk].into_iter().collect();
+        let key: ArchiveKey = b"textures/test/body_d.dds".as_slice().into();
+        let archive: Archive = [(key, file)].into_iter().collect();
+        let mut out = std::fs::File::create(&ba2_path).unwrap();
+        archive.write(&mut out, &ArchiveOptions::default()).unwrap();
+        drop(out);
+        let dest = tmp.join("out/body_d.dds");
+        let extracted = extract_asset_from_ba2(&ba2_path, "textures/test/body_d.dds", &dest).unwrap();
+        assert!(extracted);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"DDS-test-bytes");
+        let missing = extract_asset_from_ba2(&ba2_path, "textures/none.dds", &dest).unwrap();
+        assert!(!missing);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

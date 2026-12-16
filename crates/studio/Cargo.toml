@@ -24,6 +24,7 @@ pollster = "0.4"
 png = "0.18"
 roxmltree = "0.20"
 ab_glyph = "0.2"
+ba2 = "3"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 wgpu = "27"
