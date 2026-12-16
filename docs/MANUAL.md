@@ -78,17 +78,18 @@ WINEDLLOVERRIDES="winhttp=n,b" bash -c 'args=("$@"); for i in "${!args[@]}"; do 
 
 Beide zijn nu gewone ModSmith-mods, zodat je ze via het profiel aan/uit zet:
 
-- **Creation Club Content** (`682b6e6fd1813b0e`): 123 bestanden voor de 41 CC-items die in `UserDownloadedContent.txt` actief waren (plugins + eigen BA2's). Uitzetten: `profiles disable fallout4 682b6e6fd1813b0e` → `deploy` → `plugins sync`. De CC-bestanden verdwijnen uit `Data/` en de CC-regels uit `UserDownloadedContent.txt`; weer aanzetten draait alles terug.
-- **27 Bethesda.net-mods** zijn elk een eigen store-mod (`<naam>`, o.a. `2lmcamping`, `3dscopes`, `broadwaydiner`, `dinoshelf`, `msf`, `v111canteen_s4vc02`, enz.), ge-enabled in de volgorde zoals de game ze had. Ze staan na de collectie-plugins in `Plugins.txt`. Individueel uit te zetten met `profiles disable fallout4 <mod-id>`; daarna `deploy` + `plugins sync`.
+- **Creation Club Content** (`682b6e6fd1813b0e`): 135 bestanden voor de 45 actieve CC-items (plugins + eigen BA2's). Uitzetten: `profiles disable fallout4 682b6e6fd1813b0e` → `deploy` → `plugins sync`. De CC-bestanden verdwijnen uit `Data/` en de CC-regels uit `UserDownloadedContent.txt`; weer aanzetten draait alles terug.
+- **46 Bethesda.net-mods** zijn elk een eigen store-mod (`<naam>`, o.a. `2lmcamping`, `3dscopes`, `broadwaydiner`, `dinoshelf`, `msf`, `v111canteen_s4vc02`, `wastelandresources`, enz.), ge-enabled in de volgorde zoals de game ze had. Ze staan na de collectie-plugins in `Plugins.txt`. Individueel uit te zetten met `profiles disable fallout4 <mod-id>`; daarna `deploy` + `plugins sync`.
 - **Dubbel**: de Bethesda-download van Settlement Management Software overschreef `mso_sms.esp`. De collectie levert `mso_sms.esp` + losse scripts; die versie is leidend. De Bethesda-bestanden (`mso_sms.esp`, `mso_sms - main.ba2`) staan veilig in `~/.local/share/modsmith/duplicates/mso_sms-bethesda/` en worden niet gedeployd.
-- **Onbeheerd gelaten**: 25 CC-BA2's die niet bij de 41 actieve CC-items horen (o.a. VR-varianten) en `Scripts/TS_Diagnostics/Fallback.pex` (runtime-bestand van Transfer Settlements). ModSmith raakt die niet aan.
+- Let op: `cclub - slocum joe's.esl` begint met `cc` maar is een Bethesda.net-mod, geen Creation Club; hij hoort bij de Bethesda-mods en staat in `Plugins.txt`.
+- **Onbeheerd gelaten**: 25 CC-BA2's uit de basisinstallatie die niet bij de actieve CC-items horen en `Scripts/TS_Diagnostics/Fallback.pex` (runtime-bestand van Transfer Settlements). ModSmith raakt die niet aan.
 
 ## 5. Huidige Fallout 4-profielstand
 
-- Profiel `fallout4`: 64 enabled mods = collectie `is2qjo` revisie 6 (36 mods na uitzetten van de bundel-PluginPreloader-config) + Creation Club Content + 27 Bethesda.net-mods.
-- 891 gedeployde bestanden (hardlinks), 0 conflicten.
-- `Plugins.txt`: 46 plugins met `*` (collectie eerst, daarna de Bethesda-mods in hun oorspronkelijke volgorde; `SKKFastStartNewGame.esp` actief).
-- `UserDownloadedContent.txt`: 6 DLC + 41 CC + 46 plugins.
+- Profiel `fallout4`: 83 enabled mods = collectie `is2qjo` revisie 6 (36 mods na uitzetten van de bundel-PluginPreloader-config) + Creation Club Content + 46 Bethesda.net-mods.
+- 939 gedeployde bestanden (hardlinks), 0 conflicten.
+- `Plugins.txt`: 65 plugins met `*` (collectie eerst, daarna de Bethesda-mods in hun oorspronkelijke volgorde; `SKKFastStartNewGame.esp` actief).
+- `UserDownloadedContent.txt`: 6 DLC + 45 CC + 65 plugins.
 - xSE PluginPreloader gebruikt de `ImportAddressHook`-config van mod 33946; de collectie-bundel `[Module 01 - Settings] PluginPreloader.zip` staat uit omdat de `OnThreadAttach`-variant de preloader liet crashen.
 - ReShade is nog niet actief; de installer staat in `Data/Tools/ReShade_Setup_6.7.1.exe` en moet eenmalig handmatig.
 

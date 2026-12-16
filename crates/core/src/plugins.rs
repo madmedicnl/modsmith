@@ -10,6 +10,26 @@ use crate::games;
 use crate::loadorder;
 use crate::store::{Store, write_json_atomic};
 
+/// Creation Club plugin names look like `ccBGSFO4001-...`, `ccFSVFO4001-...`,
+/// `ccZSEF04001-...` (cc + org letters + f[o0] + digits). Bethesda.net mods can
+/// also start with "cc" (e.g. "cclub - slocum joe's.esl") and are NOT CC content.
+pub fn is_cc_plugin_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if !lower.starts_with("cc") || bytes.len() < 6 {
+        return false;
+    }
+    for index in 2..bytes.len().saturating_sub(2).min(9) {
+        if bytes[index] == b'f'
+            && (bytes[index + 1] == b'o' || bytes[index + 1] == b'0')
+            && bytes[index + 2].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_plugin_name(name: &str) -> bool {
     Path::new(name)
         .extension()
@@ -154,9 +174,8 @@ pub fn sync_plugins(
             if entry.target.contains('/') || !is_plugin_name(&entry.target) {
                 continue;
             }
-            let lower = entry.target.to_ascii_lowercase();
-            if lower.starts_with("cc") {
-                cc_present.insert(lower, entry.target.clone());
+            if is_cc_plugin_name(&entry.target) {
+                cc_present.insert(entry.target.to_ascii_lowercase(), entry.target.clone());
                 continue;
             }
             entries_by_mod
@@ -351,7 +370,7 @@ fn sync_user_downloaded_content(
         let lower = name.to_ascii_lowercase();
         if lower.starts_with("dlc") {
             dlc_lines.push(raw.trim().to_owned());
-        } else if lower.starts_with("cc")
+        } else if is_cc_plugin_name(name)
             && is_plugin_name(name)
             && let Some(actual) = cc_present.get(&lower)
         {
@@ -395,4 +414,20 @@ fn sync_user_downloaded_content(
         atomic_write_text(&path, &out)?;
     }
     Ok(path)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::is_cc_plugin_name;
+
+    #[test]
+    fn distinguishes_cc_content_from_cc_prefixed_mods() {
+        assert!(is_cc_plugin_name("ccBGSFO4001-PipBoy(Black).esl"));
+        assert!(is_cc_plugin_name("ccfsvfo4004-vrworkshopgnrplaza.esl"));
+        assert!(is_cc_plugin_name("cczsef04001-bhouse.esm"));
+        assert!(is_cc_plugin_name("ccBGSFO4115-X02.esl"));
+        assert!(!is_cc_plugin_name("cclub - slocum joe's.esl"));
+        assert!(!is_cc_plugin_name("Normal.esp"));
+    }
 }

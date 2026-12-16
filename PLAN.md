@@ -189,6 +189,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Handleiding na installatie: `docs/MANUAL.md`.
 - Tests: 5 CLI + 12 unit + 22 integratie groen; clippy schoon.
 
+### Fase 3 — resultaten (deel 3: tweede downloadronde)
+- 19 nieuwe Bethesda.net-mods als eigen store-mods geadopteerd en in volgorde ge-enabled; 4 nieuwe CC-items (BFG + 3 VR-workshops) aan de CC-mod toegevoegd (nu 135 bestanden / 45 CC-items). `cclub - slocum joe's.esl` wordt herkend als Bethesda-mod, niet als CC (patroon `cc<org>f[o0]<cijfer>`).
+- Eindstand fallout4-profiel: 83 enabled mods, 939 gedeployde bestanden, `Plugins.txt` 65 plugins, `UserDownloadedContent.txt` 6 DLC + 45 CC + 65 plugins. 40 tests groen.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

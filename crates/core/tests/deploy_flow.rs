@@ -925,7 +925,7 @@ fn plugins_sync_manages_cc_content_in_user_downloaded_content() {
     std::fs::create_dir_all(&appdata).unwrap();
     std::fs::write(
         appdata.join("UserDownloadedContent.txt"),
-        "# This file is used by Fallout4 to keep track of your downloaded content.\n# Please do not modify this file.\n*DLCRobot.esm\n*ccOldMissing.esl\n*ccTest.esl\n",
+        "# This file is used by Fallout4 to keep track of your downloaded content.\n# Please do not modify this file.\n*DLCRobot.esm\n*ccOldMissing.esl\n*ccBGSFO4001-Test.esl\n",
     )
     .unwrap();
 
@@ -933,14 +933,14 @@ fn plugins_sync_manages_cc_content_in_user_downloaded_content() {
     make_zip(
         &cc,
         &[
-            ("Data/ccTest.esl", b"cc"),
-            ("Data/ccTest - main.ba2", b"ba2"),
-            ("Data/ccHelper.esm", b"helper"),
+            ("Data/ccBGSFO4001-Test.esl", b"cc"),
+            ("Data/ccBGSFO4001-Test - main.ba2", b"ba2"),
+            ("Data/ccBGSFO4002-Helper.esm", b"helper"),
         ],
     );
     let cc_mod = f.store.add_archive(&cc, Some("Creation Club Content")).unwrap().record;
     let normal = f.game.join("normal.zip");
-    make_zip(&normal, &[("Data/Normal.esp", b"esp")]);
+    make_zip(&normal, &[("Data/Normal.esp", b"esp"), ("Data/cclub - NotCc.esl", b"notcc")]);
     let normal_mod = f.store.add_archive(&normal, Some("Normal Mod")).unwrap().record;
     f.store.create_profile("main", "fo4").unwrap();
     f.store.enable_mod("main", &normal_mod.id).unwrap();
@@ -950,13 +950,15 @@ fn plugins_sync_manages_cc_content_in_user_downloaded_content() {
     let report = modsmith_core::plugins::sync_plugins(&f.store, "main", Some(&f.game), Some(&prefix), false).unwrap();
     let plugins_txt = std::fs::read_to_string(&report.plugins_txt).unwrap();
     assert!(plugins_txt.contains("*Normal.esp"));
-    assert!(!plugins_txt.contains("ccTest.esl"), "CC plugins must not be in Plugins.txt");
+    assert!(!plugins_txt.contains("ccBGSFO4001-Test.esl"), "CC plugins must not be in Plugins.txt");
+    assert!(plugins_txt.contains("*cclub - NotCc.esl"), "cc-prefixed normal mod stays in Plugins.txt");
     assert_eq!(report.cc_plugins.len(), 2);
     assert!(report.user_content_written);
     let udc = std::fs::read_to_string(appdata.join("UserDownloadedContent.txt")).unwrap();
     assert!(udc.contains("*DLCRobot.esm"));
-    assert!(udc.contains("*ccTest.esl"));
-    assert!(udc.contains("*ccHelper.esm"));
+    assert!(udc.contains("*ccBGSFO4001-Test.esl"));
+    assert!(udc.contains("*ccBGSFO4002-Helper.esm"));
+    assert!(udc.contains("*cclub - NotCc.esl"));
     assert!(udc.contains("*Normal.esp"));
     assert!(!udc.contains("ccOldMissing.esl"));
     assert!(appdata.join("UserDownloadedContent.txt.modsmith.bak").is_file());
@@ -966,8 +968,9 @@ fn plugins_sync_manages_cc_content_in_user_downloaded_content() {
     deploy(&f.store, "main", opts(&f.game)).unwrap();
     let report = modsmith_core::plugins::sync_plugins(&f.store, "main", Some(&f.game), Some(&prefix), false).unwrap();
     let udc = std::fs::read_to_string(appdata.join("UserDownloadedContent.txt")).unwrap();
-    assert!(!udc.contains("ccTest.esl"));
-    assert!(!udc.contains("ccHelper.esm"));
+    assert!(!udc.contains("ccBGSFO4001-Test.esl"));
+    assert!(!udc.contains("ccBGSFO4002-Helper.esm"));
+    assert!(udc.contains("*cclub - NotCc.esl"));
     assert!(udc.contains("*DLCRobot.esm"));
     assert!(udc.contains("*Normal.esp"));
     assert!(report.cc_plugins.is_empty());
