@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config;
 
@@ -24,7 +24,7 @@ pub enum NexusError {
     Http { status: u16, body: String },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct UserValidation {
     pub name: Option<String>,
     pub is_premium: bool,

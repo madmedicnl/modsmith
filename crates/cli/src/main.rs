@@ -1,9 +1,14 @@
 use clap::{Parser, Subcommand};
-use modsmith_core::nexus::NexusClient;
+use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
+
+const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Parser)]
 #[command(name = "modsmith", version, about = "Linux-native mod manager and 3D studio")]
 struct Cli {
+    /// Emit a single machine-readable JSON envelope on stdout
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -25,23 +30,53 @@ enum NexusCommand {
 
 fn main() {
     let cli = Cli::parse();
-    let result = match cli.command {
-        Command::Nexus {
-            command: NexusCommand::Status,
-        } => nexus_status(),
-    };
-    if let Err(error) = result {
-        eprintln!("error: {error}");
-        std::process::exit(1);
+    match run(&cli) {
+        Ok(Output::NexusStatus(user)) => {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"schema": SCHEMA_VERSION, "ok": true, "data": user})
+                );
+            } else {
+                let name = user.name.as_deref().unwrap_or("(no name)");
+                println!("user: {name} (id {})", user.user_id);
+                println!("premium: {}", user.is_premium);
+                println!("supporter: {}", user.is_supporter);
+            }
+        }
+        Err(error) => {
+            let (code, exit_code) = match error.downcast_ref::<NexusError>() {
+                Some(NexusError::MissingKey(_) | NexusError::KeyFile { .. }) => ("config", 2),
+                _ => ("error", 1),
+            };
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema": SCHEMA_VERSION,
+                        "ok": false,
+                        "error": {"code": code, "message": error.to_string()}
+                    })
+                );
+            } else {
+                eprintln!("error: {error}");
+            }
+            std::process::exit(exit_code);
+        }
     }
 }
 
-fn nexus_status() -> Result<(), Box<dyn std::error::Error>> {
-    let client = NexusClient::from_config()?;
-    let user = client.validate_user()?;
-    let name = user.name.as_deref().unwrap_or("(no name)");
-    println!("user: {name} (id {})", user.user_id);
-    println!("premium: {}", user.is_premium);
-    println!("supporter: {}", user.is_supporter);
-    Ok(())
+enum Output {
+    NexusStatus(UserValidation),
+}
+
+fn run(cli: &Cli) -> Result<Output, Box<dyn std::error::Error>> {
+    match &cli.command {
+        Command::Nexus {
+            command: NexusCommand::Status,
+        } => {
+            let client = NexusClient::from_config()?;
+            Ok(Output::NexusStatus(client.validate_user()?))
+        }
+    }
 }

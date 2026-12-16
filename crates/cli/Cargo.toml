@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 modsmith-core = { path = "../core" }
+serde_json = "1"
 
 [lints]
 workspace = true
