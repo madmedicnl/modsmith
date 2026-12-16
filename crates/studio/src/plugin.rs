@@ -452,6 +452,10 @@ pub struct ClothingPluginSpec {
     pub value: u32,
     /// Item weight.
     pub weight: f32,
+    /// Optional male/default first-person mesh path (ARMA `MOD4`), relative to `Data\Meshes`.
+    pub first_person_male: Option<String>,
+    /// Optional female first-person mesh path (ARMA `MOD5`); defaults to `first_person_male`.
+    pub first_person_female: Option<String>,
     /// ARMO armor slot mask (`BOD2`), default `0x7C8` (full outfit slots).
     pub slot_mask: u32,
     /// Crafting ingredients (defaults to 4 cloth when empty).
@@ -473,6 +477,8 @@ impl ClothingPluginSpec {
             model_female: None,
             value: 50,
             weight: 1.0,
+            first_person_male: None,
+            first_person_female: None,
             slot_mask: 0x7C8,
             components: Vec::new(),
             category_name: "Clothing".to_owned(),
@@ -495,6 +501,8 @@ pub struct ClothingPluginReport {
     pub editor_id: String,
     pub model_male: String,
     pub model_female: String,
+    pub first_person_male: Option<String>,
+    pub first_person_female: Option<String>,
     pub armor_form_id: u32,
     pub armor_addon_form_id: u32,
     pub recipe_form_id: u32,
@@ -503,6 +511,7 @@ pub struct ClothingPluginReport {
     pub station_form_id: u32,
     pub components: Vec<RecipeComponent>,
     pub record_signatures: BTreeMap<String, usize>,
+    pub warnings: Vec<String>,
 }
 
 /// Minimal 20-byte FO4 model texture-data block used by ARMO/ARMA subrecords
@@ -538,6 +547,26 @@ pub fn write_clothing_plugin(
         Some(path) if !path.trim().is_empty() => normalize_armor_model_path(path)?,
         _ => model_male.clone(),
     };
+    let first_person_male = match spec.first_person_male.as_deref() {
+        Some(path) if !path.trim().is_empty() => Some(normalize_armor_model_path(path)?),
+        _ => None,
+    };
+    let first_person_female_input = match spec.first_person_female.as_deref() {
+        Some(path) if !path.trim().is_empty() => Some(normalize_armor_model_path(path)?),
+        _ => None,
+    };
+    if first_person_female_input.is_some() && first_person_male.is_none() {
+        return Err(StudioError::Invalid(
+            "a female first-person model requires a male/default first-person model".to_owned(),
+        ));
+    }
+    let first_person_female = first_person_female_input.or_else(|| first_person_male.clone());
+    let mut warnings = Vec::new();
+    if first_person_male.is_none() {
+        warnings.push(
+            "no first-person model (ARMA MOD4/MOD5) provided; arms/outfit may not render correctly in first-person view".to_owned(),
+        );
+    }
     let editor_root = match spec.editor_id.as_deref() {
         Some(id) => validate_editor_root(id.trim())?,
         None => default_editor_root(name),
@@ -585,6 +614,14 @@ pub fn write_clothing_plugin(
     arma = arma.field(&sig, data).field(b"MO2T", fo4_model_extra_data());
     let (sig, data) = zstring_field(b"MOD3", &model_female, "female model path")?;
     arma = arma.field(&sig, data).field(b"MO3T", fo4_model_extra_data());
+    if let Some(first_person) = &first_person_male {
+        let (sig, data) = zstring_field(b"MOD4", first_person, "male first-person model path")?;
+        arma = arma.field(&sig, data).field(b"MO4T", fo4_model_extra_data());
+    }
+    if let Some(first_person) = &first_person_female {
+        let (sig, data) = zstring_field(b"MOD5", first_person, "female first-person model path")?;
+        arma = arma.field(&sig, data).field(b"MO5T", fo4_model_extra_data());
+    }
 
     let mut armo = Record::new(b"ARMO", FID_ARMO);
     let (sig, data) = zstring_field(b"EDID", &edid_armo, "armor editor ID")?;
@@ -681,6 +718,8 @@ pub fn write_clothing_plugin(
         editor_id: editor_root,
         model_male,
         model_female,
+        first_person_male,
+        first_person_female,
         armor_form_id: FID_ARMO,
         armor_addon_form_id: FID_ARMA,
         recipe_form_id: FID_COBJ,
@@ -689,6 +728,7 @@ pub fn write_clothing_plugin(
         station_form_id: FO4_WORKBENCH_CHEMLAB,
         components,
         record_signatures: info.record_signatures,
+        warnings,
     };
     Ok(report)
 }
@@ -703,11 +743,19 @@ mod tests {
         let mut spec = ClothingPluginSpec::new("My Mashup Outfit", r"Meshes\Armor\MyOutfit\outfit.nif");
         spec.weight = 1.5;
         spec.value = 75;
+        spec.first_person_male = Some(r"Meshes\Armor\MyOutfit\outfit_1st.nif".to_owned());
+        spec.first_person_female = Some(r"Meshes\Armor\MyOutfit\outfit_1st_f.nif".to_owned());
         let report = write_clothing_plugin(&tmp, &spec).unwrap();
         assert!(report.is_light && report.is_master);
         assert_eq!(report.masters, vec!["Fallout4.esm".to_owned()]);
         assert_eq!(report.model_male, r"Armor\MyOutfit\outfit.nif");
         assert_eq!(report.model_female, report.model_male);
+        assert_eq!(report.first_person_male.as_deref(), Some(r"Armor\MyOutfit\outfit_1st.nif"));
+        assert_eq!(
+            report.first_person_female.as_deref(),
+            Some(r"Armor\MyOutfit\outfit_1st_f.nif")
+        );
+        assert!(report.warnings.is_empty());
         assert_eq!(report.station_form_id, FO4_WORKBENCH_CHEMLAB);
         assert_eq!(report.record_signatures.get("ARMA"), Some(&1));
         assert_eq!(report.record_signatures.get("ARMO"), Some(&1));
@@ -722,6 +770,25 @@ mod tests {
         assert_eq!(modl.hex, "01 08 00 01");
         let mod2 = fields.iter().find(|f| f.signature == "MOD2").unwrap();
         assert_eq!(mod2.text.as_deref(), Some(r"Armor\MyOutfit\outfit.nif"));
+
+        let armas = dump_plugin_records(&tmp, "ARMA", 1).unwrap();
+        let arma_fields = &armas[0].fields;
+        assert_eq!(
+            arma_fields
+                .iter()
+                .find(|f| f.signature == "MOD4")
+                .and_then(|f| f.text.as_deref()),
+            Some(r"Armor\MyOutfit\outfit_1st.nif")
+        );
+        assert_eq!(
+            arma_fields
+                .iter()
+                .find(|f| f.signature == "MOD5")
+                .and_then(|f| f.text.as_deref()),
+            Some(r"Armor\MyOutfit\outfit_1st_f.nif")
+        );
+        assert!(arma_fields.iter().any(|f| f.signature == "MO4T"));
+        assert!(arma_fields.iter().any(|f| f.signature == "MO5T"));
 
         let cobj = dump_plugin_records(&tmp, "COBJ", 1).unwrap();
         let fields = &cobj[0].fields;
@@ -758,6 +825,24 @@ mod tests {
             r"Armor\X.nif"
         );
         assert!(normalize_armor_model_path("Meshes/../evil.nif").is_err());
+    }
+
+    #[test]
+    fn clothing_plugin_without_first_person_warns_and_rejects_orphan_female() {
+        let tmp = std::env::temp_dir().join(format!("modsmith-clothing-fp-{}.esl", std::process::id()));
+        let spec = ClothingPluginSpec::new("No First Person", "Armor/X.nif");
+        let report = write_clothing_plugin(&tmp, &spec).unwrap();
+        assert!(report.first_person_male.is_none());
+        assert!(report.first_person_female.is_none());
+        assert_eq!(report.warnings.len(), 1);
+        let armas = dump_plugin_records(&tmp, "ARMA", 1).unwrap();
+        assert!(!armas[0].fields.iter().any(|f| f.signature == "MOD4"));
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut bad = ClothingPluginSpec::new("Bad FP", "Armor/X.nif");
+        bad.first_person_female = Some("Armor/X_1st_f.nif".to_owned());
+        assert!(write_clothing_plugin(&tmp, &bad).is_err());
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

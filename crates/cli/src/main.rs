@@ -165,6 +165,12 @@ enum StudioCommand {
         /// Female NIF path relative to Data/Meshes (defaults to --model)
         #[arg(long)]
         model_female: Option<String>,
+        /// Optional first-person NIF path relative to Data/Meshes (ARMA MOD4; used for both genders unless female flag is given)
+        #[arg(long)]
+        first_person_model: Option<String>,
+        /// Optional separate female first-person NIF path (ARMA MOD5)
+        #[arg(long)]
+        first_person_female_model: Option<String>,
         /// Base editor ID (default ModSmith_<sanitized name>)
         #[arg(long)]
         editor_id: Option<String>,
@@ -308,6 +314,12 @@ enum StudioCommand {
         /// Recipe category display name at the chemistry station
         #[arg(long, default_value = "Clothing")]
         craft_category: String,
+        /// Optional first-person NIF copied into the mod for --craft-name (ARMA MOD4; also used for female unless female flag given)
+        #[arg(long)]
+        first_person_nif: Option<PathBuf>,
+        /// Optional separate female first-person NIF for --craft-name (ARMA MOD5)
+        #[arg(long)]
+        first_person_female_nif: Option<PathBuf>,
         /// Search directory for textures referenced by the built NIF (repeatable)
         #[arg(long = "asset-dir")]
         asset_dirs: Vec<PathBuf>,
@@ -1240,6 +1252,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 name,
                 model,
                 model_female,
+                first_person_model,
+                first_person_female_model,
                 editor_id,
                 value,
                 weight,
@@ -1277,6 +1291,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut spec = plugin::ClothingPluginSpec::new(name, model);
                 spec.model_female = model_female.clone();
+                spec.first_person_male = first_person_model.clone();
+                spec.first_person_female = first_person_female_model.clone();
                 spec.editor_id = editor_id.clone();
                 spec.value = *value;
                 spec.weight = *weight;
@@ -1299,6 +1315,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     report.station_form_id,
                     report.bytes
                 );
+                let human = if report.warnings.is_empty() {
+                    human
+                } else {
+                    format!("{human} ({})", report.warnings.join("; "))
+                };
                 let mut output = json_output(&report)?;
                 output.human = human;
                 Ok(output)
@@ -1587,6 +1608,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 craft_value,
                 craft_weight,
                 craft_category,
+                first_person_nif,
+                first_person_female_nif,
                 asset_dirs,
                 asset_ba2s,
                 screenshot,
@@ -1669,6 +1692,21 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 if craft_name.is_some() && mod_name.is_none() {
                     return Err(CoreError::Invalid(
                         "--craft-name requires --install-mod <name> (or --profile)".to_owned(),
+                    )
+                    .into());
+                }
+                if (first_person_nif.is_some() || first_person_female_nif.is_some())
+                    && craft_name.is_none()
+                {
+                    return Err(CoreError::Invalid(
+                        "--first-person-nif/--first-person-female-nif require --craft-name"
+                            .to_owned(),
+                    )
+                    .into());
+                }
+                if first_person_female_nif.is_some() && first_person_nif.is_none() {
+                    return Err(CoreError::Invalid(
+                        "--first-person-female-nif requires --first-person-nif".to_owned(),
                     )
                     .into());
                 }
@@ -1803,20 +1841,21 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         }
                         let normalized_output_path = output_path.replace('\\', "/");
                         let normalized_output_path = normalized_output_path.trim_matches('/');
-                        let mesh_relative = if normalized_output_path
+                        let mesh_dir_relative = if normalized_output_path
                             .get(..7)
                             .is_some_and(|head| head.eq_ignore_ascii_case("meshes/"))
                         {
-                            format!(
-                                "{}/{}",
-                                &normalized_output_path[7..],
-                                variant_names[0].1
-                            )
+                            normalized_output_path[7..].trim_matches('/').to_owned()
                         } else {
                             return Err(CoreError::Invalid(format!(
                                 "--craft-name requires the slider set's OutputPath to be under Meshes/ (got '{output_path}')"
                             ))
                             .into());
+                        };
+                        let mesh_relative = if mesh_dir_relative.is_empty() {
+                            variant_names[0].1.clone()
+                        } else {
+                            format!("{mesh_dir_relative}/{}", variant_names[0].1)
                         };
                         let parsed_components = craft_components
                             .iter()
@@ -1835,11 +1874,53 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         spec.author = Some("ModSmith".to_owned());
                         spec.description =
                             Some("Craftable clothing generated by ModSmith Studio".to_owned());
+                        let mut extra_files: Vec<(String, PathBuf)> = Vec::new();
+                        if let Some(male_fp) = first_person_nif.as_ref() {
+                            if !male_fp.is_file() {
+                                return Err(CoreError::NotFound(format!(
+                                    "first-person NIF not found: {}",
+                                    male_fp.display()
+                                ))
+                                .into());
+                            }
+                            let base_stem = found
+                                .output_file
+                                .trim_end_matches(".nif")
+                                .trim_end_matches(".NIF");
+                            let male_name = format!("{base_stem}_1st.nif");
+                            let relative_dir = if mesh_dir_relative.is_empty() {
+                                "Meshes".to_owned()
+                            } else {
+                                format!("Meshes/{mesh_dir_relative}")
+                            };
+                            let model_dir = if mesh_dir_relative.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{mesh_dir_relative}/")
+                            };
+                            extra_files.push((format!("{relative_dir}/{male_name}"), male_fp.clone()));
+                            spec.first_person_male = Some(format!("{model_dir}{male_name}"));
+                            if let Some(female_fp) = first_person_female_nif.as_ref() {
+                                if !female_fp.is_file() {
+                                    return Err(CoreError::NotFound(format!(
+                                        "female first-person NIF not found: {}",
+                                        female_fp.display()
+                                    ))
+                                    .into());
+                                }
+                                let female_name = format!("{base_stem}_1st_f.nif");
+                                extra_files.push((
+                                    format!("{relative_dir}/{female_name}"),
+                                    female_fp.clone(),
+                                ));
+                                spec.first_person_female = Some(format!("{model_dir}{female_name}"));
+                            }
+                        }
                         let plugin_path = temp_dir.join(&filename);
                         let mut report = plugin::write_clothing_plugin(&plugin_path, &spec)
                             .map_err(|e| CoreError::Other(e.to_string()))?;
                         report.path = format!("Data/{filename}");
-                        Some((filename, plugin_path, report))
+                        Some((filename, plugin_path, report, extra_files))
                     } else {
                         None
                     };
@@ -1897,13 +1978,22 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 std::fs::File::open(esl_path).map_err(CoreError::from)?;
                             std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
                         }
-                        if let Some((filename, plugin_path, _)) = &craft_entry {
+                        if let Some((filename, plugin_path, _, extra_files)) = &craft_entry {
                             writer
                                 .start_file(format!("Data/{filename}"), options)
                                 .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
                             let mut source =
                                 std::fs::File::open(plugin_path).map_err(CoreError::from)?;
                             std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
+                            for (entry_rel, source_path) in extra_files {
+                                writer
+                                    .start_file(format!("Data/{entry_rel}"), options)
+                                    .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
+                                let mut source =
+                                    std::fs::File::open(source_path).map_err(CoreError::from)?;
+                                std::io::copy(&mut source, &mut writer)
+                                    .map_err(CoreError::from)?;
+                            }
                         }
                         writer
                             .finish()
@@ -1932,10 +2022,10 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         store.enable_mod(profile_name, &record.id)?;
                         enabled_in = Some(profile_name.clone());
                     }
-                    if let Some((filename, _, report)) = &craft_entry {
+                    if let Some((filename, _, report, _)) = &craft_entry {
                         craft_json = serde_json::to_value(report).map_err(CoreError::from)?;
                         human_extra = format!(
-                            ", installed mod {} '{}'{} and {} plugin {} (craftable '{}' at {:08X})",
+                            ", installed mod {} '{}'{} and {} plugin {} (craftable '{}' at {:08X}){}",
                             record.id,
                             record.name,
                             enabled_in
@@ -1945,7 +2035,12 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             if report.is_light { "light ESL" } else { "ESP" },
                             filename,
                             report.full_name,
-                            report.station_form_id
+                            report.station_form_id,
+                            if report.first_person_male.is_some() {
+                                ", first-person NIF included"
+                            } else {
+                                ", warning: no first-person NIF"
+                            }
                         );
                     } else {
                         human_extra = format!(

@@ -369,6 +369,8 @@ fn cli_studio_clothing_plugin() {
             "Mijn Outfit",
             "--model",
             "Meshes/Armor/MyOutfit/outfit.nif",
+            "--first-person-model",
+            "Meshes/Armor/MyOutfit/outfit_1st.nif",
             "--component",
             "001223C7:4",
             "--value",
@@ -382,6 +384,15 @@ fn cli_studio_clothing_plugin() {
     assert_eq!(v["data"]["is_light"], true);
     assert_eq!(v["data"]["masters"][0], "Fallout4.esm");
     assert_eq!(v["data"]["model_male"], r"Armor\MyOutfit\outfit.nif");
+    assert_eq!(
+        v["data"]["first_person_male"],
+        r"Armor\MyOutfit\outfit_1st.nif"
+    );
+    assert_eq!(
+        v["data"]["first_person_female"],
+        r"Armor\MyOutfit\outfit_1st.nif"
+    );
+    assert_eq!(v["data"]["warnings"].as_array().unwrap().len(), 0);
     assert_eq!(v["data"]["station_form_id"], 0x0010_2158u32);
     assert_eq!(v["data"]["record_signatures"]["ARMO"], 1);
     assert_eq!(v["data"]["record_signatures"]["ARMA"], 1);
@@ -410,4 +421,13 @@ fn cli_studio_clothing_plugin() {
     assert_eq!(field_hex("CNAM"), "02 08 00 01");
     assert_eq!(field_hex("BNAM"), "58 21 10 00");
     assert_eq!(field_hex("FNAM"), "00 08 00 01");
+
+    let (code, v) = run(
+        &store,
+        &["studio", "plugin-records", "--file", out_s, "--sig", "ARMA", "--limit", "1"],
+    );
+    assert_eq!(code, 0, "{v}");
+    let arma_fields = v["data"]["records"][0]["fields"].as_array().unwrap();
+    let has_sig = |sig: &str| arma_fields.iter().any(|f| f["signature"] == sig);
+    assert!(has_sig("MOD4") && has_sig("MO4T") && has_sig("MOD5") && has_sig("MO5T"));
 }

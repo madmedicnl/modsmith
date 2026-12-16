@@ -156,7 +156,8 @@ modsmith --json studio build --dir ~/Projects/modsmith-studio/MechanistArm \
 - `--weights-nif <geschilderde.nif>` neemt de bone-weights uit een met de GUI/`weights-paint` bewerkte NIF over in de build (shape-naam + gelijk vertexaantal; anders gemeld in `weights.shapes_skipped`).
 - `--install-mod` maakt een mod in OUTFITS & APPEARANCE met het gebouwde NIF + TRI op `Data/<OutputPath>/<OutputFile>.nif/.tri`. De NIF krijgt `BODYTRI`-extra-data en dynamic-vlaggen; UV-morphs gaan mee in de TRI. Met `--asset-dir <map>` (herhaalbaar, bijv. de bronmod-map of game-`Data`) worden de texturen die de NIF noemt case-insensitief opgezocht en mee in de mod gezet; met `--asset-ba2 <bestand.ba2>` (herhaalbaar) worden ze ook uit FO4 BA2-archieven geëxtraheerd (`assets.copied_from_ba2`). Ontbrekende textures staan in `assets.missing`.
 - **Craftbare kleding (chemie-station)**: voeg `--craft-name "<naam>"` toe aan `studio build` (met `--install-mod`) om naast het NIF/TRI ook een Fallout 4-plugin (`<naam>.esl` of `--craft-plugin <naam>.esp`) te genereren. Die bevat een `ARMO`-item met `FULL` = de opgegeven naam, een `ARMA`-record voor het gebouwde NIF en een `COBJ`-recept bij `WorkbenchChemlab` (chemie-station) dat het item maakt. Standaard kost het recept 4× cloth (`--craft-component 001223C7:4`; herhaalbaar, hex-FormID: aantal); `--craft-value`, `--craft-weight`, `--craft-category` en `--craft-editor-id` zijn optioneel. De plugin wordt automatisch als master `Fallout4.esm` geschreven (light ESL of gewone ESP) en in `Data/` van de mod gezet; na `deploy` + `plugins sync` staat hij in `Plugins.txt`.
-- Nog niet: aparte first-person NIF-varianten in het ARMA-record (hetzelfde NIF wordt voor male/female gebruikt), BGSM-materialen en geavanceerde armor-mods; de plugin-records zijn gevalideerd tegen echte FO4-records maar de crafting in-game moet nog worden getest. Zonder `--craft-name` is `--install-mod` nog steeds een asset-override (geen nieuw item).
+- **First-person**: Fallout 4 rendert first-person armen/lijf apart; een nette outfit hoort daarom first-person modellen te hebben. Geef die mee met `--first-person-nif <bestand>` (ARMA `MOD4`, ook gebruikt voor `MOD5` als er geen aparte female-variant is) en optioneel `--first-person-female-nif <bestand>` (ARMA `MOD5`). `studio build` kopieert ze als `<OutputFile>_1st.nif` / `<OutputFile>_1st_f.nif` naar `Data/Meshes/...` en schrijft `MOD4`/`MO4T` + `MOD5`/`MO5T`; zonder first-person NIF staat er een waarschuwing in `craft.warnings` (en in de human-output) in plaats van stil een ontbrekend model te noemen. BodySlide genereert zelf meestal geen first-person mesh; gebruik bijvoorbeeld de `1stPerson...nif` van de body/outfit-bron.
+- Nog niet: BGSM-materialen en geavanceerde armor-mods; de plugin-records zijn gevalideerd tegen echte FO4-records maar de crafting en first-person weergave in-game moeten nog worden getest. Zonder `--craft-name` is `--install-mod` nog steeds een asset-override (geen nieuw item).
 
 ## 7c. Conforming: outfit laten volgen op de body (Studio)
 
@@ -209,7 +210,8 @@ Een kleding-mashup craftbaar maken als aparte mod:
 ```sh
 modsmith --json studio build --dir ~/Projects/modsmith-studio/MijnOutfit \
     --set "Mijn Outfit" --install-mod "Mijn Outfit" --profile fallout4 \
-    --craft-name "Mijn Outfit" --craft-component 001223C7:4
+    --craft-name "Mijn Outfit" --craft-component 001223C7:4 \
+    --first-person-nif "/pad/kleding/1stPersonFemaleBody.nif"
 modsmith --json deploy --profile fallout4
 modsmith --json plugins sync --profile fallout4
 ```
@@ -219,10 +221,11 @@ Losse plugin-generatie (zonder Studio-build):
 ```sh
 modsmith --json studio plugin-clothing --out MijnOutfit.esl \
     --name "Mijn Outfit" --model "Armor/MyOutfit/outfit.nif" \
+    --first-person-model "Armor/MyOutfit/outfit_1st.nif" \
     --value 60 --weight 1.5 --component 001223C7:4
 ```
 
-- `ARMO` krijgt `FULL="<naam>"`, `ARMA` verwijst naar het NIF onder `Data\Meshes`; het `COBJ`-recept gebruikt `BNAM=00102158` (`WorkbenchChemlab`, chemie-station) en maakt het zojuist aangemaakte `ARMO`-item. `.esl` schrijft een light master (eigen FormIDs `01000800+`), `.esp` een gewone plugin; master is alleen `Fallout4.esm`.
+- `ARMO` krijgt `FULL="<naam>"`, `ARMA` verwijst naar het NIF onder `Data\Meshes` (`MOD2`/`MOD3`) en eventueel first-person (`MOD4`/`MOD5`); het `COBJ`-recept gebruikt `BNAM=00102158` (`WorkbenchChemlab`, chemie-station) en maakt het zojuist aangemaakte `ARMO`-item. `.esl` schrijft een light master (eigen FormIDs `01000800+`), `.esp` een gewone plugin; master is alleen `Fallout4.esm`.
 - Recept-ingrediënten zijn hex-FormIDs met aantal, bijvoorbeeld `--component 001223C7:4` (4× cloth); default is 4× cloth.
 - Roep voor inspectie aan:
 
