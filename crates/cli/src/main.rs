@@ -9,6 +9,7 @@ use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
 use modsmith_core::nxm;
 use modsmith_core::plugins;
 use modsmith_core::store::Store;
+use modsmith_studio::{morph, render, slider};
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -92,6 +93,57 @@ enum Command {
     Plugins {
         #[command(subcommand)]
         command: PluginsCommand,
+    },
+    /// Native BodySlide/Outfit Studio core (Wayland/wgpu, no X11)
+    Studio {
+        #[command(subcommand)]
+        command: StudioCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum StudioCommand {
+    /// List BodySlide slider sets under a BodySlide directory
+    Slidersets {
+        /// BodySlide data directory (contains SliderSets/ and ShapeData/)
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Show sliders and data references of one slider set
+    Show {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        set: String,
+        /// Only show sliders whose name contains this text
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// List slider presets from SliderPresets/
+    Presets {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        set: Option<String>,
+    },
+    /// Apply slider morphs and optionally render an offscreen preview PNG
+    Morph {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        set: String,
+        #[arg(long)]
+        preset: Option<String>,
+        /// Slider value in percent, e.g. --value Breasts=40 (repeatable)
+        #[arg(long = "value")]
+        values: Vec<String>,
+        /// Write a rendered preview PNG (wgpu; works without DISPLAY/XWayland)
+        #[arg(long)]
+        screenshot: Option<PathBuf>,
+        #[arg(long, default_value_t = 800)]
+        width: u32,
+        #[arg(long, default_value_t = 600)]
+        height: u32,
     },
 }
 
@@ -680,6 +732,184 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 }
             }
         }
+        Command::Studio { command } => match command {
+            StudioCommand::Slidersets { dir } => {
+                let sets = slider::load_slider_sets(dir)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let list: Vec<serde_json::Value> = sets
+                    .values()
+                    .map(|set| {
+                        serde_json::json!({
+                            "name": set.name,
+                            "data_folder": set.data_folder,
+                            "source_file": set.source_file,
+                            "sliders": set.sliders.len(),
+                            "shapes": set.shapes.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                let human = list
+                    .iter()
+                    .map(|v| {
+                        format!(
+                            "{}  ({} sliders, shapes: {})",
+                            v["name"].as_str().unwrap_or(""),
+                            v["sliders"],
+                            v["shapes"]
+                                .as_array()
+                                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
+                                .unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(Output {
+                    data: serde_json::json!({ "sets": list }),
+                    human,
+                })
+            }
+            StudioCommand::Show { dir, set, filter } => {
+                let sets = slider::load_slider_sets(dir)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let found = sets
+                    .values()
+                    .find(|s| s.name.eq_ignore_ascii_case(set))
+                    .ok_or_else(|| CoreError::NotFound(format!("slider set '{set}' not found")))?;
+                let mut data = serde_json::to_value(found).map_err(CoreError::from)?;
+                if let Some(filter) = filter {
+                    let filter_lower = filter.to_ascii_lowercase();
+                    let filtered: Vec<_> = found
+                        .sliders
+                        .iter()
+                        .filter(|s| s.name.to_ascii_lowercase().contains(&filter_lower))
+                        .cloned()
+                        .collect();
+                    data["sliders"] = serde_json::to_value(&filtered).map_err(CoreError::from)?;
+                }
+                let human = found
+                    .sliders
+                    .iter()
+                    .filter(|s| {
+                        filter
+                            .as_deref()
+                            .is_none_or(|f| s.name.to_ascii_lowercase().contains(&f.to_ascii_lowercase()))
+                    })
+                    .map(|s| {
+                        format!(
+                            "{}  default={} invert={} zap={} hidden={} data_targets={}",
+                            s.name,
+                            s.default_value,
+                            s.invert,
+                            s.zap,
+                            s.hidden,
+                            s.data.iter().map(|d| d.target.as_str()).collect::<Vec<_>>().join(",")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(Output { data, human })
+            }
+            StudioCommand::Presets { dir, set } => {
+                let presets: Vec<_> = slider::load_presets(dir)
+                    .into_iter()
+                    .filter(|p| {
+                        set.as_deref().is_none_or(|name| {
+                            p.name.eq_ignore_ascii_case(name) || p.set.eq_ignore_ascii_case(name)
+                        })
+                    })
+                    .collect();
+                let human = presets
+                    .iter()
+                    .map(|p| format!("{}  (set: {}, {} values)", p.name, p.set, p.values.len()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(Output {
+                    data: serde_json::json!({ "presets": presets }),
+                    human,
+                })
+            }
+            StudioCommand::Morph {
+                dir,
+                set,
+                preset,
+                values,
+                screenshot,
+                width,
+                height,
+            } => {
+                let sets = slider::load_slider_sets(dir)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let found = sets
+                    .values()
+                    .find(|s| s.name.eq_ignore_ascii_case(set))
+                    .ok_or_else(|| CoreError::NotFound(format!("slider set '{set}' not found")))?;
+                let mut explicit: std::collections::BTreeMap<String, f32> =
+                    std::collections::BTreeMap::new();
+                let mut preset_used: Option<String> = None;
+                if let Some(preset_name) = preset {
+                    let all_presets = slider::load_presets(dir);
+                    let found_preset = all_presets
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(preset_name))
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!("preset '{preset_name}' not found"))
+                        })?;
+                    let preset_map: std::collections::BTreeMap<String, f32> = found_preset
+                        .values
+                        .iter()
+                        .filter(|(_, _, size)| !size.eq_ignore_ascii_case("small"))
+                        .map(|(name, value, _)| (name.clone(), *value))
+                        .collect();
+                    explicit.extend(preset_map);
+                    preset_used = Some(found_preset.name.clone());
+                }
+                for pair in values {
+                    let Some((name, value)) = pair.split_once('=') else {
+                        return Err(CoreError::Invalid(format!(
+                            "invalid --value '{pair}' (expected Name=Percent)"
+                        ))
+                        .into());
+                    };
+                    let value: f32 = value.parse().map_err(|_| {
+                        CoreError::Invalid(format!("invalid slider value '{value}'"))
+                    })?;
+                    explicit.insert(name.trim().to_owned(), value);
+                }
+                let preset_values = explicit.clone();
+                let result = morph::build_morphed(dir, found, &explicit, &preset_values)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let screenshot_str = if let Some(path) = screenshot {
+                    render::render_meshes_to_png(&result.meshes, *width, *height, path)
+                        .map_err(|e| CoreError::Other(format!("render failed: {e}")))?;
+                    Some(path.display().to_string())
+                } else {
+                    None
+                };
+                let human = format!(
+                    "morphed '{}': {} shape(s), {} slider(s), max displacement {:.4}{}",
+                    result.report.set,
+                    result.report.shapes.len(),
+                    result.report.sliders.len(),
+                    result
+                        .report
+                        .shapes
+                        .iter()
+                        .map(|s| s.max_displacement)
+                        .fold(0.0f32, f32::max),
+                    screenshot_str
+                        .as_ref()
+                        .map(|p| format!(", screenshot {p}"))
+                        .unwrap_or_default()
+                );
+                let mut out = json_output(&serde_json::json!({
+                    "report": result.report,
+                    "preset": preset_used,
+                    "screenshot": screenshot_str,
+                }))?;
+                out.human = human;
+                Ok(out)
+            }
+        },
         Command::Plugins {
             command:
                 PluginsCommand::Sync {

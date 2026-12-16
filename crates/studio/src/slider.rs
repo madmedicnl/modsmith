@@ -1,0 +1,377 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::StudioError;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SliderDataRef {
+    pub name: String,
+    pub target: String,
+    pub local: bool,
+    /// OSD file name extracted from the `<Data>` text (e.g. `CBBEBody.osd`).
+    pub data_file: Option<String>,
+    /// Data record name inside the OSD file (e.g. `CBBEBreasts`).
+    pub data_name: String,
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Slider {
+    pub name: String,
+    pub invert: bool,
+    pub hidden: bool,
+    pub zap: bool,
+    pub clamp: bool,
+    pub uv: bool,
+    /// Default slider value in percent (0..100).
+    pub default_value: f32,
+    pub data: Vec<SliderDataRef>,
+    /// Legacy / alternate source used in some older files (`default` vs `big`/`small`).
+    pub big_value: Option<f32>,
+    pub small_value: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShapeAttribute {
+    /// Shape name in the source NIF (text of `<Shape>`).
+    pub name: String,
+    /// Target name used by `<Data target="...">`.
+    pub target: String,
+    pub data_folder: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SliderSet {
+    pub name: String,
+    pub data_folder: String,
+    pub source_file: String,
+    pub output_path: String,
+    pub output_file: String,
+    pub gen_weights: bool,
+    pub shapes: Vec<ShapeAttribute>,
+    pub sliders: Vec<Slider>,
+}
+
+impl SliderSet {
+    pub fn slider(&self, name: &str) -> Option<&Slider> {
+        self.sliders
+            .iter()
+            .find(|slider| slider.name.eq_ignore_ascii_case(name))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Preset {
+    pub name: String,
+    pub set: String,
+    /// Slider name -> value in percent, plus the optional size (`big`/`small`).
+    pub values: Vec<(String, f32, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SliderGroup {
+    pub name: String,
+    pub members: Vec<String>,
+}
+
+fn normalize_rel(raw: &str) -> String {
+    raw.trim().replace('\\', "/")
+}
+
+fn attr_bool(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
+    node.attribute(name)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+fn parse_data_ref(node: roxmltree::Node<'_, '_>, slider_name: &str) -> SliderDataRef {
+    let raw = node.text().unwrap_or("").trim().replace('\\', "/");
+    let target = node.attribute("target").unwrap_or("").to_owned();
+    let local = node
+        .attribute("local")
+        .map(|value| value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let name = node
+        .attribute("name")
+        .map(str::to_owned)
+        .unwrap_or_else(|| slider_name.to_owned());
+    let (data_file, data_name) = match raw.rsplit_once('/') {
+        Some((file, record)) if !record.is_empty() => (
+            Some(file.to_owned()),
+            if record.is_empty() { name.clone() } else { record.to_owned() },
+        ),
+        _ => (None, name.clone()),
+    };
+    SliderDataRef {
+        name,
+        target,
+        local,
+        data_file,
+        data_name,
+        raw,
+    }
+}
+
+fn parse_slider(node: roxmltree::Node<'_, '_>, version: i32) -> Slider {
+    let name = node.attribute("name").unwrap_or("").to_owned();
+    let data_tag = if version >= 1 { "Data" } else { "datafile" };
+    let mut data = Vec::new();
+    for child in node.children().filter(|c| c.is_element() && c.has_tag_name(data_tag)) {
+        data.push(parse_data_ref(child, &name));
+    }
+    let default_value = node
+        .attribute("default")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let big_value = node.attribute("big").and_then(|v| v.parse::<f32>().ok());
+    let small_value = node.attribute("small").and_then(|v| v.parse::<f32>().ok());
+    Slider {
+        name,
+        invert: node.attribute("invert").is_some_and(|v| v.eq_ignore_ascii_case("true")),
+        hidden: attr_bool(node, "hidden"),
+        zap: attr_bool(node, "zap"),
+        clamp: attr_bool(node, "clamp"),
+        uv: attr_bool(node, "uv"),
+        default_value,
+        data,
+        big_value,
+        small_value,
+    }
+}
+
+fn parse_slider_set(node: roxmltree::Node<'_, '_>, version: i32) -> SliderSet {
+    let shape_tag = if version >= 1 { "Shape" } else { "BaseShapeName" };
+    let folder_tag = if version >= 1 { "DataFolder" } else { "SetFolder" };
+    let name = node.attribute("name").unwrap_or("").to_owned();
+    let child_text = |tag: &str| -> Option<String> {
+        node.children()
+            .find(|c| c.is_element() && c.has_tag_name(tag))
+            .and_then(|c| c.text())
+            .map(|t| t.trim().to_owned())
+    };
+    let data_folder = child_text(folder_tag).map(|v| normalize_rel(&v)).unwrap_or_default();
+    let source_file = child_text("SourceFile").map(|v| normalize_rel(&v)).unwrap_or_default();
+    let output_path = child_text("OutputPath").map(|v| normalize_rel(&v)).unwrap_or_default();
+    let output_file_node = node
+        .children()
+        .find(|c| c.is_element() && c.has_tag_name("OutputFile"));
+    let output_file = output_file_node
+        .and_then(|c| c.text())
+        .map(|t| t.trim().to_owned())
+        .unwrap_or_default();
+    let gen_weights = output_file_node
+        .and_then(|c| c.attribute("GenWeights"))
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
+    let mut shapes = Vec::new();
+    for shape_node in node.children().filter(|c| c.is_element() && c.has_tag_name(shape_tag)) {
+        let shape_name = shape_node.text().unwrap_or("").trim().to_owned();
+        if shape_name.is_empty() {
+            continue;
+        }
+        let target = shape_node
+            .attribute("target")
+            .map(str::to_owned)
+            .unwrap_or_else(|| shape_name.clone());
+        let data_folder_attr = shape_node.attribute("DataFolder").map(normalize_rel);
+        shapes.push(ShapeAttribute {
+            name: shape_name,
+            target,
+            data_folder: data_folder_attr,
+        });
+    }
+    let sliders = node
+        .children()
+        .filter(|c| c.is_element() && c.has_tag_name("Slider"))
+        .map(|slider_node| parse_slider(slider_node, version))
+        .collect();
+    SliderSet {
+        name,
+        data_folder,
+        source_file,
+        output_path,
+        output_file,
+        gen_weights,
+        shapes,
+        sliders,
+    }
+}
+
+/// Parse a BodySlide project file (`.osp`, `<SliderSetInfo>`) or a legacy
+/// SliderSet XML file. Returns all contained slider sets.
+pub fn parse_slider_sets(xml: &str) -> Result<Vec<SliderSet>, StudioError> {
+    let xml = xml.trim_start_matches('\u{feff}');
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| StudioError::Invalid(format!("invalid slider set XML: {e}")))?;
+    let root = doc.root_element();
+    let version = root.attribute("version").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+    let mut sets = Vec::new();
+    for node in root.descendants().filter(|n| n.is_element()) {
+        if node.has_tag_name("SliderSet") || node.has_tag_name("SliderSetAddOn") {
+            sets.push(parse_slider_set(node, version));
+        }
+    }
+    if sets.is_empty() {
+        // Maybe the root itself is a SliderSet-like file without a wrapper.
+        if root.has_tag_name("SliderSetInfo") {
+            return Err(StudioError::Invalid("no <SliderSet> elements found".to_owned()));
+        }
+    }
+    Ok(sets)
+}
+
+pub fn parse_presets(xml: &str) -> Result<Vec<Preset>, StudioError> {
+    let xml = xml.trim_start_matches('\u{feff}');
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| StudioError::Invalid(format!("invalid preset XML: {e}")))?;
+    let mut presets = Vec::new();
+    for node in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.has_tag_name("Preset"))
+    {
+        let name = node.attribute("name").unwrap_or("").to_owned();
+        let set = node.attribute("set").unwrap_or("").to_owned();
+        let mut values = Vec::new();
+        for slider in node
+            .children()
+            .filter(|c| c.is_element() && c.has_tag_name("SetSlider"))
+        {
+            let Some(slider_name) = slider.attribute("name") else {
+                continue;
+            };
+            let value = slider
+                .attribute("value")
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            let size = slider.attribute("size").unwrap_or("big").to_owned();
+            values.push((slider_name.to_owned(), value, size));
+        }
+        presets.push(Preset { name, set, values });
+    }
+    Ok(presets)
+}
+
+pub fn parse_groups(xml: &str) -> Result<Vec<SliderGroup>, StudioError> {
+    let xml = xml.trim_start_matches('\u{feff}');
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| StudioError::Invalid(format!("invalid group XML: {e}")))?;
+    let mut groups = Vec::new();
+    for node in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.has_tag_name("Group"))
+    {
+        let name = node.attribute("name").unwrap_or("").to_owned();
+        let members = node
+            .children()
+            .filter(|c| c.is_element() && c.has_tag_name("Member"))
+            .filter_map(|c| c.attribute("name").map(str::to_owned))
+            .collect();
+        groups.push(SliderGroup { name, members });
+    }
+    Ok(groups)
+}
+
+/// Load all `.osp`/`.xml` slider sets from `<dir>/SliderSets`.
+pub fn load_slider_sets(dir: &Path) -> Result<BTreeMap<String, SliderSet>, StudioError> {
+    let sets_dir = dir.join("SliderSets");
+    let mut out = BTreeMap::new();
+    let entries = std::fs::read_dir(&sets_dir)
+        .map_err(|e| StudioError::Io(format!("{}: {e}", sets_dir.display())))?;
+    for entry in entries.flatten() {
+        let path: PathBuf = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext != "osp" && ext != "xml" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| StudioError::Io(format!("{}: {e}", path.display())))?;
+        for set in parse_slider_sets(&text)? {
+            out.insert(set.name.clone(), set);
+        }
+    }
+    Ok(out)
+}
+
+pub fn load_presets(dir: &Path) -> Vec<Preset> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir.join("SliderPresets")) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(presets) = parse_presets(&text)
+        {
+            out.extend(presets);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OSP: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SliderSetInfo version="1">
+  <SliderSet name="Test Body">
+    <DataFolder>TestBody</DataFolder>
+    <SourceFile>Body.nif</SourceFile>
+    <OutputPath>Meshes\Actors</OutputPath>
+    <OutputFile GenWeights="false">OutBody</OutputFile>
+    <Shape target="Base">Base</Shape>
+    <Slider name="Big" invert="false" default="0">
+      <Data name="BigData" target="Base" local="true">Body.osd\BigData</Data>
+    </Slider>
+    <Slider name="Inverted" invert="true" default="100">
+      <Data target="Base" local="true">Body.osd\InvData</Data>
+    </Slider>
+    <Slider name="Zap" default="100" hidden="true" zap="true">
+      <Data target="Base" local="true">Body.osd\ZapData</Data>
+    </Slider>
+  </SliderSet>
+</SliderSetInfo>"#;
+
+    #[test]
+    fn parses_osp_sets_sliders_and_data_refs() {
+        let sets = parse_slider_sets(OSP).unwrap();
+        assert_eq!(sets.len(), 1);
+        let set = &sets[0];
+        assert_eq!(set.name, "Test Body");
+        assert_eq!(set.data_folder, "TestBody");
+        assert_eq!(set.output_path, "Meshes/Actors");
+        assert!(!set.gen_weights);
+        assert_eq!(set.shapes[0].name, "Base");
+        assert_eq!(set.shapes[0].target, "Base");
+        assert_eq!(set.sliders.len(), 3);
+        assert_eq!(set.sliders[0].data[0].data_file.as_deref(), Some("Body.osd"));
+        assert_eq!(set.sliders[0].data[0].data_name, "BigData");
+        assert!(set.sliders[1].invert);
+        assert_eq!(set.sliders[1].data[0].data_name, "InvData");
+        assert!(set.sliders[2].zap && set.sliders[2].hidden);
+        assert_eq!(set.sliders[2].default_value, 100.0);
+    }
+
+    #[test]
+    fn parses_presets() {
+        let xml = r#"<SliderPresets>
+          <Preset name="Curvy" set="Test Body">
+            <Group name="Test"/>
+            <SetSlider name="Big" size="big" value="25"/>
+            <SetSlider name="Inverted" size="small" value="75"/>
+          </Preset>
+        </SliderPresets>"#;
+        let presets = parse_presets(xml).unwrap();
+        assert_eq!(presets.len(), 1);
+        assert_eq!(presets[0].name, "Curvy");
+        assert_eq!(presets[0].set, "Test Body");
+        assert_eq!(presets[0].values[0], ("Big".to_owned(), 25.0, "big".to_owned()));
+        assert_eq!(presets[0].values[1].1, 75.0);
+    }
+}

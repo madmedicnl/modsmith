@@ -1463,6 +1463,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "modsmith-core",
+ "modsmith-studio",
  "serde",
  "serde_json",
  "tempfile",
@@ -1497,6 +1498,8 @@ dependencies = [
  "glam",
  "png",
  "pollster",
+ "roxmltree",
+ "serde",
  "thiserror 2.0.21",
  "wgpu",
  "winit",
