@@ -1492,6 +1492,7 @@ dependencies = [
 name = "modsmith-studio"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "bytemuck",
  "cc",
  "clap",

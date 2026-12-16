@@ -23,6 +23,7 @@ glam = "0.30"
 pollster = "0.4"
 png = "0.18"
 roxmltree = "0.20"
+ab_glyph = "0.2"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 wgpu = "27"

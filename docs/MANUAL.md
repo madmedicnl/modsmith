@@ -193,6 +193,7 @@ Start de GUI zoals gewoonlijk en druk op **Tab** om naar de Weights-modus te gaa
 - `[` / `]` brush-radius, Left/Right brush-sterkte, `M` wisselt add/subtract/set.
 - `S` slaat de gewichten op naar `--weights-out <pad>` (standaard `studio_painted.nif`); Tab wisselt terug naar Sliders.
 - De mesh kleurt rood/oranje op basis van de gewichten van de gekozen bone.
+- De interface gebruikt de ingebedde monospace-font **Courier Prime** (SIL OFL) voor slider-/bone-labels en statusregels.
 - `--paint-shape <naam>` kiest de shape (standaard de eerste shape van de set).
 
 ## 8. Commando-overzicht

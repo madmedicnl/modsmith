@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod font;
 pub mod mashup;
 pub mod morph;
 pub mod nif;

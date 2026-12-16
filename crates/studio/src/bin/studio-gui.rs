@@ -6,6 +6,7 @@ use clap::Parser;
 use glam::{Mat4, Vec3, Vec4};
 use modsmith_studio::morph::MorphSession;
 use modsmith_studio::slider;
+use modsmith_studio::font::{FontAtlas, BASE_PX};
 use modsmith_studio::weights::WeightEditor;
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
@@ -66,6 +67,7 @@ struct MeshVertex {
 struct UiVertex {
     position: [f32; 2],
     color: [f32; 3],
+    uv: [f32; 2],
 }
 
 #[repr(C)]
@@ -75,74 +77,17 @@ struct Uniforms {
     model: [[f32; 4]; 4],
 }
 
-// 5x7 pixel font, 5 columns per glyph, LSB = top row.
-const GLYPHS: &[(char, [u8; 5])] = &[
-    (' ', [0x00, 0x00, 0x00, 0x00, 0x00]),
-    ('A', [0x7E, 0x11, 0x11, 0x11, 0x7E]),
-    ('B', [0x7F, 0x49, 0x49, 0x49, 0x36]),
-    ('C', [0x3E, 0x41, 0x41, 0x41, 0x22]),
-    ('D', [0x7F, 0x41, 0x41, 0x22, 0x1C]),
-    ('E', [0x7F, 0x49, 0x49, 0x49, 0x41]),
-    ('F', [0x7F, 0x09, 0x09, 0x09, 0x01]),
-    ('G', [0x3E, 0x41, 0x49, 0x49, 0x7A]),
-    ('H', [0x7F, 0x08, 0x08, 0x08, 0x7F]),
-    ('I', [0x00, 0x41, 0x7F, 0x41, 0x00]),
-    ('J', [0x20, 0x40, 0x41, 0x3F, 0x01]),
-    ('K', [0x7F, 0x08, 0x14, 0x22, 0x41]),
-    ('L', [0x7F, 0x40, 0x40, 0x40, 0x40]),
-    ('M', [0x7F, 0x02, 0x0C, 0x02, 0x7F]),
-    ('N', [0x7F, 0x04, 0x08, 0x10, 0x7F]),
-    ('O', [0x3E, 0x41, 0x41, 0x41, 0x3E]),
-    ('P', [0x7F, 0x09, 0x09, 0x09, 0x06]),
-    ('Q', [0x3E, 0x41, 0x51, 0x21, 0x5E]),
-    ('R', [0x7F, 0x09, 0x19, 0x29, 0x46]),
-    ('S', [0x46, 0x49, 0x49, 0x49, 0x31]),
-    ('T', [0x01, 0x01, 0x7F, 0x01, 0x01]),
-    ('U', [0x3F, 0x40, 0x40, 0x40, 0x3F]),
-    ('V', [0x1F, 0x20, 0x40, 0x20, 0x1F]),
-    ('W', [0x3F, 0x40, 0x38, 0x40, 0x3F]),
-    ('X', [0x63, 0x14, 0x08, 0x14, 0x63]),
-    ('Y', [0x07, 0x08, 0x70, 0x08, 0x07]),
-    ('Z', [0x61, 0x51, 0x49, 0x45, 0x43]),
-    ('0', [0x3E, 0x51, 0x49, 0x45, 0x3E]),
-    ('1', [0x00, 0x42, 0x7F, 0x40, 0x00]),
-    ('2', [0x42, 0x61, 0x51, 0x49, 0x46]),
-    ('3', [0x21, 0x41, 0x45, 0x4B, 0x31]),
-    ('4', [0x18, 0x14, 0x12, 0x7F, 0x10]),
-    ('5', [0x27, 0x45, 0x45, 0x45, 0x39]),
-    ('6', [0x3C, 0x4A, 0x49, 0x49, 0x30]),
-    ('7', [0x01, 0x71, 0x09, 0x05, 0x03]),
-    ('8', [0x36, 0x49, 0x49, 0x49, 0x36]),
-    ('9', [0x06, 0x49, 0x49, 0x29, 0x1E]),
-    ('.', [0x00, 0x00, 0x60, 0x00, 0x00]),
-    ('-', [0x08, 0x08, 0x08, 0x08, 0x08]),
-    ('_', [0x40, 0x40, 0x40, 0x40, 0x40]),
-    ('=', [0x14, 0x14, 0x14, 0x14, 0x14]),
-    ('/', [0x20, 0x10, 0x08, 0x04, 0x02]),
-    (':', [0x00, 0x36, 0x36, 0x00, 0x00]),
-    ('%', [0x23, 0x13, 0x08, 0x64, 0x62]),
-];
-
-fn glyph(c: char) -> [u8; 5] {
-    let upper = if c.is_ascii_lowercase() {
-        c.to_ascii_uppercase()
-    } else {
-        c
-    };
-    GLYPHS
-        .iter()
-        .find(|(ch, _)| *ch == upper)
-        .map(|(_, data)| *data)
-        .unwrap_or([0x7F, 0x41, 0x5D, 0x41, 0x7F]) // box for unknown chars
-}
-
-struct UiBuilder {
+struct UiBuilder<'a> {
     vertices: Vec<UiVertex>,
+    font: &'a FontAtlas,
 }
 
-impl UiBuilder {
-    fn new() -> Self {
-        Self { vertices: Vec::with_capacity(65536) }
+impl<'a> UiBuilder<'a> {
+    fn new(font: &'a FontAtlas) -> Self {
+        Self {
+            vertices: Vec::with_capacity(65536),
+            font,
+        }
     }
 
     fn ndc(x: f32, y: f32, width: f32, height: f32) -> [f32; 2] {
@@ -150,6 +95,10 @@ impl UiBuilder {
     }
 
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 3], screen: (f32, f32)) {
+        let white = [
+            0.5 / self.font.width as f32,
+            0.5 / self.font.height as f32,
+        ];
         let x0 = x;
         let y0 = y;
         let x1 = x + w;
@@ -159,29 +108,54 @@ impl UiBuilder {
         let c = Self::ndc(x1, y1, screen.0, screen.1);
         let d = Self::ndc(x0, y1, screen.0, screen.1);
         for pos in [a, b, c, a, c, d] {
-            self.vertices.push(UiVertex { position: pos, color });
+            self.vertices.push(UiVertex {
+                position: pos,
+                color,
+                uv: white,
+            });
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn quad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4], color: [f32; 3], screen: (f32, f32)) {
+        let a = Self::ndc(x0, y0, screen.0, screen.1);
+        let b = Self::ndc(x1, y0, screen.0, screen.1);
+        let c = Self::ndc(x1, y1, screen.0, screen.1);
+        let d = Self::ndc(x0, y1, screen.0, screen.1);
+        let uvs = [
+            [uv[0], uv[1]],
+            [uv[2], uv[1]],
+            [uv[2], uv[3]],
+            [uv[0], uv[1]],
+            [uv[2], uv[3]],
+            [uv[0], uv[3]],
+        ];
+        for (pos, tex) in [a, b, c, a, c, d].into_iter().zip(uvs) {
+            self.vertices.push(UiVertex {
+                position: pos,
+                color,
+                uv: tex,
+            });
+        }
+    }
+
+    /// Draw text; `scale` is converted to a pixel size (1.4 ~ 17 px).
     fn text(&mut self, text: &str, x: f32, y: f32, scale: f32, color: [f32; 3], screen: (f32, f32)) {
+        let size_px = (scale * 12.0).max(6.0);
+        let factor = size_px / BASE_PX;
         let mut cursor = x;
         for ch in text.chars() {
-            let bits = glyph(ch);
-            for (col, column) in bits.iter().enumerate() {
-                for row in 0..7 {
-                    if column & (1 << row) != 0 {
-                        self.rect(
-                            cursor + col as f32 * scale,
-                            y + row as f32 * scale,
-                            scale + 0.3,
-                            scale + 0.3,
-                            color,
-                            screen,
-                        );
-                    }
-                }
+            let Some(glyph) = self.font.glyph(ch) else {
+                continue;
+            };
+            if glyph.width > 0.0 && glyph.height > 0.0 {
+                let gx0 = cursor + glyph.left * factor;
+                let gy0 = y + glyph.top * factor;
+                let gx1 = gx0 + glyph.width * factor;
+                let gy1 = gy0 + glyph.height * factor;
+                self.quad(gx0, gy0, gx1, gy1, glyph.uv, color, screen);
             }
-            cursor += 6.0 * scale;
+            cursor += glyph.advance * factor;
         }
     }
 }
@@ -198,6 +172,7 @@ struct GpuMesh {
 struct GpuUi {
     pipeline: wgpu::RenderPipeline,
     buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
 }
 
 struct Gpu {
@@ -236,16 +211,28 @@ struct VsOut {
 "#;
 
 const UI_SHADER: &str = r#"
-struct VsIn { @location(0) position: vec2<f32>, @location(1) color: vec3<f32> };
-struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) color: vec3<f32> };
+struct VsIn {
+    @location(0) position: vec2<f32>,
+    @location(1) color: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+};
+@group(0) @binding(0) var font_tex: texture_2d<f32>;
+@group(0) @binding(1) var font_sampler: sampler;
 @vertex fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip = vec4<f32>(in.position, 0.0, 1.0);
     out.color = in.color;
+    out.uv = in.uv;
     return out;
 }
 @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color, 1.0);
+    let coverage = textureSample(font_tex, font_sampler, in.uv).r;
+    return vec4<f32>(in.color, coverage);
 }
 "#;
 
@@ -264,7 +251,7 @@ fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textur
         .create_view(&Default::default())
 }
 
-fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, session: &MorphSession, initial_vertices: &[MeshVertex]) -> Gpu {
+fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, session: &MorphSession, initial_vertices: &[MeshVertex], font: &FontAtlas) -> Gpu {
     let meshes = session.morphed_meshes();
     let vertices: Vec<MeshVertex> = initial_vertices.to_vec();
     let mut indices: Vec<u32> = Vec::new();
@@ -357,9 +344,30 @@ fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFor
         label: Some("studio ui shader"),
         source: wgpu::ShaderSource::Wgsl(UI_SHADER.into()),
     });
+    let ui_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("studio ui bind layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
     let ui_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("studio ui layout"),
-        bind_group_layouts: &[],
+        bind_group_layouts: &[&ui_bind_layout],
         push_constant_ranges: &[],
     });
     let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -372,7 +380,7 @@ fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFor
             buffers: &[wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<UiVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x3],
+                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x3, 2 => Float32x2],
             }],
         },
         fragment: Some(wgpu::FragmentState {
@@ -403,6 +411,60 @@ fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFor
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let font_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("studio font atlas"),
+        size: wgpu::Extent3d {
+            width: font.width,
+            height: font.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &font_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &font.pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(font.width),
+            rows_per_image: Some(font.height),
+        },
+        wgpu::Extent3d {
+            width: font.width,
+            height: font.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let font_view = font_texture.create_view(&Default::default());
+    let font_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("studio font sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let ui_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("studio ui bind group"),
+        layout: &ui_bind_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&font_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&font_sampler),
+            },
+        ],
+    });
 
     Gpu {
         device,
@@ -415,7 +477,11 @@ fn create_gpu(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFor
             index_buffer,
             index_count: indices.len() as u32,
         },
-        ui: GpuUi { pipeline: ui_pipeline, buffer: ui_buffer },
+        ui: GpuUi {
+            pipeline: ui_pipeline,
+            buffer: ui_buffer,
+            bind_group: ui_bind_group,
+        },
     }
 }
 
@@ -452,6 +518,7 @@ struct App {
     paint_mode: String,
     weights_out: PathBuf,
     status: String,
+    font: FontAtlas,
 }
 
 impl App {
@@ -625,7 +692,7 @@ impl App {
     }
 
     fn build_ui(&self, state: &WindowState) -> Vec<UiVertex> {
-        let mut ui = UiBuilder::new();
+        let mut ui = UiBuilder::new(&self.font);
         let screen = (state.width, state.height);
         let count = self.session.slider_count();
         let visible = ((state.height - LIST_TOP - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
@@ -764,6 +831,7 @@ impl App {
             pass.set_index_buffer(state.gpu.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..state.gpu.mesh.index_count, 0, 0..1);
             pass.set_pipeline(&state.gpu.ui.pipeline);
+            pass.set_bind_group(0, &state.gpu.ui.bind_group, &[]);
             pass.set_vertex_buffer(0, state.gpu.ui.buffer.slice(..));
             pass.draw(0..ui_vertices.len() as u32, 0..1);
         }
@@ -815,7 +883,7 @@ impl ApplicationHandler for App {
         };
         surface.configure(&device, &config);
         let initial_vertices = self.vertex_data();
-        let gpu = create_gpu(device, queue, format, &self.session, &initial_vertices);
+        let gpu = create_gpu(device, queue, format, &self.session, &initial_vertices, &self.font);
         let depth = depth_texture(&gpu.device, config.width, config.height);
         let width = config.width as f32;
         let height = config.height as f32;
@@ -1195,6 +1263,7 @@ fn main() {
         paint_mode: "add".to_owned(),
         weights_out,
         status: String::new(),
+        font: FontAtlas::load_default(),
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");

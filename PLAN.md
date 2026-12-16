@@ -262,6 +262,12 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Smoke-test Wayland (`DISPLAY`/`XAUTHORITY` leeg, CBBE Body + Curvy, 20 frames): exit 0 in ~0,7 s; weight-editor laadt op de bron-NIF (geen waarschuwing).
 - Nog niet: gecombineerd opslaan van morph-resultaat + painted weights in één build (painter schrijft de bron-NIF met gewichten; build schrijft morph-NIF), undo in de GUI, GUI-indexbuffer voor live zaps/small-weights, en ESP-recordbundeling.
 
+### Fase 4 — resultaten (deel 12: typewriter-font in de GUI)
+- De 5x7-pixelfont is vervangen door een echte monospace/typewriter-font: **Courier Prime Regular** (SIL OFL, embedded in `crates/studio/assets/fonts/` met `OFL.txt`).
+- `font.rs` rastert ASCII 32-126 met `ab_glyph` in een R8Unorm-atlas (32 px basis, lineair gefilterd, witte texel voor rechthoeken); de UI-pipeline gebruikt nu een texture+sampler en per-glyph UV-quads, zodat tekst op elke grootte scherp en typesetter-achtig leest.
+- GUI-tekstgroottes: headers ~19 px, labels ~17 px, sub/footer ~14 px; monospace-uitlijning van sliderlijsten blijft behouden.
+- Unittest controleert rasterisatie, monospace-advance en witruimte-glyph; Wayland-smoke 20 frames exit 0.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
