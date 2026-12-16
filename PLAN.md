@@ -224,6 +224,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Live met CBBE Body + Curvy: `CurvyBody.tri` 2.543.989 bytes, shape `CBBE`, 84 morphs; install-mod bevat `FemaleBody.nif` + `FemaleBody.tri`.
 - Nog niet: UV-morphs in TRI (alleen positie), zap-vertexverwijdering, NIF `SetTriData` dynamic/TRI-pad en small-weight preset-selectie in GUI, Outfit Studio-bewerkingen.
 
+### Fase 4 — resultaten (deel 6: mashup)
+- `studio mashup --name <naam> --out-dir <dir> --part "<BodySlide-dir>::<set>::<shape1,shape2>" ...`: kopieert geselecteerde shapes uit meerdere NIF's naar een nieuw samengesteld NIF (eerste NIF als basis, shapes behouden, overige shapes gekloond via `nifly::CloneShape`), maakt unieke shape-/target-namen, voegt slider-unie samen, kopieert alleen de benodigde OSD-bestanden onder unieke namen en schrijft een zelfstandige projectmap (`SliderSets/`, `ShapeData/<Naam>/`, `SliderPresets/`). De bron-sets zijn daarna niet meer nodig voor Studio/BodySlide.
+- Live getest: `CBBE Automatron - Mechanist::MechanistBody:0` + `CBBE Automatron - Robo Armor - Arm Heavy L::ArmLF:0` -> NIF met 2 shapes (618.811 bytes), 66 sliders, 2 OSD-bestanden gekopieerd; standalone map gemorpht (Breasts=75 -> MechanistBody 12.706 verts, max disp 1.609; ArmLF 1.898 verts, 0 missing) en gebouwd naar NIF (618.811 bytes) + TRI (1.156.198 bytes).
+- Beperking: dit maakt de *BodySlide/Studio-set* zelfstandig (NIF/OSD/OSP/TRI en te deployen built-mod). In-game itemrecords (ESP) en textures/materials van de bronmods worden nog niet meegekopieerd; zonder die assets/pluginBestaat het kledingstuk in-game nog niet als los item. Volgende stap daarvoor: asset-/recordbundeling.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

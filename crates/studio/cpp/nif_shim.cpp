@@ -180,4 +180,45 @@ int ms_nif_save(MsNif* handle, const char* path, char* err, size_t err_len) {
 	return 0;
 }
 
+
+int ms_nif_retain_shapes(MsNif* handle, const char* const* names, uint32_t count, char* err, size_t err_len) {
+	if (!handle) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	auto shapes = handle->file.GetShapes();
+	for (auto* shape : shapes) {
+		std::string shapeName = shape->name.get();
+		bool keep = false;
+		for (uint32_t i = 0; i < count; ++i) {
+			if (shapeName == names[i]) {
+				keep = true;
+				break;
+			}
+		}
+		if (!keep) {
+			handle->file.DeleteShape(shape);
+		}
+	}
+	return 0;
+}
+
+int ms_nif_clone_shape_from(MsNif* dest, MsNif* src, const char* srcShapeName, const char* destShapeName, char* err, size_t err_len) {
+	if (!dest || !src || !srcShapeName || !destShapeName) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	auto* srcShape = src->file.FindBlockByName<NiShape>(srcShapeName);
+	if (!srcShape) {
+		ms_set_error(err, err_len, "source shape not found");
+		return -1;
+	}
+	auto* newShape = dest->file.CloneShape(srcShape, destShapeName, &src->file);
+	if (!newShape) {
+		ms_set_error(err, err_len, "CloneShape failed");
+		return -1;
+	}
+	return 0;
+}
+
 } // extern "C"

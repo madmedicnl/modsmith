@@ -42,6 +42,22 @@ unsafe extern "C" {
         err_len: usize,
     ) -> c_int;
     fn ms_nif_save(handle: *mut c_void, path: *const c_char, err: *mut c_char, err_len: usize) -> c_int;
+    fn ms_nif_shape_name(handle: *mut c_void, index: c_uint, out: *mut c_char, out_len: usize) -> c_int;
+    fn ms_nif_retain_shapes(
+        handle: *mut c_void,
+        names: *const *const c_char,
+        count: c_uint,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    fn ms_nif_clone_shape_from(
+        dest: *mut c_void,
+        src: *mut c_void,
+        src_name: *const c_char,
+        dest_name: *const c_char,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -161,6 +177,89 @@ impl NifFile {
     pub fn shape_count(&self) -> u32 {
         // SAFETY: handle is valid until drop.
         unsafe { ms_nif_shape_count(self.handle) }
+    }
+
+    /// Names of all NIF shapes (including shapes without renderable geometry).
+    pub fn shape_names(&self) -> Result<Vec<String>, NifError> {
+        let mut names = Vec::new();
+        for index in 0..self.shape_count() {
+            let mut buf = [0i8; 256];
+            // SAFETY: buf is writable for buf.len() bytes; shape name is NUL-terminated.
+            let rc = unsafe {
+                ms_nif_shape_name(
+                    self.handle,
+                    index,
+                    buf.as_mut_ptr() as *mut c_char,
+                    buf.len(),
+                )
+            };
+            if rc == 0 {
+                let text = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+                    .to_string_lossy()
+                    .into_owned();
+                names.push(text);
+            }
+        }
+        Ok(names)
+    }
+
+    /// Delete every shape whose name is not in `keep`.
+    pub fn retain_shapes(&self, keep: &[&str]) -> Result<(), NifError> {
+        let c_names: Vec<CString> = keep
+            .iter()
+            .map(|name| CString::new(*name).map_err(|_| NifError::BadPath))
+            .collect::<Result<_, _>>()?;
+        let ptrs: Vec<*const c_char> = c_names.iter().map(|name| name.as_ptr()).collect();
+        let mut err = error_buffer();
+        // SAFETY: ptrs points to c_names strings which outlive the call.
+        let rc = unsafe {
+            ms_nif_retain_shapes(
+                self.handle,
+                ptrs.as_ptr(),
+                ptrs.len() as u32,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::ShapeOp {
+                path: self.path.clone(),
+                index: 0,
+                message: message_from(&err),
+            });
+        }
+        Ok(())
+    }
+
+    /// Clone one shape from another NIF into this NIF under `dest_name`.
+    pub fn clone_shape_from(
+        &self,
+        source: &NifFile,
+        source_shape: &str,
+        dest_name: &str,
+    ) -> Result<(), NifError> {
+        let c_src = CString::new(source_shape).map_err(|_| NifError::BadPath)?;
+        let c_dest = CString::new(dest_name).map_err(|_| NifError::BadPath)?;
+        let mut err = error_buffer();
+        // SAFETY: handles and C strings are valid for the call.
+        let rc = unsafe {
+            ms_nif_clone_shape_from(
+                self.handle,
+                source.handle,
+                c_src.as_ptr(),
+                c_dest.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::ShapeOp {
+                path: self.path.clone(),
+                index: 0,
+                message: message_from(&err),
+            });
+        }
+        Ok(())
     }
 
     pub fn shape_mesh(&self, index: u32) -> Result<Mesh, NifError> {

@@ -134,6 +134,28 @@ modsmith --json plugins sync --profile fallout4   # alleen nodig als de mod plug
 - Interactief aanpassen: `studio-gui --dir <BodySlide-map> --set "CBBE Body" --preset "CBBE Curvy"` (Wayland, pijltjes/muis, `R` reset, `P` preset, Esc sluit).
 - Nog niet ondersteund: zaps (vertexverwijdering), UV-diffs, TRIA-export en Outfit Studio-bewerkingen (conforming/weight paint).
 
+## 7b. Mashup maken van kledingstukken (Studio)
+
+Combineer losse shapes uit meerdere BodySlide-sets tot één zelfstandig project:
+
+```sh
+modsmith --json studio mashup --name "Mechanist Arm Mashup" \
+    --out-dir ~/Projects/modsmith-studio/MechanistArm \
+    --part "/pad/BodySlide::CBBE Automatron - Mechanist::MechanistBody:0" \
+    --part "/pad/BodySlide::CBBE Automatron - Robo Armor - Arm Heavy L::ArmLF:0"
+
+modsmith --json studio morph --dir ~/Projects/modsmith-studio/MechanistArm \
+    --set "Mechanist Arm Mashup" --value Breasts=75 --screenshot preview.png
+modsmith --json studio build --dir ~/Projects/modsmith-studio/MechanistArm \
+    --set "Mechanist Arm Mashup" --value Breasts=75 \
+    --install-mod "Mechanist Arm Mashup" --profile fallout4
+```
+
+- `--part` is `<BodySlide-map>::<set-naam>::<shape1,shape2>`; laat het shapes-deel weg voor alle shapes van de set.
+- De uitvoermap bevat een zelfstandige `SliderSets/`, `ShapeData/` (samengesteld NIF + alleen de benodigde OSD-bestanden) en `SliderPresets/`; de oorspronkelijke sets zijn niet meer nodig voor Studio/BodySlide.
+- `--install-mod` maakt een mod in OUTFITS & APPEARANCE met het gebouwde NIF + TRI op `Data/<OutputPath>/<OutputFile>.nif/.tri`.
+- Let op: in-game itemrecords (ESP) en textures/materials van de bronmods worden nog niet meegekopieerd; voor een volledig losstaand speelbaar item moeten die nog worden gebundeld.
+
 ## 8. Commando-overzicht
 
 ```sh

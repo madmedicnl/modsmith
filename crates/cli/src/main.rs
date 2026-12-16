@@ -126,6 +126,22 @@ enum StudioCommand {
         #[arg(long)]
         set: Option<String>,
     },
+    /// Create a standalone mashup slider set from shapes of multiple slider sets
+    Mashup {
+        /// Name of the new slider set / mod
+        #[arg(long)]
+        name: String,
+        /// Output directory for the standalone project (SliderSets/, ShapeData/, SliderPresets/)
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Source part: "<BodySlide-dir>::<set-name>::<shape1,shape2>" (shapes optional = all)
+        #[arg(long = "part", required = true)]
+        parts: Vec<String>,
+        #[arg(long)]
+        output_path: Option<String>,
+        #[arg(long)]
+        output_file: Option<String>,
+    },
     /// Build a morphed NIF from a slider set (BodySlide build)
     Build {
         #[arg(long)]
@@ -916,6 +932,65 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     data: serde_json::json!({ "presets": presets }),
                     human,
                 })
+            }
+            StudioCommand::Mashup {
+                name,
+                out_dir,
+                parts,
+                output_path,
+                output_file,
+            } => {
+                let mut specs = Vec::new();
+                for raw in parts {
+                    let mut iter = raw.splitn(3, "::");
+                    let dir = iter.next().unwrap_or("");
+                    let set_name = iter.next().ok_or_else(|| {
+                        CoreError::Invalid(format!(
+                            "invalid --part '{raw}' (expected <dir>::<set>::<shape1,shape2>)"
+                        ))
+                    })?;
+                    let shapes_part = iter.next().unwrap_or("");
+                    let shapes: Vec<String> = if shapes_part.trim().is_empty()
+                        || shapes_part.trim() == "*"
+                    {
+                        Vec::new()
+                    } else {
+                        shapes_part
+                            .split(',')
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    };
+                    specs.push(modsmith_studio::mashup::MashupPartSpec {
+                        source_dir: PathBuf::from(dir),
+                        set_name: set_name.trim().to_owned(),
+                        shapes,
+                    });
+                }
+                let report = modsmith_studio::mashup::create_mashup(
+                    out_dir,
+                    name,
+                    &specs,
+                    output_path.as_deref(),
+                    output_file.as_deref(),
+                )
+                .map_err(|e| CoreError::Other(e.to_string()))?;
+                let human = format!(
+                    "created mashup '{}' in {}: {} shape(s), {} slider(s), {} OSD file(s) copied{}",
+                    report.name,
+                    report.project_dir,
+                    report.shapes.len(),
+                    report.sliders,
+                    report.osd_files_copied,
+                    if report.warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {} warning(s)", report.warnings.len())
+                    }
+                );
+                let mut out = json_output(&report)?;
+                out.human = human;
+                Ok(out)
             }
             StudioCommand::Build {
                 dir,
