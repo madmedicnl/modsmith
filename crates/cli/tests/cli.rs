@@ -282,3 +282,72 @@ fn cli_disable_parks_dll_immediately() {
     assert_eq!(v["data"]["removed"], 1);
     assert!(!data.join("meshes/a.nif").exists());
 }
+
+#[test]
+fn cli_plugins_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let game = tmp.path().join("game");
+    let data = game.join("Data");
+    std::fs::create_dir_all(&data).unwrap();
+    let prefix = tmp.path().join("pfx");
+    let pdir = prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(pdir.join("plugins.txt"), "Fallout4.esm\n").unwrap();
+    let archive = tmp.path().join("m.zip");
+    make_zip(&archive, &[("Data/MyMod.esp", b"esp")]);
+    let (_, v) = run(&store, &["mods", "add", archive.to_str().unwrap()]);
+    let mod_id = v["data"]["record"]["id"].as_str().unwrap().to_owned();
+    run(&store, &["profiles", "create", "main", "--game", "fo4"]);
+    run(&store, &["profiles", "enable", "main", &mod_id]);
+    let (code, v) = run(
+        &store,
+        &["deploy", "--profile", "main", "--game-path", game.to_str().unwrap()],
+    );
+    assert_eq!(code, 0, "{v}");
+
+    let (code, v) = run(
+        &store,
+        &[
+            "plugins",
+            "sync",
+            "--profile",
+            "main",
+            "--game-path",
+            game.to_str().unwrap(),
+            "--prefix-path",
+            prefix.to_str().unwrap(),
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["written"], false);
+    assert_eq!(v["data"]["managed"][0]["name"], "MyMod.esp");
+    assert_eq!(std::fs::read_to_string(pdir.join("plugins.txt")).unwrap(), "Fallout4.esm\n");
+
+    let (code, v) = run(
+        &store,
+        &[
+            "plugins",
+            "sync",
+            "--profile",
+            "main",
+            "--game-path",
+            game.to_str().unwrap(),
+            "--prefix-path",
+            prefix.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["written"], true);
+    assert_eq!(
+        std::fs::read_to_string(pdir.join("plugins.txt")).unwrap(),
+        "# Managed by ModSmith; unmanaged entries preserved\nFallout4.esm\n*MyMod.esp\n"
+    );
+
+    // Wrong game for phase: cp2077 profile is rejected with invalid_input.
+    run(&store, &["profiles", "create", "cp", "--game", "cp2077"]);
+    let (code, v) = run(&store, &["plugins", "sync", "--profile", "cp"]);
+    assert_eq!(code, 2);
+    assert_eq!(v["error"]["code"], "invalid_input");
+}

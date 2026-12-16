@@ -156,6 +156,12 @@ Categorie zetten: `modsmith mods categorize <mod-id> "<categorie>"` (of `--clear
 - Externe (niet-Nexus) collectiebronnen en optionele mods selecteren.
 - Volledige live collectie-install (364 mods) nog niet gedraaid; alleen dry-run en losse mod.
 
+### Fase 3 — resultaten (deel 1: plugins.txt)
+- `plugins sync --profile P [--game-path] [--prefix-path] [--dry-run]` voor Fallout 4: herschrijft `plugins.txt` in de Proton-prefix (`AppData/Local/Fallout4/plugins.txt`).
+- Beheerde plugins (`.esp`/`.esm`/`.esl` in de Data-root uit het actieve deploy-manifest) worden verwijderd en opnieuw toegevoegd met `*` in categorie-laadvolgorde (FOUNDATION → OVERWRITE, uncategorized eerst, binnen categorie enable-volgorde, binnen mod alfabetisch case-insensitive). Onbeheerde regels en commentaar blijven in bestaande volgorde/VLAGGEN staan; bestaande plugins.txt wordt geback-upt als `plugins.txt.modsmith.bak`.
+- Vorige beheerde plugins worden uit `state/plugins/<profiel>.json` gehaald, zodat plugins van uitgezette mods verdwijnen in plaats van als onbeheerd te blijven staan.
+- Nog niet: masters/LOOT-regels, ESL-flag-detectie, `Fallout4Custom.ini` loose files, Starfield.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

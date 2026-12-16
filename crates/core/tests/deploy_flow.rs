@@ -602,3 +602,84 @@ fn deploy_stale_removal_and_purge_park_dlls_instead_of_leaving_them_active() {
     assert!(!f.data.join("meshes/a.nif").exists());
     assert_eq!(std::fs::read(&report.parked_dlls[0].parked_path).unwrap(), b"upper-dll");
 }
+
+#[test]
+fn plugins_sync_orders_managed_plugins_by_category_and_preserves_others() {
+    let f = fixture();
+    // Fake Proton prefix with an existing plugins.txt.
+    let prefix = f.game.join("pfx");
+    let plugins_dir = prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let plugins_txt = plugins_dir.join("plugins.txt");
+    std::fs::write(
+        &plugins_txt,
+        "# user comment\nFallout4.esm\n*DLCRobot.esm\n*GameplayA.esp\nUnmanagedOld.esp\n",
+    )
+    .unwrap();
+
+    // Enabled in order: Gameplay, Foundation.
+    let a = f.game.join("gameplay.zip");
+    make_zip(
+        &a,
+        &[("Data/zzz.esp", b"z"), ("Data/GameplayA.esp", b"g"), ("Data/meshes/notaplugin.esp.nif", b"x")],
+    );
+    let gameplay = f.store.add_archive(&a, Some("Gameplay Mod")).unwrap().record;
+    f.store.set_category(&gameplay.id, Some("GAMEPLAY")).unwrap();
+
+    let b = f.game.join("foundation.zip");
+    make_zip(&b, &[("Data/Foundation.esp", b"f"), ("Data/eslfix.esl", b"e")]);
+    let foundation = f.store.add_archive(&b, Some("Foundation Mod")).unwrap().record;
+    f.store.set_category(&foundation.id, Some("FOUNDATION")).unwrap();
+
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &gameplay.id).unwrap();
+    f.store.enable_mod("main", &foundation.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+
+    let dry = modsmith_core::plugins::sync_plugins(&f.store, "main", Some(&f.game), Some(&prefix), true).unwrap();
+    assert!(dry.dry_run);
+    assert!(!dry.written);
+    // Dry run must not touch the file.
+    assert_eq!(
+        std::fs::read_to_string(&plugins_txt).unwrap(),
+        "# user comment\nFallout4.esm\n*DLCRobot.esm\n*GameplayA.esp\nUnmanagedOld.esp\n"
+    );
+    let managed_names: Vec<&str> = dry.managed.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        managed_names,
+        vec!["eslfix.esl", "Foundation.esp", "GameplayA.esp", "zzz.esp"]
+    );
+
+    let report = modsmith_core::plugins::sync_plugins(&f.store, "main", Some(&f.game), Some(&prefix), false).unwrap();
+    assert!(report.written);
+    assert_eq!(report.preserved, vec!["Fallout4.esm", "DLCRobot.esm", "UnmanagedOld.esp"]);
+    let text = std::fs::read_to_string(&plugins_txt).unwrap();
+    assert!(text.starts_with("# Managed by ModSmith; unmanaged entries preserved\n"));
+    let lines: Vec<&str> = text.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "# user comment",
+            "Fallout4.esm",
+            "*DLCRobot.esm",
+            "UnmanagedOld.esp",
+            "*eslfix.esl",
+            "*Foundation.esp",
+            "*GameplayA.esp",
+            "*zzz.esp",
+        ]
+    );
+    let backup = report.backup_path.as_ref().expect("backup written");
+    assert!(std::fs::read_to_string(backup).unwrap().contains("*GameplayA.esp"));
+
+    // Disable gameplay, redeploy, sync: its plugins disappear, foundation remains.
+    f.store.disable_mod("main", &gameplay.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+    let report = modsmith_core::plugins::sync_plugins(&f.store, "main", Some(&f.game), Some(&prefix), false).unwrap();
+    let managed_names: Vec<&str> = report.managed.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(managed_names, vec!["eslfix.esl", "Foundation.esp"]);
+    let text = std::fs::read_to_string(&plugins_txt).unwrap();
+    assert!(!text.contains("GameplayA.esp"));
+    assert!(!text.contains("zzz.esp"));
+    assert!(text.contains("*Foundation.esp"));
+}

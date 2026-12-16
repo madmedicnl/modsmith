@@ -7,6 +7,7 @@ use modsmith_core::error::Error as CoreError;
 use modsmith_core::games;
 use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
 use modsmith_core::nxm;
+use modsmith_core::plugins;
 use modsmith_core::store::Store;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -86,6 +87,29 @@ enum Command {
     Nxm {
         #[command(subcommand)]
         command: NxmCommand,
+    },
+    /// Manage generated load order files (Bethesda plugins.txt)
+    Plugins {
+        #[command(subcommand)]
+        command: PluginsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginsCommand {
+    /// Rewrite plugins.txt for a deployed Fallout 4 profile in category load order
+    Sync {
+        #[arg(long)]
+        profile: String,
+        /// Override the game install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Override the Proton prefix directory (contains drive_c)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        /// Show the planned plugins.txt without writing it
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -645,6 +669,35 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     Ok(out)
                 }
             }
+        }
+        Command::Plugins {
+            command:
+                PluginsCommand::Sync {
+                    profile,
+                    game_path,
+                    prefix_path,
+                    dry_run,
+                },
+        } => {
+            let store = Store::open_default()?;
+            let report = plugins::sync_plugins(
+                &store,
+                profile,
+                game_path.as_deref(),
+                prefix_path.as_deref(),
+                *dry_run,
+            )?;
+            let human = format!(
+                "{}plugins.txt {}: {} managed plugin(s), {} preserved line(s){}",
+                if report.dry_run { "(dry-run) " } else { "" },
+                report.plugins_txt,
+                report.managed.len(),
+                report.preserved.len(),
+                if report.dry_run { "" } else { " written" }
+            );
+            let mut out = json_output(&report)?;
+            out.human = human;
+            Ok(out)
         }
         Command::Nxm { command } => match command {
             NxmCommand::Handle { url, profile } => {

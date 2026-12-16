@@ -1,0 +1,239 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config;
+use crate::deploy;
+use crate::error::{Error, Result};
+use crate::games;
+use crate::loadorder;
+use crate::store::{Store, write_json_atomic};
+
+fn is_plugin_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("esp")
+                || ext.eq_ignore_ascii_case("esm")
+                || ext.eq_ignore_ascii_case("esl")
+        })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedPlugin {
+    pub name: String,
+    pub mod_id: String,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginsSyncReport {
+    pub profile: String,
+    pub game: String,
+    pub plugins_txt: String,
+    pub dry_run: bool,
+    pub written: bool,
+    pub backup_path: Option<String>,
+    pub preserved: Vec<String>,
+    pub managed: Vec<ManagedPlugin>,
+    pub final_lines: Vec<String>,
+}
+
+fn plugins_txt_path(prefix: &Path) -> PathBuf {
+    prefix
+        .join("drive_c/users/steamuser/AppData/Local/Fallout4/plugins.txt")
+}
+
+fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        config::now_unix()
+    ));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Synchronise `plugins.txt` for a deployed Fallout 4 profile.
+///
+/// Managed plugins (`.esp`/`.esm`/`.esl` deployed to the Data root by mods in
+/// the profile) are removed from the existing file and re-appended enabled in the
+/// default category load order (FOUNDATION .. OVERWRITE; uncategorised first;
+/// enable order within a category). Unmanaged lines and comments keep their
+/// existing order and enabled flag.
+pub fn sync_plugins(
+    store: &Store,
+    profile_name: &str,
+    game_path: Option<&Path>,
+    prefix_override: Option<&Path>,
+    dry_run: bool,
+) -> Result<PluginsSyncReport> {
+    let profile = store.load_profile(profile_name)?;
+    if profile.game != "fo4" {
+        return Err(Error::Invalid(format!(
+            "plugins sync currently supports fo4 only (profile is for '{}')",
+            profile.game
+        )));
+    }
+    let install = games::detect_fo4(game_path)?
+        .ok_or_else(|| Error::NotFound("Fallout 4 install not found".to_owned()))?;
+    let prefix = match prefix_override {
+        Some(path) => {
+            if !path.is_dir() {
+                return Err(Error::NotFound(format!(
+                    "prefix path not found: {}",
+                    path.display()
+                )));
+            }
+            path.to_path_buf()
+        }
+        None => install
+            .prefix_dir
+            .map(PathBuf::from)
+            .ok_or_else(|| Error::NotFound(format!(
+                "Proton prefix for Fallout 4 not found; pass --prefix-path (looked for compatdata/{})",
+                games::FO4_APP_ID
+            )))?,
+    };
+    let plugins_txt = plugins_txt_path(&prefix);
+
+    let existing_text = if plugins_txt.is_file() {
+        std::fs::read_to_string(&plugins_txt)?
+    } else {
+        String::new()
+    };
+
+    // Managed plugins come from the active deploy manifest of this profile.
+    let manifest = deploy::load_manifest(store, profile_name)?;
+    let mut entries_by_mod: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    if let Some(manifest) = &manifest {
+        for entry in &manifest.entries {
+            if !entry.target.contains('/') && is_plugin_name(&entry.target) {
+                entries_by_mod
+                    .entry(entry.mod_id.clone())
+                    .or_default()
+                    .push(entry.target.clone());
+            }
+        }
+    }
+    let mut ordered_mods = loadorder::sort_mod_ids(&profile.mods, |id| {
+        store
+            .load_mod(id)
+            .ok()
+            .and_then(|record| record.category)
+    });
+    // Only mods that still own a deployed plugin matter.
+    ordered_mods.retain(|id| entries_by_mod.contains_key(id));
+
+    let mut managed = Vec::new();
+    for mod_id in &ordered_mods {
+        let record = store.load_mod(mod_id)?;
+        let category = loadorder::category_label(record.category.as_deref()).to_owned();
+        let mut targets = entries_by_mod.remove(mod_id).unwrap_or_default();
+        targets.sort_by_key(|name| name.to_ascii_lowercase());
+        for name in targets {
+            managed.push(ManagedPlugin {
+                name,
+                mod_id: mod_id.clone(),
+                category: category.clone(),
+            });
+        }
+    }
+    let managed_names: std::collections::BTreeSet<String> = managed
+        .iter()
+        .map(|p| p.name.to_ascii_lowercase())
+        .collect();
+    // Plugins we managed on the previous sync must be removed even when their mod
+    // was disabled since (otherwise they'd look like unmanaged entries).
+    let state_path = store.plugins_dir().join(format!("{}.json", profile.name));
+    let previous_managed: Vec<String> = if state_path.is_file() {
+        std::fs::read(&state_path)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+            .and_then(|value| {
+                value
+                    .get("managed")
+                    .and_then(|m| m.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut strip_names = managed_names.clone();
+    strip_names.extend(previous_managed);
+
+    let mut preserved_lines: Vec<String> = Vec::new();
+    let mut preserved: Vec<String> = Vec::new();
+    for raw_line in existing_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            // Keep user comments except our own header.
+            if !trimmed.contains("Managed by ModSmith") {
+                preserved_lines.push(raw_line.to_owned());
+            }
+            continue;
+        }
+        let name = trimmed.strip_prefix('*').unwrap_or(trimmed).trim();
+        if strip_names.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
+        preserved_lines.push(raw_line.to_owned());
+        preserved.push(name.to_owned());
+    }
+
+    let mut final_lines = preserved_lines.clone();
+    for plugin in &managed {
+        final_lines.push(format!("*{}", plugin.name));
+    }
+    let mut output = String::from("# Managed by ModSmith; unmanaged entries preserved\n");
+    for line in &final_lines {
+        output.push_str(line);
+        output.push('\n');
+    }
+
+    let managed_state: Vec<String> = managed.iter().map(|p| p.name.clone()).collect();
+    let mut report = PluginsSyncReport {
+        profile: profile.name.clone(),
+        game: profile.game.clone(),
+        plugins_txt: plugins_txt.display().to_string(),
+        dry_run,
+        written: false,
+        backup_path: None,
+        preserved,
+        managed,
+        final_lines,
+    };
+    if !dry_run {
+        if plugins_txt.is_file() {
+            let backup = plugins_txt.with_extension("txt.modsmith.bak");
+            std::fs::copy(&plugins_txt, &backup)?;
+            report.backup_path = Some(backup.display().to_string());
+        }
+        atomic_write_text(&plugins_txt, &output)?;
+        write_json_atomic(
+            &state_path,
+            &serde_json::json!({
+                "profile": profile.name,
+                "managed": managed_state,
+                "updated_at": config::now_unix(),
+            }),
+        )?;
+        report.written = true;
+    }
+    Ok(report)
+}

@@ -102,6 +102,7 @@ impl Store {
             store.backups_dir(),
             store.downloads_dir(),
             store.collections_dir(),
+            store.plugins_dir(),
             store.tmp_dir(),
         ] {
             std::fs::create_dir_all(dir)?;
@@ -141,6 +142,10 @@ impl Store {
 
     pub fn collections_dir(&self) -> PathBuf {
         self.root.join("state").join("collections")
+    }
+
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.root.join("state").join("plugins")
     }
 
     pub fn tmp_dir(&self) -> PathBuf {
