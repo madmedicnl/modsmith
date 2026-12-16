@@ -153,7 +153,7 @@ modsmith --json studio build --dir ~/Projects/modsmith-studio/MechanistArm \
 
 - `--part` is `<BodySlide-map>::<set-naam>::<shape1,shape2>`; laat het shapes-deel weg voor alle shapes van de set.
 - De uitvoermap bevat een zelfstandige `SliderSets/`, `ShapeData/` (samengesteld NIF + alleen de benodigde OSD-bestanden) en `SliderPresets/`; de oorspronkelijke sets zijn niet meer nodig voor Studio/BodySlide.
-- `--install-mod` maakt een mod in OUTFITS & APPEARANCE met het gebouwde NIF + TRI op `Data/<OutputPath>/<OutputFile>.nif/.tri`.
+- `--install-mod` maakt een mod in OUTFITS & APPEARANCE met het gebouwde NIF + TRI op `Data/<OutputPath>/<OutputFile>.nif/.tri`. De NIF krijgt `BODYTRI`-extra-data en dynamic-vlaggen; UV-morphs gaan mee in de TRI. Met `--asset-dir <map>` (herhaalbaar, bijv. de bronmod-map of game-`Data`) worden de texturen die de NIF noemt case-insensitief opgezocht en mee in de mod gezet; ontbrekende textures staan in `assets.missing`.
 - Let op: in-game itemrecords (ESP) en textures/materials van de bronmods worden nog niet meegekopieerd; voor een volledig losstaand speelbaar item moeten die nog worden gebundeld.
 
 ## 8. Commando-overzicht

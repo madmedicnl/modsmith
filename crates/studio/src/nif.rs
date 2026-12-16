@@ -8,9 +8,11 @@ struct RawMesh {
     name: [c_char; 128],
     positions: *mut f32,
     normals: *mut f32,
+    uvs: *mut f32,
     indices: *mut u32,
     vertex_count: u32,
     index_count: u32,
+    uv_count: u32,
 }
 
 unsafe extern "C" {
@@ -58,6 +60,28 @@ unsafe extern "C" {
         err: *mut c_char,
         err_len: usize,
     ) -> c_int;
+    fn ms_nif_set_shape_uvs(
+        handle: *mut c_void,
+        index: c_uint,
+        uvs: *const f32,
+        count: c_uint,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    fn ms_nif_get_shape_textures(
+        handle: *mut c_void,
+        index: c_uint,
+        out: *mut c_char,
+        out_len: usize,
+    ) -> c_int;
+    fn ms_nif_set_bodytri(
+        handle: *mut c_void,
+        tri_path: *const c_char,
+        to_root: c_int,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    fn ms_nif_set_dynamic_all(handle: *mut c_void) -> c_int;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,6 +111,8 @@ pub struct Mesh {
     pub name: String,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    /// Per-vertex texture coordinates (empty if the NIF shape has no UVs).
+    pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
 }
 
@@ -267,9 +293,11 @@ impl NifFile {
             name: [0; 128],
             positions: std::ptr::null_mut(),
             normals: std::ptr::null_mut(),
+            uvs: std::ptr::null_mut(),
             indices: std::ptr::null_mut(),
             vertex_count: 0,
             index_count: 0,
+            uv_count: 0,
         };
         let mut err = error_buffer();
         // SAFETY: handle and out-pointer are valid; the shim initializes raw.
@@ -302,12 +330,20 @@ impl NifFile {
                 std::slice::from_raw_parts(raw.indices, raw.index_count as usize);
             let positions = pos_slice.as_chunks::<3>().0.to_vec();
             let normals = nrm_slice.as_chunks::<3>().0.to_vec();
+            let uvs = if !raw.uvs.is_null() && raw.uv_count as usize == raw.vertex_count as usize {
+                let uv_slice =
+                    std::slice::from_raw_parts(raw.uvs, raw.uv_count as usize * 2);
+                uv_slice.as_chunks::<2>().0.to_vec()
+            } else {
+                Vec::new()
+            };
             let indices = idx_slice.to_vec();
             ms_mesh_free(&mut raw as *mut RawMesh);
             Mesh {
                 name,
                 positions,
                 normals,
+                uvs,
                 indices,
             }
         };
@@ -361,6 +397,93 @@ impl NifFile {
                 message: message_from(&err),
             });
         }
+        Ok(())
+    }
+
+    pub fn set_shape_uvs(&self, index: u32, uvs: &[[f32; 2]]) -> Result<(), NifError> {
+        let flat: Vec<f32> = uvs.iter().flat_map(|uv| uv.iter().copied()).collect();
+        let mut err = error_buffer();
+        // SAFETY: flat has 2*uvs.len() floats; handle is valid.
+        let rc = unsafe {
+            ms_nif_set_shape_uvs(
+                self.handle,
+                index,
+                flat.as_ptr(),
+                uvs.len() as u32,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::ShapeOp {
+                path: self.path.clone(),
+                index,
+                message: message_from(&err),
+            });
+        }
+        Ok(())
+    }
+
+    /// Texture paths referenced by the shader of shape `index`.
+    pub fn shape_texture_paths(&self, index: u32) -> Result<Vec<String>, NifError> {
+        let mut buf = [0i8; 4096];
+        // SAFETY: buf is valid for buf.len() bytes.
+        let rc = unsafe {
+            ms_nif_get_shape_textures(
+                self.handle,
+                index,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Ok(Vec::new());
+        }
+        let text = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .into_owned();
+        Ok(text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// All texture paths referenced by the renderable shapes of this NIF.
+    pub fn all_texture_paths(&self) -> Result<Vec<String>, NifError> {
+        let mut out = Vec::new();
+        for index in 0..self.shape_count() {
+            for path in self.shape_texture_paths(index)? {
+                if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&path)) {
+                    out.push(path);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Attach the `BODYTRI` extra data string (replacing any existing one) and
+    /// flag all shapes as dynamic/mutable so the game can apply TRI morphs.
+    pub fn set_bodytri_and_dynamic(&self, tri_path: &str, to_root: bool) -> Result<(), NifError> {
+        let c_path = CString::new(tri_path).map_err(|_| NifError::BadPath)?;
+        let mut err = error_buffer();
+        let rc = unsafe {
+            ms_nif_set_bodytri(
+                self.handle,
+                c_path.as_ptr(),
+                if to_root { 1 } else { 0 },
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::Save {
+                path: self.path.clone(),
+                message: message_from(&err),
+            });
+        }
+        unsafe { ms_nif_set_dynamic_all(self.handle) };
         Ok(())
     }
 

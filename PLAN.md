@@ -229,6 +229,12 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Live getest: `CBBE Automatron - Mechanist::MechanistBody:0` + `CBBE Automatron - Robo Armor - Arm Heavy L::ArmLF:0` -> NIF met 2 shapes (618.811 bytes), 66 sliders, 2 OSD-bestanden gekopieerd; standalone map gemorpht (Breasts=75 -> MechanistBody 12.706 verts, max disp 1.609; ArmLF 1.898 verts, 0 missing) en gebouwd naar NIF (618.811 bytes) + TRI (1.156.198 bytes).
 - Beperking: dit maakt de *BodySlide/Studio-set* zelfstandig (NIF/OSD/OSP/TRI en te deployen built-mod). In-game itemrecords (ESP) en textures/materials van de bronmods worden nog niet meegekopieerd; zonder die assets/pluginBestaat het kledingstuk in-game nog niet als los item. Volgende stap daarvoor: asset-/recordbundeling.
 
+### Fase 4 — resultaten (deel 7: UV-TRI, BODYTRI/dynamic en assetbundeling)
+- UV-morphs: OSD-diffs van `uv="true"`-sliders worden toegepast op vertex-UV's (NIF `Get/SetUvsForShape`, `Mesh.uvs`), en `tri_file()` schrijft ze in de UV-sectie van de TRI; positie- en UV-morphs gescheiden per shape. (CBBE-fixtures hebben geen UV-sliders; round-trip van de UV-sectie is unittested.)
+- `write_morphed_nif` schrijft posities, normals en UVs en zet bij een TRI-pad de `BODYTRI` string-extra-data op de root (`SetTriData`-equivalent, FO4) plus alle shapes dynamic/mutable (`SetShapeDynamic`). In de gebouwde NIF staat `BODYTRI` met het Data-relatieve pad (zonder `Meshes\`).
+- Assetbundeling: `studio build --install-mod ... --asset-dir <map>` leest de textuurpaden uit de shaders van de gebouwde NIF, zoekt ze case-insensitief in de opgegeven mappen en kopieert ze naar `Data/<relpad>` in de mod-zip; ontbrekende textures worden gerapporteerd (`assets.copied`/`assets.missing`). Live getest met CBBE Body: 3 textures gerefereerd, dummy-asset gevonden en als `Textures/actors/character/basehumanfemale/femalebody_d.dds` in de mod opgenomen.
+- Nog niet: zaps/vertexverwijdering (nifly `DeleteVertsForShape` is beschikbaar, maar skin-partition/TRI-remapping en GUI-indexbuffers moeten nog), Outfit Studio-conforming/weight painting/projecten opslaan, en ESP-recordbundeling (textures/materials kopiëren maakt de mod nog niet los speelbaar zonder pluginrecords).
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

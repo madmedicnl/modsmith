@@ -9,7 +9,7 @@ use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
 use modsmith_core::nxm;
 use modsmith_core::plugins;
 use modsmith_core::store::Store;
-use modsmith_studio::{morph, render, slider};
+use modsmith_studio::{assets, morph, render, slider};
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -161,6 +161,9 @@ enum StudioCommand {
         /// Enable the generated mod in this profile (implies --install-mod)
         #[arg(long)]
         profile: Option<String>,
+        /// Search directory for textures referenced by the built NIF (repeatable)
+        #[arg(long = "asset-dir")]
+        asset_dirs: Vec<PathBuf>,
         #[arg(long)]
         screenshot: Option<PathBuf>,
         #[arg(long, default_value_t = 800)]
@@ -449,6 +452,48 @@ fn small_sibling_path(big: &std::path::Path) -> PathBuf {
     match big.parent() {
         Some(parent) => parent.join(name),
         None => PathBuf::from(name),
+    }
+}
+
+fn tri_data_relative_path(output_path: &str, output_file: &str) -> String {
+    let base = output_file
+        .trim_end_matches(".nif")
+        .trim_end_matches(".NIF");
+    let normalized = output_path.trim_matches('/').replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let rel_dir = if let Some(rest) = lower.strip_prefix("meshes/") {
+        normalized[normalized.len() - rest.len()..].to_owned()
+    } else if lower == "meshes" {
+        String::new()
+    } else {
+        normalized
+    };
+    let rel = if rel_dir.is_empty() {
+        format!("{base}.tri")
+    } else {
+        format!("{rel_dir}/{base}.tri")
+    };
+    rel.replace('/', "\\")
+}
+
+fn collect_files_recursive(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_recursive(root, &path, out);
+        } else if path.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            );
+        }
     }
 }
 
@@ -1000,6 +1045,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 out,
                 install_mod,
                 profile,
+                asset_dirs,
                 screenshot,
                 width,
                 height,
@@ -1075,13 +1121,19 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 let mut human_extra = String::new();
                 let mut written_outputs: Vec<String> = Vec::new();
                 let mut tri_output: Option<String> = None;
+                let mut assets_json = serde_json::Value::Null;
+                let tri_meta = if found.prevent_morph_file {
+                    None
+                } else {
+                    Some(tri_data_relative_path(&found.output_path, &found.output_file))
+                };
                 if let Some(out_path) = out {
-                    morph::write_morphed_nif(dir, found, meshes_for(false), out_path)
+                    morph::write_morphed_nif(dir, found, meshes_for(false), out_path, tri_meta.as_deref())
                         .map_err(|e| CoreError::Other(e.to_string()))?;
                     written_outputs.push(out_path.display().to_string());
                     if found.gen_weights {
                         let small_path = small_sibling_path(out_path);
-                        morph::write_morphed_nif(dir, found, meshes_for(true), &small_path)
+                        morph::write_morphed_nif(dir, found, meshes_for(true), &small_path, tri_meta.as_deref())
                             .map_err(|e| CoreError::Other(e.to_string()))?;
                         written_outputs.push(small_path.display().to_string());
                     }
@@ -1109,7 +1161,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     std::fs::create_dir_all(&temp_dir).map_err(CoreError::from)?;
                     for (small, filename) in &variant_names {
                         let built = temp_dir.join(filename);
-                        morph::write_morphed_nif(dir, found, meshes_for(*small), &built)
+                        morph::write_morphed_nif(dir, found, meshes_for(*small), &built, tri_meta.as_deref())
                             .map_err(|e| CoreError::Other(e.to_string()))?;
                     }
                     let tri_filename = format!(
@@ -1127,6 +1179,23 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         Some(p)
                     };
                     let output_path = found.output_path.trim_matches('/');
+                    let asset_report = if asset_dirs.is_empty() {
+                        None
+                    } else {
+                        let built_big = temp_dir.join(&variant_names[0].1);
+                        let assets_root = temp_dir.join("assets_data");
+                        Some(
+                            assets::bundle_nif_textures(&built_big, &assets_root, asset_dirs)
+                                .map_err(|e| CoreError::Other(e.to_string()))?,
+                        )
+                    };
+                    if let Some(report) = &asset_report {
+                        assets_json = serde_json::json!({
+                            "referenced": report.referenced,
+                            "copied": report.copied,
+                            "missing": report.missing,
+                        });
+                    }
                     let zip_path = temp_dir.join("studio-build.zip");
                     {
                         let file = std::fs::File::create(&zip_path).map_err(CoreError::from)?;
@@ -1159,6 +1228,19 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             let mut source =
                                 std::fs::File::open(tri_path).map_err(CoreError::from)?;
                             std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
+                        }
+                        if asset_report.is_some() {
+                            let assets_root = temp_dir.join("assets_data");
+                            let mut asset_files = Vec::new();
+                            collect_files_recursive(&assets_root, &assets_root, &mut asset_files);
+                            for rel in asset_files {
+                                writer
+                                    .start_file(format!("Data/{rel}"), options)
+                                    .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
+                                let mut source = std::fs::File::open(assets_root.join(&rel))
+                                    .map_err(CoreError::from)?;
+                                std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
+                            }
                         }
                         writer
                             .finish()
@@ -1229,6 +1311,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     "tri": tri_output,
                     "output": out.as_ref().map(|p| p.display().to_string()),
                     "installed_mod": installed_json,
+                    "assets": assets_json,
                     "screenshot": screenshot_str,
                 }))?;
                 output.human = human;

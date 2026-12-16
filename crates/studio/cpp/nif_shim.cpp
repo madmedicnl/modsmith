@@ -1,5 +1,7 @@
+#include "ExtraData.hpp"
 #include "Geometry.hpp"
 #include "NifFile.hpp"
+#include "Shaders.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -18,9 +20,11 @@ struct MsMesh {
 	char name[128];
 	float* positions;
 	float* normals;
+	float* uvs;
 	uint32_t* indices;
 	uint32_t vertex_count;
 	uint32_t index_count;
+	uint32_t uv_count;
 };
 
 static void ms_set_error(char* err, size_t err_len, const char* message) {
@@ -93,6 +97,18 @@ int ms_nif_shape_mesh(MsNif* handle, uint32_t index, MsMesh* out, char* err, siz
 		ms_set_error(err, err_len, "out of memory");
 		return -1;
 	}
+	auto* uvs = handle->file.GetUvsForShape(shape);
+	if (uvs && uvs->size() == vert_count) {
+		out->uvs = new (std::nothrow) float[vert_count * 2];
+		if (out->uvs) {
+			for (uint32_t i = 0; i < vert_count; ++i) {
+				const Vector2& uv = (*uvs)[i];
+				out->uvs[i * 2 + 0] = uv.u;
+				out->uvs[i * 2 + 1] = uv.v;
+			}
+			out->uv_count = vert_count;
+		}
+	}
 	for (uint32_t i = 0; i < vert_count; ++i) {
 		const Vector3& v = (*verts)[i];
 		out->positions[i * 3 + 0] = v.x;
@@ -126,6 +142,7 @@ void ms_mesh_free(MsMesh* mesh) {
 	}
 	delete[] mesh->positions;
 	delete[] mesh->normals;
+	delete[] mesh->uvs;
 	delete[] mesh->indices;
 	std::memset(mesh, 0, sizeof(*mesh));
 }
@@ -217,6 +234,107 @@ int ms_nif_clone_shape_from(MsNif* dest, MsNif* src, const char* srcShapeName, c
 	if (!newShape) {
 		ms_set_error(err, err_len, "CloneShape failed");
 		return -1;
+	}
+	return 0;
+}
+
+
+int ms_nif_set_shape_uvs(MsNif* handle, uint32_t index, const float* uvs, uint32_t count, char* err, size_t err_len) {
+	if (!handle || !uvs) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	auto shapes = handle->file.GetShapes();
+	if (index >= shapes.size()) {
+		ms_set_error(err, err_len, "shape index out of range");
+		return -1;
+	}
+	std::vector<Vector2> values(count);
+	for (uint32_t i = 0; i < count; ++i) {
+		values[i] = Vector2(uvs[i * 2 + 0], uvs[i * 2 + 1]);
+	}
+	handle->file.SetUvsForShape(shapes[index], values);
+	return 0;
+}
+
+int ms_nif_get_shape_textures(MsNif* handle, uint32_t index, char* out, size_t out_len) {
+	if (!handle || !out || out_len == 0) {
+		return -1;
+	}
+	out[0] = '\0';
+	auto shapes = handle->file.GetShapes();
+	if (index >= shapes.size()) {
+		return -1;
+	}
+	NiShader* shader = handle->file.GetShader(shapes[index]);
+	if (!shader || !shader->HasTextureSet()) {
+		return 0;
+	}
+	auto textureSet = handle->file.GetHeader().GetBlock(shader->TextureSetRef());
+	if (!textureSet) {
+		return 0;
+	}
+	size_t used = 0;
+	for (auto& texture : textureSet->textures) {
+		const std::string& path = texture.get();
+		if (path.empty()) {
+			continue;
+		}
+		size_t need = path.size() + 1;
+		if (used + need >= out_len) {
+			break;
+		}
+		std::memcpy(out + used, path.c_str(), path.size());
+		used += path.size();
+		out[used++] = '\n';
+	}
+	out[used] = '\0';
+	return 0;
+}
+
+int ms_nif_set_bodytri(MsNif* handle, const char* tri_path, int to_root, char* err, size_t err_len) {
+	if (!handle || !tri_path) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	auto& hdr = handle->file.GetHeader();
+	std::vector<uint32_t> obsolete;
+	for (uint32_t id = 0; id < hdr.GetNumBlocks(); ++id) {
+		auto stringExtraData = hdr.GetBlock<NiStringExtraData>(id);
+		if (stringExtraData && stringExtraData->name.get() == "BODYTRI") {
+			obsolete.push_back(id);
+		}
+	}
+	for (auto it = obsolete.rbegin(); it != obsolete.rend(); ++it) {
+		hdr.DeleteBlock(*it);
+	}
+	NiAVObject* target = nullptr;
+	if (to_root) {
+		target = handle->file.GetRootNode();
+	} else {
+		for (auto& shape : handle->file.GetShapes()) {
+			if (shape->GetNumVertices() > 0) {
+				target = shape;
+				break;
+			}
+		}
+	}
+	if (!target) {
+		return 0;
+	}
+	auto extra = std::make_unique<NiStringExtraData>();
+	extra->name.get() = "BODYTRI";
+	extra->stringData.get() = tri_path;
+	handle->file.AssignExtraData(target, std::move(extra));
+	return 0;
+}
+
+int ms_nif_set_dynamic_all(MsNif* handle) {
+	if (!handle) {
+		return -1;
+	}
+	for (auto& shape : handle->file.GetShapes()) {
+		handle->file.SetShapeDynamic(shape->name.get());
 	}
 	return 0;
 }

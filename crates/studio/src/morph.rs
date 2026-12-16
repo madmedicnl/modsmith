@@ -132,7 +132,7 @@ impl MorphSession {
             let mut effects: Vec<Vec<(u16, Vec3)>> = vec![Vec::new(); set.sliders.len()];
             let mut missing = Vec::new();
             for (slider_index, slider) in set.sliders.iter().enumerate() {
-                if slider.zap || slider.uv {
+                if slider.zap {
                     continue;
                 }
                 let mut combined: Vec<(u16, Vec3)> = Vec::new();
@@ -329,23 +329,39 @@ impl MorphSession {
             .collect();
         for shape in &self.shapes {
             let vertex_count = meshes[shape.mesh_index].positions.len();
+            let uv_count = meshes[shape.mesh_index].uvs.len();
             for (slider_index, slider) in self.set.sliders.iter().enumerate() {
-                if slider.zap || slider.uv {
+                if slider.zap {
                     continue;
                 }
                 let percent = percents[slider_index];
                 if percent == 0.0 {
                     continue;
                 }
-                for &(vertex, offset) in &shape.effects[slider_index] {
-                    let index = vertex as usize;
-                    if index >= vertex_count {
+                if slider.uv {
+                    if uv_count != vertex_count {
                         continue;
                     }
-                    let position = &mut meshes[shape.mesh_index].positions[index];
-                    position[0] += offset.x * percent;
-                    position[1] += offset.y * percent;
-                    position[2] += offset.z * percent;
+                    for &(vertex, offset) in &shape.effects[slider_index] {
+                        let index = vertex as usize;
+                        if index >= uv_count {
+                            continue;
+                        }
+                        let uv = &mut meshes[shape.mesh_index].uvs[index];
+                        uv[0] += offset.x * percent;
+                        uv[1] += offset.y * percent;
+                    }
+                } else {
+                    for &(vertex, offset) in &shape.effects[slider_index] {
+                        let index = vertex as usize;
+                        if index >= vertex_count {
+                            continue;
+                        }
+                        let position = &mut meshes[shape.mesh_index].positions[index];
+                        position[0] += offset.x * percent;
+                        position[1] += offset.y * percent;
+                        position[2] += offset.z * percent;
+                    }
                 }
             }
             meshes[shape.mesh_index].recompute_normals();
@@ -357,41 +373,60 @@ impl MorphSession {
     /// morph per non-clamp/non-zap/non-UV slider with non-empty offsets per shape.
     pub fn tri_file(&self) -> TriFile {
         let mut shapes = Vec::new();
+        let mut uv_shapes = Vec::new();
         for shape in &self.shapes {
-            let mut morphs = Vec::new();
+            let mut position_morphs = Vec::new();
+            let mut uv_morphs = Vec::new();
             for (slider_index, slider) in self.set.sliders.iter().enumerate() {
-                if slider.clamp || slider.zap || slider.uv {
+                if slider.clamp || slider.zap {
                     continue;
                 }
                 let mut combined: std::collections::BTreeMap<u16, Vec3> =
                     std::collections::BTreeMap::new();
                 for &(vertex, offset) in &shape.effects[slider_index] {
-                    if offset.x == 0.0 && offset.y == 0.0 && offset.z == 0.0 {
+                    let vector = if slider.uv {
+                        Vec3::new(offset.x, offset.y, 0.0)
+                    } else {
+                        offset
+                    };
+                    if vector.x == 0.0 && vector.y == 0.0 && vector.z == 0.0 {
                         continue;
                     }
-                    *combined.entry(vertex).or_insert(Vec3::ZERO) += offset;
+                    *combined.entry(vertex).or_insert(Vec3::ZERO) += vector;
                 }
                 let offsets: Vec<(u16, Vec3)> = combined
                     .into_iter()
                     .filter(|(_, v)| v.x != 0.0 || v.y != 0.0 || v.z != 0.0)
                     .collect();
-                if !offsets.is_empty() {
-                    morphs.push(TriMorph {
-                        name: slider.name.clone(),
-                        offsets,
-                    });
+                if offsets.is_empty() {
+                    continue;
+                }
+                let morph = TriMorph {
+                    name: slider.name.clone(),
+                    offsets,
+                };
+                if slider.uv {
+                    uv_morphs.push(morph);
+                } else {
+                    position_morphs.push(morph);
                 }
             }
-            if !morphs.is_empty() {
+            if !position_morphs.is_empty() {
                 shapes.push(TriShape {
                     name: shape.shape.name.clone(),
-                    morphs,
+                    morphs: position_morphs,
+                });
+            }
+            if !uv_morphs.is_empty() {
+                uv_shapes.push(TriShape {
+                    name: shape.shape.name.clone(),
+                    morphs: uv_morphs,
                 });
             }
         }
         TriFile {
             shapes,
-            uv_shapes: Vec::new(),
+            uv_shapes,
         }
     }
 
@@ -428,7 +463,6 @@ impl MorphSession {
             let applied = (0..self.set.sliders.len())
                 .filter(|&index| {
                     !self.set.sliders[index].zap
-                        && !self.set.sliders[index].uv
                         && percents[index] != 0.0
                         && !shape.effects[index].is_empty()
                 })
@@ -501,6 +535,7 @@ pub fn write_morphed_nif(
     set: &SliderSet,
     meshes: &[Mesh],
     output: &Path,
+    tri_path: Option<&str>,
 ) -> Result<(), StudioError> {
     let source_path = source_nif_path(base_dir, set);
     let nif = NifFile::open(&source_path)?;
@@ -518,6 +553,12 @@ pub fn write_morphed_nif(
         final_mesh.recompute_normals();
         nif.set_shape_positions(index, &final_mesh.positions)?;
         nif.set_shape_normals(index, &final_mesh.normals)?;
+        if final_mesh.uvs.len() == final_mesh.positions.len() {
+            nif.set_shape_uvs(index, &final_mesh.uvs)?;
+        }
+    }
+    if let Some(tri) = tri_path {
+        nif.set_bodytri_and_dynamic(tri, true)?;
     }
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
