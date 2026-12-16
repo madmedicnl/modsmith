@@ -81,7 +81,17 @@ crates/
 - `--portable`, AppImage/`tar.zst`, controller-navigatie, Game Mode-test.
 - **Klaar als**: dezelfde bundel vanaf USB draait op desktop en Deck.
 
-## 4. Risico's
+## 4. Stand van zaken
+
+### Fase 0 — resultaten
+- **Bestaande BodySlide/Outfit Studio Linux-build (6.2.0-bundel)**: start niet met `DISPLAY` leeg en `WAYLAND_DISPLAY` gezet; foutmelding `Unable to initialize GTK+, is DISPLAY set properly?`. De huidige Linux-build leunt dus op X11/XWayland. Eigen UI + wgpu-viewport is nodig.
+- **`nifly` + wgpu-spike**: `nifly` (submodule `vendor/nifly`, commit `108d7d6`) bouwt via `build.rs`/`cc` als C++17; `nifview` laadt een Fallout 4-NIF (8 shapes, 95.503 vertices, 169.014 triangles), rendert via Vulkan op de NVIDIA RTX 4060 en schrijft een PNG. Venstermodus met `DISPLAY` en `XAUTHORITY` uitgezet op niri/Wayland: 10 frames gerenderd, 0 connecties naar de X11-socket, schone exit.
+- **Nexus API**: key gevalideerd (`nexus status`), account Premium + Supporter.
+
+### Open fase-0-punten
+- Release-build tegen oude glibc / CI-workflow.
+
+## 5. Risico's
 
 - **Fase 4 is het grootst en minst voorspelbaar**, vooral weight painting, conforming en physics-preview (Bullet/HDT-SMP).
 - **Nexus API**: app-registratie en één-klik downloads voor free accounts lopen via `nxm://`; Premium voor directe downloads. Beide stromen bouwen.

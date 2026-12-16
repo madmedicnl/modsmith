@@ -1,0 +1,133 @@
+#include "Geometry.hpp"
+#include "NifFile.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <new>
+#include <vector>
+
+using namespace nifly;
+
+extern "C" {
+
+struct MsNif {
+	NifFile file;
+};
+
+struct MsMesh {
+	char name[128];
+	float* positions;
+	float* normals;
+	uint32_t* indices;
+	uint32_t vertex_count;
+	uint32_t index_count;
+};
+
+static void ms_set_error(char* err, size_t err_len, const char* message) {
+	if (err && err_len > 0) {
+		std::snprintf(err, err_len, "%s", message);
+	}
+}
+
+MsNif* ms_nif_load(const char* path, char* err, size_t err_len) {
+	auto* handle = new (std::nothrow) MsNif();
+	if (!handle) {
+		ms_set_error(err, err_len, "out of memory");
+		return nullptr;
+	}
+	int result = handle->file.Load(std::filesystem::path(path));
+	if (result != 0 || !handle->file.IsValid()) {
+		delete handle;
+		ms_set_error(err, err_len, "nifly failed to load file");
+		return nullptr;
+	}
+	return handle;
+}
+
+void ms_nif_free(MsNif* handle) {
+	delete handle;
+}
+
+uint32_t ms_nif_shape_count(MsNif* handle) {
+	return static_cast<uint32_t>(handle->file.GetShapes().size());
+}
+
+int ms_nif_shape_name(MsNif* handle, uint32_t index, char* out, size_t out_len) {
+	auto shapes = handle->file.GetShapes();
+	if (!handle || index >= shapes.size()) {
+		return -1;
+	}
+	std::snprintf(out, out_len, "%s", shapes[index]->name.get().c_str());
+	return 0;
+}
+
+int ms_nif_shape_mesh(MsNif* handle, uint32_t index, MsMesh* out, char* err, size_t err_len) {
+	if (!handle || !out) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	std::memset(out, 0, sizeof(*out));
+	auto shapes = handle->file.GetShapes();
+	if (index >= shapes.size()) {
+		ms_set_error(err, err_len, "shape index out of range");
+		return -1;
+	}
+	NiShape* shape = shapes[index];
+	std::snprintf(out->name, sizeof(out->name), "%s", shape->name.get().c_str());
+
+	auto* verts = handle->file.GetVertsForShape(shape);
+	std::vector<Triangle> tris;
+	if (!verts || verts->empty() || !shape->GetTriangles(tris) || tris.empty()) {
+		ms_set_error(err, err_len, "shape has no renderable geometry");
+		return -1;
+	}
+	const uint32_t vert_count = static_cast<uint32_t>(verts->size());
+	out->positions = new (std::nothrow) float[vert_count * 3];
+	out->normals = new (std::nothrow) float[vert_count * 3];
+	out->indices = new (std::nothrow) uint32_t[tris.size() * 3];
+	if (!out->positions || !out->normals || !out->indices) {
+		delete[] out->positions;
+		delete[] out->normals;
+		delete[] out->indices;
+		std::memset(out, 0, sizeof(*out));
+		ms_set_error(err, err_len, "out of memory");
+		return -1;
+	}
+	for (uint32_t i = 0; i < vert_count; ++i) {
+		const Vector3& v = (*verts)[i];
+		out->positions[i * 3 + 0] = v.x;
+		out->positions[i * 3 + 1] = v.y;
+		out->positions[i * 3 + 2] = v.z;
+	}
+	auto* normals = handle->file.GetNormalsForShape(shape);
+	if (normals && normals->size() == vert_count) {
+		for (uint32_t i = 0; i < vert_count; ++i) {
+			const Vector3& n = (*normals)[i];
+			out->normals[i * 3 + 0] = n.x;
+			out->normals[i * 3 + 1] = n.y;
+			out->normals[i * 3 + 2] = n.z;
+		}
+	} else {
+		std::memset(out->normals, 0, sizeof(float) * vert_count * 3);
+	}
+	for (size_t t = 0; t < tris.size(); ++t) {
+		out->indices[t * 3 + 0] = tris[t].p1;
+		out->indices[t * 3 + 1] = tris[t].p2;
+		out->indices[t * 3 + 2] = tris[t].p3;
+	}
+	out->vertex_count = vert_count;
+	out->index_count = static_cast<uint32_t>(tris.size() * 3);
+	return 0;
+}
+
+void ms_mesh_free(MsMesh* mesh) {
+	if (!mesh) {
+		return;
+	}
+	delete[] mesh->positions;
+	delete[] mesh->normals;
+	delete[] mesh->indices;
+	std::memset(mesh, 0, sizeof(*mesh));
+}
+
+} // extern "C"

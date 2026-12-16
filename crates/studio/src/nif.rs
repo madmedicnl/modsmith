@@ -1,0 +1,188 @@
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::path::Path;
+
+use glam::Vec3;
+
+#[repr(C)]
+struct RawMesh {
+    name: [c_char; 128],
+    positions: *mut f32,
+    normals: *mut f32,
+    indices: *mut u32,
+    vertex_count: u32,
+    index_count: u32,
+}
+
+unsafe extern "C" {
+    fn ms_nif_load(path: *const c_char, err: *mut c_char, err_len: usize) -> *mut c_void;
+    fn ms_nif_free(handle: *mut c_void);
+    fn ms_nif_shape_count(handle: *mut c_void) -> c_uint;
+    fn ms_nif_shape_mesh(
+        handle: *mut c_void,
+        index: c_uint,
+        out: *mut RawMesh,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    fn ms_mesh_free(mesh: *mut RawMesh);
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum NifError {
+    #[error("path contains an interior NUL")]
+    BadPath,
+    #[error("failed to open {path}: {message}")]
+    Open { path: String, message: String },
+    #[error("failed to read shape {index} of {path}: {message}")]
+    Shape {
+        path: String,
+        index: u32,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Mesh {
+    pub name: String,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+}
+
+impl Mesh {
+    /// Compute smooth vertex normals for vertices whose NIF normals are missing.
+    pub fn fill_missing_normals(&mut self) {
+        if self.normals.iter().any(|n| n != &[0.0, 0.0, 0.0]) {
+            return;
+        }
+        let mut normals = vec![Vec3::ZERO; self.positions.len()];
+        for tri in self.indices.as_chunks::<3>().0 {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let pa = Vec3::from(self.positions[a]);
+            let pb = Vec3::from(self.positions[b]);
+            let pc = Vec3::from(self.positions[c]);
+            let face = (pb - pa).cross(pc - pa);
+            normals[a] += face;
+            normals[b] += face;
+            normals[c] += face;
+        }
+        for (slot, normal) in self.normals.iter_mut().zip(&normals) {
+            *slot = normal.try_normalize().unwrap_or(Vec3::Y).into();
+        }
+    }
+}
+
+fn error_buffer() -> [c_char; 256] {
+    [0; 256]
+}
+
+fn message_from(buf: &[c_char]) -> String {
+    // SAFETY: the shim always NUL-terminates within the buffer.
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub struct NifFile {
+    handle: *mut c_void,
+    path: String,
+}
+
+impl NifFile {
+    pub fn open(path: &Path) -> Result<Self, NifError> {
+        let c_path =
+            CString::new(path.to_string_lossy().as_bytes()).map_err(|_| NifError::BadPath)?;
+        let mut err = error_buffer();
+        // SAFETY: c_path is a valid NUL-terminated string; err buffer is valid for err.len().
+        let handle = unsafe { ms_nif_load(c_path.as_ptr(), err.as_mut_ptr(), err.len()) };
+        if handle.is_null() {
+            return Err(NifError::Open {
+                path: path.display().to_string(),
+                message: message_from(&err),
+            });
+        }
+        Ok(Self {
+            handle,
+            path: path.display().to_string(),
+        })
+    }
+
+    pub fn shape_count(&self) -> u32 {
+        // SAFETY: handle is valid until drop.
+        unsafe { ms_nif_shape_count(self.handle) }
+    }
+
+    pub fn shape_mesh(&self, index: u32) -> Result<Mesh, NifError> {
+        let mut raw = RawMesh {
+            name: [0; 128],
+            positions: std::ptr::null_mut(),
+            normals: std::ptr::null_mut(),
+            indices: std::ptr::null_mut(),
+            vertex_count: 0,
+            index_count: 0,
+        };
+        let mut err = error_buffer();
+        // SAFETY: handle and out-pointer are valid; the shim initializes raw.
+        let rc = unsafe {
+            ms_nif_shape_mesh(
+                self.handle,
+                index,
+                &mut raw,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::Shape {
+                path: self.path.clone(),
+                index,
+                message: message_from(&err),
+            });
+        }
+        // SAFETY: raw holds freshly allocated arrays of the advertised lengths.
+        let mesh = unsafe {
+            let name = CStr::from_ptr(raw.name.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            let pos_slice =
+                std::slice::from_raw_parts(raw.positions, raw.vertex_count as usize * 3);
+            let nrm_slice =
+                std::slice::from_raw_parts(raw.normals, raw.vertex_count as usize * 3);
+            let idx_slice =
+                std::slice::from_raw_parts(raw.indices, raw.index_count as usize);
+            let positions = pos_slice.as_chunks::<3>().0.to_vec();
+            let normals = nrm_slice.as_chunks::<3>().0.to_vec();
+            let indices = idx_slice.to_vec();
+            ms_mesh_free(&mut raw as *mut RawMesh);
+            Mesh {
+                name,
+                positions,
+                normals,
+                indices,
+            }
+        };
+        Ok(mesh)
+    }
+
+    pub fn meshes(&self) -> Result<Vec<Mesh>, NifError> {
+        let mut meshes = Vec::new();
+        for index in 0..self.shape_count() {
+            match self.shape_mesh(index) {
+                Ok(mut mesh) => {
+                    mesh.fill_missing_normals();
+                    meshes.push(mesh);
+                }
+                Err(NifError::Shape { .. }) => continue,
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(meshes)
+    }
+}
+
+impl Drop for NifFile {
+    fn drop(&mut self) {
+        // SAFETY: handle came from ms_nif_load and is freed once.
+        unsafe { ms_nif_free(self.handle) };
+    }
+}
