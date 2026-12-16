@@ -7,6 +7,7 @@ use glam::{Mat4, Vec3, Vec4};
 use modsmith_studio::morph::MorphSession;
 use modsmith_studio::slider;
 use modsmith_studio::font::{FontAtlas, BASE_PX};
+use modsmith_studio::nif::Mesh;
 use modsmith_studio::weights::WeightEditor;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -527,11 +528,49 @@ struct App {
     weights_out: PathBuf,
     status: String,
     font: FontAtlas,
+    small_mode: bool,
+    history: Vec<(Vec<f32>, Vec<f32>)>,
+    redo: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 impl App {
+    fn current_meshes(&self) -> Vec<Mesh> {
+        if self.small_mode {
+            self.session.morphed_meshes_small()
+        } else {
+            self.session.morphed_meshes()
+        }
+    }
+
+    fn current_value(&self, index: usize) -> f32 {
+        if self.small_mode {
+            self.session.small_value(index)
+        } else {
+            self.session.value(index)
+        }
+    }
+
+    fn set_current_value(&mut self, index: usize, value: f32) {
+        if self.small_mode {
+            self.session.set_small_value(index, value);
+        } else {
+            self.session.set_value(index, value);
+        }
+    }
+
+    fn push_history(&mut self) {
+        let snapshot = self.session.values_snapshot();
+        if self.history.last() != Some(&snapshot) {
+            self.history.push(snapshot);
+            if self.history.len() > 100 {
+                self.history.remove(0);
+            }
+            self.redo.clear();
+        }
+    }
+
     fn mesh_data(&self) -> (Vec<MeshVertex>, Vec<u32>) {
-        let meshes = self.session.morphed_meshes();
+        let meshes = self.current_meshes();
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         for mesh in &meshes {
@@ -577,7 +616,7 @@ impl App {
     }
 
     fn compute_model(&self) -> Mat4 {
-        let meshes = self.session.morphed_meshes();
+        let meshes = self.current_meshes();
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         for mesh in &meshes {
@@ -673,11 +712,17 @@ impl App {
         let title = match self.mode {
             Mode::Sliders => {
                 let s = &self.session.set().sliders[self.selected];
+                let variant = if self.session.set().gen_weights {
+                    if self.small_mode { " [small]" } else { " [big]" }
+                } else {
+                    ""
+                };
                 format!(
-                    "ModSmith Studio — {} — {}: {:.0}%",
+                    "ModSmith Studio — {} — {}: {:.0}%{}",
                     self.session.set().name,
                     s.name,
-                    self.session.value(self.selected)
+                    self.current_value(self.selected),
+                    variant
                 )
             }
             Mode::Weights => {
@@ -754,9 +799,14 @@ impl App {
         } else {
             let title = format!("{}  {}/{}", self.session.set().name, self.selected + 1, count);
             ui.text(&title, 10.0, 10.0, 1.6, [0.95, 0.95, 0.95], screen);
+            let variant = if self.session.set().gen_weights {
+                if self.small_mode { " SMALL" } else { " BIG" }
+            } else {
+                ""
+            };
             let sub = format!(
-                "VALUE {:.0}%  UP/DN SELECT  LT/RT ADJ  R RESET  P PRESET  TAB WEIGHTS",
-                self.session.value(self.selected)
+                "VALUE {:.0}%{}  UP/DN SEL  LT/RT ADJ  R RESET  P PRESET  Z/Y UNDO/REDO  V VARIANT  TAB WEIGHTS",
+                self.current_value(self.selected), variant
             );
             ui.text(&sub, 10.0, 34.0, 1.2, [0.65, 0.72, 0.78], screen);
             for row in 0..visible {
@@ -780,7 +830,7 @@ impl App {
                 };
                 ui.text(&label, 10.0, y + 5.0, 1.4, label_color, screen);
                 let track_y = y + 11.0;
-                let value = self.session.value(index).clamp(0.0, 100.0);
+                let value = self.current_value(index).clamp(0.0, 100.0);
                 ui.rect(TRACK_LEFT, track_y, TRACK_RIGHT - TRACK_LEFT, 6.0, [0.22, 0.25, 0.30], screen);
                 let fill = (TRACK_RIGHT - TRACK_LEFT) * value / 100.0;
                 ui.rect(TRACK_LEFT, track_y, fill, 6.0, [0.25, 0.75, 0.85], screen);
@@ -976,7 +1026,7 @@ impl App {
                     let state = &mut *state;
                     if (TRACK_LEFT - 8.0..=TRACK_RIGHT + 8.0).contains(&x) {
                         let value = ((x - TRACK_LEFT) / (TRACK_RIGHT - TRACK_LEFT) * 100.0).clamp(0.0, 100.0).round();
-                        self.session.set_value(self.selected, value);
+                        self.set_current_value(self.selected, value);
                         self.apply_values_from_session(state);
                     }
                 } else if self.dragging_mesh {
@@ -1030,9 +1080,10 @@ impl App {
                         if index < self.session.slider_count() {
                             self.selected = index;
                             if x >= TRACK_LEFT - 8.0 {
+                                self.push_history();
                                 self.dragging_slider = true;
                                 let value = ((x - TRACK_LEFT) / (TRACK_RIGHT - TRACK_LEFT) * 100.0).clamp(0.0, 100.0).round();
-                                self.session.set_value(self.selected, value);
+                                self.set_current_value(self.selected, value);
                             }
                             let st = &mut *state;
                             self.apply_values_from_session(st);
@@ -1086,6 +1137,43 @@ impl App {
                         self.pan_x = 0.0;
                         self.pan_y = 0.0;
                         self.zoom = 1.0;
+                        return;
+                    }
+                    Key::Character(ch) if ch.eq_ignore_ascii_case("v") => {
+                        if self.session.set().gen_weights {
+                            self.small_mode = !self.small_mode;
+                            self.status = if self.small_mode {
+                                "showing small weights (_0)".to_owned()
+                            } else {
+                                "showing big weights (_1)".to_owned()
+                            };
+                            let st = &mut *state;
+                            self.apply_values_from_session(st);
+                        } else {
+                            self.status = "set has no GenWeights variants".to_owned();
+                        }
+                        return;
+                    }
+                    Key::Character(ch) if ch.eq_ignore_ascii_case("z") => {
+                        if let Some(previous) = self.history.pop() {
+                            let current = self.session.values_snapshot();
+                            self.redo.push(current);
+                            let (big, small) = previous;
+                            self.session.restore_values(&big, &small);
+                            let st = &mut *state;
+                            self.apply_values_from_session(st);
+                        }
+                        return;
+                    }
+                    Key::Character(ch) if ch.eq_ignore_ascii_case("y") => {
+                        if let Some(next) = self.redo.pop() {
+                            let current = self.session.values_snapshot();
+                            self.history.push(current);
+                            let (big, small) = next;
+                            self.session.restore_values(&big, &small);
+                            let st = &mut *state;
+                            self.apply_values_from_session(st);
+                        }
                         return;
                     }
                     Key::Named(NamedKey::Tab) => {
@@ -1185,14 +1273,17 @@ impl App {
                             self.selected = (self.selected + 5).min(count.saturating_sub(1));
                         }
                         Key::Named(NamedKey::ArrowLeft) => {
-                            let value = (self.session.value(self.selected) - 1.0).clamp(0.0, 100.0);
-                            self.session.set_value(self.selected, value);
+                            self.push_history();
+                            let value = (self.current_value(self.selected) - 1.0).clamp(0.0, 100.0);
+                            self.set_current_value(self.selected, value);
                         }
                         Key::Named(NamedKey::ArrowRight) => {
-                            let value = (self.session.value(self.selected) + 1.0).clamp(0.0, 100.0);
-                            self.session.set_value(self.selected, value);
+                            self.push_history();
+                            let value = (self.current_value(self.selected) + 1.0).clamp(0.0, 100.0);
+                            self.set_current_value(self.selected, value);
                         }
                         Key::Character(ref ch) if ch.eq_ignore_ascii_case("r") => {
+                            self.push_history();
                             self.session.reset_defaults();
                         }
                         Key::Character(ref ch)
@@ -1202,8 +1293,10 @@ impl App {
                                 Some(i) => (i + 1) % self.presets.len(),
                                 None => 0,
                             };
+                            self.push_history();
                             self.preset_index = Some(next);
                             self.session.reset_defaults();
+                            let gen_weights = self.session.set().gen_weights;
                             let names: Vec<String> = self
                                 .session
                                 .set()
@@ -1212,10 +1305,14 @@ impl App {
                                 .map(|s| s.name.clone())
                                 .collect();
                             for (name, value, size) in &self.presets[next].values {
-                                if size.eq_ignore_ascii_case("small") {
+                                if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
                                     continue;
                                 }
-                                if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                                if size.eq_ignore_ascii_case("small") {
+                                    if gen_weights {
+                                        self.session.set_small_value_by_name(name, *value);
+                                    }
+                                } else {
                                     self.session.set_value_by_name(name, *value);
                                 }
                             }
@@ -1325,6 +1422,9 @@ fn main() {
         weights_out,
         status: String::new(),
         font: FontAtlas::load_default(),
+        small_mode: false,
+        history: Vec::new(),
+        redo: Vec::new(),
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");

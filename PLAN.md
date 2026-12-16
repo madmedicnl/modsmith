@@ -279,6 +279,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Pan werkt in cameraruimte (pan_x/pan_y) en zoom via afstand (eye z = 2.6/zoom); dezelfde MVP wordt gebruikt voor renderen en voor de screen-space weight-paint brush, dus schilderen blijft kloppen na roteren/pannen/zoomen.
 - Wayland-smoke (NeverNude + Curvy, 20 frames): exit 0.
 
+### Fase 4 — resultaten (deel 15: GenWeights-variant en undo/redo in de GUI)
+- `V` wisselt in de GUI tussen big- en small-weight-variant (`_1`/`_0`) voor sets met `GenWeights`; sliderwaarden worden dan op de small-set bewerkt en presets vullen zowel big- als small-waarden (`size="small"`), net als BodySlide. De titel toont `[big]`/`[small]`.
+- `Z`/`Y` = undo/redo van slider/preset-wijzigingen (snapshot van big- en small-waarden, max 100 stappen); `R` reset defaults en is zelf ook ongedaan te maken.
+- Wayland-smoke op CBBE NeverNude en op de synthetic GenWeights-testset (`weighted-bs`): beide 20 frames, exit 0.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

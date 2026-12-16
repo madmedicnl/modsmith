@@ -263,6 +263,33 @@ impl MorphSession {
         }
     }
 
+    pub fn values_snapshot(&self) -> (Vec<f32>, Vec<f32>) {
+        (self.values.clone(), self.small_values.clone())
+    }
+
+    pub fn restore_values(&mut self, big: &[f32], small: &[f32]) {
+        if big.len() == self.values.len() {
+            self.values.copy_from_slice(big);
+        }
+        if small.len() == self.small_values.len() {
+            self.small_values.copy_from_slice(small);
+        }
+    }
+
+    pub fn set_small_value_by_name(&mut self, name: &str, value: f32) -> bool {
+        if let Some(index) = self
+            .set
+            .sliders
+            .iter()
+            .position(|slider| slider.name.eq_ignore_ascii_case(name))
+        {
+            self.small_values[index] = value;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn small_value(&self, index: usize) -> f32 {
         self.small_values.get(index).copied().unwrap_or(0.0)
     }

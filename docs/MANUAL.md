@@ -193,6 +193,7 @@ Start de GUI zoals gewoonlijk en druk op **Tab** om naar de Weights-modus te gaa
 - In de 3D-view: links-slepen schildert de gekozen bone; rechts-slepen roteert; middelste muisknop pant; muiswiel zoomt; `F` reset de camera. In Sliders-modus: links roteert, rechts pant, wiel zoomt.
 - `[` / `]` brush-radius, Left/Right brush-sterkte, `M` wisselt add/subtract/set.
 - `S` slaat de gewichten op naar `--weights-out <pad>` (standaard `studio_painted.nif`); Tab wisselt terug naar Sliders.
+- In Sliders-modus: `V` wisselt bij GenWeights-sets tussen big (`_1`) en small (`_0`), `Z`/`Y` zijn undo/redo, `P` cyclust presets (big + small waarden), `F` reset de camera.
 - De mesh kleurt rood/oranje op basis van de gewichten van de gekozen bone; zaps werken live in de preview (indexbuffers worden dynamisch herbouwd).
 - De interface gebruikt de ingebedde monospace-font **Courier Prime** (SIL OFL) voor slider-/bone-labels en statusregels.
 - `--paint-shape <naam>` kiest de shape (standaard de eerste shape van de set).
