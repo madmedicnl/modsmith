@@ -156,6 +156,21 @@ modsmith --json studio build --dir ~/Projects/modsmith-studio/MechanistArm \
 - `--install-mod` maakt een mod in OUTFITS & APPEARANCE met het gebouwde NIF + TRI op `Data/<OutputPath>/<OutputFile>.nif/.tri`. De NIF krijgt `BODYTRI`-extra-data en dynamic-vlaggen; UV-morphs gaan mee in de TRI. Met `--asset-dir <map>` (herhaalbaar, bijv. de bronmod-map of game-`Data`) worden de texturen die de NIF noemt case-insensitief opgezocht en mee in de mod gezet; ontbrekende textures staan in `assets.missing`.
 - Let op: in-game itemrecords (ESP) en textures/materials van de bronmods worden nog niet meegekopieerd; voor een volledig losstaand speelbaar item moeten die nog worden gebundeld.
 
+## 7c. Conforming: outfit laten volgen op de body (Studio)
+
+Als een outfit (of mashup-deel) geen data heeft voor bepaalde body-sliders, leid die af van de body:
+
+```sh
+modsmith --json studio conform --dir <outfit-BodySlide-map> \
+    --set "CBBE Automatron - Mechanist" \
+    --body-dir <body-BodySlide-map> --body-set "CBBE Body" \
+    --out-dir <nieuwe-projectmap> [--smooth 1] [--max-results 10]
+```
+
+- Gebruikt de k dichtstbijzijnde body-vertices (inverse-afstandsweging) om de body-morph op elke outfit-vertex te projecteren; sliders die de outfit al heeft blijven ongemoeid.
+- Schrijft een nieuw `<Naam>_conform.osd` in `ShapeData/<DataFolder>/` en herschrijft de OSP (overige sets in hetzelfde OSP-bestand blijven behouden). `--out-dir` maakt een kopie; `--in-place` past het bronproject aan.
+- Daarna werkt `studio morph`/`studio build`/`studio-gui` op de gekopieerde map met de nieuwe sliders.
+
 ## 8. Commando-overzicht
 
 ```sh

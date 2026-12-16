@@ -126,6 +126,30 @@ enum StudioCommand {
         #[arg(long)]
         set: Option<String>,
     },
+    /// Conform an outfit set to a body set (derive missing slider data from the body)
+    Conform {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        set: String,
+        #[arg(long)]
+        body_set: String,
+        /// Body project directory (defaults to --dir)
+        #[arg(long)]
+        body_dir: Option<PathBuf>,
+        /// Save the updated project into this directory (copy of the source project)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Modify the source project in place
+        #[arg(long)]
+        in_place: bool,
+        /// Number of nearest reference-body vertices to average
+        #[arg(long, default_value_t = 10)]
+        max_results: usize,
+        /// Laplacian smoothing iterations on the generated offsets
+        #[arg(long, default_value_t = 0)]
+        smooth: usize,
+    },
     /// Create a standalone mashup slider set from shapes of multiple slider sets
     Mashup {
         /// Name of the new slider set / mod
@@ -495,6 +519,30 @@ fn collect_files_recursive(root: &std::path::Path, dir: &std::path::Path, out: &
             );
         }
     }
+}
+
+fn copy_project_tree(src: &std::path::Path, dest: &std::path::Path) -> Result<(), AppError> {
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let path = entry.path();
+            let dest_path = to.join(entry.file_name());
+            if path.is_dir() {
+                copy_dir(&path, &dest_path)?;
+            } else if path.is_file() {
+                std::fs::copy(&path, &dest_path)?;
+            }
+        }
+        Ok(())
+    }
+    for sub in ["SliderSets", "ShapeData", "SliderPresets", "SliderGroups", "SliderCategories"] {
+        let from = src.join(sub);
+        if from.is_dir() {
+            copy_dir(&from, &dest.join(sub)).map_err(CoreError::from)?;
+        }
+    }
+    Ok(())
 }
 
 fn main() {
@@ -977,6 +1025,100 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     data: serde_json::json!({ "presets": presets }),
                     human,
                 })
+            }
+            StudioCommand::Conform {
+                dir,
+                set,
+                body_set,
+                body_dir,
+                out_dir,
+                in_place,
+                max_results,
+                smooth,
+            } => {
+                if out_dir.is_none() && !*in_place {
+                    return Err(CoreError::Invalid(
+                        "pass --out-dir <dir> (copy) or --in-place".to_owned(),
+                    )
+                    .into());
+                }
+                let sets = slider::load_slider_sets(dir)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let found = sets
+                    .values()
+                    .find(|s| s.name.eq_ignore_ascii_case(set))
+                    .ok_or_else(|| CoreError::NotFound(format!("slider set '{set}' not found")))?;
+                let body_dir = body_dir.clone().unwrap_or_else(|| dir.clone());
+                let body_sets = slider::load_slider_sets(&body_dir)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let body_found = body_sets
+                    .values()
+                    .find(|s| s.name.eq_ignore_ascii_case(body_set))
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!("body set '{body_set}' not found"))
+                    })?;
+                let (new_set, report, osd) = morph::conform_set(
+                    dir,
+                    found,
+                    &body_dir,
+                    body_found,
+                    *max_results,
+                    *smooth,
+                )
+                .map_err(|e| CoreError::Other(e.to_string()))?;
+                let target_root = match out_dir {
+                    Some(dest) => {
+                        copy_project_tree(dir, dest)?;
+                        dest.clone()
+                    }
+                    None => dir.clone(),
+                };
+                let mut osd_path_str = None;
+                if !osd.data.is_empty() {
+                    let shape_dir = target_root
+                        .join("ShapeData")
+                        .join(if new_set.data_folder.is_empty() {
+                            "."
+                        } else {
+                            new_set.data_folder.as_str()
+                        });
+                    let osd_path = shape_dir.join(&report.osd_file);
+                    osd.write(&osd_path)
+                        .map_err(|e| CoreError::Other(e.to_string()))?;
+                    osd_path_str = Some(osd_path.display().to_string());
+                    let rel_osp = slider::find_slider_set_file(dir, &found.name)
+                        .and_then(|p| p.strip_prefix(dir).ok().map(|r| r.to_path_buf()))
+                        .ok_or_else(|| CoreError::Other("cannot locate source OSP file".to_owned()))?;
+                    let target_osp = target_root.join(&rel_osp);
+                    let text = modsmith_studio::read_text_lossy(&target_osp).map_err(|e| CoreError::Other(e.to_string()))?;
+                    let mut all_sets =
+                        slider::parse_slider_sets(&text).map_err(|e| CoreError::Other(e.to_string()))?;
+                    for candidate in &mut all_sets {
+                        if candidate.name.eq_ignore_ascii_case(&found.name) {
+                            *candidate = new_set.clone();
+                        }
+                    }
+                    slider::write_slider_set_file(&target_osp, &all_sets)
+                        .map_err(|e| CoreError::Other(e.to_string()))?;
+                }
+                let human = format!(
+                    "conformed '{}' to body '{}': {} slider data record(s), {} new OSD file(s){}",
+                    report.set,
+                    report.body_set,
+                    report.osd_data_records,
+                    if osd.data.is_empty() { 0 } else { 1 },
+                    osd_path_str
+                        .as_ref()
+                        .map(|p| format!(" ({p})"))
+                        .unwrap_or_default()
+                );
+                let mut out = json_output(&serde_json::json!({
+                    "report": report,
+                    "project_dir": target_root.display().to_string(),
+                    "osd_path": osd_path_str,
+                }))?;
+                out.human = human;
+                Ok(out)
             }
             StudioCommand::Mashup {
                 name,

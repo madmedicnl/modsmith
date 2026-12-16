@@ -241,6 +241,13 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Live getest met CBBE NeverNude: `BaseFemaleBody:0` 2.809 vertices ge-zapt door `BodyZap`/`TopZap` (13.538 over), `Undies` 9.427; gebouwde NIF (20.156 vertices, 34.349 triangles) herlaadt correct in nifview; `studio-gui` laat zaps bewust nog buiten de vaste vertexbuffer (preview toont volledige mesh).
 - Nog open: Outfit Studio-conforming/weight painting/projecten opslaan en ESP-recordbundeling voor volledig los speelbare items.
 
+### Fase 4 — resultaten (deel 9: conforming en projectopslag)
+- OSD-writer (`OsdFile::write`, round-trip getest) en OSP-writer (`slider_sets_to_xml`, `write_slider_set_file`) toegevoegd; bestaande multi-set OSP's worden herschreven met alle overige sets intact.
+- `conform_set`: voor elke outfit-shape zonder eigen data voor een body-positieslider worden de k dichtstbijzijnde body-vertices (inverse-afstandsweging, max 10, dichtstbijzijnde zonder diff breekt af) gebruikt om per-vertex offsets af te leiden; optionele sparse Laplacian-smoothing; nieuwe slider (indien afwezig) wordt uit de body-set gekloond; resultaten gaan als nieuw `<Naam>_conform.osd` naast de bestaande ShapeData.
+- CLI `studio conform --dir <outfit-project> --set <outfit-set> --body-set <body-set> [--body-dir <body-project>] (--out-dir <kopie> | --in-place) [--max-results 10] [--smooth N]`: kopieert het project (SliderSets/ShapeData/SliderPresets/SliderGroups/Categories), schrijft de conform-OSD en herschrijft de OSP.
+- Live getest: CBBE Automatron - Mechanist gekonformeerd naar CBBE Body: 18 ontbrekende body-sliders toegevoegd (o.a. NipBGone, Nipple*, BreastsCleavage), 5.757 offset-punten, nieuwe OSD; 16 sets in de gekopieerde OSP bleven intact; daarna `studio morph` op de kopie met `NipBGone=100 Breasts=50` -> 2 sliders toegepast, max displacement 1.021, 0 ontbrekende data. Debug-runtime ~4,6 s voor 12.706 x 22.708 kNN (release sneller).
+- Nog open: weight painting (interactieve brush + botgewichten schrijven), GUI-indexbuffer-verversing voor live zaps/small weights, en ESP-recordbundeling voor volledig los speelbare items.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

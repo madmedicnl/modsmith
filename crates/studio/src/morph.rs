@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::StudioError;
 use crate::nif::{Mesh, NifFile};
 use crate::osd::OsdFile;
-use crate::slider::{ShapeAttribute, SliderSet};
+use crate::slider::{ShapeAttribute, SliderDataRef, SliderSet};
 use crate::tri::{TriFile, TriMorph, TriShape};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -761,4 +761,296 @@ pub fn remove_vertices(mesh: &mut Mesh, zapped: &[u16]) {
     mesh.normals = new_normals;
     mesh.uvs = new_uvs;
     mesh.indices = new_indices;
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConformShapeReport {
+    pub shape: String,
+    pub vertices: usize,
+    pub sliders_added: Vec<String>,
+    pub data_points: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConformReport {
+    pub set: String,
+    pub body_set: String,
+    pub body_shape: String,
+    pub max_results: usize,
+    pub smooth_iterations: usize,
+    pub shapes: Vec<ConformShapeReport>,
+    pub osd_file: String,
+    pub osd_data_records: usize,
+}
+
+fn sanitize_file(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').trim_matches('.');
+    if trimmed.is_empty() {
+        "Conform".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn nearest_body_vertices(
+    body_positions: &[[f32; 3]],
+    vertex: [f32; 3],
+    max_results: usize,
+) -> Vec<(u16, f32)> {
+    let k = max_results.max(1);
+    let mut best: Vec<(f32, u16)> = Vec::with_capacity(k + 1);
+    for (index, body) in body_positions.iter().enumerate() {
+        let dx = body[0] - vertex[0];
+        let dy = body[1] - vertex[1];
+        let dz = body[2] - vertex[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if best.len() == k && d2 >= best[k - 1].0 {
+            continue;
+        }
+        let position = best
+            .binary_search_by(|probe| probe.0.partial_cmp(&d2).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or_else(|e| e);
+        best.insert(position, (d2, index as u16));
+        if best.len() > k {
+            best.pop();
+        }
+    }
+    best.into_iter()
+        .map(|(d2, index)| {
+            let inv = if d2 == 0.0 { 1000.0 } else { 1.0 / d2.sqrt() };
+            (index, inv)
+        })
+        .collect()
+}
+
+fn smooth_sparse_offsets(
+    offsets: &mut BTreeMap<u16, Vec3>,
+    mesh: &Mesh,
+    iterations: usize,
+) {
+    if iterations == 0 || offsets.is_empty() {
+        return;
+    }
+    let vertex_count = mesh.positions.len();
+    let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); vertex_count];
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let (a, b) = (a as usize, b as usize);
+            if a < vertex_count && b < vertex_count {
+                adjacency[a].push(b as u32);
+                adjacency[b].push(a as u32);
+            }
+        }
+    }
+    for _ in 0..iterations {
+        let mut next: BTreeMap<u16, Vec3> = BTreeMap::new();
+        for (&vertex, &value) in offsets.iter() {
+            let neighbors = &adjacency[vertex as usize];
+            let mut sum = value;
+            let mut count = 1.0f32;
+            for neighbor in neighbors {
+                if let Some(neighbor_value) = offsets.get(&(*neighbor as u16)) {
+                    sum += *neighbor_value;
+                    count += 1.0;
+                }
+            }
+            let averaged = sum / count;
+            if averaged.x != 0.0 || averaged.y != 0.0 || averaged.z != 0.0 {
+                next.insert(vertex, averaged);
+            }
+        }
+        *offsets = next;
+    }
+}
+
+/// Conform an outfit slider set to a body slider set: for every outfit shape
+/// that has no data for a body position slider, derive per-vertex offsets by
+/// inverse-distance weighting the k nearest reference-body vertices' offsets.
+/// Returns the updated set, a report, and the new OSD data file to write into
+/// `<project>/ShapeData/<DataFolder>/`.
+pub fn conform_set(
+    outfit_base_dir: &Path,
+    set: &SliderSet,
+    body_dir: &Path,
+    body_set: &SliderSet,
+    max_results: usize,
+    smooth_iterations: usize,
+) -> Result<(SliderSet, ConformReport, OsdFile), StudioError> {
+    let outfit_session = MorphSession::load(outfit_base_dir, set)?;
+    let body_session = MorphSession::load(body_dir, body_set)?;
+    let Some(body_shape) = body_session.shapes.first() else {
+        return Err(StudioError::Invalid(format!(
+            "body set '{}' has no usable shape",
+            body_set.name
+        )));
+    };
+    let body_positions = &body_session.base_meshes[body_shape.mesh_index].positions;
+    let osd_file_name = format!("{}_conform.osd", sanitize_file(&set.name));
+    let mut new_set = set.clone();
+    let mut osd = OsdFile {
+        version: 1,
+        data: BTreeMap::new(),
+    };
+    let mut shape_reports: Vec<ConformShapeReport> = outfit_session
+        .shapes
+        .iter()
+        .map(|shape| ConformShapeReport {
+            shape: shape.shape.name.clone(),
+            vertices: shape.vertex_count,
+            sliders_added: Vec::new(),
+            data_points: 0,
+        })
+        .collect();
+
+    // Cache k-nearest body vertices per outfit shape.
+    type NeighborList = Vec<Vec<(u16, f32)>>;
+    let mut neighbor_cache: Vec<Option<NeighborList>> = vec![None; outfit_session.shapes.len()];
+
+    for (body_slider_idx, body_slider) in body_set.sliders.iter().enumerate() {
+        if body_slider.clamp || body_slider.zap || body_slider.uv {
+            continue;
+        }
+        let mut body_diff: BTreeMap<u16, Vec3> = BTreeMap::new();
+        for &(vertex, offset) in &body_shape.effects[body_slider_idx] {
+            if offset.x == 0.0 && offset.y == 0.0 && offset.z == 0.0 {
+                continue;
+            }
+            *body_diff.entry(vertex).or_insert(Vec3::ZERO) += offset;
+        }
+        if body_diff.is_empty() {
+            continue;
+        }
+        let needs_shape: Vec<usize> = outfit_session
+            .shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, shape)| {
+                let outfit_slider_idx = set
+                    .sliders
+                    .iter()
+                    .position(|s| s.name.eq_ignore_ascii_case(&body_slider.name));
+                match outfit_slider_idx {
+                    Some(idx) => shape.effects[idx].is_empty(),
+                    None => true,
+                }
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if needs_shape.is_empty() {
+            continue;
+        }
+        for shape_index in needs_shape {
+            let shape = &outfit_session.shapes[shape_index];
+            let mesh = &outfit_session.base_meshes[shape.mesh_index];
+            if neighbor_cache[shape_index].is_none() {
+                let lists: Vec<Vec<(u16, f32)>> = mesh
+                    .positions
+                    .iter()
+                    .map(|vertex| nearest_body_vertices(body_positions, *vertex, max_results))
+                    .collect();
+                neighbor_cache[shape_index] = Some(lists);
+            }
+            let neighbors = neighbor_cache[shape_index].as_ref().unwrap();
+            let mut offsets: BTreeMap<u16, Vec3> = BTreeMap::new();
+            for (vertex_index, vertex_neighbors) in neighbors.iter().enumerate() {
+                let mut total = Vec3::ZERO;
+                let mut inv_dist_total = 0.0f32;
+                for (rank, (body_vertex, inv_dist)) in vertex_neighbors.iter().enumerate() {
+                    match body_diff.get(body_vertex) {
+                        Some(diff) => {
+                            total += *diff * *inv_dist;
+                            inv_dist_total += *inv_dist;
+                        }
+                        None if rank == 0 => {
+                            total = Vec3::ZERO;
+                            inv_dist_total = 0.0;
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+                if inv_dist_total > 0.0 {
+                    let movement = total / inv_dist_total;
+                    if movement.x != 0.0 || movement.y != 0.0 || movement.z != 0.0 {
+                        offsets.insert(vertex_index as u16, movement);
+                    }
+                }
+            }
+            smooth_sparse_offsets(&mut offsets, mesh, smooth_iterations);
+            if offsets.is_empty() {
+                continue;
+            }
+            let data_name_base = format!("{}{}", shape.shape.target, body_slider.name);
+            let mut data_name = data_name_base.clone();
+            let mut counter = 2;
+            while osd.data.contains_key(&data_name) {
+                data_name = format!("{data_name_base}_{counter}");
+                counter += 1;
+            }
+            let diffs: Vec<crate::osd::Diff> = offsets
+                .iter()
+                .map(|(index, offset)| crate::osd::Diff {
+                    index: *index,
+                    offset: *offset,
+                })
+                .collect();
+            let data_points = diffs.len();
+            osd.data.insert(data_name.clone(), diffs);
+
+            // Ensure the slider exists in the outfit set.
+            let slider_pos = match new_set
+                .sliders
+                .iter()
+                .position(|s| s.name.eq_ignore_ascii_case(&body_slider.name))
+            {
+                Some(index) => index,
+                None => {
+                    let mut cloned = body_slider.clone();
+                    cloned.data.clear();
+                    new_set.sliders.push(cloned);
+                    new_set.sliders.len() - 1
+                }
+            };
+            let target = shape.shape.target.clone();
+            if new_set.sliders[slider_pos]
+                .data
+                .iter()
+                .any(|d| d.target.eq_ignore_ascii_case(&target) && d.data_name.eq_ignore_ascii_case(&data_name))
+            {
+                continue;
+            }
+            new_set.sliders[slider_pos].data.push(SliderDataRef {
+                name: data_name.clone(),
+                target,
+                local: true,
+                data_file: Some(osd_file_name.clone()),
+                data_name: data_name.clone(),
+                raw: format!("{osd_file_name}\\{data_name}"),
+            });
+            let shape_report = &mut shape_reports[shape_index];
+            shape_report.sliders_added.push(body_slider.name.clone());
+            shape_report.data_points += data_points;
+        }
+    }
+
+    let report = ConformReport {
+        set: set.name.clone(),
+        body_set: body_set.name.clone(),
+        body_shape: body_shape.shape.name.clone(),
+        max_results,
+        smooth_iterations,
+        shapes: shape_reports,
+        osd_file: osd_file_name,
+        osd_data_records: osd.data.len(),
+    };
+    Ok((new_set, report, osd))
 }

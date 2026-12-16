@@ -91,6 +91,45 @@ impl OsdFile {
         let bytes = std::fs::read(path)?;
         Self::parse(&bytes)
     }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, OsdError> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x00, 0x44, 0x53, 0x4F]);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        let names: Vec<&String> = self.data.keys().collect();
+        if names.len() > u32::MAX as usize {
+            return Err(OsdError::Truncated("data count"));
+        }
+        out.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        for name in names {
+            let bytes = name.as_bytes();
+            if bytes.len() > 255 {
+                return Err(OsdError::Truncated("data name length"));
+            }
+            out.push(bytes.len() as u8);
+            out.extend_from_slice(bytes);
+            let diffs = &self.data[name];
+            if diffs.len() > u16::MAX as usize {
+                return Err(OsdError::Truncated("diff count"));
+            }
+            out.extend_from_slice(&(diffs.len() as u16).to_le_bytes());
+            for diff in diffs {
+                out.extend_from_slice(&diff.index.to_le_bytes());
+                out.extend_from_slice(&diff.offset.x.to_le_bytes());
+                out.extend_from_slice(&diff.offset.y.to_le_bytes());
+                out.extend_from_slice(&diff.offset.z.to_le_bytes());
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn write(&self, path: &Path) -> Result<(), OsdError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.to_bytes()?)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +161,21 @@ mod tests {
         assert_eq!(diffs.len(), 2);
         assert_eq!(diffs[0], Diff { index: 3, offset: Vec3::new(0.5, 2.0, 3.0) });
         assert_eq!(diffs[1], Diff { index: 7, offset: Vec3::new(-1.25, 2.0, 3.0) });
+    }
+
+    #[test]
+    fn roundtrips_written_osd() {
+        let mut osd = OsdFile { version: 1, data: BTreeMap::new() };
+        osd.data.insert(
+            "Morph1".to_owned(),
+            vec![
+                Diff { index: 0, offset: Vec3::new(0.5, -0.25, 1.0) },
+                Diff { index: 65535, offset: Vec3::new(-2.0, 3.0, 0.0) },
+            ],
+        );
+        let bytes = osd.to_bytes().unwrap();
+        let parsed = OsdFile::parse(&bytes).unwrap();
+        assert_eq!(parsed.data["Morph1"], osd.data["Morph1"]);
     }
 
     #[test]

@@ -340,6 +340,7 @@ pub fn load_presets(dir: &Path) -> Vec<Preset> {
     out
 }
 
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,4 +416,138 @@ mod tests {
         assert_eq!(presets[0].values[0], ("Big".to_owned(), 25.0, "big".to_owned()));
         assert_eq!(presets[0].values[1].1, 75.0);
     }
+}
+
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn format_number(value: f32) -> String {
+    if (value - value.round()).abs() < 1e-4 {
+        format!("{}", value.round() as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+/// Serialize slider sets into BodySlide `.osp` XML (`SliderSetInfo version="1"`).
+pub fn slider_sets_to_xml(sets: &[SliderSet]) -> String {
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<SliderSetInfo version=\"1\">\n");
+    for set in sets {
+        xml.push_str(&format!("  <SliderSet name=\"{}\">\n", xml_escape(&set.name)));
+        xml.push_str(&format!("    <DataFolder>{}</DataFolder>\n", xml_escape(&set.data_folder)));
+        xml.push_str(&format!("    <SourceFile>{}</SourceFile>\n", xml_escape(&set.source_file)));
+        xml.push_str(&format!(
+            "    <OutputPath>{}</OutputPath>\n",
+            xml_escape(&set.output_path.replace('/', "\\"))
+        ));
+        xml.push_str(&format!(
+            "    <OutputFile GenWeights=\"{}\" PreventMorphFile=\"{}\">{}</OutputFile>\n",
+            set.gen_weights, set.prevent_morph_file, xml_escape(&set.output_file)
+        ));
+        for shape in &set.shapes {
+            if let Some(folder) = &shape.data_folder {
+                xml.push_str(&format!(
+                    "    <Shape target=\"{}\" DataFolder=\"{}\">{}</Shape>\n",
+                    xml_escape(&shape.target),
+                    xml_escape(folder),
+                    xml_escape(&shape.name)
+                ));
+            } else {
+                xml.push_str(&format!(
+                    "    <Shape target=\"{}\">{}</Shape>\n",
+                    xml_escape(&shape.target),
+                    xml_escape(&shape.name)
+                ));
+            }
+        }
+        for slider in &set.sliders {
+            let mut attrs = format!(
+                "name=\"{}\" invert=\"{}\" default=\"{}\"",
+                xml_escape(&slider.name),
+                slider.invert,
+                format_number(slider.default_value)
+            );
+            if let Some(big) = slider.big_value {
+                attrs.push_str(&format!(" big=\"{}\"", format_number(big)));
+            }
+            if let Some(small) = slider.small_value {
+                attrs.push_str(&format!(" small=\"{}\"", format_number(small)));
+            }
+            if slider.hidden {
+                attrs.push_str(" hidden=\"true\"");
+            }
+            if slider.zap {
+                attrs.push_str(" zap=\"true\"");
+            }
+            if slider.clamp {
+                attrs.push_str(" clamp=\"true\"");
+            }
+            if slider.uv {
+                attrs.push_str(" uv=\"true\"");
+            }
+            if !slider.zaptoggles.is_empty() {
+                attrs.push_str(&format!(
+                    " zaptoggles=\"{}\"",
+                    xml_escape(&format!("{};", slider.zaptoggles.join(";")))
+                ));
+            }
+            xml.push_str(&format!("    <Slider {attrs}>\n"));
+            for data_ref in &slider.data {
+                let text = data_ref
+                    .data_file
+                    .as_deref()
+                    .map(|file| format!("{file}\\{}", data_ref.data_name))
+                    .unwrap_or_else(|| data_ref.raw.clone());
+                xml.push_str(&format!(
+                    "      <Data name=\"{}\" target=\"{}\" local=\"{}\">{}</Data>\n",
+                    xml_escape(&data_ref.name),
+                    xml_escape(&data_ref.target),
+                    data_ref.local,
+                    xml_escape(&text)
+                ));
+            }
+            xml.push_str("    </Slider>\n");
+        }
+        xml.push_str("  </SliderSet>\n");
+    }
+    xml.push_str("</SliderSetInfo>\n");
+    xml
+}
+
+pub fn write_slider_set_file(path: &Path, sets: &[SliderSet]) -> Result<(), StudioError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, slider_sets_to_xml(sets))?;
+    Ok(())
+}
+
+/// Find the `.osp`/`.xml` file under `<dir>/SliderSets` that contains a set with
+/// this name (case-insensitive).
+pub fn find_slider_set_file(dir: &Path, set_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir.join("SliderSets")).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext != "osp" && ext != "xml" {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(sets) = parse_slider_sets(&text)
+            && sets.iter().any(|s| s.name.eq_ignore_ascii_case(set_name))
+        {
+            return Some(path);
+        }
+    }
+    None
 }
