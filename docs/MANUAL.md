@@ -132,7 +132,7 @@ modsmith --json plugins sync --profile fallout4   # alleen nodig als de mod plug
 - Outfit-OSP's (CBBE Automatron e.d.) werken met dezelfde commando's; `--dir` moet de BodySlide-map zijn met `SliderSets/`, `ShapeData/` en `SliderPresets/`.
 - Zonder `--install-mod` schrijft `--out <pad>.nif` het bestand naar een los pad; `--screenshot preview.png` rendert een preview.
 - Interactief aanpassen: `studio-gui --dir <BodySlide-map> --set "CBBE Body" --preset "CBBE Curvy"` (Wayland, pijltjes/muis, `R` reset, `P` preset, Esc sluit).
-- Nog niet ondersteund: zaps (vertexverwijdering), UV-diffs, TRIA-export en Outfit Studio-bewerkingen (conforming/weight paint).
+- Zaps (`zap="true"`-sliders, inclusief `zaptoggles`) verwijderen vertices uit de gebouwde NIF/TRI; UV-morphs gaan mee in de TRI. `studio-gui` toont zaps nog niet in de preview (en gebruikt de big-variant). Nog niet ondersteund: Outfit Studio-bewerkingen (conforming/weight paint) en ESP-recordbundeling.
 
 ## 7b. Mashup maken van kledingstukken (Studio)
 

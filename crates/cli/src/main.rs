@@ -1077,6 +1077,12 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         session.set_small_value(index, value);
                     }
                 }
+                let zaps_big = session.zapped_indices(false);
+                let zaps_small = if found.gen_weights {
+                    session.zapped_indices(true)
+                } else {
+                    std::collections::BTreeMap::new()
+                };
                 let meshes_big = session.morphed_meshes();
                 let mut report = session.report(&meshes_big);
                 let preset_map = explicit.clone();
@@ -1128,12 +1134,12 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     Some(tri_data_relative_path(&found.output_path, &found.output_file))
                 };
                 if let Some(out_path) = out {
-                    morph::write_morphed_nif(dir, found, meshes_for(false), out_path, tri_meta.as_deref())
+                    morph::write_morphed_nif(dir, found, meshes_for(false), out_path, tri_meta.as_deref(), &zaps_big)
                         .map_err(|e| CoreError::Other(e.to_string()))?;
                     written_outputs.push(out_path.display().to_string());
                     if found.gen_weights {
                         let small_path = small_sibling_path(out_path);
-                        morph::write_morphed_nif(dir, found, meshes_for(true), &small_path, tri_meta.as_deref())
+                        morph::write_morphed_nif(dir, found, meshes_for(true), &small_path, tri_meta.as_deref(), &zaps_small)
                             .map_err(|e| CoreError::Other(e.to_string()))?;
                         written_outputs.push(small_path.display().to_string());
                     }
@@ -1146,7 +1152,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             _ => out_path.with_extension("tri"),
                         };
                         session
-                            .tri_file()
+                            .tri_file_with_zaps(&zaps_big)
                             .write(&tri_path)
                             .map_err(|e| CoreError::Other(e.to_string()))?;
                         written_outputs.push(tri_path.display().to_string());
@@ -1161,7 +1167,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     std::fs::create_dir_all(&temp_dir).map_err(CoreError::from)?;
                     for (small, filename) in &variant_names {
                         let built = temp_dir.join(filename);
-                        morph::write_morphed_nif(dir, found, meshes_for(*small), &built, tri_meta.as_deref())
+                        morph::write_morphed_nif(dir, found, meshes_for(*small), &built, tri_meta.as_deref(), if *small { &zaps_small } else { &zaps_big })
                             .map_err(|e| CoreError::Other(e.to_string()))?;
                     }
                     let tri_filename = format!(
@@ -1173,7 +1179,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     } else {
                         let p = temp_dir.join(&tri_filename);
                         session
-                            .tri_file()
+                            .tri_file_with_zaps(&zaps_big)
                             .write(&p)
                             .map_err(|e| CoreError::Other(e.to_string()))?;
                         Some(p)

@@ -831,6 +831,8 @@ fn main() {
         .clone();
     let presets = slider::load_presets(&dir);
     let mut session = MorphSession::load(&dir, &set).expect("load source NIF/OSD");
+    // The GUI keeps a fixed vertex/index buffer; zaps are applied by builds/TRI.
+    session.set_zap_removal(false);
     if let Some(preset_name) = &args.preset {
         let found = presets
             .iter()

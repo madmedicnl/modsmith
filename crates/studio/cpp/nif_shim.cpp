@@ -339,4 +339,21 @@ int ms_nif_set_dynamic_all(MsNif* handle) {
 	return 0;
 }
 
+
+int ms_nif_delete_verts(MsNif* handle, uint32_t index, const uint16_t* indices, uint32_t count, char* err, size_t err_len) {
+	if (!handle || (!indices && count > 0)) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	auto shapes = handle->file.GetShapes();
+	if (index >= shapes.size()) {
+		ms_set_error(err, err_len, "shape index out of range");
+		return -1;
+	}
+	std::vector<uint16_t> values(indices, indices + count);
+	handle->file.DeleteVertsForShape(shapes[index], values);
+	handle->file.UpdateSkinPartitions(shapes[index]);
+	return 0;
+}
+
 } // extern "C"

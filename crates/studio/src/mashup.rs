@@ -291,6 +291,7 @@ pub fn create_mashup(
                     data: Vec::new(),
                     big_value: source_slider.big_value,
                     small_value: source_slider.small_value,
+                    zaptoggles: source_slider.zaptoggles.clone(),
                 });
                 sliders.last_mut().unwrap()
             };
@@ -412,6 +413,12 @@ pub fn create_mashup(
         }
         if slider.uv {
             attrs.push_str(" uv=\"true\"");
+        }
+        if !slider.zaptoggles.is_empty() {
+            attrs.push_str(&format!(
+                " zaptoggles=\"{}\"",
+                xml_escape(&format!("{};", slider.zaptoggles.join(";")))
+            ));
         }
         xml.push_str(&format!("    <Slider {attrs}>\n"));
         for data_ref in &slider.data {

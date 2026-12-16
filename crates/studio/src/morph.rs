@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use glam::Vec3;
@@ -27,6 +27,7 @@ pub struct ShapeMorphSummary {
     pub triangles: usize,
     pub sliders_applied: usize,
     pub zapped_sliders: Vec<String>,
+    pub zapped_vertices: usize,
     pub missing_data: Vec<String>,
     pub max_displacement: f32,
 }
@@ -83,6 +84,7 @@ fn resolve_data_paths(
 struct ShapeEffects {
     shape: ShapeAttribute,
     mesh_index: usize,
+    vertex_count: usize,
     triangles: usize,
     /// Per slider index: combined (vertex index, offset) pairs for this shape.
     effects: Vec<Vec<(u16, Vec3)>>,
@@ -98,6 +100,7 @@ pub struct MorphSession {
     shapes: Vec<ShapeEffects>,
     values: Vec<f32>,
     small_values: Vec<f32>,
+    apply_zaps: bool,
     warnings: Vec<String>,
     source_nif: PathBuf,
 }
@@ -132,9 +135,6 @@ impl MorphSession {
             let mut effects: Vec<Vec<(u16, Vec3)>> = vec![Vec::new(); set.sliders.len()];
             let mut missing = Vec::new();
             for (slider_index, slider) in set.sliders.iter().enumerate() {
-                if slider.zap {
-                    continue;
-                }
                 let mut combined: Vec<(u16, Vec3)> = Vec::new();
                 for data_ref in &slider.data {
                     if !data_ref.target.eq_ignore_ascii_case(&shape_attr.target) {
@@ -193,6 +193,7 @@ impl MorphSession {
             shapes.push(ShapeEffects {
                 shape: shape_attr.clone(),
                 mesh_index,
+                vertex_count: base_meshes[mesh_index].positions.len(),
                 triangles: base_meshes[mesh_index].indices.len() / 3,
                 effects,
                 missing,
@@ -218,6 +219,7 @@ impl MorphSession {
             shapes,
             values,
             small_values,
+            apply_zaps: true,
             warnings,
             source_nif: source_path,
         })
@@ -241,6 +243,10 @@ impl MorphSession {
 
     pub fn value(&self, index: usize) -> f32 {
         self.values.get(index).copied().unwrap_or(0.0)
+    }
+
+    pub fn set_zap_removal(&mut self, enabled: bool) {
+        self.apply_zaps = enabled;
     }
 
     pub fn set_value(&mut self, index: usize, value: f32) {
@@ -291,6 +297,70 @@ impl MorphSession {
             percent = 1.0 - percent;
         }
         percent
+    }
+
+    fn active_zap_flags(&self, small: bool) -> Vec<bool> {
+        let mut effective: Vec<f32> = (0..self.set.sliders.len())
+            .map(|index| {
+                if small {
+                    self.small_value(index)
+                } else {
+                    self.value(index)
+                }
+            })
+            .collect();
+        // A toggled zap slider flips the default of the zaps listed in zaptoggles.
+        for (index, slider) in self.set.sliders.iter().enumerate() {
+            if slider.zap
+                && !slider.zaptoggles.is_empty()
+                && effective[index] > 0.0
+            {
+                for toggle_name in &slider.zaptoggles {
+                    if let Some(target) = self.set.sliders.iter().position(|candidate| {
+                        candidate.name.eq_ignore_ascii_case(toggle_name)
+                    }) && (effective[target] - self.set.sliders[target].default_value).abs() < 1e-4
+                    {
+                        effective[target] = 100.0 - effective[target];
+                    }
+                }
+            }
+        }
+        self.set
+            .sliders
+            .iter()
+            .enumerate()
+            .map(|(index, slider)| {
+                let value = if slider.invert {
+                    100.0 - effective[index]
+                } else {
+                    effective[index]
+                };
+                slider.zap && !slider.uv && value > 0.0
+            })
+            .collect()
+    }
+
+    /// Active zapped vertex indices per shape name for the current slider values.
+    pub fn zapped_indices(&self, small: bool) -> BTreeMap<String, Vec<u16>> {
+        let flags = self.active_zap_flags(small);
+        let mut out = BTreeMap::new();
+        for shape in &self.shapes {
+            let mut indices: BTreeSet<u16> = BTreeSet::new();
+            for (slider_index, active) in flags.iter().enumerate() {
+                if !*active {
+                    continue;
+                }
+                for &(vertex, offset) in &shape.effects[slider_index] {
+                    if offset.x != 0.0 || offset.y != 0.0 || offset.z != 0.0 {
+                        indices.insert(vertex);
+                    }
+                }
+            }
+            if !indices.is_empty() {
+                out.insert(shape.shape.name.clone(), indices.into_iter().collect());
+            }
+        }
+        out
     }
 
     fn effective_percent_for(&self, index: usize, small: bool) -> f32 {
@@ -364,6 +434,16 @@ impl MorphSession {
                     }
                 }
             }
+        }
+        if self.apply_zaps {
+            let zaps = self.zapped_indices(small);
+            for shape in &self.shapes {
+                if let Some(indices) = zaps.get(&shape.shape.name) {
+                    remove_vertices(&mut meshes[shape.mesh_index], indices);
+                }
+            }
+        }
+        for shape in &self.shapes {
             meshes[shape.mesh_index].recompute_normals();
         }
         meshes
@@ -372,6 +452,15 @@ impl MorphSession {
     /// Build the LooksMenu/RaceMenu morph file for this session: one position
     /// morph per non-clamp/non-zap/non-UV slider with non-empty offsets per shape.
     pub fn tri_file(&self) -> TriFile {
+        let zaps = if self.apply_zaps {
+            self.zapped_indices(false)
+        } else {
+            BTreeMap::new()
+        };
+        self.tri_file_with_zaps(&zaps)
+    }
+
+    pub fn tri_file_with_zaps(&self, zaps: &BTreeMap<String, Vec<u16>>) -> TriFile {
         let mut shapes = Vec::new();
         let mut uv_shapes = Vec::new();
         for shape in &self.shapes {
@@ -394,12 +483,38 @@ impl MorphSession {
                     }
                     *combined.entry(vertex).or_insert(Vec3::ZERO) += vector;
                 }
-                let offsets: Vec<(u16, Vec3)> = combined
+                let mut offsets: Vec<(u16, Vec3)> = combined
                     .into_iter()
                     .filter(|(_, v)| v.x != 0.0 || v.y != 0.0 || v.z != 0.0)
                     .collect();
                 if offsets.is_empty() {
                     continue;
+                }
+                if let Some(zapped) = zaps.get(&shape.shape.name) {
+                    let mut remap: Vec<i32> = vec![-1; shape.vertex_count];
+                    let mut zapped_set: BTreeSet<u16> = BTreeSet::new();
+                    zapped_set.extend(zapped.iter().copied());
+                    let mut next = 0i32;
+                    for (old, slot) in remap.iter_mut().enumerate() {
+                        if !zapped_set.contains(&(old as u16)) {
+                            *slot = next;
+                            next += 1;
+                        }
+                    }
+                    offsets = offsets
+                        .into_iter()
+                        .filter_map(|(id, v)| {
+                            let mapped = *remap.get(id as usize)?;
+                            if mapped < 0 {
+                                None
+                            } else {
+                                Some((mapped as u16, v))
+                            }
+                        })
+                        .collect();
+                    if offsets.is_empty() {
+                        continue;
+                    }
                 }
                 let morph = TriMorph {
                     name: slider.name.clone(),
@@ -467,12 +582,16 @@ impl MorphSession {
                         && !shape.effects[index].is_empty()
                 })
                 .count();
+            let zapped_flags = self.active_zap_flags(small);
             let zapped: Vec<String> = (0..self.set.sliders.len())
-                .filter(|&index| {
-                    self.set.sliders[index].zap && percents[index] > 0.0
-                })
+                .filter(|&index| zapped_flags[index])
                 .map(|index| self.set.sliders[index].name.clone())
                 .collect();
+            let zapped_map = self.zapped_indices(small);
+            let zapped_vertices = zapped_map
+                .get(&shape.shape.name)
+                .map(|indices| indices.len())
+                .unwrap_or(0);
             let mut max_displacement = 0.0f32;
             let base = &self.base_meshes[shape.mesh_index].positions;
             let after = &meshes[shape.mesh_index].positions;
@@ -492,6 +611,7 @@ impl MorphSession {
                 triangles: shape.triangles,
                 sliders_applied: applied,
                 zapped_sliders: zapped,
+                zapped_vertices,
                 missing_data: shape.missing.clone(),
                 max_displacement,
             });
@@ -536,6 +656,7 @@ pub fn write_morphed_nif(
     meshes: &[Mesh],
     output: &Path,
     tri_path: Option<&str>,
+    zaps: &BTreeMap<String, Vec<u16>>,
 ) -> Result<(), StudioError> {
     let source_path = source_nif_path(base_dir, set);
     let nif = NifFile::open(&source_path)?;
@@ -545,10 +666,23 @@ pub fn write_morphed_nif(
         };
         let Some(morphed) = meshes
             .iter()
-            .find(|mesh| mesh.name == original.name && mesh.positions.len() == original.positions.len())
+            .find(|mesh| mesh.name == original.name && mesh.positions.len() <= original.positions.len())
         else {
             continue;
         };
+        if let Some(zapped) = zaps
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&original.name))
+            .map(|(_, indices)| indices)
+            && !zapped.is_empty()
+        {
+            nif.delete_verts(index, zapped)?;
+            if morphed.positions.len() + zapped.len() != original.positions.len() {
+                continue;
+            }
+        } else if morphed.positions.len() != original.positions.len() {
+            continue;
+        }
         let mut final_mesh = morphed.clone();
         final_mesh.recompute_normals();
         nif.set_shape_positions(index, &final_mesh.positions)?;
@@ -584,4 +718,47 @@ pub fn output_nif_name_variant(set: &SliderSet, small: bool) -> String {
     } else {
         format!("{base}.nif")
     }
+}
+
+
+/// Delete vertices by index (ascending, unique) from a mesh and remap triangles.
+pub fn remove_vertices(mesh: &mut Mesh, zapped: &[u16]) {
+    if zapped.is_empty() {
+        return;
+    }
+    let zapped_set: BTreeSet<u16> = zapped.iter().copied().collect();
+    let old_count = mesh.positions.len();
+    let mut remap: Vec<i32> = vec![-1; old_count];
+    let mut new_positions = Vec::with_capacity(old_count);
+    let mut new_normals = Vec::with_capacity(old_count);
+    let has_uvs = mesh.uvs.len() == old_count;
+    let mut new_uvs = Vec::with_capacity(if has_uvs { old_count } else { 0 });
+    for old in 0..old_count {
+        if zapped_set.contains(&(old as u16)) {
+            continue;
+        }
+        remap[old] = new_positions.len() as i32;
+        new_positions.push(mesh.positions[old]);
+        if old < mesh.normals.len() {
+            new_normals.push(mesh.normals[old]);
+        }
+        if has_uvs {
+            new_uvs.push(mesh.uvs[old]);
+        }
+    }
+    let mut new_indices = Vec::with_capacity(mesh.indices.len());
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let a = remap.get(tri[0] as usize).copied().unwrap_or(-1);
+        let b = remap.get(tri[1] as usize).copied().unwrap_or(-1);
+        let c = remap.get(tri[2] as usize).copied().unwrap_or(-1);
+        if a >= 0 && b >= 0 && c >= 0 {
+            new_indices.push(a as u32);
+            new_indices.push(b as u32);
+            new_indices.push(c as u32);
+        }
+    }
+    mesh.positions = new_positions;
+    mesh.normals = new_normals;
+    mesh.uvs = new_uvs;
+    mesh.indices = new_indices;
 }

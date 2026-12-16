@@ -82,6 +82,14 @@ unsafe extern "C" {
         err_len: usize,
     ) -> c_int;
     fn ms_nif_set_dynamic_all(handle: *mut c_void) -> c_int;
+    fn ms_nif_delete_verts(
+        handle: *mut c_void,
+        index: c_uint,
+        indices: *const u16,
+        count: c_uint,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -461,6 +469,34 @@ impl NifFile {
             }
         }
         Ok(out)
+    }
+
+    /// Delete vertices by index from a shape (updates geometry, normals, UVs,
+    /// skinning data and partitions via nifly).
+    pub fn delete_verts(&self, index: u32, indices: &[u16]) -> Result<(), NifError> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let mut err = error_buffer();
+        // SAFETY: indices is valid for indices.len() u16 values; handle is valid.
+        let rc = unsafe {
+            ms_nif_delete_verts(
+                self.handle,
+                index,
+                indices.as_ptr(),
+                indices.len() as u32,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::ShapeOp {
+                path: self.path.clone(),
+                index,
+                message: message_from(&err),
+            });
+        }
+        Ok(())
     }
 
     /// Attach the `BODYTRI` extra data string (replacing any existing one) and

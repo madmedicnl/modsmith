@@ -31,6 +31,9 @@ pub struct Slider {
     /// Legacy / alternate source used in some older files (`default` vs `big`/`small`).
     pub big_value: Option<f32>,
     pub small_value: Option<f32>,
+    /// Sliders whose zap state this zap slider flips when toggled (`zaptoggles`).
+    #[serde(default)]
+    pub zaptoggles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +148,16 @@ fn parse_slider(node: roxmltree::Node<'_, '_>, version: i32, gen_weights: bool) 
         data,
         big_value,
         small_value,
+        zaptoggles: node
+            .attribute("zaptoggles")
+            .map(|value| {
+                value
+                    .split(';')
+                    .map(|name| name.trim().to_owned())
+                    .filter(|name| !name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 

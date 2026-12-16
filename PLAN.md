@@ -235,6 +235,12 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Assetbundeling: `studio build --install-mod ... --asset-dir <map>` leest de textuurpaden uit de shaders van de gebouwde NIF, zoekt ze case-insensitief in de opgegeven mappen en kopieert ze naar `Data/<relpad>` in de mod-zip; ontbrekende textures worden gerapporteerd (`assets.copied`/`assets.missing`). Live getest met CBBE Body: 3 textures gerefereerd, dummy-asset gevonden en als `Textures/actors/character/basehumanfemale/femalebody_d.dds` in de mod opgenomen.
 - Nog niet: zaps/vertexverwijdering (nifly `DeleteVertsForShape` is beschikbaar, maar skin-partition/TRI-remapping en GUI-indexbuffers moeten nog), Outfit Studio-conforming/weight painting/projecten opslaan, en ESP-recordbundeling (textures/materials kopiëren maakt de mod nog niet los speelbaar zonder pluginrecords).
 
+### Fase 4 — resultaten (deel 8: zaps/vertexverwijdering)
+- `zap="true"`-sliders: OSD-diffs worden nu ook voor zaps geladen; actieve zaps (value > 0, met `zaptoggles`-flip van defaultwaarden) verwijderen de gemarkeerde vertices uit de morphed meshes (posities/normals/UVs + triangle-remap), met `zapped_sliders` en `zapped_vertices` in het rapport.
+- NIF-build: `nifly::DeleteVertsForShape` (+ `UpdateSkinPartitions`) via nieuwe FFI `ms_nif_delete_verts`, vóór posities/normals/UVs worden geschreven; TRI-offsets worden na vertexverwijdering opnieuw geïndexeerd. `zaptoggles` wordt in mashup-OSP's weggeschreven.
+- Live getest met CBBE NeverNude: `BaseFemaleBody:0` 2.809 vertices ge-zapt door `BodyZap`/`TopZap` (13.538 over), `Undies` 9.427; gebouwde NIF (20.156 vertices, 34.349 triangles) herlaadt correct in nifview; `studio-gui` laat zaps bewust nog buiten de vaste vertexbuffer (preview toont volledige mesh).
+- Nog open: Outfit Studio-conforming/weight painting/projecten opslaan en ESP-recordbundeling voor volledig los speelbare items.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
