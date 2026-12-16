@@ -9,6 +9,10 @@ Zie [PLAN.md](PLAN.md) voor het plan van aanpak.
 
 Fase 0 nog niet gestart; alleen plan en repo-skelet.
 
+## Agent-gebruik
+
+Alle functionaliteit is headless via de CLI aan te sturen met `--json`-output en zonder prompts. Zie sectie 3 van [PLAN.md](PLAN.md).
+
 ## API-key
 
 Niet in de repo. Zet de Nexus API-key in `~/.config/modsmith/nexus_api_key` met `chmod 600`,

@@ -15,6 +15,7 @@ Werktitel: **ModSmith**. Licentie: **GPL-3.0-or-later**.
 | Nexus | Persoonlijke API-key; Premium-flow en free-flow (`nxm://` via browser) allebei ondersteunen |
 | Deck | Desktop Mode eerst; controller/Game Mode in fase 5 |
 | Repo | `~/Projects/modsmith` |
+| Bediening | Volledig headless per CLI te besturen door AI-agents, zonder TTY-prompts of GUI-dialogen |
 
 ## 2. Architectuur
 
@@ -49,7 +50,18 @@ crates/
 - Doel: Wayland-only, dus `WAYLAND_DISPLAY` zonder `DISPLAY`/XWayland moet de preview gewoon tonen.
 - Output van een build wordt een gegenereerde mod in de store, niet een los bestand in `Data/`.
 
-## 3. Fasen
+## 3. Agent-interface (vast ontwerpcontract)
+
+Elke functie is vanaf de commandline te bedienen zonder menselijke tussenkomst. De GUI is een dunne laag bovenop dezelfde core.
+
+- **Geen prompts**: nooit wachten op stdin, TTY of muis. Wat destructief is (purge, delete, overwrite) vereist een expliciete vlag (`--yes`), geen vraag. `--dry-run` toont het plan zonder uit te voeren.
+- **Machine-leesbare output**: `--json` schrijft één JSON-object naar stdout (schema-versie, `ok`, data, fouten); voortgang en logs gaan naar stderr. Stabiele exitcodes: 0 ok, 1 fout, 2 ongeldige invoer, 3 niet gevonden, 4 conflict.
+- **Idempotent en herstartbaar**: elke stap (download, install, deploy, purge, build) is los aanroepbaar en herhaalbaar; halverwege afbreken laat een geldige staat achter of een hervatbaar journaal.
+- **Geen eerste-run-wizard**: config via env (`MODSMITH_NEXUS_KEY`, `MODSMITH_CONFIG_DIR`, `MODSMITH_DATA_DIR`), keybestand of CLI-vlaggen; paden naar games via `--game-path` of config. Geen D-Bus/portal nodig in headless modus.
+- **Volledige dekking**: detectie, downloads, `nxm://`-verwerking, install, FOMOD-keuzes, collecties, profielen, load order, deploy/purge, save-snapshots, studio-builds en renders (PNG-offscreen) hebben alle een CLI-commando. `modsmith help --json` documenteert ze.
+- **Inspectie**: `modsmith status --json` geeft de volledige toestand (games, profielen, actieve deploy, lopende taken) zodat een agent kan plannen zonder de UI te lezen.
+
+## 4. Fasen
 
 ### Fase 0 — Spikes
 - Workspace + CI opzetten (build tegen oude glibc-container).
@@ -81,7 +93,7 @@ crates/
 - `--portable`, AppImage/`tar.zst`, controller-navigatie, Game Mode-test.
 - **Klaar als**: dezelfde bundel vanaf USB draait op desktop en Deck.
 
-## 4. Stand van zaken
+## 5. Stand van zaken
 
 ### Fase 0 — resultaten
 - **Bestaande BodySlide/Outfit Studio Linux-build (6.2.0-bundel)**: start niet met `DISPLAY` leeg en `WAYLAND_DISPLAY` gezet; foutmelding `Unable to initialize GTK+, is DISPLAY set properly?`. De huidige Linux-build leunt dus op X11/XWayland. Eigen UI + wgpu-viewport is nodig.
@@ -91,7 +103,7 @@ crates/
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
-## 5. Risico's
+## 6. Risico's
 
 - **Fase 4 is het grootst en minst voorspelbaar**, vooral weight painting, conforming en physics-preview (Bullet/HDT-SMP).
 - **Nexus API**: app-registratie en één-klik downloads voor free accounts lopen via `nxm://`; Premium voor directe downloads. Beide stromen bouwen.
