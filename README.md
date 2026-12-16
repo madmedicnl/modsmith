@@ -20,7 +20,11 @@ modsmith --json status
 modsmith --json nxm handle "nxm://cyberpunk2077/mods/36600/files/171246" --profile cp
 modsmith --json collections inspect iszwwe --domain cyberpunk2077
 modsmith --json collections install iszwwe --profile cp --dry-run
+modsmith --json mods show <mod-id>
+modsmith --json mods configure <mod-id> --fomod-choices choices.json
 ```
+
+FOMODs worden bij automatische installatie altijd met de default-optie geïnstalleerd; de output meldt welke mods je achteraf met `mods configure` kunt aanpassen als de mod geen eigen settingsmenu heeft.
 
 ## Agent-gebruik
 

@@ -132,3 +132,67 @@ fn cli_agent_contract_end_to_end() {
 
     let _ = store_s;
 }
+
+#[test]
+fn cli_fomod_defaults_and_configure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let archive = tmp.path().join("fomod.zip");
+    make_zip(
+        &archive,
+        &[
+            (
+                "fomod/ModuleConfig.xml",
+                br#"<config><moduleName>CLI FOMOD</moduleName><installSteps><installStep name="S"><optionalFileGroups><group name="G" type="SelectExactlyOne"><plugins>
+                <plugin name="One"><files><file source="one/a.txt" destination="a.txt"/></files></plugin>
+                <plugin name="Two"><files><file source="two/a.txt" destination="a.txt"/></files></plugin>
+                </plugins></group></optionalFileGroups></installStep></installSteps></config>"#,
+            ),
+            ("one/a.txt", b"one"),
+            ("two/a.txt", b"two"),
+        ],
+    );
+    let archive_s = archive.to_str().unwrap();
+    let (code, v) = run(&store, &["mods", "add", archive_s]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["record"]["fomod"]["auto_selected"], true);
+    assert_eq!(v["data"]["record"]["fomod"]["selected"][0]["option"], "One");
+    let mod_id = v["data"]["record"]["id"].as_str().unwrap().to_owned();
+
+    let (code, v) = run(&store, &["mods", "show", &mod_id]);
+    assert_eq!(code, 0);
+    assert_eq!(v["data"]["fomod"]["module_name"], "CLI FOMOD");
+
+    let choices_file = tmp.path().join("choices.json");
+    std::fs::write(&choices_file, r#"{"S/G": ["Two"]}"#).unwrap();
+    let (code, v) = run(
+        &store,
+        &[
+            "mods",
+            "configure",
+            &mod_id,
+            "--fomod-choices",
+            choices_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["fomod"]["auto_selected"], false);
+    assert_eq!(v["data"]["fomod"]["selected"][0]["option"], "Two");
+    assert_eq!(v["data"]["files"][0]["path"], "a.txt");
+
+    // Invalid JSON file is a CLI error before touching the mod.
+    let bad_file = tmp.path().join("bad.json");
+    std::fs::write(&bad_file, "not json").unwrap();
+    let (code, v) = run(
+        &store,
+        &[
+            "mods",
+            "configure",
+            &mod_id,
+            "--fomod-choices",
+            bad_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 2);
+    assert_eq!(v["error"]["code"], "invalid_input");
+}

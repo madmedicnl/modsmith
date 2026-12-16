@@ -7,6 +7,7 @@ use walkdir::WalkDir;
 use crate::archive;
 use crate::config;
 use crate::error::{Error, Result};
+use crate::fomod::{self, FomodApplied};
 use crate::hash::{ensure_regular_file, sha256_file};
 
 pub const KNOWN_GAMES: [&str; 3] = ["fo4", "cp2077", "starfield"];
@@ -40,6 +41,8 @@ pub struct ModRecord {
     pub files: Vec<ModFile>,
     #[serde(default)]
     pub nexus: Option<NexusRef>,
+    #[serde(default)]
+    pub fomod: Option<FomodApplied>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +195,19 @@ impl Store {
         name: Option<&str>,
         nexus: Option<NexusRef>,
     ) -> Result<AddOutcome> {
+        self.add_archive_full(archive_path, name, nexus, None)
+    }
+
+    /// Import an archive, optionally applying FOMOD choices. FOMOD problems never
+    /// abort the import: they fall back to default options and are recorded in
+    /// `record.fomod` so the caller can report them.
+    pub fn add_archive_full(
+        &self,
+        archive_path: &Path,
+        name: Option<&str>,
+        nexus: Option<NexusRef>,
+        fomod_choices: Option<&serde_json::Value>,
+    ) -> Result<AddOutcome> {
         let archive_path = if archive_path.is_absolute() {
             archive_path.to_path_buf()
         } else {
@@ -212,6 +228,20 @@ impl Store {
             });
         }
 
+        let mut choice_reasons: Vec<String> = Vec::new();
+        let parsed_choices: Option<fomod::ChoiceMap> = match fomod_choices {
+            Some(value) => match fomod::parse_choices_value(value) {
+                Ok(map) => Some(map),
+                Err(error) => {
+                    choice_reasons.push(format!(
+                        "supplied FOMOD choices could not be read ({error}); used defaults"
+                    ));
+                    None
+                }
+            },
+            None => None,
+        };
+
         let temp = self
             .tmp_dir()
             .join(format!("mod-{id}-{}", std::process::id()));
@@ -220,18 +250,89 @@ impl Store {
         let result = (|| -> Result<ModRecord> {
             archive::extract(&archive_path, &extracted)?;
             let content_root = normalize_content_root(&extracted);
-            let files = collect_files(&content_root)?;
+            let default_name = archive_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("mod")
+                .to_owned();
+            let final_dir = self.mods_dir().join(&id);
+            if final_dir.exists() {
+                std::fs::remove_dir_all(&final_dir)?;
+            }
+            std::fs::create_dir_all(&final_dir)?;
+            let final_root = final_dir.join("root");
+
+            let mut fomod_applied: Option<FomodApplied> = None;
+            if let Some((config_path, data_root)) = fomod::find_config(&content_root) {
+                let rel_config = config_path
+                    .strip_prefix(&content_root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| "fomod/ModuleConfig.xml".to_owned());
+                let rel_data = data_root
+                    .strip_prefix(&content_root)
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|_| PathBuf::new());
+                let parsed_xml = fomod::read_xml_file(&config_path)
+                    .and_then(|xml| fomod::parse_config(&xml));
+                match parsed_xml {
+                    Ok(config) => {
+                        let raw_root = final_dir.join("raw");
+                        move_dir(&content_root, &raw_root)?;
+                        let raw_data_root = raw_root.join(&rel_data);
+                        let resolved = fomod::resolve_selection(&config, parsed_choices.as_ref());
+                        let mut reasons = choice_reasons.clone();
+                        reasons.extend(resolved.reasons.clone());
+                        let auto_selected = resolved.auto_selected || !choice_reasons.is_empty();
+                        fomod::build_root(&raw_data_root, &final_root, &config, &resolved.selected)?;
+                        fomod_applied = Some(FomodApplied {
+                            module_name: config.module_name.clone(),
+                            config_path: rel_config,
+                            selected: resolved.selected,
+                            auto_selected,
+                            reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
+                            config: Some(config),
+                        });
+                    }
+                    Err(error) => {
+                        // Unparseable config: keep the raw tree for diagnostics, install the
+                        // data tree without the fomod metadata folder, and flag it.
+                        let raw_root = final_dir.join("raw");
+                        move_dir(&content_root, &raw_root)?;
+                        let raw_data_root = raw_root.join(&rel_data);
+                        let fomod_dir_rel = config_path
+                            .strip_prefix(&data_root)
+                            .ok()
+                            .and_then(|p| p.parent())
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_default();
+                        fomod::copy_data_root_without_fomod(
+                            &raw_data_root,
+                            &final_root,
+                            &fomod_dir_rel.to_string_lossy(),
+                        )?;
+                        fomod_applied = Some(FomodApplied {
+                            module_name: "(unparsed)".to_owned(),
+                            config_path: rel_config,
+                            selected: Vec::new(),
+                            auto_selected: true,
+                            reason: Some(format!(
+                                "FOMOD config could not be parsed ({error}); installed all data files with default content, fomod folder excluded"
+                            )),
+                            config: None,
+                        });
+                    }
+                }
+            } else {
+                move_dir(&content_root, &final_root)?;
+            }
+
+            let files = collect_files(&final_root)?;
             if files.is_empty() {
                 return Err(Error::Invalid(format!(
                     "archive contains no files: {}",
                     archive_path.display()
                 )));
             }
-            let default_name = archive_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("mod")
-                .to_owned();
             let record = ModRecord {
                 id: id.clone(),
                 name: name
@@ -245,29 +346,9 @@ impl Store {
                 added_at: config::now_unix(),
                 files,
                 nexus: nexus.clone(),
+                fomod: fomod_applied,
             };
-            let final_dir = self.mods_dir().join(&id);
-            let final_root = final_dir.join("root");
-            if final_dir.exists() {
-                std::fs::remove_dir_all(&final_dir)?;
-            }
-            std::fs::create_dir_all(&final_dir)?;
-            // Move the extracted content root into place, then write metadata last so a
-            // partially imported mod is never visible in list_mods.
-            if content_root != extracted {
-                let staging = final_dir.join("root");
-                if std::fs::rename(&content_root, &staging).is_err() {
-                    copy_dir(&content_root, &staging)?;
-                }
-            } else {
-                let staging = final_dir.join("root");
-                if std::fs::rename(&extracted, &staging).is_err() {
-                    copy_dir(&extracted, &staging)?;
-                }
-            }
-            if !final_root.is_dir() {
-                copy_dir(&extracted, &final_root)?;
-            }
+            // Metadata is written last so a partially imported mod is never listed.
             write_json_atomic(&self.mod_meta_path(&id), &record)?;
             Ok(record)
         })();
@@ -278,6 +359,67 @@ impl Store {
             archive_kind: kind.as_str().to_owned(),
             record,
         })
+    }
+
+    /// Re-run FOMOD selection for an already imported FOMOD mod and rebuild its
+    /// deployed file tree. Without choices, default options are applied.
+    pub fn configure_fomod(
+        &self,
+        mod_id: &str,
+        choices: Option<&serde_json::Value>,
+    ) -> Result<ModRecord> {
+        let mut record = self.load_mod(mod_id)?;
+        let Some(applied) = record.fomod.clone() else {
+            return Err(Error::Invalid(format!(
+                "mod {mod_id} has no FOMOD configuration"
+            )));
+        };
+        let Some(config) = applied.config.clone() else {
+            return Err(Error::Invalid(format!(
+                "mod {mod_id}'s FOMOD config could not be parsed; re-import the archive"
+            )));
+        };
+        let raw_root = self.mods_dir().join(mod_id).join("raw");
+        if !raw_root.is_dir() {
+            return Err(Error::NotFound(format!(
+                "raw FOMOD tree for mod {mod_id} not found; re-import the archive"
+            )));
+        }
+        let config_file = raw_root.join(&applied.config_path);
+        let data_root = config_file
+            .parent()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .ok_or_else(|| Error::Other("invalid stored FOMOD config path".to_owned()))?;
+        let mut reasons = Vec::new();
+        let parsed_choices = match choices {
+            Some(value) => match fomod::parse_choices_value(value) {
+                Ok(map) => Some(map),
+                Err(error) => {
+                    reasons.push(format!(
+                        "supplied FOMOD choices could not be read ({error}); used defaults"
+                    ));
+                    None
+                }
+            },
+            None => None,
+        };
+        let resolved = fomod::resolve_selection(&config, parsed_choices.as_ref());
+        reasons.extend(resolved.reasons.clone());
+        let root = self.mod_root(mod_id);
+        fomod::build_root(&data_root, &root, &config, &resolved.selected)?;
+        record.files = collect_files(&root)?;
+        let auto_selected = resolved.auto_selected || !reasons.is_empty();
+        record.fomod = Some(FomodApplied {
+            module_name: applied.module_name,
+            config_path: applied.config_path,
+            selected: resolved.selected,
+            auto_selected,
+            reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
+            config: Some(config),
+        });
+        write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
+        Ok(record)
     }
 
     fn profile_path(&self, name: &str) -> PathBuf {
@@ -496,6 +638,16 @@ fn collect_files(root: &Path) -> Result<Vec<ModFile>> {
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+fn move_dir(from: &Path, to: &Path) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::rename(from, to).is_err() {
+        copy_dir(from, to)?;
+    }
+    Ok(())
 }
 
 fn copy_dir(from: &Path, to: &Path) -> Result<()> {

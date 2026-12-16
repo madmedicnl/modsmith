@@ -147,12 +147,23 @@ pub fn handle_nxm(
                 store.enable_mod(name, &record.record.id)?;
                 enabled_in = Some(name.to_owned());
             }
+            let fomod_hint = record.record.fomod.as_ref().and_then(|f| {
+                f.auto_selected.then(|| {
+                    format!(
+                        "FOMOD '{}' installed with default options{}. Reconfigure with `modsmith mods configure {} --fomod-choices <file.json>` if the mod has no in-game settings menu.",
+                        f.module_name,
+                        f.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default(),
+                        record.record.id
+                    )
+                })
+            });
             Ok(serde_json::json!({
                 "target": target_json,
                 "download": download,
                 "created": record.created,
                 "mod": record.record,
                 "enabled_in": enabled_in,
+                "fomod_hint": fomod_hint,
             }))
         }
         NxmTarget::Collection { domain, slug, revision } => {

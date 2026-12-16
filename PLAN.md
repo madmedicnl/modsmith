@@ -116,8 +116,14 @@ Elke functie is vanaf de commandline te bedienen zonder menselijke tussenkomst. 
 - CP2077-detectie via Steam en `--game-path`; deploy/purge werkt nu voor `fo4` en `cp2077` (game-root als data-dir, `archive/`, `bin/`, `r6/`, `mods/` blijven behouden bij layout-normalisatie).
 - Unit- en integratietests voor nxm-parser, collectiemanifest, CP2077-deploy en mapnormalisatie.
 
+### Fase 2 — resultaten (deel 2: FOMOD)
+- **FOMOD-beleid (vast)**: bij automatische installatie faalt een FOMOD nooit de import. Ongeldige of ontbrekende keuzes vallen per group terug op de default-optie (SelectExactlyOne/SelectAtLeastOne: eerste optie; SelectAny: Required/Recommended; SelectAll: alles behalve NotUsable). Bij een onparsebare config wordt de databoom zonder `fomod/` geïnstalleerd. Elke terugval wordt vastgelegd in `record.fomod` (`auto_selected`, `reason`) en gerapporteerd; de melding verwijst naar `modsmith mods configure <mod-id> --fomod-choices <file.json>` voor als de mod geen settingsmenu in-game heeft.
+- FOMOD-parser (`roxmltree`) met UTF-8/UTF-16 BOM-ondersteuning (FOMOD Creation Tool schrijft UTF-16LE), stappen/groups/plugins, `conditionFlags`, `conditionalFileInstalls` en `folder`/`file`-mappings met traversal-bescherming.
+- `mods add --fomod-choices <file>`, `mods show <mod-id>`, `mods configure <mod-id> [--fomod-choices <file>]`; collectie-`choices` (Nexus-formaat) worden automatisch doorgegeven; `collections install` rapporteert `fomod_defaulted` met hints.
+- Live getest op CP2077-mod 906/9719 (UTF-16LE FOMOD, twee stappen): correct geparsed, defaults gekozen, alleen `archive/pc/mod/basegame_clean.archive` in de root.
+- Tests: 9 fomod-unittests + 3 integratietests (defaults, expliciete keuzes, onparsebaar).
+
 ### Fase 2 — nog open
-- FOMOD-installer (keuzes toepassen, collectie-`choices`).
 - Collectie `modRules`/`fbLoadOrders` toepassen op load order en bestandsconflicten.
 - Externe (niet-Nexus) collectiebronnen en optionele mods selecteren.
 - Volledige live collectie-install (364 mods) nog niet gedraaid; alleen dry-run en losse mod.

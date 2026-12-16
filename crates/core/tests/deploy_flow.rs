@@ -326,3 +326,136 @@ fn cp2077_mod_with_wrapper_folder_is_normalised() {
     let paths: Vec<&str> = record.files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, vec!["archive/pc/mod/cool.archive"]);
 }
+
+const FOMOD_XML: &str = r#"<config>
+  <moduleName>Demo FOMOD</moduleName>
+  <installSteps>
+    <installStep name="Main">
+      <optionalFileGroups>
+        <group name="Choice" type="SelectExactlyOne">
+          <plugins>
+            <plugin name="Alpha">
+              <files><file source="alpha/data.bin" destination="data.bin"/></files>
+              <conditionFlags><flag name="pick">alpha</flag></conditionFlags>
+            </plugin>
+            <plugin name="Beta">
+              <files><file source="beta/data.bin" destination="data.bin"/></files>
+              <conditionFlags><flag name="pick">beta</flag></conditionFlags>
+            </plugin>
+          </plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
+  </installSteps>
+  <conditionalFileInstalls><patterns>
+    <pattern>
+      <dependencies><flagDependency flag="pick" value="beta"/></dependencies>
+      <files><file source="extra/beta.txt" destination="extra/beta.txt"/></files>
+    </pattern>
+  </patterns></conditionalFileInstalls>
+</config>"#;
+
+fn make_fomod_zip(path: &Path) {
+    make_zip(
+        path,
+        &[
+            ("fomod/ModuleConfig.xml", FOMOD_XML.as_bytes()),
+            ("alpha/data.bin", b"alpha"),
+            ("beta/data.bin", b"beta"),
+            ("extra/beta.txt", b"beta extra"),
+        ],
+    );
+}
+
+#[test]
+fn fomod_defaults_install_and_configure_rebuilds() {
+    let f = fixture();
+    let archive = f.game.join("fomod.zip");
+    make_fomod_zip(&archive);
+    let outcome = f.store.add_archive(&archive, Some("Fomod Mod")).unwrap();
+    let record = outcome.record.clone();
+    let fomod = record.fomod.as_ref().expect("fomod metadata");
+    assert_eq!(fomod.module_name, "Demo FOMOD");
+    assert!(fomod.auto_selected);
+    assert_eq!(fomod.selected[0].option, "Alpha");
+    let paths: Vec<&str> = record.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec!["data.bin"]);
+    assert_eq!(
+        std::fs::read(f.store.mod_content_path(&record.id, "data.bin")).unwrap(),
+        b"alpha"
+    );
+
+    // Reconfigure explicitly to Beta: file content switches and conditional file appears.
+    let choices = serde_json::json!({"Main/Choice": ["Beta"]});
+    let updated = f.store.configure_fomod(&record.id, Some(&choices)).unwrap();
+    assert!(!updated.fomod.as_ref().unwrap().auto_selected);
+    let paths: Vec<&str> = updated.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec!["data.bin", "extra/beta.txt"]);
+    assert_eq!(
+        std::fs::read(f.store.mod_content_path(&record.id, "data.bin")).unwrap(),
+        b"beta"
+    );
+
+    // Invalid option falls back to default with a recorded reason.
+    let bad = serde_json::json!({"Main/Choice": ["Gamma"]});
+    let updated = f.store.configure_fomod(&record.id, Some(&bad)).unwrap();
+    let fomod = updated.fomod.as_ref().unwrap();
+    assert!(fomod.auto_selected);
+    assert!(fomod.reason.as_deref().unwrap_or("").contains("Gamma"));
+    assert!(fomod.selected.iter().any(|c| c.option == "Alpha"));
+    assert_eq!(
+        std::fs::read(f.store.mod_content_path(&record.id, "data.bin")).unwrap(),
+        b"alpha"
+    );
+
+    // Deploy uses the currently configured tree.
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &record.id).unwrap();
+    let report = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(std::fs::read(f.data.join("data.bin")).unwrap(), b"alpha");
+}
+
+#[test]
+fn fomod_collection_style_choices_apply_on_import() {
+    let f = fixture();
+    let archive = f.game.join("fomod2.zip");
+    make_fomod_zip(&archive);
+    let choices = serde_json::json!({
+        "type": "fomod",
+        "options": [{"name": "Main", "groups": [
+            {"name": "Choice", "choices": [{"name": "Beta", "idx": 1}]}
+        ]}]
+    });
+    let outcome = f
+        .store
+        .add_archive_full(&archive, Some("Fomod Mod"), None, Some(&choices))
+        .unwrap();
+    let record = outcome.record;
+    let fomod = record.fomod.as_ref().unwrap();
+    assert!(!fomod.auto_selected);
+    assert_eq!(fomod.selected[0].option, "Beta");
+    assert_eq!(
+        std::fs::read(f.store.mod_content_path(&record.id, "data.bin")).unwrap(),
+        b"beta"
+    );
+    assert!(f.store.mod_content_path(&record.id, "extra/beta.txt").is_file());
+}
+
+#[test]
+fn unparseable_fomod_installs_tree_and_reports_reason() {
+    let f = fixture();
+    let archive = f.game.join("broken.zip");
+    make_zip(
+        &archive,
+        &[
+            ("fomod/ModuleConfig.xml", b"<config><broken"),
+            ("meshes/a.nif", b"mesh"),
+        ],
+    );
+    let record = f.store.add_archive(&archive, None).unwrap().record;
+    let fomod = record.fomod.as_ref().unwrap();
+    assert!(fomod.auto_selected);
+    assert!(fomod.reason.as_deref().unwrap_or("").contains("could not be parsed"));
+    assert!(f.store.mod_content_path(&record.id, "meshes/a.nif").is_file());
+}

@@ -93,6 +93,17 @@ pub struct CollectionState {
     pub manifest: CollectionManifest,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FomodNotice {
+    pub mod_id: String,
+    pub name: String,
+    pub module_name: String,
+    pub auto_selected: bool,
+    pub reason: Option<String>,
+    pub can_reconfigure: bool,
+    pub hint: String,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct CollectionInstallReport {
     pub slug: String,
@@ -114,6 +125,9 @@ pub struct CollectionInstallReport {
     pub downloaded_bytes: u64,
     pub skipped_unsupported: Vec<String>,
     pub errors: Vec<String>,
+    /// FOMOD mods installed with default options; reconfigure these if the mod
+    /// has no in-game settings menu.
+    pub fomod_defaulted: Vec<FomodNotice>,
     pub complete: bool,
     pub manifest_path: Option<String>,
 }
@@ -292,7 +306,7 @@ pub fn install_collection(
             report.downloaded_bytes += download.bytes;
         }
         let archive = PathBuf::from(&download.path);
-        let outcome = match store.add_archive_with_source(
+        let outcome = match store.add_archive_full(
             &archive,
             Some(&item.name),
             Some(NexusRef {
@@ -302,6 +316,7 @@ pub fn install_collection(
                 file_name: Some(download.file_name.clone()),
                 collection: Some(format!("{slug}@{}", rev.revision_number)),
             }),
+            item.choices.as_ref(),
         ) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -309,6 +324,26 @@ pub fn install_collection(
                 continue;
             }
         };
+        if let Some(applied) = &outcome.record.fomod
+            && applied.auto_selected
+            && !report
+                .fomod_defaulted
+                .iter()
+                .any(|notice| notice.mod_id == outcome.record.id)
+        {
+            report.fomod_defaulted.push(FomodNotice {
+                mod_id: outcome.record.id.clone(),
+                name: outcome.record.name.clone(),
+                module_name: applied.module_name.clone(),
+                auto_selected: applied.auto_selected,
+                reason: applied.reason.clone(),
+                can_reconfigure: applied.config.is_some(),
+                hint: format!(
+                    "modsmith mods configure {} --fomod-choices <file.json>",
+                    outcome.record.id
+                ),
+            });
+        }
         if outcome.created {
             report.mods_installed += 1;
         } else {

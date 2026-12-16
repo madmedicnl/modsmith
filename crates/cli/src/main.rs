@@ -152,9 +152,21 @@ enum ModsCommand {
         /// Display name for the mod (defaults to the archive file stem)
         #[arg(long)]
         name: Option<String>,
+        /// JSON file with FOMOD choices (defaults are used when omitted or invalid)
+        #[arg(long)]
+        fomod_choices: Option<PathBuf>,
     },
     /// List mods in the store
     List,
+    /// Show one mod's stored metadata, including FOMOD options and selections
+    Show { mod_id: String },
+    /// Re-run FOMOD selection for a mod and rebuild its files
+    Configure {
+        mod_id: String,
+        /// JSON file with FOMOD choices (defaults are used when omitted)
+        #[arg(long)]
+        fomod_choices: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -213,6 +225,32 @@ impl AppError {
 struct Output {
     data: serde_json::Value,
     human: String,
+}
+
+fn read_choices_file(path: Option<&std::path::Path>) -> Result<Option<serde_json::Value>, AppError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let data = std::fs::read(path).map_err(CoreError::from)?;
+    let value: serde_json::Value = serde_json::from_slice(&data)
+        .map_err(|e| CoreError::Invalid(format!("invalid FOMOD choices JSON: {e}")))?;
+    Ok(Some(value))
+}
+
+fn fomod_notice_text(mod_id: &str, fomod: &modsmith_core::fomod::FomodApplied) -> String {
+    if fomod.auto_selected {
+        let reason = fomod
+            .reason
+            .as_deref()
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        format!(
+            "FOMOD '{}' installed with default options{reason}. If this mod has no in-game settings menu, reconfigure with: modsmith mods configure {mod_id} --fomod-choices <file.json>",
+            fomod.module_name
+        )
+    } else {
+        format!("FOMOD '{}' configured with supplied choices", fomod.module_name)
+    }
 }
 
 fn main() {
@@ -314,16 +352,50 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
         Command::Mods { command } => {
             let store = Store::open_default()?;
             match command {
-                ModsCommand::Add { archive, name } => {
-                    let outcome = store.add_archive(archive, name.as_deref())?;
-                    let human = format!(
+                ModsCommand::Add {
+                    archive,
+                    name,
+                    fomod_choices,
+                } => {
+                    let choices = read_choices_file(fomod_choices.as_deref())?;
+                    let outcome =
+                        store.add_archive_full(archive, name.as_deref(), None, choices.as_ref())?;
+                    let mut human = format!(
                         "{} mod {} '{}' ({} files)",
                         if outcome.created { "added" } else { "existing" },
                         outcome.record.id,
                         outcome.record.name,
                         outcome.record.files.len()
                     );
+                    if let Some(fomod) = &outcome.record.fomod {
+                        human.push('\n');
+                        human.push_str(&fomod_notice_text(&outcome.record.id, fomod));
+                    }
                     let mut out = json_output(&outcome)?;
+                    out.human = human;
+                    Ok(out)
+                }
+                ModsCommand::Show { mod_id } => {
+                    let record = store.load_mod(mod_id)?;
+                    json_output(&record)
+                }
+                ModsCommand::Configure {
+                    mod_id,
+                    fomod_choices,
+                } => {
+                    let choices = read_choices_file(fomod_choices.as_deref())?;
+                    let record = store.configure_fomod(mod_id, choices.as_ref())?;
+                    let mut human = format!(
+                        "configured mod {} '{}' ({} files)",
+                        record.id,
+                        record.name,
+                        record.files.len()
+                    );
+                    if let Some(fomod) = &record.fomod {
+                        human.push('\n');
+                        human.push_str(&fomod_notice_text(&record.id, fomod));
+                    }
+                    let mut out = json_output(&record)?;
                     out.human = human;
                     Ok(out)
                 }
@@ -451,7 +523,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         profile,
                         *dry_run,
                     )?;
-                    let human = format!(
+                    let mut human = format!(
                         "{} revision {}: {} installed, {} reused, {} skipped (optional), {} skipped (unsupported), {} errors",
                         report.name,
                         report.revision,
@@ -461,6 +533,18 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         report.mods_skipped_unsupported,
                         report.errors.len()
                     );
+                    if !report.fomod_defaulted.is_empty() {
+                        human.push_str(&format!(
+                            "\n{} FOMOD mod(s) installed with default options; reconfigure if the mod has no in-game settings menu:",
+                            report.fomod_defaulted.len()
+                        ));
+                        for notice in &report.fomod_defaulted {
+                            human.push_str(&format!(
+                                "\n  {} {} ({})",
+                                notice.mod_id, notice.name, notice.hint
+                            ));
+                        }
+                    }
                     let mut out = json_output(&report)?;
                     out.human = human;
                     Ok(out)
