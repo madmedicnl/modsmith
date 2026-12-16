@@ -1,0 +1,268 @@
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use modsmith_core::deploy::{DeployOptions, deploy, load_manifest, purge};
+use modsmith_core::error::Error;
+use modsmith_core::games::detect_fo4;
+use modsmith_core::store::Store;
+
+fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
+    let file = File::create(path).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, content) in entries {
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(content).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    store: Store,
+    game: PathBuf,
+    data: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("store")).unwrap();
+    let game = tmp.path().join("game");
+    let data = game.join("Data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("foreign.txt"), b"original").unwrap();
+    std::fs::write(data.join("user.txt"), b"untouched").unwrap();
+    Fixture {
+        _tmp: tmp,
+        store,
+        game,
+        data,
+    }
+}
+
+fn opts(game: &Path) -> DeployOptions<'_> {
+    DeployOptions {
+        game_path: Some(game),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn add_archive_is_idempotent_and_normalises_data_folder() {
+    let f = fixture();
+    let archive = f.game.join("mod1.zip");
+    make_zip(
+        &archive,
+        &[
+            ("Wrapper/Data/meshes/test.nif", b"mesh-v1"),
+            ("Wrapper/Data/textures/t.dds", b"tex"),
+            ("__MACOSX/._junk", b"junk"),
+        ],
+    );
+    let first = f.store.add_archive(&archive, Some("Mod One")).unwrap();
+    assert!(first.created);
+    assert_eq!(first.record.name, "Mod One");
+    assert_eq!(first.record.id.len(), 16);
+    let paths: Vec<&str> = first
+        .record
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["meshes/test.nif", "textures/t.dds"]);
+
+    let second = f.store.add_archive(&archive, None).unwrap();
+    assert!(!second.created);
+    assert_eq!(second.record.id, first.record.id);
+    assert_eq!(f.store.list_mods().unwrap().len(), 1);
+}
+
+#[test]
+fn deploy_purge_roundtrip_with_hardlinks_and_backups() {
+    let f = fixture();
+    let archive = f.game.join("mod1.zip");
+    make_zip(
+        &archive,
+        &[
+            ("Data/meshes/test.nif", b"mesh-v1"),
+            ("Data/textures/t.dds", b"tex"),
+        ],
+    );
+    let mod1 = f.store.add_archive(&archive, Some("Mod One")).unwrap().record;
+    let profile = f.store.create_profile("main", "fo4").unwrap();
+    assert_eq!(profile.mods.len(), 0);
+    f.store.enable_mod("main", &mod1.id).unwrap();
+
+    let dry = deploy(
+        &f.store,
+        "main",
+        DeployOptions {
+            dry_run: true,
+            ..opts(&f.game)
+        },
+    )
+    .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.files, 2);
+    assert_eq!(dry.linked, 2);
+    assert!(!f.data.join("meshes/test.nif").exists());
+
+    let report = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(report.linked, 2);
+    assert_eq!(report.files, 2);
+    let deployed = f.data.join("meshes/test.nif");
+    assert_eq!(std::fs::read(&deployed).unwrap(), b"mesh-v1");
+    let store_file = f.store.mod_content_path(&mod1.id, "meshes/test.nif");
+    assert_eq!(
+        std::fs::metadata(&deployed).unwrap().ino(),
+        std::fs::metadata(&store_file).unwrap().ino(),
+        "same-filesystem deploy should be a hardlink"
+    );
+
+    let again = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(again.unchanged, 2);
+    assert_eq!(again.linked, 0);
+
+    // A second mod overrides test.nif and adds extra.nif.
+    let archive2 = f.game.join("mod2.zip");
+    make_zip(
+        &archive2,
+        &[
+            ("Data/meshes/test.nif", b"mesh-v2"),
+            ("Data/meshes/extra.nif", b"extra"),
+        ],
+    );
+    let mod2 = f.store.add_archive(&archive2, Some("Mod Two")).unwrap().record;
+    f.store.enable_mod("main", &mod2.id).unwrap();
+    let report = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(report.files, 3);
+    assert_eq!(report.linked, 2);
+    assert_eq!(report.unchanged, 1);
+    assert_eq!(std::fs::read(&deployed).unwrap(), b"mesh-v2");
+    assert_eq!(std::fs::read(f.data.join("meshes/extra.nif")).unwrap(), b"extra");
+
+    // Conflict: mod overwrites a file that was already in the game dir.
+    let archive3 = f.game.join("mod3.zip");
+    make_zip(&archive3, &[("Data/foreign.txt", b"modded")]);
+    let mod3 = f.store.add_archive(&archive3, Some("Mod Three")).unwrap().record;
+    f.store.enable_mod("main", &mod3.id).unwrap();
+    let err = deploy(&f.store, "main", opts(&f.game)).unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(std::fs::read(f.data.join("foreign.txt")).unwrap(), b"original");
+
+    let err = deploy(
+        &f.store,
+        "main",
+        DeployOptions {
+            force: true,
+            ..opts(&f.game)
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)));
+
+    let report = deploy(
+        &f.store,
+        "main",
+        DeployOptions {
+            force: true,
+            yes: true,
+            ..opts(&f.game)
+        },
+    )
+    .unwrap();
+    assert_eq!(report.backed_up, 1);
+    assert_eq!(std::fs::read(f.data.join("foreign.txt")).unwrap(), b"modded");
+
+    // Dry-run purge changes nothing.
+    let dry = purge(&f.store, "main", true, false).unwrap();
+    assert_eq!(dry.removed, 4);
+    assert_eq!(dry.restored, 1);
+    assert!(f.data.join("foreign.txt").exists());
+
+    let err = purge(&f.store, "main", false, false).unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)));
+    assert_eq!(err.exit_code(), 2);
+
+    let report = purge(&f.store, "main", false, true).unwrap();
+    assert_eq!(report.removed, 4);
+    assert_eq!(report.restored, 1);
+    assert_eq!(std::fs::read(f.data.join("foreign.txt")).unwrap(), b"original");
+    assert!(!f.data.join("meshes/test.nif").exists());
+    assert!(!f.data.join("meshes/extra.nif").exists());
+    assert_eq!(std::fs::read(f.data.join("user.txt")).unwrap(), b"untouched");
+    assert!(load_manifest(&f.store, "main").unwrap().is_none());
+
+    // Purge again is a no-op.
+    let report = purge(&f.store, "main", false, true).unwrap();
+    assert_eq!(report.removed, 0);
+}
+
+#[test]
+fn modified_deployed_file_is_not_deleted() {
+    let f = fixture();
+    let archive = f.game.join("mod1.zip");
+    make_zip(&archive, &[("Data/meshes/test.nif", b"mesh-v1")]);
+    let mod1 = f.store.add_archive(&archive, None).unwrap().record;
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &mod1.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+
+    // Replace the hardlink with a modified copy, as a user edit would do.
+    let deployed = f.data.join("meshes/test.nif");
+    std::fs::remove_file(&deployed).unwrap();
+    std::fs::write(&deployed, b"user edit").unwrap();
+
+    let report = purge(&f.store, "main", false, true).unwrap();
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.skipped_modified, vec!["meshes/test.nif"]);
+    assert_eq!(std::fs::read(&deployed).unwrap(), b"user edit");
+    let manifest = load_manifest(&f.store, "main").unwrap().unwrap();
+    assert_eq!(manifest.entries.len(), 1);
+}
+
+#[test]
+fn disabling_a_mod_removes_its_files_on_next_deploy() {
+    let f = fixture();
+    let archive1 = f.game.join("mod1.zip");
+    make_zip(&archive1, &[("Data/meshes/test.nif", b"mesh-v1")]);
+    let mod1 = f.store.add_archive(&archive1, None).unwrap().record;
+    let archive2 = f.game.join("mod2.zip");
+    make_zip(&archive2, &[("Data/meshes/extra.nif", b"extra")]);
+    let mod2 = f.store.add_archive(&archive2, None).unwrap().record;
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &mod1.id).unwrap();
+    f.store.enable_mod("main", &mod2.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert!(f.data.join("meshes/extra.nif").exists());
+
+    f.store.disable_mod("main", &mod2.id).unwrap();
+    let report = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(report.removed, 1);
+    assert!(!f.data.join("meshes/extra.nif").exists());
+    assert!(f.data.join("meshes/test.nif").exists());
+}
+
+#[test]
+fn detection_accepts_install_or_data_dir_override() {
+    let f = fixture();
+    let from_install = detect_fo4(Some(&f.game)).unwrap().unwrap();
+    assert_eq!(from_install.id, "fo4");
+    assert_eq!(
+        std::fs::canonicalize(&from_install.data_dir).unwrap(),
+        std::fs::canonicalize(&f.data).unwrap()
+    );
+    let from_data = detect_fo4(Some(&f.data)).unwrap().unwrap();
+    assert_eq!(
+        std::fs::canonicalize(&from_data.data_dir).unwrap(),
+        std::fs::canonicalize(&f.data).unwrap()
+    );
+    assert!(matches!(
+        detect_fo4(Some(&f.game.join("nope"))),
+        Err(Error::NotFound(_))
+    ));
+}

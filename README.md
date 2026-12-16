@@ -7,7 +7,17 @@ Zie [PLAN.md](PLAN.md) voor het plan van aanpak.
 
 ## Status
 
-Fase 0 nog niet gestart; alleen plan en repo-skelet.
+Fase 1 afgerond: Fallout 4-store, profielen, deploy/purge en CLI werken headless.
+
+```sh
+modsmith --json games detect
+modsmith --json mods add /pad/mod.zip --name "Mijn Mod"
+modsmith --json profiles create main --game fo4
+modsmith --json profiles enable main <mod-id>
+modsmith --json deploy --profile main
+modsmith --json purge --profile main --yes
+modsmith --json status
+```
 
 ## Agent-gebruik
 

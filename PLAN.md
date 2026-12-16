@@ -100,6 +100,14 @@ Elke functie is vanaf de commandline te bedienen zonder menselijke tussenkomst. 
 - **`nifly` + wgpu-spike**: `nifly` (submodule `vendor/nifly`, commit `108d7d6`) bouwt via `build.rs`/`cc` als C++17; `nifview` laadt een Fallout 4-NIF (8 shapes, 95.503 vertices, 169.014 triangles), rendert via Vulkan op de NVIDIA RTX 4060 en schrijft een PNG. Venstermodus met `DISPLAY` en `XAUTHORITY` uitgezet op niri/Wayland: 10 frames gerenderd, 0 connecties naar de X11-socket, schone exit.
 - **Nexus API**: key gevalideerd (`nexus status`), account Premium + Supporter.
 
+### Fase 1 — resultaten
+- Store (content-addressed, sha256), import van zip/7z en rar (via `bsdtar`), layout-normalisatie (`Data/` en wrapper-mappen strippen), idempotent `mods add`.
+- Profielen (JSON-state, atomaire writes), mods aan/uit in prioriteitsvolgorde.
+- Fallout 4-detectie via Steam `libraryfolders.vdf` + Proton-prefix (`compatdata/377160`), plus `--game-path`/`MODSMITH_FO4_PATH` override.
+- Deploy/purge met preflight-conflictdetectie (exit 4), hardlink met copy-fallback, backup van vreemde bestanden (`--force --yes`), herstel bij purge, bescherming van gewijzigde bestanden, stale-file-opruiming bij disable.
+- CLI volgens agent-contract: `games detect`, `mods add|list`, `profiles create|list|enable|disable`, `deploy`, `purge`, `status`, alle met `--json`, stabiele exitcodes en `--dry-run`.
+- Integratietests (core + CLI) draaien groen; clippy schoon.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
