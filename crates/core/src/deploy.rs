@@ -65,8 +65,36 @@ fn base_dir<'a>(data_dir: &'a Path, root: &str) -> &'a Path {
     data_dir
 }
 
+/// Resolve a target path beneath the game directory the way a case-insensitive
+/// Windows filesystem would: each existing directory component is matched
+/// case-insensitively (exact case preferred) so `scripts/` and `Scripts/` merge
+/// instead of becoming two separate Linux directories.
 fn entry_path(data_dir: &Path, root: &str, target: &str) -> PathBuf {
-    base_dir(data_dir, root).join(target)
+    let mut current = base_dir(data_dir, root).to_path_buf();
+    for component in target.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        if current.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&current)
+        {
+            let mut exact = None;
+            let mut insensitive = None;
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == component {
+                    exact = Some(name);
+                    break;
+                }
+                if insensitive.is_none() && name.eq_ignore_ascii_case(component) {
+                    insensitive = Some(name);
+                }
+            }
+            if let Some(name) = exact.or(insensitive) {
+                current.push(name);
+                continue;
+            }
+        }
+        current.push(component);
+    }
+    current
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

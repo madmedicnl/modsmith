@@ -826,3 +826,52 @@ fn root_level_dll_and_xml_deploy_to_game_root_automatically() {
     assert_eq!(std::fs::read(f.game.join("xSE PluginPreloader.xml")).unwrap(), b"<xml/>");
     assert!(!f.data.join("WinHTTP.dll").exists());
 }
+
+#[test]
+fn directory_names_merge_case_insensitively_on_linux() {
+    let f = fixture();
+    let a = f.game.join("upper.zip");
+    make_zip(
+        &a,
+        &[
+            ("Data/Scripts/Upper.pex", b"upper"),
+            ("Data/Meshes/Upper.nif", b"um"),
+            ("Data/Interface/Top.swf", b"top"),
+        ],
+    );
+    let b = f.game.join("lower.zip");
+    make_zip(
+        &b,
+        &[
+            ("Data/scripts/lower.pex", b"lower"),
+            ("Data/meshes/lower.nif", b"lm"),
+            ("Data/interface/lower.swf", b"low"),
+        ],
+    );
+    let upper = f.store.add_archive(&a, Some("Upper")).unwrap().record;
+    let lower = f.store.add_archive(&b, Some("Lower")).unwrap().record;
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &upper.id).unwrap();
+    f.store.enable_mod("main", &lower.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+
+    // Both mods' files live together under the first-created casing; no split dirs.
+    assert!(f.data.join("Scripts/Upper.pex").is_file());
+    assert!(f.data.join("Scripts/lower.pex").is_file());
+    assert!(f.data.join("Meshes/Upper.nif").is_file());
+    assert!(f.data.join("Meshes/lower.nif").is_file());
+    assert!(f.data.join("Interface/Top.swf").is_file());
+    assert!(f.data.join("Interface/lower.swf").is_file());
+    let dirs: Vec<String> = std::fs::read_dir(&f.data)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!dirs.iter().any(|d| d == "scripts" || d == "meshes" || d == "interface"), "split dirs: {dirs:?}");
+
+    let report = purge(&f.store, "main", false, true).unwrap();
+    assert_eq!(report.removed, 6);
+    assert!(!f.data.join("Scripts/lower.pex").exists());
+    assert!(!f.data.join("Interface/lower.swf").exists());
+}
