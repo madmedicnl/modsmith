@@ -184,6 +184,8 @@ pub fn handle_nxm(
                 revision,
                 profile_name,
                 false,
+                false,
+                None,
             )?;
             Ok(serde_json::json!({"target": target_json, "collection": report}))
         }

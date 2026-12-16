@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::collections;
 use crate::config;
 use crate::deploy;
 use crate::error::{Error, Result};
@@ -25,6 +26,12 @@ pub struct ManagedPlugin {
     pub name: String,
     pub mod_id: String,
     pub category: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,9 +149,29 @@ pub fn sync_plugins(
                 name,
                 mod_id: mod_id.clone(),
                 category: category.clone(),
+                enabled: true,
             });
         }
     }
+    // Honour the explicit plugin order and enabled flags from the installed
+    // collection manifest; plugins it does not mention stay enabled and keep the
+    // category order, appended after the collection's listed plugins.
+    let collection_plugins = collections::load_collection_state(store, &profile.name)?
+        .map(|state| state.manifest.plugins)
+        .unwrap_or_default();
+    let mut ordered: Vec<ManagedPlugin> = Vec::new();
+    for listed in &collection_plugins {
+        if let Some(position) = managed
+            .iter()
+            .position(|plugin| plugin.name.eq_ignore_ascii_case(listed.name.trim()))
+        {
+            let mut plugin = managed.remove(position);
+            plugin.enabled = listed.enabled;
+            ordered.push(plugin);
+        }
+    }
+    ordered.extend(managed);
+    let managed = ordered;
     let managed_names: std::collections::BTreeSet<String> = managed
         .iter()
         .map(|p| p.name.to_ascii_lowercase())
@@ -198,7 +225,11 @@ pub fn sync_plugins(
 
     let mut final_lines = preserved_lines.clone();
     for plugin in &managed {
-        final_lines.push(format!("*{}", plugin.name));
+        if plugin.enabled {
+            final_lines.push(format!("*{}", plugin.name));
+        } else {
+            final_lines.push(plugin.name.clone());
+        }
     }
     let mut output = String::from("# Managed by ModSmith; unmanaged entries preserved\n");
     for line in &final_lines {

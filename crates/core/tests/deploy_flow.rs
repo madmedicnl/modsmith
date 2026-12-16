@@ -683,3 +683,146 @@ fn plugins_sync_orders_managed_plugins_by_category_and_preserves_others() {
     assert!(!text.contains("zzz.esp"));
     assert!(text.contains("*Foundation.esp"));
 }
+
+#[test]
+fn game_root_mod_deploys_next_to_executable_and_purges() {
+    let f = fixture();
+    let archive = f.game.join("preloader.zip");
+    make_zip(&archive, &[("xSE PluginPreloader.xml", b"<xml/>")]);
+    let record = f.store.add_archive(&archive, Some("PluginPreloader config")).unwrap().record;
+    let updated = f.store.set_deploy_root(&record.id, Some("game")).unwrap();
+    assert_eq!(updated.deploy_root.as_deref(), Some("game"));
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &record.id).unwrap();
+    let report = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(report.linked, 1);
+    let root_file = f.game.join("xSE PluginPreloader.xml");
+    assert_eq!(std::fs::read(&root_file).unwrap(), b"<xml/>");
+    assert!(!f.data.join("xSE PluginPreloader.xml").exists());
+    let manifest = load_manifest(&f.store, "main").unwrap().unwrap();
+    assert_eq!(manifest.entries[0].root, "game");
+    let again = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(again.unchanged, 1);
+    let purge_report = purge(&f.store, "main", false, true).unwrap();
+    assert_eq!(purge_report.removed, 1);
+    assert!(!root_file.exists());
+    assert_eq!(std::fs::read(f.data.join("foreign.txt")).unwrap(), b"original");
+}
+
+#[test]
+fn plugins_sync_honours_collection_plugin_order_and_enabled_flags() {
+    let f = fixture();
+    let prefix = f.game.join("pfx");
+    let plugins_dir = prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let a = f.game.join("a.zip");
+    make_zip(&a, &[("Data/Alpha.esp", b"a")]);
+    let alpha = f.store.add_archive(&a, Some("Alpha")).unwrap().record;
+    f.store.set_category(&alpha.id, Some("GAMEPLAY")).unwrap();
+    let b = f.game.join("b.zip");
+    make_zip(&b, &[("Data/Beta.esp", b"b"), ("Data/BetaOff.esp", b"o")]);
+    let beta = f.store.add_archive(&b, Some("Beta")).unwrap().record;
+    f.store.set_category(&beta.id, Some("FOUNDATION")).unwrap();
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &alpha.id).unwrap();
+    f.store.enable_mod("main", &beta.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+
+    let manifest = modsmith_core::collections::CollectionManifest {
+        plugins: vec![
+            modsmith_core::collections::CollectionPlugin { name: "Alpha.esp".to_owned(), enabled: true },
+            modsmith_core::collections::CollectionPlugin { name: "BetaOff.esp".to_owned(), enabled: false },
+            modsmith_core::collections::CollectionPlugin { name: "Beta.esp".to_owned(), enabled: true },
+        ],
+        ..Default::default()
+    };
+    let state = modsmith_core::collections::CollectionState {
+        profile: "main".to_owned(),
+        game: "fo4".to_owned(),
+        domain: "fallout4".to_owned(),
+        slug: "test".to_owned(),
+        name: "Test".to_owned(),
+        revision: 1,
+        revision_id: 1,
+        collection_id: 1,
+        installed_at: 0,
+        manifest,
+        ini_tweaks: Vec::new(),
+    };
+    let state_path = modsmith_core::collections::state_path(&f.store, "main");
+    std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let report = modsmith_core::plugins::sync_plugins(&f.store, "main", Some(&f.game), Some(&prefix), true).unwrap();
+    assert_eq!(report.final_lines, vec!["*Alpha.esp", "BetaOff.esp", "*Beta.esp"]);
+    assert!(report.managed.iter().find(|p| p.name == "BetaOff.esp").is_some_and(|p| !p.enabled));
+}
+
+#[test]
+fn mixed_data_archive_splits_data_and_game_root_files() {
+    let f = fixture();
+    let archive = f.game.join("f4se.zip");
+    make_zip(
+        &archive,
+        &[
+            ("f4se_0_7_9/Data/Scripts/Actor.pex", b"pex"),
+            ("f4se_0_7_9/Data/F4SE/Plugins/extra.dll", b"plugin"),
+            ("f4se_0_7_9/CustomControlMap.txt", b"controls"),
+            ("f4se_0_7_9/f4se_loader.exe", b"loader"),
+            ("f4se_0_7_9/f4se_1_11_240.dll", b"f4se-dll"),
+            ("f4se_0_7_9/f4se_readme.txt", b"docs"),
+            ("f4se_0_7_9/src/f4se.tar.gz", b"src"),
+        ],
+    );
+    let record = f.store.add_archive(&archive, Some("F4SE-like")).unwrap().record;
+    let find = |path: &str| record.files.iter().find(|file| file.path == path);
+    let actor = find("Scripts/Actor.pex").expect("data file stripped of Data/");
+    assert_eq!(actor.root.as_deref(), Some("data"));
+    assert_eq!(actor.source_path.as_deref(), Some("Data/Scripts/Actor.pex"));
+    assert_eq!(find("CustomControlMap.txt").unwrap().root.as_deref(), Some("data"));
+    assert_eq!(find("f4se_loader.exe").unwrap().root.as_deref(), Some("game"));
+    assert_eq!(find("f4se_1_11_240.dll").unwrap().root.as_deref(), Some("game"));
+    assert!(find("f4se_readme.txt").is_none());
+    assert!(record.files.iter().all(|file| !file.path.starts_with("src/")));
+
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &record.id).unwrap();
+    let report = deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(report.files, 5);
+    assert_eq!(std::fs::read(f.data.join("Scripts/Actor.pex")).unwrap(), b"pex");
+    assert_eq!(std::fs::read(f.data.join("CustomControlMap.txt")).unwrap(), b"controls");
+    assert_eq!(std::fs::read(f.game.join("f4se_loader.exe")).unwrap(), b"loader");
+    assert_eq!(std::fs::read(f.game.join("f4se_1_11_240.dll")).unwrap(), b"f4se-dll");
+    assert!(f.data.join("F4SE/Plugins/extra.dll").is_file());
+    let purge_report = purge(&f.store, "main", false, true).unwrap();
+    // Non-DLLs are removed (3); the two DLLs are parked as .off instead.
+    assert_eq!(purge_report.removed, 3);
+    assert_eq!(purge_report.parked_dlls.len(), 2);
+    assert!(!f.game.join("f4se_loader.exe").exists());
+    assert!(!f.data.join("Scripts/Actor.pex").exists());
+    assert!(!f.game.join("f4se_1_11_240.dll").exists());
+    assert!(!f.data.join("F4SE/Plugins/extra.dll").exists());
+    assert!(purge_report.parked_dlls.iter().all(|p| std::path::Path::new(&p.parked_path).is_file()));
+}
+
+#[test]
+fn root_level_dll_and_xml_deploy_to_game_root_automatically() {
+    let f = fixture();
+    let archive = f.game.join("preloader_mod.zip");
+    make_zip(
+        &archive,
+        &[
+            ("WinHTTP.dll", b"dll"),
+            ("xSE PluginPreloader.xml", b"<xml/>"),
+        ],
+    );
+    let record = f.store.add_archive(&archive, Some("Preloader")).unwrap().record;
+    assert!(record.files.iter().all(|file| file.root.as_deref() == Some("game")));
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &record.id).unwrap();
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+    assert_eq!(std::fs::read(f.game.join("WinHTTP.dll")).unwrap(), b"dll");
+    assert_eq!(std::fs::read(f.game.join("xSE PluginPreloader.xml")).unwrap(), b"<xml/>");
+    assert!(!f.data.join("WinHTTP.dll").exists());
+}

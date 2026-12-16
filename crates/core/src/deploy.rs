@@ -11,14 +11,62 @@ use crate::hash::sha256_file;
 use crate::loadorder::{self, LoadOrderEntry};
 use crate::store::{Store, read_json, safe_target_path, write_json_atomic};
 
+fn default_root() -> String {
+    "data".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployEntry {
     pub target: String,
+    /// `data` (game data directory) or `game` (install root, e.g. FO4 preloader
+    /// XML/DLL next to the executable).
+    #[serde(default = "default_root")]
+    pub root: String,
     pub mod_id: String,
     pub sha256: String,
     pub size: u64,
     pub method: String,
     pub backup: Option<String>,
+}
+
+impl DeployEntry {
+    fn key(&self) -> String {
+        key_for(&self.root, &self.target)
+    }
+}
+
+fn key_for(root: &str, target: &str) -> String {
+    if root == "game" {
+        format!("@game/{target}")
+    } else {
+        target.to_owned()
+    }
+}
+
+fn root_name(deploy_root: Option<&str>) -> &'static str {
+    match deploy_root {
+        Some(value) if value.eq_ignore_ascii_case("game") => "game",
+        _ => "data",
+    }
+}
+
+/// Directory that an entry's relative target is resolved against. For FO4 the
+/// manifest stores the `Data` directory, so `game` root is its parent.
+fn base_dir<'a>(data_dir: &'a Path, root: &str) -> &'a Path {
+    if root == "game"
+        && data_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("data"))
+        && let Some(parent) = data_dir.parent()
+    {
+        return parent;
+    }
+    data_dir
+}
+
+fn entry_path(data_dir: &Path, root: &str, target: &str) -> PathBuf {
+    base_dir(data_dir, root).join(target)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,12 +141,12 @@ pub fn list_manifests(store: &Store) -> Result<Vec<DeployManifest>> {
     Ok(manifests)
 }
 
-fn backup_rel_path(profile: &str, target: &str) -> String {
-    format!("backups/{profile}/{target}")
+fn backup_rel_path(profile: &str, key: &str) -> String {
+    format!("backups/{profile}/{key}")
 }
 
-fn unique_backup_path(store: &Store, profile: &str, target: &str) -> PathBuf {
-    let base = store.root().join(backup_rel_path(profile, target));
+fn unique_backup_path(store: &Store, profile: &str, key: &str) -> PathBuf {
+    let base = store.root().join(backup_rel_path(profile, key));
     if !base.exists() {
         return base;
     }
@@ -111,6 +159,13 @@ fn unique_backup_path(store: &Store, profile: &str, target: &str) -> PathBuf {
     base
 }
 
+fn same_device(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+        _ => false,
+    }
+}
+
 pub fn is_dll_target(target: &str) -> bool {
     Path::new(target)
         .extension()
@@ -118,20 +173,23 @@ pub fn is_dll_target(target: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
 }
 
-fn parked_rel_path(profile: &str, target: &str) -> String {
-    format!("parked-dlls/{profile}/{target}.off")
+fn parked_rel_path(profile: &str, key: &str) -> String {
+    format!("parked-dlls/{profile}/{key}.off")
 }
 
 /// Move a deployed DLL out of the game directory into the store's parked folder
-/// with an additional `.off` extension so it can never be loaded. Renames in place
-/// when possible, falls back to copy+remove across filesystems.
-fn park_dll(store: &Store, profile: &str, data_dir: &Path, target: &str) -> Result<Option<ParkedDll>> {
-    let source = data_dir.join(target);
-    match std::fs::symlink_metadata(&source) {
+/// with an additional `.off` extension so it can never be loaded.
+fn park_dll(
+    store: &Store,
+    profile: &str,
+    source: &Path,
+    key: &str,
+) -> Result<Option<ParkedDll>> {
+    match std::fs::symlink_metadata(source) {
         Ok(meta) if meta.file_type().is_file() => {}
         _ => return Ok(None),
     }
-    let parked = store.root().join(parked_rel_path(profile, target));
+    let parked = store.root().join(parked_rel_path(profile, key));
     if let Some(parent) = parked.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -141,12 +199,12 @@ fn park_dll(store: &Store, profile: &str, data_dir: &Path, target: &str) -> Resu
     if parked.exists() {
         std::fs::remove_file(&parked)?;
     }
-    if std::fs::rename(&source, &parked).is_err() {
-        std::fs::copy(&source, &parked)?;
-        std::fs::remove_file(&source)?;
+    if std::fs::rename(source, &parked).is_err() {
+        std::fs::copy(source, &parked)?;
+        std::fs::remove_file(source)?;
     }
     Ok(Some(ParkedDll {
-        target: target.to_owned(),
+        target: key.to_owned(),
         parked_path: parked.display().to_string(),
     }))
 }
@@ -168,7 +226,8 @@ pub fn deactivate_mod_dlls(
     let mut changed = false;
     for entry in &manifest.entries {
         if entry.mod_id == mod_id && is_dll_target(&entry.target) {
-            if let Some(item) = park_dll(store, profile_name, &data_dir, &entry.target)? {
+            let source = entry_path(&data_dir, &entry.root, &entry.target);
+            if let Some(item) = park_dll(store, profile_name, &source, &entry.key())? {
                 parked.push(item);
             }
             changed = true;
@@ -194,13 +253,6 @@ pub fn deactivate_mod_dlls(
     Ok(parked)
 }
 
-fn same_device(a: &Path, b: &Path) -> bool {
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
-        _ => false,
-    }
-}
-
 fn file_hash_if_regular(path: &Path) -> Option<String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => sha256_file(path).ok(),
@@ -208,11 +260,7 @@ fn file_hash_if_regular(path: &Path) -> Option<String> {
     }
 }
 
-fn place_file(
-    store_file: &Path,
-    target: &Path,
-    want_hardlink: bool,
-) -> Result<&'static str> {
+fn place_file(store_file: &Path, target: &Path, want_hardlink: bool) -> Result<&'static str> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -231,6 +279,15 @@ enum Action {
     ReplaceBackup,
 }
 
+struct PlannedFile {
+    mod_id: String,
+    sha256: String,
+    size: u64,
+    source: PathBuf,
+    root: String,
+    target: String,
+}
+
 pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Result<OperationReport> {
     let profile = store.load_profile(profile_name)?;
     if !matches!(profile.game.as_str(), "fo4" | "cp2077") {
@@ -242,7 +299,10 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     let install = games::detect_game(&profile.game, opts.game_path)?
         .ok_or_else(|| Error::NotFound(format!("game install not found for '{}'", profile.game)))?;
     let data_dir = std::fs::canonicalize(&install.data_dir).map_err(|_| {
-        Error::NotFound(format!("game Data directory not found: {}", install.data_dir))
+        Error::NotFound(format!(
+            "game data directory not found: {}",
+            install.data_dir
+        ))
     })?;
     if !data_dir.is_dir() {
         return Err(Error::Invalid(format!(
@@ -271,11 +331,12 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     if let Some(manifest) = &existing_manifest
         && !manifest.entries.is_empty()
     {
-        let manifest_dir = std::fs::canonicalize(&manifest.data_dir)
-            .map_err(|_| Error::Conflict(format!(
+        let manifest_dir = std::fs::canonicalize(&manifest.data_dir).map_err(|_| {
+            Error::Conflict(format!(
                 "existing deploy for profile '{profile_name}' targets {}, which no longer exists; run purge --yes first",
                 manifest.data_dir
-            )))?;
+            ))
+        })?;
         if manifest_dir != data_dir {
             return Err(Error::Conflict(format!(
                 "profile '{profile_name}' is already deployed to {}; purge it first",
@@ -288,7 +349,7 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         .map(|m| {
             m.entries
                 .iter()
-                .map(|e| (e.target.clone(), e.clone()))
+                .map(|e| (e.key(), e.clone()))
                 .collect()
         })
         .unwrap_or_default();
@@ -318,15 +379,31 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         })
         .collect();
 
-    let mut desired: BTreeMap<String, (String, String, u64, PathBuf)> = BTreeMap::new();
+    let mut desired: BTreeMap<String, PlannedFile> = BTreeMap::new();
     for mod_id in &ordered_ids {
         let record = &records[mod_id];
+        let root = root_name(record.deploy_root.as_deref()).to_owned();
         for file in &record.files {
             let _ = safe_target_path(&file.path)?;
-            let source = store.mod_content_path(&record.id, &file.path);
+            let physical = file.source_path.as_deref().unwrap_or(&file.path);
+            let _ = safe_target_path(physical)?;
+            let source = store.mod_content_path(&record.id, physical);
+            let file_root = file
+                .root
+                .as_deref()
+                .map(|r| root_name(Some(r)))
+                .unwrap_or(root.as_str());
+            let key = key_for(file_root, &file.path);
             desired.insert(
-                file.path.clone(),
-                (record.id.clone(), file.sha256.clone(), file.size, source),
+                key,
+                PlannedFile {
+                    mod_id: record.id.clone(),
+                    sha256: file.sha256.clone(),
+                    size: file.size,
+                    source,
+                    root: file_root.to_owned(),
+                    target: file.path.clone(),
+                },
             );
         }
     }
@@ -335,9 +412,9 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     let mut conflicts = Vec::new();
     let mut actions: BTreeMap<String, Action> = BTreeMap::new();
     let mut new_backups: BTreeMap<String, String> = BTreeMap::new();
-    for (target, (_, sha, _, _)) in &desired {
-        let target_path = data_dir.join(target);
-        let old = existing.get(target);
+    for (key, planned) in &desired {
+        let target_path = entry_path(&data_dir, &planned.root, &planned.target);
+        let old = existing.get(key);
         let meta = std::fs::symlink_metadata(&target_path).ok();
         let action = match meta {
             None => Action::Create,
@@ -345,7 +422,7 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
                 let current_hash = sha256_file(&target_path)?;
                 match old {
                     Some(old_entry) if current_hash == old_entry.sha256 => {
-                        if current_hash == *sha {
+                        if current_hash == planned.sha256 {
                             Action::Unchanged
                         } else {
                             Action::Replace
@@ -353,37 +430,32 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
                     }
                     _ => {
                         if can_overwrite {
-                            let backup = match old.and_then(|e| e.backup.clone()) {
+                            match old.and_then(|e| e.backup.clone()) {
                                 Some(existing_backup)
-                                    if store.root().join(&existing_backup).is_file() =>
-                                {
-                                    existing_backup
-                                }
+                                    if store.root().join(&existing_backup).is_file() => {}
                                 _ => {
-                                    let path = unique_backup_path(store, profile_name, target);
+                                    let path = unique_backup_path(store, profile_name, key);
                                     let rel = path
                                         .strip_prefix(store.root())
                                         .map(|p| p.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|_| backup_rel_path(profile_name, target));
-                                    new_backups.insert(target.clone(), rel.clone());
-                                    rel
+                                        .unwrap_or_else(|_| backup_rel_path(profile_name, key));
+                                    new_backups.insert(key.clone(), rel);
                                 }
-                            };
-                            let _ = backup;
+                            }
                             Action::ReplaceBackup
                         } else {
-                            conflicts.push(target.clone());
+                            conflicts.push(key.clone());
                             Action::Create
                         }
                     }
                 }
             }
             Some(_) => {
-                conflicts.push(target.clone());
+                conflicts.push(key.clone());
                 Action::Create
             }
         };
-        actions.insert(target.clone(), action);
+        actions.insert(key.clone(), action);
     }
     if !conflicts.is_empty() {
         return Err(Error::Conflict(format!(
@@ -398,30 +470,30 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     let mut stale_keep = Vec::new();
     let mut skipped_modified = Vec::new();
     for entry in existing.values() {
-        if desired.contains_key(&entry.target) {
+        let key = entry.key();
+        if desired.contains_key(&key) {
             continue;
         }
-        let target_path = data_dir.join(&entry.target);
+        let target_path = entry_path(&data_dir, &entry.root, &entry.target);
         match file_hash_if_regular(&target_path) {
             None => {
-                // Already gone; drop from tracking (backup, if any, stays for purge).
                 if entry.backup.is_some() {
                     stale_keep.push(entry.clone());
                 }
             }
             Some(hash) if hash == entry.sha256 => stale_remove.push(entry.clone()),
             Some(_) => {
-                skipped_modified.push(entry.target.clone());
+                skipped_modified.push(key);
                 stale_keep.push(entry.clone());
             }
         }
     }
 
-    // Report planning (used directly for dry-run).
-    let want_hardlink = |source: &PathBuf| {
-        source
+    let want_hardlink = |planned: &PlannedFile| {
+        planned
+            .source
             .parent()
-            .map(|p| same_device(p, &data_dir))
+            .map(|p| same_device(p, base_dir(&data_dir, &planned.root)))
             .unwrap_or(false)
     };
     let mut report = OperationReport {
@@ -437,12 +509,12 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     };
 
     if opts.dry_run {
-        for (target, action) in &actions {
-            let (_, _, _, source) = &desired[target];
+        for (key, action) in &actions {
+            let planned = &desired[key];
             match action {
                 Action::Unchanged => report.unchanged += 1,
                 Action::Create | Action::Replace | Action::ReplaceBackup => {
-                    if want_hardlink(source) {
+                    if want_hardlink(planned) {
                         report.linked += 1;
                     } else {
                         report.copied += 1;
@@ -455,35 +527,35 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     }
 
     // Execute the preflighted plan.
-    for (target, backup_rel) in &new_backups {
+    for (key, backup_rel) in &new_backups {
+        let planned = &desired[key];
+        let source_path = entry_path(&data_dir, &planned.root, &planned.target);
         let backup_path = store.root().join(backup_rel);
         if let Some(parent) = backup_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(data_dir.join(target), &backup_path)?;
+        std::fs::copy(source_path, &backup_path)?;
     }
 
     let mut new_entries: Vec<DeployEntry> = Vec::new();
-    for (target, (mod_id, sha, size, source)) in &desired {
-        let action = actions.get(target).cloned().unwrap_or(Action::Create);
-        let target_path = data_dir.join(target);
-        let old_backup = existing.get(target).and_then(|e| e.backup.clone());
-        let backup = new_backups
-            .get(target)
-            .cloned()
-            .or(old_backup);
+    for (key, planned) in &desired {
+        let action = actions.get(key).cloned().unwrap_or(Action::Create);
+        let target_path = entry_path(&data_dir, &planned.root, &planned.target);
+        let old_backup = existing.get(key).and_then(|e| e.backup.clone());
+        let backup = new_backups.get(key).cloned().or(old_backup);
         match action {
             Action::Unchanged => {
                 report.unchanged += 1;
                 let old_method = existing
-                    .get(target)
+                    .get(key)
                     .map(|e| e.method.clone())
                     .unwrap_or_else(|| "hardlink".to_owned());
                 new_entries.push(DeployEntry {
-                    target: target.clone(),
-                    mod_id: mod_id.clone(),
-                    sha256: sha.clone(),
-                    size: *size,
+                    target: planned.target.clone(),
+                    root: planned.root.clone(),
+                    mod_id: planned.mod_id.clone(),
+                    sha256: planned.sha256.clone(),
+                    size: planned.size,
                     method: old_method,
                     backup,
                 });
@@ -492,17 +564,18 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
                 if target_path.exists() {
                     std::fs::remove_file(&target_path)?;
                 }
-                let want_link = want_hardlink(source);
-                let method = place_file(source, &target_path, want_link)?;
+                let want_link = want_hardlink(planned);
+                let method = place_file(&planned.source, &target_path, want_link)?;
                 match method {
                     "hardlink" => report.linked += 1,
                     _ => report.copied += 1,
                 }
                 new_entries.push(DeployEntry {
-                    target: target.clone(),
-                    mod_id: mod_id.clone(),
-                    sha256: sha.clone(),
-                    size: *size,
+                    target: planned.target.clone(),
+                    root: planned.root.clone(),
+                    mod_id: planned.mod_id.clone(),
+                    sha256: planned.sha256.clone(),
+                    size: planned.size,
                     method: method.to_owned(),
                     backup,
                 });
@@ -510,12 +583,11 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         }
     }
     for entry in &stale_remove {
-        let target_path = data_dir.join(&entry.target);
+        let key = entry.key();
+        let target_path = entry_path(&data_dir, &entry.root, &entry.target);
         if file_hash_if_regular(&target_path).as_deref() == Some(entry.sha256.as_str()) {
             if is_dll_target(&entry.target) {
-                if let Some(parked) =
-                    park_dll(store, &profile.name, &data_dir, &entry.target)?
-                {
+                if let Some(parked) = park_dll(store, &profile.name, &target_path, &key)? {
                     report.parked_dlls.push(parked);
                 }
             } else {
@@ -526,11 +598,12 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     }
     let mut all_entries = new_entries;
     for kept in stale_keep {
-        if !all_entries.iter().any(|e| e.target == kept.target) {
+        let key = kept.key();
+        if !all_entries.iter().any(|e| e.key() == key) {
             all_entries.push(kept);
         }
     }
-    all_entries.sort_by(|a, b| a.target.cmp(&b.target));
+    all_entries.sort_by_key(|entry| entry.key());
     let manifest = DeployManifest {
         profile: profile.name.clone(),
         game: profile.game.clone(),
@@ -559,7 +632,7 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
     let data_dir = PathBuf::from(&manifest.data_dir);
     if !data_dir.is_dir() {
         return Err(Error::NotFound(format!(
-            "game Data directory not found: {}",
+            "game data directory not found: {}",
             data_dir.display()
         )));
     }
@@ -572,21 +645,20 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
     };
     let mut remaining: Vec<DeployEntry> = Vec::new();
     for entry in &manifest.entries {
-        let target_path = data_dir.join(&entry.target);
+        let key = entry.key();
+        let target_path = entry_path(&data_dir, &entry.root, &entry.target);
         let mut still_exists = false;
         match file_hash_if_regular(&target_path) {
             None => {}
             Some(hash) if hash == entry.sha256 => {
                 if is_dll_target(&entry.target) {
                     if dry_run {
-                        let parked =
-                            store.root().join(parked_rel_path(&profile.name, &entry.target));
+                        let parked = store.root().join(parked_rel_path(&profile.name, &key));
                         report.parked_dlls.push(ParkedDll {
-                            target: entry.target.clone(),
+                            target: key,
                             parked_path: parked.display().to_string(),
                         });
-                    } else if let Some(parked) =
-                        park_dll(store, &profile.name, &data_dir, &entry.target)?
+                    } else if let Some(parked) = park_dll(store, &profile.name, &target_path, &key)?
                     {
                         report.parked_dlls.push(parked);
                     }
@@ -598,7 +670,7 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
                 }
             }
             Some(_) => {
-                report.skipped_modified.push(entry.target.clone());
+                report.skipped_modified.push(key);
                 still_exists = true;
             }
         }

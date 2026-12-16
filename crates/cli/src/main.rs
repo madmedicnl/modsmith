@@ -123,13 +123,19 @@ enum CollectionsCommand {
         #[arg(long)]
         domain: Option<String>,
     },
-    /// Download and install all required mods of a collection into a profile
+    /// Download and install all mods of a collection into a profile
     Install {
         slug: String,
         #[arg(long)]
         profile: String,
         #[arg(long)]
         revision: Option<u32>,
+        /// Also install optional mods (phase 666 entries)
+        #[arg(long)]
+        include_optional: bool,
+        /// Override the Proton prefix directory for INI tweaks (FO4)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
         /// Show the plan without downloading
         #[arg(long)]
         dry_run: bool,
@@ -631,6 +637,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     slug,
                     profile,
                     revision,
+                    include_optional,
+                    prefix_path,
                     dry_run,
                 } => {
                     let client = NexusClient::from_config()?;
@@ -641,6 +649,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         *revision,
                         profile,
                         *dry_run,
+                        *include_optional,
+                        prefix_path.as_deref(),
                     )?;
                     let mut human = format!(
                         "{} revision {}: {} installed, {} reused, {} skipped (optional), {} skipped (unsupported), {} errors",

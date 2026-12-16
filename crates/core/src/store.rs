@@ -14,7 +14,15 @@ pub const KNOWN_GAMES: [&str; 3] = ["fo4", "cp2077", "starfield"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModFile {
+    /// Target path relative to the file's deploy root (game data directory by default).
     pub path: String,
+    /// Physical path inside the store mod's `root` directory when it differs from
+    /// `path` (mixed-layout archives such as F4SE with `Data/` plus loader files).
+    #[serde(default)]
+    pub source_path: Option<String>,
+    /// Per-file deploy root override: `data` or `game`.
+    #[serde(default)]
+    pub root: Option<String>,
     pub sha256: String,
     pub size: u64,
 }
@@ -46,6 +54,9 @@ pub struct ModRecord {
     /// Load-order category (one of [`crate::loadorder::DEFAULT_CATEGORIES`]).
     #[serde(default)]
     pub category: Option<String>,
+    /// Deploy root: `None`/`"data"` = game data directory, `"game"` = install root.
+    #[serde(default)]
+    pub deploy_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +227,20 @@ impl Store {
         nexus: Option<NexusRef>,
         fomod_choices: Option<&serde_json::Value>,
     ) -> Result<AddOutcome> {
+        self.add_archive_full_opts(archive_path, name, nexus, fomod_choices, true)
+    }
+
+    /// Like [`add_archive_full`], with `normalize_layout` controlling whether a
+    /// wrapper folder / `Data/` prefix is stripped. Collection bundle payloads
+    /// are already laid out and use `false`.
+    pub fn add_archive_full_opts(
+        &self,
+        archive_path: &Path,
+        name: Option<&str>,
+        nexus: Option<NexusRef>,
+        fomod_choices: Option<&serde_json::Value>,
+        normalize_layout: bool,
+    ) -> Result<AddOutcome> {
         let archive_path = if archive_path.is_absolute() {
             archive_path.to_path_buf()
         } else {
@@ -257,7 +282,11 @@ impl Store {
         let extracted = temp.join("content");
         let result = (|| -> Result<ModRecord> {
             archive::extract(&archive_path, &extracted)?;
-            let content_root = normalize_content_root(&extracted);
+            let content_root = if normalize_layout {
+                normalize_content_root(&extracted)
+            } else {
+                extracted.clone()
+            };
             let default_name = archive_path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -271,6 +300,7 @@ impl Store {
             let final_root = final_dir.join("root");
 
             let mut fomod_applied: Option<FomodApplied> = None;
+            let mut files_from_mixed: Option<Vec<ModFile>> = None;
             if let Some((config_path, data_root)) = fomod::find_config(&content_root) {
                 let rel_config = config_path
                     .strip_prefix(&content_root)
@@ -330,11 +360,23 @@ impl Store {
                         });
                     }
                 }
+            } else if normalize_layout && has_mixed_data_root(&content_root) {
+                move_dir(&content_root, &final_root)?;
+                files_from_mixed = Some(collect_mixed_files(&final_root)?);
             } else {
                 move_dir(&content_root, &final_root)?;
             }
 
-            let files = collect_files(&final_root)?;
+            let files = match files_from_mixed {
+                Some(files) => files,
+                None => {
+                    let mut files = collect_files(&final_root)?;
+                    if normalize_layout {
+                        apply_root_heuristics(&mut files);
+                    }
+                    files
+                }
+            };
             if files.is_empty() {
                 return Err(Error::Invalid(format!(
                     "archive contains no files: {}",
@@ -356,6 +398,7 @@ impl Store {
                 nexus: nexus.clone(),
                 fomod: fomod_applied,
                 category: None,
+                deploy_root: None,
             };
             // Metadata is written last so a partially imported mod is never listed.
             write_json_atomic(&self.mod_meta_path(&id), &record)?;
@@ -386,6 +429,24 @@ impl Store {
                 record.category = Some(canonical.to_owned());
             }
         }
+        write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
+        Ok(record)
+    }
+
+    /// Set where a mod deploys: `None`/`"data"` = game data directory,
+    /// `"game"` = game install root (e.g. FO4 preloader DLL/XML next to the exe).
+    pub fn set_deploy_root(&self, mod_id: &str, root: Option<&str>) -> Result<ModRecord> {
+        let mut record = self.load_mod(mod_id)?;
+        record.deploy_root = match root {
+            None => None,
+            Some(value) if value.eq_ignore_ascii_case("data") => None,
+            Some(value) if value.eq_ignore_ascii_case("game") => Some("game".to_owned()),
+            Some(other) => {
+                return Err(Error::Invalid(format!(
+                    "unknown deploy root '{other}' (use data or game)"
+                )));
+            }
+        };
         write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
         Ok(record)
     }
@@ -661,6 +722,152 @@ fn collect_files(root: &Path) -> Result<Vec<ModFile>> {
             .len();
         files.push(ModFile {
             path: rel_str,
+            source_path: None,
+            root: None,
+            sha256,
+            size,
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn is_doc_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt" | "md" | "pdf" | "docx" | "doc" | "html" | "htm" | "rtf" | "jpg" | "jpeg" | "png"
+    )
+}
+
+fn is_top_level_doc(rel: &str) -> bool {
+    if rel.contains('/') {
+        return false;
+    }
+    if rel.eq_ignore_ascii_case("CustomControlMap.txt") {
+        return false;
+    }
+    let lower = rel.to_ascii_lowercase();
+    if lower.starts_with("readme")
+        || lower.starts_with("changelog")
+        || lower.starts_with("whatsnew")
+        || lower.starts_with("license")
+    {
+        return true;
+    }
+    Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_doc_extension)
+}
+
+fn non_junk_top_entries(dir: &Path) -> Vec<PathBuf> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|iter| {
+            iter.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| !is_junk(name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort();
+    entries
+}
+
+/// True when the content root has a `Data/` directory next to other entries
+/// (mixed layout: some files belong to Data, others to the game root).
+fn has_mixed_data_root(dir: &Path) -> bool {
+    let entries = non_junk_top_entries(dir);
+    entries.len() > 1
+        && entries.iter().any(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("data"))
+        })
+}
+
+fn apply_root_heuristics(files: &mut [ModFile]) {
+    for file in files {
+        if file.root.is_some() || file.path.contains('/') {
+            continue;
+        }
+        let is_game_root_file = Path::new(&file.path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "dll" | "exe" | "ini" | "xml" | "asi" | "bat" | "cmd"
+                )
+            });
+        if is_game_root_file {
+            file.root = Some("game".to_owned());
+        }
+    }
+}
+
+/// Files from a mixed-layout archive: `Data/**` deploys into the data root,
+/// runtime files at the archive root deploy into the game root, docs/src are
+/// skipped.
+fn collect_mixed_files(root: &Path) -> Result<Vec<ModFile>> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root).follow_links(false).into_iter().filter_entry(|entry| {
+        !entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_junk)
+    }) {
+        let entry = entry.map_err(|e| Error::Other(format!("walking extracted files: {e}")))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let physical = entry
+            .path()
+            .strip_prefix(root)
+            .map_err(|e| Error::Other(e.to_string()))?
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if physical.is_empty() {
+            continue;
+        }
+        let first = physical.split('/').next().unwrap_or("");
+        let first_lower = first.to_ascii_lowercase();
+        let (target, root_label) = if first_lower == "data" {
+            match physical.split_once('/') {
+                Some((_, rest)) if !rest.is_empty() => (rest.to_owned(), "data"),
+                _ => continue,
+            }
+        } else if first_lower == "src"
+            || first_lower == "docs"
+            || first_lower == "documentation"
+            || first_lower.starts_with("readme")
+            || first_lower.starts_with("changelog")
+            || first_lower.starts_with("whatsnew")
+            || first_lower.starts_with("f4se_readme")
+            || first_lower.starts_with("f4se_whatsnew")
+            || (!physical.contains('/') && is_top_level_doc(&physical))
+        {
+            continue;
+        } else if first_lower == "customcontrolmap.txt" {
+            (physical.clone(), "data")
+        } else {
+            (physical.clone(), "game")
+        };
+        let sha256 = sha256_file(entry.path())?;
+        let size = entry
+            .metadata()
+            .map_err(|e| Error::Other(format!("reading metadata: {e}")))?
+            .len();
+        files.push(ModFile {
+            path: target,
+            source_path: Some(physical),
+            root: Some(root_label.to_owned()),
             sha256,
             size,
         });

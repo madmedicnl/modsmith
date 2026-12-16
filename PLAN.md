@@ -156,6 +156,17 @@ Categorie zetten: `modsmith mods categorize <mod-id> "<categorie>"` (of `--clear
 - Externe (niet-Nexus) collectiebronnen en optionele mods selecteren.
 - Volledige live collectie-install (364 mods) nog niet gedraaid; alleen dry-run en losse mod.
 
+### Fase 2 — resultaten (deel 2: collecties compleet)
+- `collections install --include-optional` neemt optionele mods (phase 666) mee.
+- Bundled mods uit het collectie-archief (`bundled/<fileExpression>/`) worden als zip in de store gezet; `details.type: dinput` krijgt deploy-root `game` (installatiemap i.p.v. `Data/`).
+- INI Tweaks (`INI Tweaks/<naam> [<Fallout4|Fallout4Custom>].ini`) worden bij FO4 automatisch samengevoegd in de prefix (`Documents/My Games/Fallout4`) met `.modsmith.bak`-backup; opgeslagen in de collectiestate.
+- Gemengde archieven (F4SE: `Data/**` plus loader-bestanden in de root) krijgen per bestand een deploy-root: `Data/**` → data-root zonder `Data/`-prefix, loader-DLL/EXE → game-root, docs/`src/` overgeslagen. Root-bestanden met `.dll/.exe/.ini/.xml/.asi/.bat/.cmd` (bijv. xSE PluginPreloader `WinHTTP.dll`) gaan automatisch naar de game-root.
+- `plugins sync` gebruikt de expliciete `plugins`-volgorde en `enabled`-vlaggen uit de geïnstalleerde collectie (eerst genoemde plugins in collectievolgorde, daarna overige in categorievolgorde).
+- Live geïnstalleerd: Fallout 4 collectie **is2qjo** ("Module 01 - Basics & Tools", revisie 6), 37/37 mods incl. 11 optionele, 0 fouten, 2 bundles, 4 INI-tweaks toegepast. FOMOD Color Map 4K kreeg de collectiekeuze (`4k With All Locations`).
+- Live gedeployd: 707 bestanden als hardlink (0 kopieën, 0 conflicten), o.a. `f4se_loader.exe`, `f4se_1_11_240.dll`, `WinHTTP.dll`, `xSE PluginPreloader.xml` in de game-root en `Data/F4SE/Plugins/*.dll`, `Data/Scripts/`, `Data/unofficial fallout 4 patch.esp`.
+- Live `plugins sync`: 19 plugins in collectievolgorde geschreven naar `plugins.txt` (incl. `ArmorKeywords.esm`, `ConcealedArmor.esm`, `TransferSettlements.esp`, optionele plugins).
+- Open: in-game test door Roy; ReShade-installer in `Data/Tools/ReShade_Setup_6.7.1.exe` moet eenmalig handmatig (F4SE-lancering via Steam-launchoptie). FOMOD-configuratie voor mods zonder settingsmenu blijft via `mods configure`.
+
 ### Fase 3 — resultaten (deel 1: plugins.txt)
 - `plugins sync --profile P [--game-path] [--prefix-path] [--dry-run]` voor Fallout 4: herschrijft `plugins.txt` in de Proton-prefix (`AppData/Local/Fallout4/plugins.txt`).
 - Beheerde plugins (`.esp`/`.esm`/`.esl` in de Data-root uit het actieve deploy-manifest) worden verwijderd en opnieuw toegevoegd met `*` in categorie-laadvolgorde (FOUNDATION → OVERWRITE, uncategorized eerst, binnen categorie enable-volgorde, binnen mod alfabetisch case-insensitive). Onbeheerde regels en commentaar blijven in bestaande volgorde/VLAGGEN staan; bestaande plugins.txt wordt geback-upt als `plugins.txt.modsmith.bak`.
