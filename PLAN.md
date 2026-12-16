@@ -1,0 +1,90 @@
+# ModSmith — plan van aanpak
+
+Modmanager en 3D-studio voor Linux/Steam Deck, native Wayland, zonder Wine of XWayland.
+Werktitel: **ModSmith**. Licentie: **GPL-3.0-or-later**.
+
+## 1. Vastgelegde beslissingen
+
+| Onderwerp | Beslissing |
+|---|---|
+| Taal | Rust; C++ alleen als FFI-laag om bestaande GPL-bibliotheken (`nifly`, BodySlide-core) |
+| UI/3D | `wgpu` + `winit` (Wayland-backend), `egui` of `iced`; Vulkan op Deck, GLES-fallback |
+| Eigen ontwerp | Geen fork van Vortex; wel dezelfde externe formaten (Nexus-collecties, `nxm://`, FOMOD, plugins.txt, REDmod) |
+| Eerste game | Fallout 4, daarna Cyberpunk 2077, daarna Starfield |
+| BodySlide/OS-scope | Eerst FO4 body/outfit-sliders + native preview; weight painting, conforming, physics en FBX later |
+| Nexus | Persoonlijke API-key; Premium-flow en free-flow (`nxm://` via browser) allebei ondersteunen |
+| Deck | Desktop Mode eerst; controller/Game Mode in fase 5 |
+| Repo | `~/Projects/modsmith` |
+
+## 2. Architectuur
+
+Eén workspace, één binary (`modsmith`), submode `--studio` of los tabblad in dezelfde UI.
+
+```
+crates/
+  core/      store, profielen, SQLite, downloads, Nexus API, nxm, collecties, FOMOD, deploy/purge
+  games/     trait Game + plugins: fo4, cp2077, starfield
+  studio/    NIF via nifly FFI, slider/outfit-formaten, mesh-bewerking, wgpu-renderer
+  ui/        modlijst, collecties, conflicten, slider-paneel, 3D-viewport
+  cli/       binary, argumenten, headless commands
+```
+
+### Data-opbouw
+
+- **Store**: content-addressed op sha256, elke mod is een map in de store; nooit direct in de game-map wonen.
+- **Profielen**: eigen modlijst, load order, deploy-manifest per profiel.
+- **Deploy**: hardlinks store → game-map (zelfde filesystem, anders kopiëren), manifest met exact wat geplaatst is zodat purge niets van de gebruiker raakt. Geen overlayfs.
+- **Portable**: standaard XDG-paden; `--portable` of `modsmith.portable` naast de binary zet alles in `./data/` en `./config/`.
+- **API-key**: nooit in de repo of logs. Laden uit `$XDG_CONFIG_HOME/modsmith/nexus_api_key` (chmod 600), keyring, of env `MODSMITH_NEXUS_KEY`.
+
+### Game-plugins
+
+- **Fallout 4**: `Data/` deploy, `plugins.txt` + load order, INI, BA2-index, FOMOD, BodySlide-projecten. Next-Gen vs. downgrade-runtime is een compatibility rule.
+- **Cyberpunk 2077**: REDmod, `archive/pc/mod`, `r6/scripts`, detectie CET/TweakXL/ArchiveXL, REDmod load order, Steam- en GOG-paden, aparte paden voor native Linux vs. Proton.
+- **Starfield**: zelfde Bethesda-kern (Data, plugins.txt, BA2). `nifly` heeft voor Starfield alleen initiële ondersteuning zonder mesh/morph; studio is daar beperkt.
+
+### Studio (BodySlide + Outfit Studio)
+
+- UI en viewport nieuw in Rust/wgpu; kern (NIF, morphs, sliders, eventueel physics) uit de GPL C++-core via stabiele C ABI.
+- Doel: Wayland-only, dus `WAYLAND_DISPLAY` zonder `DISPLAY`/XWayland moet de preview gewoon tonen.
+- Output van een build wordt een gegenereerde mod in de store, niet een los bestand in `Data/`.
+
+## 3. Fasen
+
+### Fase 0 — Spikes
+- Workspace + CI opzetten (build tegen oude glibc-container).
+- Bestaande BodySlide/OS Linux-build testen met `GDK_BACKEND=wayland`, XWayland uit; gap documenteren.
+- `nifly` + `wgpu` proof-of-concept: FO4 NIF laden en tonen op pure Wayland.
+- Nexus API-key valideren tegen `/v1/users/validate.json`.
+- **Klaar als**: besluiten vastgelegd en de viewport toont een NIF zonder X11.
+
+### Fase 1 — Kern + Fallout 4
+- Store, profielen, archief-extractie (zip/7z/rar), deploy/purge met manifest.
+- Steam/Proton-detectie en FO4-plugin.
+- CLI: install, deploy, purge, list, profile.
+- **Klaar als**: mod installeren, deployen, purgen werkt en FO4 ziet de mod.
+
+### Fase 2 — Nexus + collecties + Cyberpunk 2077
+- API-client, downloads met sha256-check, `nxm://`-handler, browser-flow voor free accounts.
+- `collection.json` + regels, FOMOD-installer, CP2077-plugin.
+- **Klaar als**: een Nexus-collectie voor CP2077 installeert en draait op Linux.
+
+### Fase 3 — Bethesda-tools + Starfield
+- plugins.txt/load order (libloot via FFI), INI, BA2/BSA, save-snapshots, Starfield-plugin.
+- **Klaar als**: FO4/Starfield-load order klopt en saves terugzetten werkt.
+
+### Fase 4 — Studio
+- NIF/OSD/TRIA, sliders bouwen, wgpu-preview; daarna Outfit Studio-bewerkingen (conform, weight paint).
+- **Klaar als**: CBBE-body laden, slider aanpassen, NIF bouwen en bekijken zonder XWayland.
+
+### Fase 5 — Portable + Steam Deck
+- `--portable`, AppImage/`tar.zst`, controller-navigatie, Game Mode-test.
+- **Klaar als**: dezelfde bundel vanaf USB draait op desktop en Deck.
+
+## 4. Risico's
+
+- **Fase 4 is het grootst en minst voorspelbaar**, vooral weight painting, conforming en physics-preview (Bullet/HDT-SMP).
+- **Nexus API**: app-registratie en één-klik downloads voor free accounts lopen via `nxm://`; Premium voor directe downloads. Beide stromen bouwen.
+- **Collecties**: formaat is niet stabiel gedocumenteerd; testen tegen echte collecties.
+- **FBX**: SDK niet vrij te bundelen; optioneel of vervallen.
+- **SteamOS**: hoofdlettergevoeligheid, hardlinks over mountpoints, wisselende Proton-prefixpaden.

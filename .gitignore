@@ -1,0 +1,6 @@
+/target/
+/data/
+/config/
+*.key
+nexus_api_key
+.env
