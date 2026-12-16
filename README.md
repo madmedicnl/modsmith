@@ -3,7 +3,7 @@
 Linux-native modmanager en BodySlide/Outfit Studio-vervanger voor Fallout 4, Cyberpunk 2077 en Starfield.
 Rust, Wayland-native, portable naar Steam Deck. GPL-3.0-or-later.
 
-Zie [PLAN.md](PLAN.md) voor het plan van aanpak.
+Zie [PLAN.md](PLAN.md) voor het plan van aanpak en [AGENTS.md](AGENTS.md) voor de vaste ontwikkelregels (o.a. case-insensitief paden, CLI-contract, FOMOD, laadvolgorde, DLL's).
 
 ## Status
 

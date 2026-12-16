@@ -875,3 +875,44 @@ fn directory_names_merge_case_insensitively_on_linux() {
     assert!(!f.data.join("Scripts/lower.pex").exists());
     assert!(!f.data.join("Interface/lower.swf").exists());
 }
+
+#[test]
+fn cp2077_game_root_folders_are_deployed_lowercase() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("store")).unwrap();
+    let game = tmp.path().join("Cyberpunk 2077");
+    std::fs::create_dir_all(game.join("archive/pc")).unwrap();
+    std::fs::create_dir_all(game.join("bin/x64")).unwrap();
+    std::fs::write(game.join("bin/x64/Cyberpunk2077.exe"), b"exe").unwrap();
+    let archive = tmp.path().join("cp_case.zip");
+    make_zip(
+        &archive,
+        &[
+            ("Framework/Archive/PC/Mod/Test.archive", b"a"),
+            ("Framework/Bin/x64/Plugins/red4ext/Test.dll", b"d"),
+            ("Framework/R6/Scripts/test.reds", b"s"),
+        ],
+    );
+    let record = store.add_archive(&archive, Some("CP Case Test")).unwrap().record;
+    assert_eq!(record.files.len(), 3);
+    store.create_profile("cp", "cp2077").unwrap();
+    store.enable_mod("cp", &record.id).unwrap();
+    let report = deploy(
+        &store,
+        "cp",
+        DeployOptions {
+            game_path: Some(&game),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.files, 3);
+    assert!(game.join("archive/pc/mod/Test.archive").is_file());
+    assert!(game.join("r6/scripts/test.reds").is_file());
+    assert!(!game.join("Archive").exists());
+    assert!(!game.join("R6").exists());
+    let manifest = load_manifest(&store, "cp").unwrap().unwrap();
+    assert!(manifest.entries.iter().all(|e| !e.target.chars().any(char::is_uppercase) || e.target.contains("Test")));
+    purge(&store, "cp", false, true).unwrap();
+    assert!(!game.join("archive/pc/mod/Test.archive").exists());
+}

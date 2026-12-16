@@ -15,6 +15,7 @@ Werktitel: **ModSmith**. Licentie: **GPL-3.0-or-later**.
 | Nexus | Persoonlijke API-key; Premium-flow en free-flow (`nxm://` via browser) allebei ondersteunen |
 | Deck | Desktop Mode eerst; controller/Game Mode in fase 5 |
 | Repo | `~/Projects/modsmith` |
+| Case-gevoeligheid | Paden altijd case-insensitief behandelen bij lookup/merge; nooit zustermappen die alleen in casing verschillen; CP2077 bekende mappen exact lowercase (zie `AGENTS.md`) |
 | Laadvolgorde | Vaste kategoriereeks als default deploy-/laadprioriteit (zie sectie 3a) |
 | DLL's bij uitzetten | Actieve DLL's worden direct uit de game-map verplaatst naar `parked-dlls/<profiel>/<pad>.off` (nooit actief achterlaten) |
 | Bediening | Volledig headless per CLI te besturen door AI-agents, zonder TTY-prompts of GUI-dialogen |
@@ -168,6 +169,9 @@ Categorie zetten: `modsmith mods categorize <mod-id> "<categorie>"` (of `--clear
 - Linux-fix: deploy resolveert doelpad-componenten case-insensitief (bestaande map wint), zodat `scripts/` + `Scripts/` en `interface/` + `Interface/` samenvoegen zoals op Windows. Transfer Settlements-diagnostic (25 scripts + 2 swf's "missing") kwam doordat Proton aparte `Data/scripts` en `Data/Data/../Interface`-mappen naast de hoofdlettervarianten had; na purge/redeploy staan alle 26 scripts in `Data/Scripts` en beide swf's in `Data/Interface`.
 - xSE PluginPreloader: collectie-bundelconfig (`OnThreadAttach`) crashte de preloader (0.3 kent die modus niet); bundelmod uitgezet zodat de originele `ImportAddressHook`-config van mod 33946 actief is.
 - Open: in-game test door Roy; ReShade-installer in `Data/Tools/ReShade_Setup_6.7.1.exe` moet eenmalig handmatig (F4SE-lancering via Steam-launchoptie). FOMOD-configuratie voor mods zonder settingsmenu blijft via `mods configure`.
+
+### Algemene regels
+Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie), agent-CLI-contract, FOMOD-defaultbeleid, laadvolgordes, DLL-parkeren, deploy/manifest-regels, collecties, keybeheer en testvereisten.
 
 ### Fase 3 — resultaten (deel 1: plugins.txt)
 - `plugins sync --profile P [--game-path] [--prefix-path] [--dry-run]` voor Fallout 4: herschrijft `plugins.txt` in de Proton-prefix (`AppData/Local/Fallout4/plugins.txt`).

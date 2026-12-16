@@ -69,6 +69,74 @@ fn base_dir<'a>(data_dir: &'a Path, root: &str) -> &'a Path {
 /// Windows filesystem would: each existing directory component is matched
 /// case-insensitively (exact case preferred) so `scripts/` and `Scripts/` merge
 /// instead of becoming two separate Linux directories.
+/// CP2077 runs natively on Linux (case-sensitive), so its known game folders must
+/// keep their exact lowercase spelling even when a mod archive uses different case.
+/// Names below a known prefix (e.g. REDmod folder names) keep their original case.
+fn canonical_cp2077_target(target: &str) -> String {
+    const KNOWN: [&str; 34] = [
+        "archive",
+        "archive/pc",
+        "archive/pc/mod",
+        "archive/pc/content",
+        "archive/pc/ep1",
+        "bin",
+        "bin/x64",
+        "bin/x64/plugins",
+        "bin/x64/plugins/cyber_engine_tweaks",
+        "bin/x64/plugins/cyber_engine_tweaks/mods",
+        "bin/x64/plugins/cyber_engine_tweaks/mods/cyberenginetweaks",
+        "bin/x64/plugins/red4ext",
+        "bin/x64/plugins/red4ext/plugins",
+        "r6",
+        "r6/scripts",
+        "r6/tweaks",
+        "r6/input",
+        "r6/config",
+        "r6/cache",
+        "r6/cache/modded",
+        "mods",
+        "red4ext",
+        "engine",
+        "engine/config",
+        "tools",
+        "redmod",
+        "steam",
+        "steam_settings",
+        "steamapps",
+        "bin/x64/plugins/cyber_engine_tweaks/mods/cyberenginetweaks/cache",
+        "r6/scripts/cyberpunk2077",
+        "r6/tweaks/cyberpunk2077",
+        "r6/input/cyberpunk2077",
+        "red4ext/plugins",
+    ];
+    let components: Vec<&str> = target.split('/').collect();
+    if components.len() < 2 {
+        return target.to_owned();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut prefix = String::new();
+    let mut index = 0usize;
+    while index < components.len() - 1 {
+        let lower = components[index].to_ascii_lowercase();
+        let candidate = if prefix.is_empty() {
+            lower.clone()
+        } else {
+            format!("{prefix}/{lower}")
+        };
+        if KNOWN.contains(&candidate.as_str()) {
+            out.push(lower);
+            prefix = candidate;
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    for component in &components[index..] {
+        out.push((*component).to_owned());
+    }
+    out.join("/")
+}
+
 fn entry_path(data_dir: &Path, root: &str, target: &str) -> PathBuf {
     let mut current = base_dir(data_dir, root).to_path_buf();
     for component in target.split('/').filter(|c| !c.is_empty() && *c != ".") {
@@ -421,7 +489,12 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
                 .as_deref()
                 .map(|r| root_name(Some(r)))
                 .unwrap_or(root.as_str());
-            let key = key_for(file_root, &file.path);
+            let target = if profile.game == "cp2077" && file_root == "data" {
+                canonical_cp2077_target(&file.path)
+            } else {
+                file.path.clone()
+            };
+            let key = key_for(file_root, &target);
             desired.insert(
                 key,
                 PlannedFile {
@@ -430,7 +503,7 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
                     size: file.size,
                     source,
                     root: file_root.to_owned(),
-                    target: file.path.clone(),
+                    target,
                 },
             );
         }
