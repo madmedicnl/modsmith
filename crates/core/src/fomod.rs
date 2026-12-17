@@ -17,6 +17,18 @@ pub struct FomodConfig {
 pub struct FomodStep {
     pub name: String,
     pub groups: Vec<FomodGroup>,
+    /// Optional `<visible><dependencies>` condition; hidden steps are skipped.
+    #[serde(default)]
+    pub visible: Option<FomodDependencies>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FomodDependencies {
+    /// `And` (default) or `Or`.
+    #[serde(default)]
+    pub operator: String,
+    #[serde(default)]
+    pub flags: Vec<FomodFlag>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +226,24 @@ fn decode_utf16(bytes: &[u8], big_endian: bool) -> Option<String> {
         .ok()
 }
 
+fn parse_dependencies(node: roxmltree::Node<'_, '_>) -> Option<FomodDependencies> {
+    let deps_node = child(node, "dependencies")?;
+    let operator = attr(deps_node, "operator").unwrap_or("And").to_owned();
+    let mut flags = Vec::new();
+    for flag in deps_node
+        .children()
+        .filter(|c| c.is_element() && c.has_tag_name("flagDependency"))
+    {
+        if let Some(name) = attr(flag, "flag") {
+            flags.push(FomodFlag {
+                name: name.to_owned(),
+                value: attr(flag, "value").unwrap_or("").to_owned(),
+            });
+        }
+    }
+    Some(FomodDependencies { operator, flags })
+}
+
 pub fn parse_config(xml: &str) -> Result<FomodConfig> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| Error::Invalid(format!("invalid FOMOD ModuleConfig.xml: {e}")))?;
@@ -231,6 +261,7 @@ pub fn parse_config(xml: &str) -> Result<FomodConfig> {
             .filter(|c| c.is_element() && c.has_tag_name("installStep"))
         {
             let step_name = attr(step_node, "name").unwrap_or("").to_owned();
+            let visible = child(step_node, "visible").and_then(parse_dependencies);
             let mut groups = Vec::new();
             if let Some(groups_node) = child(step_node, "optionalFileGroups") {
                 for group_node in groups_node
@@ -255,9 +286,19 @@ pub fn parse_config(xml: &str) -> Result<FomodConfig> {
                                 .unwrap_or_default();
                             let flags = parse_flags(plugin_node);
                             let default_type = child(plugin_node, "typeDescriptor")
-                                .and_then(|td| child(td, "dependencyType"))
-                                .and_then(|dt| child(dt, "defaultType"))
-                                .and_then(|dt| attr(dt, "name"))
+                                .and_then(|td| {
+                                    child(td, "type")
+                                        .and_then(|node| attr(node, "name"))
+                                        .or_else(|| {
+                                            child(td, "dependencyType")
+                                                .and_then(|dt| child(dt, "defaultType"))
+                                                .and_then(|dt| attr(dt, "name"))
+                                        })
+                                        .or_else(|| {
+                                            child(td, "defaultType")
+                                                .and_then(|dt| attr(dt, "name"))
+                                        })
+                                })
                                 .map(str::to_owned);
                             options.push(FomodOption {
                                 name,
@@ -278,6 +319,7 @@ pub fn parse_config(xml: &str) -> Result<FomodConfig> {
             steps.push(FomodStep {
                 name: step_name,
                 groups,
+                visible,
             });
         }
     }
@@ -498,7 +540,34 @@ pub fn resolve_selection(config: &FomodConfig, choices: Option<&ChoiceMap>) -> R
     let mut selected = Vec::new();
     let mut auto_selected = false;
     let mut reasons = Vec::new();
+    let mut selected_flags: Vec<FomodFlag> = Vec::new();
+    let dependencies_match = |deps: &FomodDependencies, flags: &[FomodFlag]| -> bool {
+        if deps.flags.is_empty() {
+            return true;
+        }
+        let flag_matches = |dep: &FomodFlag| {
+            if dep.value.is_empty() {
+                !flags
+                    .iter()
+                    .any(|flag| flag.name == dep.name && !flag.value.is_empty())
+            } else {
+                flags
+                    .iter()
+                    .any(|flag| flag.name == dep.name && flag.value == dep.value)
+            }
+        };
+        if deps.operator.eq_ignore_ascii_case("or") {
+            deps.flags.iter().any(flag_matches)
+        } else {
+            deps.flags.iter().all(flag_matches)
+        }
+    };
     for step in &config.steps {
+        if let Some(visible) = &step.visible
+            && !dependencies_match(visible, &selected_flags)
+        {
+            continue;
+        }
         for group in &step.groups {
             let kind = group.kind.to_ascii_lowercase();
             let defaults = default_options_for_group(group);
@@ -555,12 +624,19 @@ pub fn resolve_selection(config: &FomodConfig, choices: Option<&ChoiceMap>) -> R
                 chosen = defaults.clone();
                 auto_selected = true;
             }
-            for option in chosen {
-                selected.push(SelectedChoice {
-                    step: step.name.clone(),
-                    group: group.name.clone(),
-                    option,
-                });
+            for option_name in chosen {
+                if let Some(option) = group
+                    .options
+                    .iter()
+                    .find(|o| o.name.eq_ignore_ascii_case(&option_name))
+                {
+                    selected_flags.extend(option.flags.iter().cloned());
+                    selected.push(SelectedChoice {
+                        step: step.name.clone(),
+                        group: group.name.clone(),
+                        option: option.name.clone(),
+                    });
+                }
             }
         }
     }
@@ -595,10 +671,40 @@ fn selected_options<'a>(config: &'a FomodConfig, selected: &[SelectedChoice]) ->
     out
 }
 
+fn resolve_source_ci(data_root: &Path, relative: &str) -> Option<PathBuf> {
+    let mut current = data_root.to_path_buf();
+    for component in Path::new(relative).components() {
+        let std::path::Component::Normal(part) = component else {
+            return None;
+        };
+        let part = part.to_str()?;
+        let direct = current.join(part);
+        if direct.exists() {
+            current = direct;
+            continue;
+        }
+        let mut found = None;
+        for entry in std::fs::read_dir(&current).ok()?.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(part))
+            {
+                found = Some(entry.path());
+                break;
+            }
+        }
+        current = found?;
+    }
+    Some(current)
+}
+
 fn copy_entry(data_root: &Path, dest_root: &Path, entry: &FomodEntry) -> Result<()> {
     match entry.kind.as_str() {
         "folder" => {
-            let source_dir = data_root.join(&entry.source);
+            let Some(source_dir) = resolve_source_ci(data_root, &entry.source) else {
+                return Ok(());
+            };
             if !source_dir.is_dir() {
                 return Ok(());
             }
@@ -624,7 +730,9 @@ fn copy_entry(data_root: &Path, dest_root: &Path, entry: &FomodEntry) -> Result<
             }
         }
         "file" => {
-            let source_file = data_root.join(&entry.source);
+            let Some(source_file) = resolve_source_ci(data_root, &entry.source) else {
+                return Ok(());
+            };
             if !source_file.is_file() {
                 return Ok(());
             }
@@ -885,6 +993,65 @@ mod tests {
         assert_eq!(std::fs::read(out_b.join("cond/b.txt")).unwrap(), b"condB");
         assert!(!out_b.join("cond/a.txt").exists());
         assert!(!out_b.join("meshes/a.nif").exists());
+    }
+
+    #[test]
+    fn supports_modern_type_descriptor_hidden_steps_and_ci_sources() {
+        let xml = r#"<?xml version="1.0"?>
+<config>
+  <moduleName>FIS-like</moduleName>
+  <installSteps order="Explicit">
+    <installStep name="Main">
+      <optionalFileGroups>
+        <group name="Main files" type="SelectAny">
+          <plugins>
+            <plugin name="Sorter"><files><folder source="FIS2\Interface" destination="Interface"/></files><conditionFlags><flag name="main" value="selected"/></conditionFlags><typeDescriptor><type name="Recommended"/></typeDescriptor></plugin>
+            <plugin name="Other"><files/></plugin>
+          </plugins>
+        </group>
+        <group name="Sorting" type="SelectExactlyOne">
+          <plugins>
+            <plugin name="Light"><files/><conditionFlags><flag name="sorting_light" value="selected"/></conditionFlags><typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+            <plugin name="Basic"><files/><conditionFlags><flag name="sorting_innr" value="selected"/></conditionFlags><typeDescriptor><type name="Recommended"/></typeDescriptor></plugin>
+          </plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
+    <installStep name="Language">
+      <visible><dependencies><flagDependency flag="sorting_innr" value="selected"/></dependencies></visible>
+      <optionalFileGroups>
+        <group name="Language" type="SelectExactlyOne">
+          <plugins><plugin name="English"><files><file source="Static Sorting\EN.esp" destination="EN.esp"/></files></plugin></plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
+  </installSteps>
+</config>"#;
+        let config = parse_config(xml).unwrap();
+        assert_eq!(
+            config.steps[0].groups[0].options[0].default_type.as_deref(),
+            Some("Recommended")
+        );
+        assert!(config.steps[1].visible.is_some());
+        let resolved = resolve_selection(&config, None);
+        let names: Vec<(&str, &str)> = resolved
+            .selected
+            .iter()
+            .map(|c| (c.group.as_str(), c.option.as_str()))
+            .collect();
+        assert_eq!(names, vec![("Main files", "Sorter"), ("Sorting", "Light")]);
+        assert!(!resolved.selected.iter().any(|c| c.step == "Language"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("raw");
+        std::fs::create_dir_all(raw.join("FIS2/Interface")).unwrap();
+        std::fs::write(raw.join("FIS2/Interface/a.txt"), b"a").unwrap();
+        std::fs::create_dir_all(raw.join("Static sorting")).unwrap();
+        std::fs::write(raw.join("Static sorting/EN.esp"), b"esp").unwrap();
+        let out = dir.path().join("out");
+        build_root(&raw, &out, &config, &resolved.selected).unwrap();
+        assert_eq!(std::fs::read(out.join("Interface/a.txt")).unwrap(), b"a");
+        assert!(!out.join("EN.esp").exists());
     }
 
     #[test]

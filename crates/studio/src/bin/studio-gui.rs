@@ -16301,6 +16301,7 @@ mod tests {
         };
         let steps = vec![FomodStep {
             name: "Step".to_owned(),
+            visible: None,
             groups: vec![
                 FomodGroup {
                     name: "Pick one".to_owned(),
