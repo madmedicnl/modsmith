@@ -424,6 +424,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Game-filter: `infer_mod_game` classificeert mods via `nexus.game` of bestandslayout (cp2077: archive/bin/r6/red4ext/redmod/.archive; fo4: data/meshes/textures/scripts/plugins/ba2/nif/dds/dll/...); `mods_display_list` filtert op game van geselecteerd profiel (onbekend alleen onder fo4). `cyberpunk2077` toont daardoor geen Fallout-mods meer; lege lijst toont game-specifieke melding.
 - Fix: unused `mods_panel`/constanten verwijderd.
 
+### Fase 4 — resultaten (deel 48: expliciet game-eigendom per mod i.p.v. GUI-layoutheuristiek)
+- `ModRecord` heeft `game: Option<String>` (fo4/cp2077/starfield), geserialiseerd in `meta.json`. `canonical_game()` normaliseert aliassen; `Store::set_mod_game`; `add_archive*` neemt Nexus-game over; `enable_mod` vult game uit profiel of weigert mismatches (`Invalid`); `Store::open` doet eenmalige backfill (`state/mod_games_v1`) via profiel-lidmaatschap, Nexus en legacy-fallback (alleen voor oude records zonder game; deploy_root=game telt als fo4). GUI `Add Mod...` zet game van geselecteerd profiel voor nieuwe mods zonder game; GUI-filters gebruiken uitsluitend `record.game == profile.game` (heuristiek uit GUI verwijderd). Live store: 85/86 → fo4, preloader-bundle na deploy_root-fix ook fo4; unit-tests voor canonical names en enable/verkeerde game.
+- Docs bijgewerkt: game-filter gebaseerd op expliciete metadata.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

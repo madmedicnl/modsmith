@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,61 @@ use crate::fomod::{self, FomodApplied};
 use crate::hash::{ensure_regular_file, sha256_file};
 
 pub const KNOWN_GAMES: [&str; 3] = ["fo4", "cp2077", "starfield"];
+
+/// Canonical game id used in store metadata/profiles.
+pub fn canonical_game(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fo4" | "fallout4" | "fallout 4" => Some("fo4"),
+        "cp2077" | "cyberpunk2077" | "cyberpunk 2077" | "cyberpunk" => Some("cp2077"),
+        "starfield" | "sf" => Some("starfield"),
+        _ => None,
+    }
+}
+
+/// Legacy-only heuristic for backfilling old mod records that predate the
+/// explicit `game` field and were never enabled in a profile or Nexus-linked.
+fn infer_legacy_mod_game(record: &ModRecord) -> Option<&'static str> {
+    let mut cp = false;
+    let mut fo4 = record.deploy_root.as_deref() == Some("game");
+    for file in &record.files {
+        let path = file.path.replace('\\', "/").to_ascii_lowercase();
+        let first = path.split('/').next().unwrap_or("");
+        if matches!(first, "archive" | "bin" | "r6" | "red4ext" | "redmod" | "mods" | "engine" | "tools")
+            || path.ends_with(".archive")
+            || path.ends_with(".redmod")
+            || path.contains("/pc/mod/")
+        {
+            cp = true;
+        }
+        if matches!(
+            first,
+            "data" | "meshes" | "textures" | "scripts" | "interface" | "sound" | "materials" | "f4se" | "vis" | "strings"
+        ) || path.ends_with(".esp")
+            || path.ends_with(".esm")
+            || path.ends_with(".esl")
+            || path.ends_with(".ba2")
+            || path.ends_with(".nif")
+            || path.ends_with(".dds")
+            || path.ends_with(".psc")
+            || path.ends_with(".pex")
+            || path.ends_with(".dll")
+            || path.ends_with(".exe")
+            || path.ends_with(".fuz")
+            || path.ends_with(".xwm")
+            || path.ends_with(".lip")
+            || path.ends_with(".hkx")
+        {
+            fo4 = true;
+        }
+    }
+    if cp {
+        Some("cp2077")
+    } else if fo4 {
+        Some("fo4")
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModFile {
@@ -57,6 +113,9 @@ pub struct ModRecord {
     /// Deploy root: `None`/`"data"` = game data directory, `"game"` = install root.
     #[serde(default)]
     pub deploy_root: Option<String>,
+    /// Game this mod belongs to: `"fo4"`, `"cp2077"` or `"starfield"`.
+    #[serde(default)]
+    pub game: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,7 +177,64 @@ impl Store {
         ] {
             std::fs::create_dir_all(dir)?;
         }
+        let _ = store.backfill_mod_games();
         Ok(store)
+    }
+
+    fn backfill_mod_games(&self) -> Result<()> {
+        let marker = self.root.join("state").join("mod_games_v1");
+        if marker.is_file() {
+            return Ok(());
+        }
+        let mut mods: BTreeMap<String, ModRecord> = self
+            .list_mods()?
+            .into_iter()
+            .map(|record| (record.id.clone(), record))
+            .collect();
+        for profile in self.list_profiles()? {
+            let game = canonical_game(&profile.game).unwrap_or(profile.game.as_str());
+            for mod_id in &profile.mods {
+                if let Some(record) = mods.get_mut(mod_id)
+                    && record.game.is_none()
+                {
+                    record.game = Some(game.to_owned());
+                }
+            }
+        }
+        for record in mods.values_mut() {
+            if record.game.is_none()
+                && let Some(nexus) = &record.nexus
+                && let Some(game) = canonical_game(&nexus.game)
+            {
+                record.game = Some(game.to_owned());
+            }
+            if record.game.is_none()
+                && let Some(game) = infer_legacy_mod_game(record)
+            {
+                record.game = Some(game.to_owned());
+            }
+            if record.game.as_deref().and_then(canonical_game).is_some()
+                && let Some(canonical) = record.game.as_deref().and_then(canonical_game)
+                && record.game.as_deref() != Some(canonical)
+            {
+                record.game = Some(canonical.to_owned());
+            }
+        }
+        for record in mods.values() {
+            write_json_atomic(&self.mod_meta_path(&record.id), record)?;
+        }
+        write_json_atomic(&marker, &serde_json::json!({"version": 1}))?;
+        Ok(())
+    }
+
+    /// Explicitly assign a mod to a game (`fo4`, `cp2077`, `starfield`).
+    pub fn set_mod_game(&self, mod_id: &str, game: &str) -> Result<ModRecord> {
+        let canonical = canonical_game(game)
+            .ok_or_else(|| Error::Invalid(format!("unknown game '{game}'")))?;
+        let mut record = self.load_mod(mod_id)?;
+        record.game = Some(canonical.to_owned());
+        write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
+        Ok(record)
     }
 
     pub fn open_default() -> Result<Self> {
@@ -399,6 +515,10 @@ impl Store {
                 fomod: fomod_applied,
                 category: None,
                 deploy_root: None,
+                game: nexus
+                    .as_ref()
+                    .and_then(|nexus| canonical_game(&nexus.game))
+                    .map(str::to_owned),
             };
             // Metadata is written last so a partially imported mod is never listed.
             write_json_atomic(&self.mod_meta_path(&id), &record)?;
@@ -567,8 +687,22 @@ impl Store {
     }
 
     pub fn enable_mod(&self, profile_name: &str, mod_id: &str) -> Result<Profile> {
-        let _ = self.load_mod(mod_id)?;
+        let mut record = self.load_mod(mod_id)?;
         let mut profile = self.load_profile(profile_name)?;
+        let profile_game = canonical_game(&profile.game).unwrap_or(profile.game.as_str());
+        match record.game.as_deref().and_then(canonical_game) {
+            None => {
+                record.game = Some(profile_game.to_owned());
+                write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
+            }
+            Some(mod_game) if mod_game == profile_game => {}
+            Some(mod_game) => {
+                return Err(Error::Invalid(format!(
+                    "mod '{mod_id}' belongs to game '{mod_game}' and cannot be enabled in {} profile '{profile_name}'",
+                    profile.game
+                )));
+            }
+        }
         if !profile.mods.iter().any(|m| m == mod_id) {
             profile.mods.push(mod_id.to_owned());
             self.save_profile(&profile)?;
@@ -926,4 +1060,57 @@ pub fn safe_target_path(relative: &str) -> Result<PathBuf> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod game_scope_tests {
+    use super::*;
+
+    fn fake_mod(id: &str) -> ModRecord {
+        ModRecord {
+            id: id.to_owned(),
+            name: "Fake Mod".to_owned(),
+            source: "test.zip".to_owned(),
+            archive_sha256: "0".repeat(64),
+            archive_size: 1,
+            added_at: 1,
+            files: vec![ModFile {
+                path: "Fake.esp".to_owned(),
+                source_path: None,
+                root: None,
+                sha256: "0".repeat(64),
+                size: 1,
+            }],
+            nexus: None,
+            fomod: None,
+            category: None,
+            deploy_root: None,
+            game: None,
+        }
+    }
+
+    #[test]
+    fn enable_assigns_game_and_rejects_wrong_profile_game() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        store.create_profile("fo", "fo4").unwrap();
+        store.create_profile("cp", "cp2077").unwrap();
+        let id = "0123456789abcdef";
+        std::fs::create_dir_all(store.mods_dir().join(id)).unwrap();
+        write_json_atomic(&store.mod_meta_path(id), &fake_mod(id)).unwrap();
+        store.enable_mod("fo", id).unwrap();
+        assert_eq!(store.load_mod(id).unwrap().game.as_deref(), Some("fo4"));
+        let err = store.enable_mod("cp", id).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+        store.set_mod_game(id, "cp2077").unwrap();
+        assert_eq!(store.load_mod(id).unwrap().game.as_deref(), Some("cp2077"));
+    }
+
+    #[test]
+    fn canonical_game_names() {
+        assert_eq!(canonical_game("fallout4"), Some("fo4"));
+        assert_eq!(canonical_game("cp2077"), Some("cp2077"));
+        assert_eq!(canonical_game("Cyberpunk 2077"), Some("cp2077"));
+        assert_eq!(canonical_game("unknown"), None);
+    }
 }

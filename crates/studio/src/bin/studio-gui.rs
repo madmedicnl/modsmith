@@ -440,69 +440,6 @@ struct Prompt {
     secret: bool,
 }
 
-fn infer_mod_game(record: &ModRecord) -> Option<&'static str> {
-    if let Some(nexus) = &record.nexus {
-        let game = nexus.game.to_ascii_lowercase();
-        if game.contains("cyberpunk") || game == "cp2077" {
-            return Some("cp2077");
-        }
-        if game.contains("fallout") || game == "fo4" || game == "fallout4" {
-            return Some("fo4");
-        }
-        if game.contains("starfield") {
-            return Some("starfield");
-        }
-    }
-    let mut cp = false;
-    let mut fo4 = false;
-    for file in &record.files {
-        let path = file.path.replace('\\', "/").to_ascii_lowercase();
-        let first = path.split('/').next().unwrap_or("");
-        if matches!(first, "archive" | "bin" | "r6" | "red4ext" | "redmod" | "mods" | "engine" | "tools")
-            || path.ends_with(".archive")
-            || path.ends_with(".redmod")
-            || path.contains("/pc/mod/")
-        {
-            cp = true;
-        }
-        if matches!(
-            first,
-            "data" | "meshes" | "textures" | "scripts" | "interface" | "sound" | "materials" | "f4se" | "vis" | "strings"
-        ) || path.ends_with(".esp")
-            || path.ends_with(".esm")
-            || path.ends_with(".esl")
-            || path.ends_with(".ba2")
-            || path.ends_with(".nif")
-            || path.ends_with(".dds")
-            || path.ends_with(".psc")
-            || path.ends_with(".pex")
-            || path.ends_with(".dll")
-            || path.ends_with(".exe")
-            || path.ends_with(".fuz")
-            || path.ends_with(".xwm")
-            || path.ends_with(".lip")
-            || path.ends_with(".hkx")
-        {
-            fo4 = true;
-        }
-    }
-    if cp {
-        Some("cp2077")
-    } else if fo4 {
-        Some("fo4")
-    } else {
-        None
-    }
-}
-
-fn game_matches(profile_game: &str, mod_game: &str) -> bool {
-    let p = profile_game.to_ascii_lowercase();
-    let m = mod_game.to_ascii_lowercase();
-    (p.starts_with("fo4") || p.starts_with("fallout")) && (m.starts_with("fo4") || m.starts_with("fallout"))
-        || (p.starts_with("cp2077") || p.starts_with("cyberpunk")) && (m.starts_with("cp2077") || m.starts_with("cyberpunk"))
-        || p.starts_with("starfield") && m.starts_with("starfield")
-}
-
 struct BuildDialog {
     selected: usize,
     mod_name: String,
@@ -2192,15 +2129,16 @@ impl App {
         let profile_game = self
             .profiles
             .get(self.selected_profile)
-            .map(|profile| profile.game.clone());
+            .and_then(|profile| modsmith_core::store::canonical_game(&profile.game).map(str::to_owned));
         let mut records: BTreeMap<String, ModRecord> = self
             .mods
             .iter()
             .filter(|record| match &profile_game {
-                Some(game) => match infer_mod_game(record) {
-                    Some(mod_game) => game_matches(game, mod_game),
-                    None => game.starts_with("fo4") || game.starts_with("fallout"),
-                },
+                Some(game) => record
+                    .game
+                    .as_deref()
+                    .and_then(modsmith_core::store::canonical_game)
+                    .is_some_and(|mod_game| mod_game == game),
                 None => true,
             })
             .map(|record| (record.id.clone(), record.clone()))
@@ -2453,11 +2391,22 @@ impl App {
 
     fn install_mod_archive(&mut self, raw: &str) {
         let path = expand_path(raw);
+        let profile_game = self
+            .profiles
+            .get(self.selected_profile)
+            .and_then(|profile| modsmith_core::store::canonical_game(&profile.game).map(str::to_owned));
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
             let outcome = store
                 .add_archive(&path, None)
                 .map_err(|e| e.to_string())?;
+            if outcome.record.game.is_none()
+                && let Some(game) = profile_game.as_deref()
+            {
+                store
+                    .set_mod_game(&outcome.record.id, game)
+                    .map_err(|e| e.to_string())?;
+            }
             let record = store
                 .set_category(&outcome.record.id, outcome.record.category.as_deref())
                 .unwrap_or(outcome.record.clone());
