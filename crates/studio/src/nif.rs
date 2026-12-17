@@ -74,6 +74,21 @@ unsafe extern "C" {
         out: *mut c_char,
         out_len: usize,
     ) -> c_int;
+    fn ms_nif_get_shape_material(
+        handle: *mut c_void,
+        index: c_uint,
+        out: *mut c_char,
+        out_len: usize,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    fn ms_nif_set_shape_material(
+        handle: *mut c_void,
+        index: c_uint,
+        material: *const c_char,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
     fn ms_nif_set_bodytri(
         handle: *mut c_void,
         tri_path: *const c_char,
@@ -475,6 +490,59 @@ impl NifFile {
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect())
+    }
+
+    /// Material file path (BSLightingShaderProperty root material, usually
+    /// `Materials\...\Name.bgsm`) referenced by shape `index`.
+    pub fn shape_material(&self, index: u32) -> Result<String, NifError> {
+        let mut buf = [0i8; 1024];
+        let mut err = error_buffer();
+        // SAFETY: buf is writable for buf.len() bytes; handle is valid.
+        let rc = unsafe {
+            ms_nif_get_shape_material(
+                self.handle,
+                index,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::Shape {
+                path: self.path.clone(),
+                index,
+                message: message_from(&err),
+            });
+        }
+        let text = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .into_owned();
+        Ok(text)
+    }
+
+    /// Rewrite the shader material file path of shape `index` (FO4 BGSM/BGEM).
+    pub fn set_shape_material(&self, index: u32, material: &str) -> Result<(), NifError> {
+        let c_material = CString::new(material).map_err(|_| NifError::BadPath)?;
+        let mut err = error_buffer();
+        // SAFETY: c_material is NUL-terminated; handle is valid.
+        let rc = unsafe {
+            ms_nif_set_shape_material(
+                self.handle,
+                index,
+                c_material.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(NifError::ShapeOp {
+                path: self.path.clone(),
+                index,
+                message: message_from(&err),
+            });
+        }
+        Ok(())
     }
 
     /// All texture paths referenced by the renderable shapes of this NIF.

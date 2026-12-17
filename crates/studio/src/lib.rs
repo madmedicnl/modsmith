@@ -4,6 +4,7 @@ pub mod dds;
 pub mod font;
 pub mod import;
 pub mod mashup;
+pub mod materials;
 pub mod morph;
 pub mod nif;
 pub mod osd;

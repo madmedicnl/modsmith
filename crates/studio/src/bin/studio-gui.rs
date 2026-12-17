@@ -17,6 +17,7 @@ use modsmith_core::nxm;
 use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::AssetResolver;
 use modsmith_studio::dds;
+use modsmith_studio::materials;
 use modsmith_studio::morph::MorphSession;
 use modsmith_studio::nif::NifFile;
 use modsmith_studio::slider;
@@ -429,6 +430,12 @@ struct Args {
     /// Start with alpha cutout enabled for textures that contain transparent pixels
     #[arg(long)]
     alpha_cutout: bool,
+    /// Start with the Material Swap dialog open (screenshot/agent testing)
+    #[arg(long)]
+    open_materials: bool,
+    /// Extra material library root (Data/mod root containing Materials/; repeatable)
+    #[arg(long = "material-root")]
+    material_roots: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -440,6 +447,7 @@ enum MenuAction {
     SaveProjectAs,
     BuildMod,
     BatchBuild,
+    MaterialSwap,
     ExportNif,
     LoadPreset,
     SavePreset,
@@ -451,7 +459,7 @@ enum MenuAction {
 }
 
 impl MenuAction {
-    const ALL: [MenuAction; 15] = [
+    const ALL: [MenuAction; 16] = [
         MenuAction::New,
         MenuAction::Open,
         MenuAction::ImportClothing,
@@ -459,6 +467,7 @@ impl MenuAction {
         MenuAction::SaveProjectAs,
         MenuAction::BuildMod,
         MenuAction::BatchBuild,
+        MenuAction::MaterialSwap,
         MenuAction::ExportNif,
         MenuAction::LoadPreset,
         MenuAction::SavePreset,
@@ -478,6 +487,7 @@ impl MenuAction {
             MenuAction::SaveProjectAs => "Save Project As...  (Ctrl+Shift+S)",
             MenuAction::BuildMod => "Build Mod...  (Ctrl+B)",
             MenuAction::BatchBuild => "Batch Build...  (Ctrl+Shift+B)",
+            MenuAction::MaterialSwap => "Material Swap...  (Ctrl+M)",
             MenuAction::ExportNif => "Export NIF...  (Ctrl+E)",
             MenuAction::LoadPreset => "Load Preset...  (Ctrl+L)",
             MenuAction::SavePreset => "Save Preset",
@@ -568,6 +578,331 @@ impl BatchDialog {
             _ => "CANCEL".to_owned(),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaterialFocus {
+    Slots,
+    Filter,
+    Library,
+    InstallToggle,
+    Apply,
+    Cancel,
+}
+
+struct MaterialSlotUi {
+    key: String,
+    shapes: Vec<String>,
+    material: String,
+    normalized_material: Option<String>,
+    swatch: Vec<[u8; 3]>,
+    replacement: Option<usize>,
+}
+
+struct MaterialSwapDialog {
+    target_label: String,
+    target_nif: PathBuf,
+    mesh_path: String,
+    mod_base_name: String,
+    category: String,
+    slots: Vec<MaterialSlotUi>,
+    selected_slot: usize,
+    slot_scroll: usize,
+    library: Vec<materials::MaterialEntry>,
+    filtered: Vec<usize>,
+    filter: String,
+    selected_material: Option<usize>,
+    library_scroll: usize,
+    focus: MaterialFocus,
+    install_profile: Option<String>,
+    enable_in_profile: bool,
+    message: String,
+    resolver: Option<AssetResolver>,
+    original_textures: HashMap<String, Option<usize>>,
+    preview_cache: HashMap<String, Option<usize>>,
+    library_swatches: HashMap<String, Vec<[u8; 3]>>,
+}
+
+const MATERIAL_ROW_H: f32 = 46.0;
+
+struct MaterialDialogLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    slots_rect: (f32, f32, f32, f32),
+    filter_rect: (f32, f32, f32, f32),
+    library_rect: (f32, f32, f32, f32),
+    slots_rows: usize,
+    library_rows: usize,
+    toggle_rect: (f32, f32, f32, f32),
+    apply_rect: (f32, f32, f32, f32),
+    cancel_rect: (f32, f32, f32, f32),
+}
+
+fn material_dialog_layout(state_width: f32, state_height: f32) -> MaterialDialogLayout {
+    let width = (state_width - 28.0)
+        .clamp(540.0, 980.0)
+        .min((state_width - 12.0).max(300.0));
+    let height = (state_height - 26.0)
+        .clamp(390.0, 660.0)
+        .min((state_height - 12.0).max(280.0));
+    let x = ((state_width - width) * 0.5).max(0.0);
+    let y = ((state_height - height) * 0.5).max(0.0);
+    let content_top = y + 62.0;
+    let footer_h = 68.0;
+    let content_h = (height - 62.0 - footer_h - 10.0).max(70.0);
+    let gap = 10.0;
+    let body_w = width - 28.0;
+    let left_w = ((body_w - gap) * 0.44).max(150.0);
+    let right_w = (body_w - gap - left_w).max(150.0);
+    let left_x = x + 14.0;
+    let right_x = left_x + left_w + gap;
+    let slots_rect = (left_x, content_top + 22.0, left_w, (content_h - 22.0).max(40.0));
+    let filter_rect = (right_x, content_top + 22.0, right_w, 24.0);
+    let library_rect = (right_x, content_top + 52.0, right_w, (content_h - 52.0).max(40.0));
+    let slots_rows = ((slots_rect.3 / MATERIAL_ROW_H).floor().max(1.0)) as usize;
+    let library_rows = ((library_rect.3 / MATERIAL_ROW_H).floor().max(1.0)) as usize;
+    let button_y = y + height - 38.0;
+    let cancel_w = 82.0;
+    let apply_w = 164.0;
+    let cancel_rect = (x + width - 14.0 - cancel_w, button_y, cancel_w, 26.0);
+    let apply_rect = (cancel_rect.0 - 8.0 - apply_w, button_y, apply_w, 26.0);
+    let toggle_w = (apply_rect.0 - (x + 14.0) - 8.0).clamp(80.0, 330.0);
+    let toggle_rect = (x + 14.0, button_y, toggle_w, 26.0);
+    MaterialDialogLayout {
+        x,
+        y,
+        width,
+        height,
+        slots_rect,
+        filter_rect,
+        library_rect,
+        slots_rows,
+        library_rows,
+        toggle_rect,
+        apply_rect,
+        cancel_rect,
+    }
+}
+
+fn refresh_material_filter(dialog: &mut MaterialSwapDialog) {
+    let terms: Vec<String> = dialog
+        .filter
+        .split_whitespace()
+        .map(|term| term.to_ascii_lowercase())
+        .collect();
+    let previous = dialog.selected_material;
+    let library = &dialog.library;
+    dialog.filtered = library
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            if terms.is_empty() {
+                return true;
+            }
+            let haystack = format!(
+                "{} {} {} {} {}",
+                entry.name,
+                entry.data_path,
+                entry.source_label,
+                entry.diffuse.as_deref().unwrap_or(""),
+                entry.textures.join(" ")
+            )
+            .to_ascii_lowercase();
+            terms.iter().all(|term| haystack.contains(term))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if previous.is_some_and(|index| dialog.filtered.contains(&index)) {
+        dialog.selected_material = previous;
+    } else {
+        dialog.selected_material = dialog.filtered.first().copied();
+    }
+    dialog.library_scroll = 0;
+}
+
+fn draw_material_swatch(
+    ui: &mut UiBuilder,
+    x: f32,
+    y: f32,
+    size: f32,
+    grid: &[[u8; 3]],
+    screen: (f32, f32),
+) {
+    ui.rect(x - 1.0, y - 1.0, size + 2.0, size + 2.0, [0.28, 0.33, 0.40], screen);
+    let cell = size / 4.0;
+    for index in 0..16usize {
+        let color = grid.get(index).copied().unwrap_or([48, 54, 64]);
+        let gx = (index % 4) as f32;
+        let gy = (index / 4) as f32;
+        ui.rect(
+            x + gx * cell,
+            y + gy * cell,
+            cell + 0.5,
+            cell + 0.5,
+            [
+                color[0] as f32 / 255.0,
+                color[1] as f32 / 255.0,
+                color[2] as f32 / 255.0,
+            ],
+            screen,
+        );
+    }
+}
+
+fn collect_nifs_ci(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 12 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_nifs_ci(&path, out, depth + 1);
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("nif"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn find_mod_main_nif(root: &Path) -> Option<(PathBuf, String)> {
+    let mut nifs = Vec::new();
+    collect_nifs_ci(root, &mut nifs, 0);
+    nifs.sort_by_key(|path| path.to_string_lossy().to_ascii_lowercase());
+    let chosen = nifs
+        .iter()
+        .find(|path| {
+            !path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.to_ascii_lowercase().contains("_1st"))
+        })
+        .or_else(|| nifs.first())?;
+    let relative = chosen.strip_prefix(root).ok()?;
+    let raw = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let mesh_path = materials::normalize_mesh_path(&raw).ok()?;
+    Some((chosen.clone(), mesh_path))
+}
+
+fn collect_gui_material_roots(
+    explicit_roots: &[PathBuf],
+    target_nif: &Path,
+) -> Vec<materials::MaterialRoot> {
+    let mut roots: Vec<materials::MaterialRoot> = Vec::new();
+    let mut push_root = |label: String, path: PathBuf| {
+        if path.is_dir() && !roots.iter().any(|existing| existing.path == path) {
+            roots.push(materials::MaterialRoot { label, path });
+        }
+    };
+    for root in explicit_roots {
+        let label = root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| root.display().to_string());
+        push_root(label, root.clone());
+    }
+    if let Ok(store) = Store::open_default()
+        && let Ok(mods) = store.list_mods()
+    {
+        for record in mods {
+            let is_fo4 = record
+                .game
+                .as_deref()
+                .and_then(modsmith_core::store::canonical_game)
+                .is_none_or(|game| game == "fo4");
+            if is_fo4 {
+                let path = store.mod_root(&record.id);
+                push_root(record.name.clone(), path);
+            }
+        }
+    }
+    if let Ok(Some(fo4)) = modsmith_core::games::detect_fo4(None) {
+        push_root("Fallout 4 Data".to_owned(), PathBuf::from(fo4.data_dir));
+    }
+    let mut ancestor = target_nif.parent().map(Path::to_path_buf);
+    for _ in 0..4 {
+        let Some(dir) = ancestor else {
+            break;
+        };
+        push_root(
+            dir.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.display().to_string()),
+            dir.clone(),
+        );
+        ancestor = dir.parent().map(Path::to_path_buf);
+    }
+    roots
+}
+
+fn build_gui_material_resolver(
+    roots: &[materials::MaterialRoot],
+    extra_dirs: &[PathBuf],
+    target_nif: &Path,
+    ba2s: &[PathBuf],
+) -> Option<AssetResolver> {
+    let mut dirs: Vec<PathBuf> = roots.iter().map(|root| root.path.clone()).collect();
+    for dir in extra_dirs {
+        if !dirs.contains(dir) {
+            dirs.push(dir.clone());
+        }
+    }
+    let mut ancestor = target_nif.parent().map(Path::to_path_buf);
+    for _ in 0..4 {
+        let Some(dir) = ancestor else {
+            break;
+        };
+        if !dirs.contains(&dir) {
+            dirs.push(dir.clone());
+        }
+        ancestor = dir.parent().map(Path::to_path_buf);
+    }
+    AssetResolver::new(&dirs, ba2s).ok()
+}
+
+fn load_material_preview_texture(
+    entry: &materials::MaterialEntry,
+    resolver: &AssetResolver,
+) -> Option<LoadedTexture> {
+    let diffuse = entry.diffuse.as_ref()?;
+    let bytes = resolver.read(diffuse).ok()??;
+    let (width, height, rgba) = dds::decode_dds(&bytes).ok()?;
+    let has_alpha = texture_has_cutout_alpha(&rgba);
+    let normal = entry
+        .normal
+        .as_ref()
+        .and_then(|path| load_aux_texture(resolver, path));
+    let specular = entry
+        .specular
+        .as_ref()
+        .and_then(|path| load_aux_texture(resolver, path));
+    Some(LoadedTexture {
+        width,
+        height,
+        rgba,
+        has_alpha,
+        normal,
+        specular,
+    })
 }
 
 fn safe_plugin_name(display: &str) -> String {
@@ -1598,6 +1933,8 @@ impl<'a> UiBuilder<'a> {
 struct GpuMesh {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
+    bind_group_layout: wgpu::BindGroupLayout,
+    preview_sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -2257,6 +2594,8 @@ fn create_gpu(
         mesh: GpuMesh {
             pipeline: mesh_pipeline,
             bind_group,
+            bind_group_layout,
+            preview_sampler,
             uniform_buffer,
             vertex_buffer,
             index_buffer,
@@ -2440,6 +2779,7 @@ struct App {
     controls_scroll: usize,
     build_dialog: Option<BuildDialog>,
     batch_dialog: Option<BatchDialog>,
+    material_dialog: Option<MaterialSwapDialog>,
     workspace: Workspace,
     profiles: Vec<Profile>,
     mods: Vec<ModRecord>,
@@ -2879,7 +3219,10 @@ impl App {
             "  File > Load Preset... (Ctrl+L): pick/filter a preset; on an empty/static mannequin it sets the game/body".to_owned(),
             "    preset, on an outfit project it sets the outfit sliders (Up/Down, Enter Load, Esc cancel);".to_owned(),
             "    Browse... opens a path prompt to import a preset .xml into <project>/SliderPresets (no overwrite).".to_owned(),
-            "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+Shift+B Batch Build, Ctrl+E Export NIF".to_owned(),
+            "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+Shift+B Batch Build, Ctrl+M Material Swap, Ctrl+E Export NIF".to_owned(),
+            "  Material Swap: pick a slot (1), filter/pick a .bgsm/.bgem material (2); click = preview + assign,".to_owned(),
+            "    Enter on APPLY & INSTALL packages swapped NIF + material + textures as a new mod; Esc cancels.".to_owned(),
+            "    In Mods select a mod row first, then toolbar Materials... (uses its main NIF).".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures, alpha cutout)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod name selects,".to_owned(),
@@ -2887,7 +3230,7 @@ impl App {
             "    click the [x] checkbox to enable/disable; drag an enabled mod row up/down within its category to".to_owned(),
             "    reorder load order (green drop line, Esc cancels); right-click a mod for actions; hovering the".to_owned(),
             "    mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
-            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus;".to_owned(),
+            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus / Materials;".to_owned(),
             "    View: Load Order/Category toggles category grouping vs flat load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
             "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional;".to_owned(),
             "      Check (dry-run) inspects collection without downloading; click a download to select,".to_owned(),
@@ -3545,6 +3888,757 @@ impl App {
                     dialog.message = error;
                 }
             }
+        }
+    }
+
+    fn open_material_swap_dialog(&mut self) -> bool {
+        self.menu_open = false;
+        self.settings_open = false;
+        self.ensure_profiles_loaded();
+        let target: Option<(PathBuf, String, String, String, String)> = (|| {
+            if self.workspace == Workspace::Mods
+                && let Some(mod_id) = self.selected_mod.clone()
+            {
+                let store = Store::open_default().ok()?;
+                let record = store.load_mod(&mod_id).ok()?;
+                let root = store.mod_root(&mod_id);
+                if let Some((nif, mesh_path)) = find_mod_main_nif(&root) {
+                    let category = record.category.clone().unwrap_or_else(|| {
+                        if mesh_path.to_ascii_lowercase().contains("weapon") {
+                            "WEAPONS & ARMOR".to_owned()
+                        } else {
+                            "OUTFITS & APPEARANCE".to_owned()
+                        }
+                    });
+                    return Some((
+                        nif,
+                        mesh_path.clone(),
+                        format!("Mod: {} ({})", record.name, mesh_path),
+                        record.name,
+                        category,
+                    ));
+                }
+            }
+            if !self.session.set().shapes.is_empty() && self.session.source_nif().is_file() {
+                let set = self.session.set();
+                let out_dir = set.output_path.trim().replace('\\', "/");
+                let out_dir = out_dir.trim_matches('/');
+                let file = set.output_file.trim().trim_end_matches(".nif").trim_end_matches(".NIF");
+                let raw = if out_dir.is_empty() {
+                    format!("{file}.nif")
+                } else {
+                    format!("{out_dir}/{file}.nif")
+                };
+                let mesh_path = materials::normalize_mesh_path(&raw).unwrap_or_else(|_| {
+                    let mut safe: String = set
+                        .name
+                        .chars()
+                        .map(|ch| if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') { ch } else { '_' })
+                        .collect();
+                    if safe.is_empty() {
+                        safe = "Outfit".to_owned();
+                    }
+                    format!("Meshes/Armor/ModSmith/{safe}.nif")
+                });
+                return Some((
+                    self.session.source_nif().to_path_buf(),
+                    mesh_path,
+                    format!("Studio: {} ({} shape(s))", set.name, set.shapes.len()),
+                    set.name.clone(),
+                    "OUTFITS & APPEARANCE".to_owned(),
+                ));
+            }
+            None
+        })();
+        let Some((target_nif, mesh_path, target_label, mod_base_name, category)) = target else {
+            let message = "Material Swap: select an outfit/weapon mod in Mods (or open a Studio outfit) with a .nif first";
+            if self.workspace == Workspace::Mods {
+                self.mods_status = message.to_owned();
+            }
+            self.status = message.to_owned();
+            return false;
+        };
+        let raw_slots = match materials::inspect_nif_materials(&target_nif) {
+            Ok(slots) => slots,
+            Err(error) => {
+                let message = format!("Material Swap: cannot inspect {}: {error}", target_nif.display());
+                if self.workspace == Workspace::Mods {
+                    self.mods_status = message.clone();
+                }
+                self.status = message;
+                return false;
+            }
+        };
+        if raw_slots.is_empty() {
+            let message = "Material Swap: target NIF has no shapes";
+            if self.workspace == Workspace::Mods {
+                self.mods_status = message.to_owned();
+            }
+            self.status = message.to_owned();
+            return false;
+        }
+        let material_roots = collect_gui_material_roots(&self.args.material_roots, &target_nif);
+        let library = materials::scan_materials(&material_roots);
+        let resolver = build_gui_material_resolver(
+            &material_roots,
+            &self.args.texture_dirs,
+            &target_nif,
+            &self.args.texture_ba2s,
+        );
+        let mut slots: Vec<MaterialSlotUi> = Vec::new();
+        let mut original_textures: HashMap<String, Option<usize>> = HashMap::new();
+        for raw in &raw_slots {
+            original_textures.insert(
+                raw.shape.to_ascii_lowercase(),
+                self.shape_textures.get(&raw.shape.to_ascii_lowercase()).copied(),
+            );
+            let key = raw
+                .normalized_material
+                .clone()
+                .unwrap_or_else(|| format!("shape:{}", raw.shape.to_ascii_lowercase()));
+            if let Some(existing) = slots.iter_mut().find(|slot| slot.key.eq_ignore_ascii_case(&key)) {
+                if !existing
+                    .shapes
+                    .iter()
+                    .any(|shape| shape.eq_ignore_ascii_case(&raw.shape))
+                {
+                    existing.shapes.push(raw.shape.clone());
+                }
+                continue;
+            }
+            let swatch = resolver
+                .as_ref()
+                .and_then(|resolver| {
+                    let from_material = raw
+                        .normalized_material
+                        .as_ref()
+                        .and_then(|normalized| {
+                            library
+                                .iter()
+                                .find(|entry| entry.data_path.eq_ignore_ascii_case(normalized))
+                        })
+                        .and_then(|entry| materials::material_swatch(entry, resolver));
+                    from_material.or_else(|| {
+                        raw.texture_paths.iter().find_map(|path| {
+                            materials::normalize_texture_path(path).and_then(|normalized| {
+                                materials::texture_swatch(&normalized, resolver)
+                            })
+                        })
+                    })
+                })
+                .unwrap_or_else(|| materials::fallback_swatch(&key));
+            slots.push(MaterialSlotUi {
+                key,
+                shapes: vec![raw.shape.clone()],
+                material: raw.material.clone(),
+                normalized_material: raw.normalized_material.clone(),
+                swatch,
+                replacement: None,
+            });
+        }
+        let selected_profile = self.profiles.get(self.selected_profile);
+        let install_profile = selected_profile
+            .filter(|profile| profile.game == "fo4")
+            .map(|profile| profile.name.clone())
+            .or_else(|| {
+                self.profiles
+                    .iter()
+                    .find(|profile| profile.game == "fo4")
+                    .map(|profile| profile.name.clone())
+            });
+        let mut dialog = MaterialSwapDialog {
+            target_label,
+            target_nif,
+            mesh_path,
+            mod_base_name,
+            category,
+            slots,
+            selected_slot: 0,
+            slot_scroll: 0,
+            library,
+            filtered: Vec::new(),
+            filter: String::new(),
+            selected_material: None,
+            library_scroll: 0,
+            focus: MaterialFocus::Slots,
+            enable_in_profile: install_profile.is_some(),
+            install_profile,
+            message: String::new(),
+            resolver,
+            original_textures,
+            preview_cache: HashMap::new(),
+            library_swatches: HashMap::new(),
+        };
+        refresh_material_filter(&mut dialog);
+        if dialog.library.is_empty() {
+            dialog.message = "No .bgsm/.bgem materials found (add --material-root <mod/Data dir>)".to_owned();
+        }
+        self.material_dialog = Some(dialog);
+        true
+    }
+
+    fn rebuild_preview_textures(&mut self, state: &mut WindowState) {
+        {
+            let gpu = &mut state.gpu;
+            gpu.mesh.texture_bind_groups.clear();
+            gpu.mesh._texture_objects.truncate(1);
+            gpu.mesh._texture_views.truncate(1);
+            for loaded in &self.textures {
+                let (texture, view, group) = create_texture_bind_group(
+                    &gpu.device,
+                    &gpu.queue,
+                    &gpu.mesh.bind_group_layout,
+                    &gpu.mesh.uniform_buffer,
+                    &gpu.mesh.preview_sampler,
+                    Some(loaded),
+                );
+                gpu.mesh._texture_objects.push(texture);
+                gpu.mesh._texture_views.push(view);
+                gpu.mesh.texture_bind_groups.push(group);
+            }
+        }
+        self.apply_values_from_session(state);
+    }
+
+    fn refresh_material_dialog_preview(&mut self, state: &mut WindowState) {
+        let Some(dialog) = self.material_dialog.as_ref() else {
+            return;
+        };
+        let originals = dialog.original_textures.clone();
+        let jobs: Vec<(Vec<String>, usize)> = dialog
+            .slots
+            .iter()
+            .filter_map(|slot| {
+                slot.replacement.map(|index| {
+                    (
+                        slot.shapes
+                            .iter()
+                            .map(|shape| shape.to_ascii_lowercase())
+                            .collect::<Vec<_>>(),
+                        index,
+                    )
+                })
+            })
+            .collect();
+        for (shape, original) in originals {
+            match original {
+                Some(index) => {
+                    self.shape_textures.insert(shape, index);
+                }
+                None => {
+                    self.shape_textures.remove(&shape);
+                }
+            }
+        }
+        let mut missing_preview = None;
+        for (shapes, library_index) in jobs {
+            let Some(entry) = self
+                .material_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.library.get(library_index))
+                .cloned()
+            else {
+                continue;
+            };
+            let cache_key = format!("{}|{}", entry.data_path, entry.source_label);
+            let cached = self
+                .material_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.preview_cache.get(&cache_key).copied());
+            let texture_index = match cached {
+                Some(index) => index,
+                None => {
+                    let loaded = self
+                        .material_dialog
+                        .as_ref()
+                        .and_then(|dialog| dialog.resolver.as_ref())
+                        .and_then(|resolver| load_material_preview_texture(&entry, resolver));
+                    let index = match loaded {
+                        Some(texture) => {
+                            let index = self.textures.len();
+                            self.textures.push(texture);
+                            Some(index)
+                        }
+                        None => None,
+                    };
+                    if let Some(dialog) = self.material_dialog.as_mut() {
+                        dialog.preview_cache.insert(cache_key, index);
+                    }
+                    index
+                }
+            };
+            match texture_index {
+                Some(index) => {
+                    for shape in shapes {
+                        self.shape_textures.insert(shape, index);
+                    }
+                }
+                None => missing_preview = Some(entry.name.clone()),
+            }
+        }
+        if let Some(name) = missing_preview
+            && let Some(dialog) = self.material_dialog.as_mut()
+            && dialog.message.is_empty()
+        {
+            dialog.message = format!(
+                "preview texture for '{name}' unavailable (BC7/missing); swatch shown"
+            );
+        }
+        self.rebuild_preview_textures(state);
+    }
+
+    fn assign_material_to_selected_slot(&mut self, state: &mut WindowState, library_index: usize) {
+        let assigned = if let Some(dialog) = self.material_dialog.as_mut() {
+            if let Some(slot) = dialog.slots.get_mut(dialog.selected_slot) {
+                slot.replacement = Some(library_index);
+                dialog.message.clear();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if assigned {
+            self.refresh_material_dialog_preview(state);
+        }
+    }
+
+    fn close_material_dialog(&mut self, state: &mut WindowState, restore: bool) {
+        if let Some(dialog) = self.material_dialog.take()
+            && restore
+        {
+            for (shape, original) in dialog.original_textures {
+                match original {
+                    Some(index) => {
+                        self.shape_textures.insert(shape, index);
+                    }
+                    None => {
+                        self.shape_textures.remove(&shape);
+                    }
+                }
+            }
+            self.rebuild_preview_textures(state);
+        }
+    }
+
+    fn cancel_material_dialog(&mut self, state: &mut WindowState) {
+        self.close_material_dialog(state, true);
+        let message = "material swap cancelled";
+        self.status = message.to_owned();
+        if self.workspace == Workspace::Mods {
+            self.mods_status = message.to_owned();
+        }
+    }
+
+    fn ensure_material_dialog_swatches(&mut self, state: &WindowState) {
+        let layout = material_dialog_layout(state.width, state.height);
+        let Some(dialog) = self.material_dialog.as_ref() else {
+            return;
+        };
+        let Some(resolver) = dialog.resolver.as_ref() else {
+            return;
+        };
+        let end = (dialog.library_scroll + layout.library_rows).min(dialog.filtered.len());
+        let mut pending: Vec<(String, materials::MaterialEntry)> = Vec::new();
+        for position in dialog.library_scroll..end {
+            let Some(&library_index) = dialog.filtered.get(position) else {
+                continue;
+            };
+            let Some(entry) = dialog.library.get(library_index) else {
+                continue;
+            };
+            let key = format!("{}|{}", entry.data_path, entry.source_label);
+            if !dialog.library_swatches.contains_key(&key) {
+                pending.push((key, entry.clone()));
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let computed: Vec<(String, Vec<[u8; 3]>)> = pending
+            .into_iter()
+            .map(|(key, entry)| {
+                let grid = materials::material_swatch(&entry, resolver)
+                    .unwrap_or_else(|| materials::fallback_swatch(&entry.data_path));
+                (key, grid)
+            })
+            .collect();
+        if let Some(dialog) = self.material_dialog.as_mut() {
+            for (key, grid) in computed {
+                dialog.library_swatches.insert(key, grid);
+            }
+        }
+    }
+
+    fn apply_material_dialog(&mut self, state: &mut WindowState) {
+        let result: Result<(String, bool), String> = (|| {
+            let dialog = self
+                .material_dialog
+                .as_ref()
+                .ok_or_else(|| "material dialog is not open".to_owned())?;
+            let mut assignments = Vec::new();
+            let mut entries: Vec<materials::MaterialEntry> = Vec::new();
+            for slot in &dialog.slots {
+                let Some(library_index) = slot.replacement else {
+                    continue;
+                };
+                let Some(entry) = dialog.library.get(library_index) else {
+                    continue;
+                };
+                if !entries.iter().any(|existing: &materials::MaterialEntry| {
+                    existing
+                        .data_path
+                        .eq_ignore_ascii_case(&entry.data_path)
+                }) {
+                    entries.push(entry.clone());
+                }
+                if let Some(normalized) = &slot.normalized_material {
+                    assignments.push(materials::MaterialAssignment {
+                        select: normalized.clone(),
+                        replacement: entry.data_path.clone(),
+                    });
+                } else {
+                    for shape in &slot.shapes {
+                        assignments.push(materials::MaterialAssignment {
+                            select: shape.clone(),
+                            replacement: entry.data_path.clone(),
+                        });
+                    }
+                }
+            }
+            if assignments.is_empty() {
+                return Err("click a material on the right for at least one slot first".to_owned());
+            }
+            let resolver = dialog
+                .resolver
+                .as_ref()
+                .ok_or_else(|| "no asset resolver available for material textures".to_owned())?;
+            let first_name = entries
+                .first()
+                .map(|entry| entry.name.clone())
+                .unwrap_or_else(|| "Material".to_owned());
+            let base = dialog.mod_base_name.trim();
+            let mut mod_name = if base.is_empty() {
+                format!("{first_name} Swap")
+            } else {
+                format!("{base} - {first_name}")
+            };
+            if entries.len() > 1 {
+                mod_name.push_str(&format!(" +{}", entries.len() - 1));
+            }
+            mod_name.push_str(" Swap");
+            if mod_name.chars().count() > 80 {
+                mod_name = mod_name.chars().take(80).collect();
+            }
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let temp_dir = std::env::temp_dir().join(format!(
+                "modsmith-gui-material-{}-{nonce}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+            let zip_path = temp_dir.join("material-swap.zip");
+            let build = materials::build_material_swap_zip(
+                &zip_path,
+                &dialog.target_nif,
+                &dialog.mesh_path,
+                &assignments,
+                &entries,
+                resolver,
+                true,
+            )
+            .map_err(|error| error.to_string());
+            let build = match build {
+                Ok(build) => build,
+                Err(error) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    return Err(error);
+                }
+            };
+            let store = match Store::open_default() {
+                Ok(store) => store,
+                Err(error) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    return Err(error.to_string());
+                }
+            };
+            if dialog.enable_in_profile
+                && let Some(profile_name) = &dialog.install_profile
+            {
+                let profile = match store.load_profile(profile_name) {
+                    Ok(profile) => profile,
+                    Err(error) => {
+                        let _ = std::fs::remove_dir_all(&temp_dir);
+                        return Err(error.to_string());
+                    }
+                };
+                if profile.game != "fo4" {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    return Err(format!(
+                        "material swaps need a Fallout 4 profile (profile '{}' is '{}')",
+                        profile_name, profile.game
+                    ));
+                }
+            }
+            let outcome = match store.add_archive(&zip_path, Some(&mod_name)) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    return Err(error.to_string());
+                }
+            };
+            let record = match store.set_category(&outcome.record.id, Some(&dialog.category)) {
+                Ok(record) => record,
+                Err(error) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    return Err(error.to_string());
+                }
+            };
+            let mut enabled_note = String::new();
+            if dialog.enable_in_profile
+                && let Some(profile_name) = &dialog.install_profile
+            {
+                if let Err(error) = store.enable_mod(profile_name, &record.id) {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    return Err(error.to_string());
+                }
+                enabled_note = format!(", enabled in '{profile_name}'");
+            }
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            let missing_note = if build.missing_textures.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; {} texture(s) missing (not bundled)",
+                    build.missing_textures.len()
+                )
+            };
+            let message = format!(
+                "material swap: installed mod {} '{}' ({} shape(s), {} material(s), {} texture(s){}){}",
+                record.id,
+                record.name,
+                build.swap.swapped.len(),
+                build.materials.len(),
+                build.textures.len(),
+                missing_note,
+                enabled_note
+            );
+            Ok((message, true))
+        })();
+        match result {
+            Ok((message, refresh)) => {
+                self.close_material_dialog(state, true);
+                if refresh {
+                    self.refresh_mods();
+                }
+                self.status = message.clone();
+                if self.workspace == Workspace::Mods {
+                    self.mods_status = message;
+                }
+            }
+            Err(error) => {
+                if let Some(dialog) = self.material_dialog.as_mut() {
+                    dialog.message = error;
+                }
+            }
+        }
+    }
+
+    fn handle_material_dialog_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
+        let layout = material_dialog_layout(state.width, state.height);
+        let in_rect = |rect: (f32, f32, f32, f32)| {
+            x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
+        };
+        let mut assign_index: Option<usize> = None;
+        let mut apply = false;
+        let mut cancel = false;
+        {
+            let Some(dialog) = self.material_dialog.as_mut() else {
+                return;
+            };
+            if in_rect(layout.filter_rect) {
+                dialog.focus = MaterialFocus::Filter;
+                return;
+            }
+            if in_rect(layout.slots_rect) {
+                let row = ((y - layout.slots_rect.1) / MATERIAL_ROW_H).floor();
+                if row >= 0.0 {
+                    let index = dialog.slot_scroll + row as usize;
+                    if index < dialog.slots.len() {
+                        dialog.selected_slot = index;
+                        dialog.focus = MaterialFocus::Slots;
+                    }
+                }
+                return;
+            }
+            if in_rect(layout.library_rect) {
+                let row = ((y - layout.library_rect.1) / MATERIAL_ROW_H).floor();
+                if row >= 0.0 {
+                    let position = dialog.library_scroll + row as usize;
+                    if let Some(&library_index) = dialog.filtered.get(position) {
+                        dialog.selected_material = Some(library_index);
+                        dialog.focus = MaterialFocus::Library;
+                        assign_index = Some(library_index);
+                    }
+                }
+            } else if in_rect(layout.toggle_rect) {
+                if dialog.install_profile.is_some() {
+                    dialog.enable_in_profile = !dialog.enable_in_profile;
+                }
+                dialog.focus = MaterialFocus::InstallToggle;
+            } else if in_rect(layout.apply_rect) {
+                dialog.focus = MaterialFocus::Apply;
+                apply = true;
+            } else if in_rect(layout.cancel_rect) {
+                dialog.focus = MaterialFocus::Cancel;
+                cancel = true;
+            }
+        }
+        if let Some(library_index) = assign_index {
+            self.assign_material_to_selected_slot(state, library_index);
+        } else if apply {
+            self.apply_material_dialog(state);
+        } else if cancel {
+            self.cancel_material_dialog(state);
+        }
+    }
+
+    fn handle_material_dialog_key(&mut self, key: &Key, state: &mut WindowState) {
+        let layout = material_dialog_layout(state.width, state.height);
+        let mut assign_index: Option<usize> = None;
+        let mut apply = false;
+        let mut cancel = false;
+        let plain = !self.modifiers.control_key() && !self.modifiers.alt_key();
+        if let Some(dialog) = self.material_dialog.as_mut() {
+            let next_focus = |focus: MaterialFocus| match focus {
+                MaterialFocus::Slots => MaterialFocus::Filter,
+                MaterialFocus::Filter => MaterialFocus::Library,
+                MaterialFocus::Library => MaterialFocus::InstallToggle,
+                MaterialFocus::InstallToggle => MaterialFocus::Apply,
+                MaterialFocus::Apply => MaterialFocus::Cancel,
+                MaterialFocus::Cancel => MaterialFocus::Slots,
+            };
+            match key {
+                Key::Named(NamedKey::Escape) => cancel = true,
+                Key::Named(NamedKey::Tab) => dialog.focus = next_focus(dialog.focus),
+                Key::Named(NamedKey::Enter) => match dialog.focus {
+                    MaterialFocus::Slots | MaterialFocus::Filter => {
+                        dialog.focus = MaterialFocus::Library;
+                    }
+                    MaterialFocus::Library => {
+                        if let Some(index) = dialog.selected_material
+                            && dialog.filtered.contains(&index)
+                        {
+                            assign_index = Some(index);
+                        }
+                    }
+                    MaterialFocus::InstallToggle => {
+                        if dialog.install_profile.is_some() {
+                            dialog.enable_in_profile = !dialog.enable_in_profile;
+                        }
+                    }
+                    MaterialFocus::Apply => apply = true,
+                    MaterialFocus::Cancel => cancel = true,
+                },
+                Key::Named(NamedKey::ArrowUp) => match dialog.focus {
+                    MaterialFocus::Slots => {
+                        dialog.selected_slot = dialog.selected_slot.saturating_sub(1);
+                        if dialog.selected_slot < dialog.slot_scroll {
+                            dialog.slot_scroll = dialog.selected_slot;
+                        }
+                    }
+                    MaterialFocus::Library => {
+                        let position = dialog
+                            .selected_material
+                            .and_then(|index| dialog.filtered.iter().position(|candidate| *candidate == index))
+                            .unwrap_or(0);
+                        let position = position.saturating_sub(1);
+                        dialog.selected_material = dialog.filtered.get(position).copied();
+                        if position < dialog.library_scroll {
+                            dialog.library_scroll = position;
+                        }
+                    }
+                    MaterialFocus::InstallToggle | MaterialFocus::Apply | MaterialFocus::Cancel => {
+                        dialog.focus = next_focus(dialog.focus);
+                    }
+                    _ => {}
+                },
+                Key::Named(NamedKey::ArrowDown) => match dialog.focus {
+                    MaterialFocus::Slots => {
+                        if dialog.selected_slot + 1 < dialog.slots.len() {
+                            dialog.selected_slot += 1;
+                        }
+                        if dialog.selected_slot >= dialog.slot_scroll + layout.slots_rows {
+                            dialog.slot_scroll = dialog.selected_slot + 1 - layout.slots_rows;
+                        }
+                    }
+                    MaterialFocus::Library => {
+                        let position = dialog
+                            .selected_material
+                            .and_then(|index| dialog.filtered.iter().position(|candidate| *candidate == index))
+                            .unwrap_or(0);
+                        let position = (position + 1).min(dialog.filtered.len().saturating_sub(1));
+                        dialog.selected_material = dialog.filtered.get(position).copied();
+                        if position >= dialog.library_scroll + layout.library_rows {
+                            dialog.library_scroll = position + 1 - layout.library_rows;
+                        }
+                    }
+                    MaterialFocus::InstallToggle | MaterialFocus::Apply | MaterialFocus::Cancel => {
+                        dialog.focus = next_focus(dialog.focus);
+                    }
+                    _ => {}
+                },
+                Key::Named(NamedKey::ArrowLeft) => match dialog.focus {
+                    MaterialFocus::Library => dialog.focus = MaterialFocus::Slots,
+                    MaterialFocus::InstallToggle => dialog.focus = next_focus(dialog.focus),
+                    MaterialFocus::Apply | MaterialFocus::Cancel => {
+                        dialog.focus = next_focus(dialog.focus);
+                    }
+                    _ => {}
+                },
+                Key::Named(NamedKey::ArrowRight) => match dialog.focus {
+                    MaterialFocus::Slots => dialog.focus = MaterialFocus::Library,
+                    MaterialFocus::InstallToggle => dialog.focus = next_focus(dialog.focus),
+                    MaterialFocus::Apply | MaterialFocus::Cancel => {
+                        dialog.focus = next_focus(dialog.focus);
+                    }
+                    _ => {}
+                },
+                Key::Named(NamedKey::Backspace) if dialog.focus == MaterialFocus::Filter => {
+                    dialog.filter.pop();
+                    refresh_material_filter(dialog);
+                    dialog.message.clear();
+                }
+                Key::Named(NamedKey::Space)
+                    if dialog.focus == MaterialFocus::InstallToggle
+                        && dialog.install_profile.is_some() =>
+                {
+                    dialog.enable_in_profile = !dialog.enable_in_profile;
+                }
+                Key::Character(text) if plain => {
+                    if dialog.focus == MaterialFocus::Filter {
+                        dialog.filter.push_str(text);
+                        refresh_material_filter(dialog);
+                        dialog.message.clear();
+                    } else if dialog.focus == MaterialFocus::InstallToggle
+                        && text == " "
+                        && dialog.install_profile.is_some()
+                    {
+                        dialog.enable_in_profile = !dialog.enable_in_profile;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(index) = assign_index {
+            self.assign_material_to_selected_slot(state, index);
+        } else if apply {
+            self.apply_material_dialog(state);
+        } else if cancel {
+            self.cancel_material_dialog(state);
         }
     }
 
@@ -5945,6 +7039,9 @@ impl App {
             }
             MenuAction::BuildMod => self.open_build_dialog(),
             MenuAction::BatchBuild => self.open_batch_dialog(),
+            MenuAction::MaterialSwap => {
+                self.open_material_swap_dialog();
+            }
             MenuAction::SaveProject => self.save_project(),
             MenuAction::SavePreset => self.save_preset(None),
             MenuAction::Conform => {
@@ -6496,10 +7593,10 @@ impl App {
         let available = (state_width - main_x - 16.0).max(80.0);
         let gap = 6.0f32;
         let min_width = 86.0f32;
-        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 9);
+        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 10);
         let button_width = ((available - gap * (cols - 1) as f32) / cols as f32).min(118.0);
         let mut rects = Vec::new();
-        for index in 0..9 {
+        for index in 0..10 {
             let row = index / cols;
             let col = index % cols;
             let x = main_x + 16.0 + col as f32 * (button_width + gap);
@@ -6514,8 +7611,8 @@ impl App {
         let available = (state_width - main_x - 16.0).max(80.0);
         let gap = 6.0f32;
         let min_width = 86.0f32;
-        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 9);
-        9usize.div_ceil(cols)
+        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 10);
+        10usize.div_ceil(cols)
     }
 
     fn mods_list_top(&self, state_width: f32) -> f32 {
@@ -7385,6 +8482,7 @@ impl App {
             if self.settings.mods_group_by_category { "View: Load Order" } else { "View: Category" },
             "Collections...",
             "Nexus...",
+            "Materials...",
         ];
         for (index, x, y, width, height) in self.mods_button_rects(state.width) {
             ui.rect(x, y, width, height, [0.14, 0.19, 0.25], screen);
@@ -7396,6 +8494,7 @@ impl App {
                 6 if width < 110.0 => if self.settings.mods_group_by_category { "Load Order" } else { "Category" },
                 7 if width < 110.0 => "Collections",
                 8 if width < 100.0 => "Nexus",
+                9 if width < 110.0 => "Materials",
                 _ => raw,
             };
             let max_chars = (((width - 10.0) / 6.5).floor() as usize).max(3);
@@ -8352,7 +9451,345 @@ impl App {
                 .collect();
             ui.text(&hint, x + 16.0, y + 82.0, 1.1, [0.85, 0.90, 0.95], screen);
         }
+        self.build_material_dialog_ui(&mut *ui, state, screen);
         ui.font_scale = 1.0;
+    }
+
+    fn build_material_dialog_ui(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        let Some(dialog) = &self.material_dialog else {
+            return;
+        };
+        let layout = material_dialog_layout(state.width, state.height);
+        let fit = |text: &str, width: f32, scale: f32| -> String {
+            let max_chars = ((width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4);
+            text.chars().take(max_chars).collect()
+        };
+        ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+        ui.rect(layout.x, layout.y, layout.width, layout.height, [0.10, 0.12, 0.16], screen);
+        ui.rect(layout.x, layout.y, layout.width, 2.0, [0.38, 0.48, 0.60], screen);
+        let title = fit(
+            "Material Swap - easy outfit/weapon material change",
+            layout.width - 32.0,
+            1.32,
+        );
+        ui.text(&title, layout.x + 16.0, layout.y + 10.0, 1.32, [1.0, 0.95, 0.80], screen);
+        let target_line = fit(&format!("Target: {}", dialog.target_label), layout.width - 32.0, 0.90);
+        ui.text(
+            &target_line,
+            layout.x + 16.0,
+            layout.y + 33.0,
+            0.90,
+            [0.72, 0.82, 0.92],
+            screen,
+        );
+        let hint_or_message = if dialog.message.is_empty() {
+            "Click a slot, then click a material on the right to preview. Tab/arrows navigate; Enter assigns; Esc cancels."
+                .to_owned()
+        } else {
+            dialog.message.clone()
+        };
+        let hint_or_message = fit(&hint_or_message, layout.width - 32.0, 0.84);
+        ui.text(
+            &hint_or_message,
+            layout.x + 16.0,
+            layout.y + 47.0,
+            0.84,
+            if dialog.message.is_empty() {
+                [0.56, 0.64, 0.72]
+            } else {
+                [1.0, 0.72, 0.50]
+            },
+            screen,
+        );
+
+        let (sx, sy, sw, sh) = layout.slots_rect;
+        let slots_header = format!("1. SLOT ({}) - choose part to recolour", dialog.slots.len());
+        ui.text(
+            &fit(&slots_header, sw, 0.94),
+            sx,
+            sy - 19.0,
+            0.94,
+            if dialog.focus == MaterialFocus::Slots {
+                [1.0, 0.92, 0.66]
+            } else {
+                [0.78, 0.84, 0.90]
+            },
+            screen,
+        );
+        ui.rect(sx, sy, sw, sh, [0.065, 0.08, 0.105], screen);
+        if dialog.focus == MaterialFocus::Slots || dialog.focus == MaterialFocus::Library {
+            ui.rect(sx, sy, sw, 1.0, [0.36, 0.46, 0.58], screen);
+        }
+        for row in 0..layout.slots_rows {
+            let index = dialog.slot_scroll + row;
+            let Some(slot) = dialog.slots.get(index) else {
+                break;
+            };
+            let row_y = sy + row as f32 * MATERIAL_ROW_H;
+            let selected = index == dialog.selected_slot;
+            if selected {
+                ui.rect(sx + 2.0, row_y + 1.0, sw - 4.0, MATERIAL_ROW_H - 2.0, [0.18, 0.24, 0.33], screen);
+                ui.rect(sx + 2.0, row_y + 1.0, 3.0, MATERIAL_ROW_H - 2.0, [0.62, 0.86, 1.0], screen);
+            }
+            draw_material_swatch(ui, sx + 8.0, row_y + 6.0, 34.0, &slot.swatch, screen);
+            let shape_label = fit(&slot.shapes.join(", "), sw - 56.0, 0.95);
+            ui.text(&shape_label, sx + 48.0, row_y + 3.0, 0.95, [1.0, 0.96, 0.84], screen);
+            let material_label = if slot.normalized_material.is_some() || !slot.material.is_empty() {
+                slot.normalized_material.clone().unwrap_or_else(|| slot.material.clone())
+            } else {
+                "(no material; NIF textures only)".to_owned()
+            };
+            let material_label = fit(&material_label, sw - 56.0, 0.78);
+            ui.text(&material_label, sx + 48.0, row_y + 17.0, 0.78, [0.62, 0.72, 0.82], screen);
+            let replacement_label = match slot.replacement.and_then(|lib| dialog.library.get(lib)) {
+                Some(entry) => format!("-> {} ({})", entry.name, entry.source_label),
+                None => "-> click a material on the right".to_owned(),
+            };
+            let replacement_label = fit(&replacement_label, sw - 56.0, 0.80);
+            ui.text(
+                &replacement_label,
+                sx + 48.0,
+                row_y + 29.5,
+                0.80,
+                if slot.replacement.is_some() {
+                    [0.62, 0.94, 0.70]
+                } else {
+                    [0.52, 0.58, 0.65]
+                },
+                screen,
+            );
+        }
+
+        let (fx, fy, fw, fh) = layout.filter_rect;
+        let lib_header = format!(
+            "2. MATERIALS ({} shown / {}) - click = preview + assign",
+            dialog.filtered.len(),
+            dialog.library.len()
+        );
+        ui.text(
+            &fit(&lib_header, fw, 0.94),
+            fx,
+            fy - 19.0,
+            0.94,
+            if dialog.focus == MaterialFocus::Library || dialog.focus == MaterialFocus::Filter {
+                [1.0, 0.92, 0.66]
+            } else {
+                [0.78, 0.84, 0.90]
+            },
+            screen,
+        );
+        ui.rect(fx, fy, fw, fh, [0.055, 0.07, 0.09], screen);
+        if dialog.focus == MaterialFocus::Filter {
+            ui.rect(fx, fy, fw, 1.5, [0.42, 0.68, 0.92], screen);
+            ui.rect(fx, fy + fh - 1.5, fw, 1.5, [0.42, 0.68, 0.92], screen);
+        }
+        let filter_text = if dialog.filter.is_empty() {
+            if dialog.focus == MaterialFocus::Filter {
+                "Filter materials... _".to_owned()
+            } else {
+                "Filter materials... (Tab here, type to filter)".to_owned()
+            }
+        } else {
+            format!(
+                "Filter: {}{}",
+                dialog.filter,
+                if dialog.focus == MaterialFocus::Filter { "_" } else { "" }
+            )
+        };
+        let filter_text = fit(&filter_text, fw - 14.0, 0.90);
+        ui.text(
+            &filter_text,
+            fx + 7.0,
+            fy + 5.0,
+            0.90,
+            if dialog.focus == MaterialFocus::Filter || !dialog.filter.is_empty() {
+                [1.0, 0.94, 0.78]
+            } else {
+                [0.48, 0.56, 0.65]
+            },
+            screen,
+        );
+
+        let (lx, ly, lw, lh) = layout.library_rect;
+        ui.rect(lx, ly, lw, lh, [0.065, 0.08, 0.105], screen);
+        if dialog.focus == MaterialFocus::Library {
+            ui.rect(lx, ly, lw, 1.0, [0.36, 0.46, 0.58], screen);
+        }
+        if dialog.filtered.is_empty() {
+            let empty = if dialog.library.is_empty() {
+                "no materials scanned"
+            } else {
+                "no materials match filter"
+            };
+            ui.text(empty, lx + 10.0, ly + 10.0, 0.94, [1.0, 0.72, 0.52], screen);
+        }
+        let selected_replacement = dialog
+            .slots
+            .get(dialog.selected_slot)
+            .and_then(|slot| slot.replacement);
+        for row in 0..layout.library_rows {
+            let position = dialog.library_scroll + row;
+            let Some(&library_index) = dialog.filtered.get(position) else {
+                break;
+            };
+            let Some(entry) = dialog.library.get(library_index) else {
+                continue;
+            };
+            let row_y = ly + row as f32 * MATERIAL_ROW_H;
+            let selected = dialog.selected_material == Some(library_index);
+            let assigned = selected_replacement == Some(library_index);
+            if selected {
+                ui.rect(lx + 2.0, row_y + 1.0, lw - 4.0, MATERIAL_ROW_H - 2.0, [0.18, 0.24, 0.33], screen);
+                ui.rect(lx + 2.0, row_y + 1.0, 3.0, MATERIAL_ROW_H - 2.0, [0.62, 0.86, 1.0], screen);
+            } else if assigned {
+                ui.rect(lx + 2.0, row_y + 1.0, lw - 4.0, MATERIAL_ROW_H - 2.0, [0.12, 0.20, 0.15], screen);
+            }
+            let key = format!("{}|{}", entry.data_path, entry.source_label);
+            let fallback = materials::fallback_swatch(&entry.data_path);
+            let swatch = dialog.library_swatches.get(&key).unwrap_or(&fallback);
+            draw_material_swatch(ui, lx + 8.0, row_y + 6.0, 34.0, swatch, screen);
+            let name = if assigned {
+                format!("{}  [selected]", entry.name)
+            } else {
+                entry.name.clone()
+            };
+            let name = fit(&name, lw - 56.0, 0.94);
+            ui.text(
+                &name,
+                lx + 48.0,
+                row_y + 3.0,
+                0.94,
+                if assigned { [0.66, 0.96, 0.72] } else { [0.94, 0.96, 0.98] },
+                screen,
+            );
+            let diffuse_name = entry
+                .diffuse
+                .as_deref()
+                .and_then(|path| path.rsplit('/').next())
+                .unwrap_or("(no diffuse texture)");
+            let detail = format!("{}  |  {}", entry.source_label, diffuse_name);
+            let detail = fit(&detail, lw - 56.0, 0.76);
+            ui.text(&detail, lx + 48.0, row_y + 17.0, 0.76, [0.62, 0.70, 0.78], screen);
+            let format_label = if entry.format == "json" {
+                "JSON".to_owned()
+            } else {
+                entry.format.to_ascii_uppercase()
+            };
+            let format_line = format!(
+                "{}  |  {}  |  {} tex",
+                format_label,
+                entry.data_path,
+                entry.textures.len()
+            );
+            let format_line = fit(&format_line, lw - 56.0, 0.74);
+            ui.text(&format_line, lx + 48.0, row_y + 29.5, 0.74, [0.48, 0.55, 0.62], screen);
+        }
+
+        let mut footer = if dialog.message.is_empty() {
+            let replacement_count = dialog
+                .slots
+                .iter()
+                .filter(|slot| slot.replacement.is_some())
+                .count();
+            format!(
+                "New mod: '{}'  |  category: {}  |  slots: {}/{} assigned",
+                dialog.mod_base_name,
+                dialog.category,
+                replacement_count,
+                dialog.slots.len()
+            )
+        } else {
+            dialog.message.clone()
+        };
+        let footer_color = if dialog.message.is_empty() {
+            [0.62, 0.72, 0.82]
+        } else {
+            [1.0, 0.72, 0.50]
+        };
+        footer = fit(&footer, layout.width - 32.0, 0.86);
+        ui.text(&footer, layout.x + 16.0, layout.y + layout.height - 54.0, 0.86, footer_color, screen);
+
+        let (tx, ty, tw, th) = layout.toggle_rect;
+        ui.rect(
+            tx,
+            ty,
+            tw,
+            th,
+            if dialog.focus == MaterialFocus::InstallToggle {
+                [0.20, 0.27, 0.35]
+            } else if dialog.enable_in_profile {
+                [0.13, 0.22, 0.23]
+            } else {
+                [0.11, 0.13, 0.17]
+            },
+            screen,
+        );
+        let toggle_text = match (&dialog.install_profile, dialog.enable_in_profile) {
+            (Some(profile), true) => format!("[x] Install & enable in profile: {profile}"),
+            (Some(profile), false) => format!("[ ] Install mod only (do not enable in {profile})"),
+            (None, _) => "Install mod only (no FO4 profile to enable)".to_owned(),
+        };
+        let toggle_text = fit(&toggle_text, tw - 14.0, 0.86);
+        ui.text(
+            &toggle_text,
+            tx + 7.0,
+            ty + 6.0,
+            0.86,
+            if dialog.enable_in_profile {
+                [0.76, 0.94, 0.80]
+            } else {
+                [0.66, 0.72, 0.78]
+            },
+            screen,
+        );
+
+        let any_assigned = dialog.slots.iter().any(|slot| slot.replacement.is_some());
+        let (ax, ay, aw, ah) = layout.apply_rect;
+        ui.rect(
+            ax,
+            ay,
+            aw,
+            ah,
+            if !any_assigned {
+                [0.10, 0.13, 0.15]
+            } else if dialog.focus == MaterialFocus::Apply {
+                [0.26, 0.48, 0.34]
+            } else {
+                [0.16, 0.36, 0.24]
+            },
+            screen,
+        );
+        ui.text(
+            "APPLY & INSTALL",
+            ax + 12.0,
+            ay + 6.0,
+            0.92,
+            if any_assigned {
+                [0.86, 0.98, 0.88]
+            } else {
+                [0.44, 0.50, 0.52]
+            },
+            screen,
+        );
+        let (cx, cy, cw, ch) = layout.cancel_rect;
+        ui.rect(
+            cx,
+            cy,
+            cw,
+            ch,
+            if dialog.focus == MaterialFocus::Cancel {
+                [0.22, 0.25, 0.31]
+            } else {
+                [0.16, 0.19, 0.24]
+            },
+            screen,
+        );
+        ui.text("CANCEL", cx + 10.0, cy + 6.0, 0.92, [0.88, 0.92, 0.96], screen);
     }
 
     fn build_ui(&self, state: &WindowState) -> Vec<UiVertex> {
@@ -9596,11 +11033,13 @@ impl App {
                 .collect();
             ui.text(&note, x + 16.0, y + 118.0, 0.95, [0.55, 0.62, 0.68], screen);
         }
+        self.build_material_dialog_ui(&mut ui, state, screen);
         ui.font_scale = 1.0;
         ui.vertices
     }
 
     fn render(&mut self, state: &mut WindowState) {
+        self.ensure_material_dialog_swatches(state);
         let mvp = self.compute_mvp(state);
         let model = self.compute_model();
         let uniforms = Uniforms { mvp: mvp.to_cols_array_2d(), model: model.to_cols_array_2d() };
@@ -9789,6 +11228,10 @@ impl ApplicationHandler for App {
             self.args.open_batch = false;
             self.open_batch_dialog();
         }
+        if self.args.open_materials {
+            self.args.open_materials = false;
+            self.open_material_swap_dialog();
+        }
         self.state = Some(state);
     }
 
@@ -9814,6 +11257,7 @@ impl ApplicationHandler for App {
                 && self.fomod_dialog.is_none()
                 && self.mod_drag.is_none()
                 && self.nexus_dialog.is_none()
+                && self.material_dialog.is_none()
                 && self.mod_context.is_none()
                 && self.profile_context.is_none()
                 && self.mods_confirm.is_none()
@@ -9968,6 +11412,12 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
+                    if self.material_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_material_dialog_click(x, y, state);
+                        }
+                        return;
+                    }
                     if self.nexus_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_nexus_click(x, y, state);
@@ -10182,6 +11632,9 @@ impl App {
                                     }
                                     7 => self.open_collections_dialog(),
                                     8 => self.open_nexus_dialog(),
+                                    9 => {
+                                        self.open_material_swap_dialog();
+                                    }
                                     _ => {}
                                 }
                             } else if y >= self.mods_list_top(state.width) {
@@ -10439,6 +11892,32 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.material_dialog.is_some() {
+                    let layout = material_dialog_layout(state.width, state.height);
+                    let x = self.cursor.x as f32;
+                    let y = self.cursor.y as f32;
+                    if let Some(dialog) = self.material_dialog.as_mut() {
+                        let in_rect = |rect: (f32, f32, f32, f32)| {
+                            x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
+                        };
+                        if in_rect(layout.library_rect) {
+                            let max_scroll = dialog.filtered.len().saturating_sub(layout.library_rows);
+                            if dy < 0.0 {
+                                dialog.library_scroll = (dialog.library_scroll + 3).min(max_scroll);
+                            } else if dy > 0.0 {
+                                dialog.library_scroll = dialog.library_scroll.saturating_sub(3);
+                            }
+                        } else if in_rect(layout.slots_rect) {
+                            let max_scroll = dialog.slots.len().saturating_sub(layout.slots_rows);
+                            if dy < 0.0 {
+                                dialog.slot_scroll = (dialog.slot_scroll + 1).min(max_scroll);
+                            } else if dy > 0.0 {
+                                dialog.slot_scroll = dialog.slot_scroll.saturating_sub(1);
+                            }
+                        }
+                    }
+                    return;
+                }
                 if self.nexus_dialog.is_some() {
                     let layout = nexus_layout(state.width, state.height);
                     if let Some(dialog) = self.nexus_dialog.as_mut() {
@@ -10562,6 +12041,10 @@ impl App {
                     } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
                         event_loop.exit();
                     }
+                    return;
+                }
+                if self.material_dialog.is_some() {
+                    self.handle_material_dialog_key(&key, state);
                     return;
                 }
                 if self.nexus_dialog.is_some() {
@@ -11111,6 +12594,10 @@ impl App {
                             self.settings.mods_font_px = 14.0;
                             self.save_settings();
                             self.mods_status = "mods font size: 14px (default)".to_owned();
+                            return;
+                        }
+                        "m" => {
+                            self.open_material_swap_dialog();
                             return;
                         }
                         "l" => {
@@ -12066,6 +13553,7 @@ fn main() {
         controls_scroll: 0,
         build_dialog: None,
         batch_dialog: None,
+        material_dialog: None,
         workspace: start_workspace,
         profiles: Vec::new(),
         mods: Vec::new(),
@@ -12401,6 +13889,23 @@ mod tests {
         assert!(BatchDialog::field_label(5).contains("raw"));
         assert_eq!(BatchDialog::field_label(8), "BUILD BATCH");
         assert_eq!(BatchDialog::field_label(9), "CANCEL");
+    }
+
+    #[test]
+    fn material_dialog_layout_fits_small_and_large_windows() {
+        for (width, height) in [(640.0, 480.0), (1280.0, 800.0)] {
+            let layout = material_dialog_layout(width, height);
+            assert!(layout.x >= 0.0 && layout.y >= 0.0);
+            assert!(layout.x + layout.width <= width + 0.01);
+            assert!(layout.y + layout.height <= height + 0.01);
+            assert!(layout.slots_rows >= 1 && layout.library_rows >= 1);
+            assert!(
+                layout.slots_rect.0 + layout.slots_rect.2
+                    <= layout.filter_rect.0 + 0.01
+            );
+            assert!(layout.apply_rect.0 >= layout.toggle_rect.0 + layout.toggle_rect.2 - 0.01);
+            assert!(layout.cancel_rect.0 + layout.cancel_rect.2 <= layout.x + layout.width);
+        }
     }
 
     #[test]

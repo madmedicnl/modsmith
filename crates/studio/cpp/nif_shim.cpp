@@ -292,6 +292,50 @@ int ms_nif_get_shape_textures(MsNif* handle, uint32_t index, char* out, size_t o
 	return 0;
 }
 
+int ms_nif_get_shape_material(MsNif* handle, uint32_t index, char* out, size_t out_len, char* err, size_t err_len) {
+	if (!handle || !out || out_len == 0) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	out[0] = '\0';
+	auto shapes = handle->file.GetShapes();
+	if (index >= shapes.size()) {
+		ms_set_error(err, err_len, "shape index out of range");
+		return -1;
+	}
+	NiShader* shader = handle->file.GetShader(shapes[index]);
+	if (!shader) {
+		return 0;
+	}
+	std::string material = shader->GetWetMaterialName();
+	std::snprintf(out, out_len, "%s", material.c_str());
+	return 0;
+}
+
+int ms_nif_set_shape_material(MsNif* handle, uint32_t index, const char* material, char* err, size_t err_len) {
+	if (!handle || !material) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	auto shapes = handle->file.GetShapes();
+	if (index >= shapes.size()) {
+		ms_set_error(err, err_len, "shape index out of range");
+		return -1;
+	}
+	NiShader* shader = handle->file.GetShader(shapes[index]);
+	if (!shader) {
+		ms_set_error(err, err_len, "shape has no shader property");
+		return -1;
+	}
+	auto* lighting = dynamic_cast<BSLightingShaderProperty*>(shader);
+	if (!lighting) {
+		ms_set_error(err, err_len, "shape shader is not BSLightingShaderProperty");
+		return -1;
+	}
+	lighting->rootMaterialName.get() = material;
+	return 0;
+}
+
 int ms_nif_set_bodytri(MsNif* handle, const char* tri_path, int to_root, char* err, size_t err_len) {
 	if (!handle || !tri_path) {
 		ms_set_error(err, err_len, "invalid argument");

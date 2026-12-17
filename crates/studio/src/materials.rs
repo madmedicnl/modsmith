@@ -1,0 +1,1082 @@
+//! Fallout 4 material library and static material swaps.
+//!
+//! FO4 meshes reference `.bgsm`/`.bgem` material files through the
+//! `BSLightingShaderProperty` root material name. A static material swap can
+//! therefore be applied without a plugin: copy the NIF, rewrite the material
+//! path of the chosen shapes, and package the replacement material (plus its
+//! textures) as a mod. This module handles scanning the material library,
+//! parsing BGSM/BGEM (binary and Material Editor JSON), previewing diffuse
+//! textures, and producing the swapped NIF / mod zip.
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::StudioError;
+use crate::assets::AssetResolver;
+use crate::dds;
+use crate::nif::NifFile;
+
+/// Root directory that contains a `Materials/` folder (a mod root, game Data
+/// directory, or a loose data folder).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialRoot {
+    pub label: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialEntry {
+    pub name: String,
+    /// Data-relative path using forward slashes, e.g. `Materials/Armor/X.bgsm`.
+    pub data_path: String,
+    /// `bgsm`, `bgem` or `json`.
+    pub format: String,
+    pub source_label: String,
+    pub source_path: String,
+    pub root_path: String,
+    pub diffuse: Option<String>,
+    pub normal: Option<String>,
+    pub specular: Option<String>,
+    /// All texture references, normalised Data-relative (`Textures/...`).
+    pub textures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialSlot {
+    pub shape: String,
+    /// Raw material reference in the NIF (may be empty for texture-set-only shapes).
+    pub material: String,
+    pub normalized_material: Option<String>,
+    pub texture_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialAssignment {
+    /// `*`, a shape name, a material path (raw or normalised) to replace.
+    pub select: String,
+    /// Replacement material Data path (`Materials/...bgsm|bgem`).
+    pub replacement: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwappedShape {
+    pub shape: String,
+    pub original_material: String,
+    pub original_normalized: Option<String>,
+    pub new_material: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NifSwapReport {
+    pub source: String,
+    pub output: String,
+    pub swapped: Vec<SwappedShape>,
+    pub unmatched: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MaterialBundleReport {
+    pub materials_copied: Vec<String>,
+    pub textures_copied: Vec<String>,
+    pub missing_textures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialSwapBuildReport {
+    pub mesh_path: String,
+    pub files: Vec<String>,
+    pub swap: NifSwapReport,
+    pub materials: Vec<String>,
+    pub textures: Vec<String>,
+    pub missing_textures: Vec<String>,
+}
+
+fn find_child_ci(dir: &Path, wanted: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut fallback = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == wanted && entry.path().is_dir() {
+            return Some(entry.path());
+        }
+        if name.eq_ignore_ascii_case(wanted) && entry.path().is_dir() && fallback.is_none() {
+            fallback = Some(entry.path());
+        }
+    }
+    fallback
+}
+
+fn collect_material_dirs(root: &Path) -> Vec<PathBuf> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    if root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("materials"))
+    {
+        return vec![root.to_path_buf()];
+    }
+    if let Some(materials) = find_child_ci(root, "materials") {
+        return vec![materials];
+    }
+    // Some loose folders are wrapper directories with Materials a few levels down.
+    let mut found = Vec::new();
+    let mut queue = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = queue.pop() {
+        if depth > 4 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.eq_ignore_ascii_case("materials") {
+                found.push(entry.path());
+            } else if depth < 4
+                && !name.eq_ignore_ascii_case("textures")
+                && !name.eq_ignore_ascii_case("meshes")
+                && !name.eq_ignore_ascii_case("scripts")
+            {
+                queue.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    found
+}
+
+fn visit_materials(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 20 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            visit_materials(&path, out, depth + 1);
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("bgsm") || ext.eq_ignore_ascii_case("bgem"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Convert a material reference (NIF or plugin style, any slash/casing/prefix)
+/// into the canonical Data-relative `Materials/...` path.
+pub fn normalize_material_data_path(raw: &str) -> Option<String> {
+    let normalized = raw.trim().replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let relative = if let Some(pos) = lower.rfind("materials/") {
+        &trimmed[pos + "materials/".len()..]
+    } else if let Some(rest) = lower.strip_prefix("data/") {
+        &trimmed[trimmed.len() - rest.len()..]
+    } else {
+        trimmed
+    };
+    let relative = relative.trim_matches('/');
+    if relative.is_empty() {
+        return None;
+    }
+    Some(format!("Materials/{relative}"))
+}
+
+/// NIF shader material reference (backslash form with `Materials\` prefix).
+pub fn nif_material_path(data_path: &str) -> Result<String, StudioError> {
+    let normalized = normalize_material_data_path(data_path)
+        .ok_or_else(|| StudioError::Invalid("material path is empty".to_owned()))?;
+    let lower = normalized.to_ascii_lowercase();
+    if !(lower.ends_with(".bgsm") || lower.ends_with(".bgem")) {
+        return Err(StudioError::Invalid(format!(
+            "replacement material must be .bgsm or .bgem: {data_path}"
+        )));
+    }
+    Ok(normalized.replace('/', "\\"))
+}
+
+/// Convert a texture path stored in a BGSM/BGEM to Data-relative `Textures/...`.
+pub fn normalize_texture_path(raw: &str) -> Option<String> {
+    let normalized = raw.trim().replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let relative = if let Some(pos) = lower.rfind("textures/") {
+        &trimmed[pos + "textures/".len()..]
+    } else {
+        trimmed
+    };
+    let relative = relative.trim_matches('/');
+    if relative.is_empty() {
+        return None;
+    }
+    Some(format!("Textures/{relative}"))
+}
+
+fn material_data_path_from_file(file: &Path) -> String {
+    let mut components: Vec<String> = file
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if let Some(index) = components
+        .iter()
+        .rposition(|component| component.eq_ignore_ascii_case("materials"))
+    {
+        components.drain(0..=index);
+        return format!("Materials/{}", components.join("/"));
+    }
+    let name = file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "material.bgsm".to_owned());
+    format!("Materials/{name}")
+}
+
+fn material_root_from_file(file: &Path) -> PathBuf {
+    let mut current = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    while !current.as_os_str().is_empty() {
+        let is_materials = current
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("materials"));
+        if is_materials {
+            return current.parent().map(Path::to_path_buf).unwrap_or_default();
+        }
+        current = current.parent().map(Path::to_path_buf).unwrap_or_default();
+    }
+    file.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn parse_binary_material_strings(data: &[u8]) -> Vec<String> {
+    let limit = data.len().min(400);
+    let mut start = None;
+    'outer: for offset in 8..limit.saturating_sub(8) {
+        let Some(len) = read_u32_le(data, offset) else {
+            continue;
+        };
+        let len = len as usize;
+        if !(5..=260).contains(&len) || offset + 4 + len > data.len() {
+            continue;
+        }
+        let raw = &data[offset + 4..offset + 4 + len];
+        if raw.last() != Some(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&raw[..len - 1]) else {
+            continue;
+        };
+        if text.to_ascii_lowercase().contains(".dds")
+            && text.chars().all(|ch| (32..127).contains(&(ch as u32)))
+        {
+            start = Some(offset);
+            break 'outer;
+        }
+    }
+    let Some(mut offset) = start else {
+        return Vec::new();
+    };
+    let mut strings = Vec::new();
+    while offset + 4 <= data.len() {
+        let Some(len) = read_u32_le(data, offset) else {
+            break;
+        };
+        let len = len as usize;
+        if !(1..=260).contains(&len) || offset + 4 + len > data.len() {
+            break;
+        }
+        let raw = &data[offset + 4..offset + 4 + len];
+        if raw.last() != Some(&0) {
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(&raw[..len - 1]) else {
+            break;
+        };
+        if text.chars().any(|ch| !(32..127).contains(&(ch as u32))) {
+            break;
+        }
+        strings.push(text.to_owned());
+        offset += 4 + len;
+    }
+    strings
+}
+
+fn pick_suffix(textures: &[String], suffix: &str) -> Option<String> {
+    textures.iter().find_map(|path| {
+        let lower = path.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".dds").unwrap_or(&lower);
+        stem.ends_with(suffix).then(|| path.clone())
+    })
+}
+
+fn parse_material_bytes(data: &[u8], format: &str) -> (Option<String>, Option<String>, Option<String>, Vec<String>) {
+    let trimmed = data
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .map(|index| &data[index..])
+        .unwrap_or(data);
+    if trimmed.first() == Some(&b'{') {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(trimmed) {
+            let mut all = Vec::new();
+            if let Some(object) = value.as_object() {
+                for key in [
+                    "sDiffuseTexture",
+                    "sNormalTexture",
+                    "sSmoothSpecTexture",
+                    "sSpecularTexture",
+                    "sGreyscaleTexture",
+                    "sGlowTexture",
+                    "sEnvmapTexture",
+                    "sDisplacementTexture",
+                    "sWrinklesTexture",
+                    "sInnerLayerTexture",
+                ] {
+                    if let Some(text) = object.get(key).and_then(|value| value.as_str())
+                        && let Some(normalized) = normalize_texture_path(text)
+                        && !all.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&normalized))
+                    {
+                        all.push(normalized);
+                    }
+                }
+            }
+            let diffuse = value
+                .get("sDiffuseTexture")
+                .and_then(|value| value.as_str())
+                .and_then(normalize_texture_path)
+                .or_else(|| pick_suffix(&all, "_d"))
+                .or_else(|| all.first().cloned());
+            let normal = value
+                .get("sNormalTexture")
+                .and_then(|value| value.as_str())
+                .and_then(normalize_texture_path)
+                .or_else(|| pick_suffix(&all, "_n"));
+            let specular = value
+                .get("sSmoothSpecTexture")
+                .and_then(|value| value.as_str())
+                .and_then(normalize_texture_path)
+                .or_else(|| {
+                    value
+                        .get("sSpecularTexture")
+                        .and_then(|value| value.as_str())
+                        .and_then(normalize_texture_path)
+                })
+                .or_else(|| pick_suffix(&all, "_s"));
+            return (diffuse, normal, specular, all);
+        }
+        return (None, None, None, Vec::new());
+    }
+    let raw_strings = parse_binary_material_strings(data);
+    let mut ordered = Vec::new();
+    for raw in raw_strings {
+        if let Some(normalized) = normalize_texture_path(&raw) {
+            ordered.push(normalized);
+        }
+    }
+    let mut all = Vec::new();
+    for normalized in &ordered {
+        if !all.iter().any(|existing: &String| existing.eq_ignore_ascii_case(normalized)) {
+            all.push(normalized.clone());
+        }
+    }
+    if format.eq_ignore_ascii_case("bgem") {
+        let diffuse = pick_suffix(&all, "_d").or_else(|| ordered.first().cloned());
+        let normal = pick_suffix(&all, "_n");
+        let specular = pick_suffix(&all, "_s");
+        (diffuse, normal, specular, all)
+    } else {
+        // BGSM binary order: diffuse, normal, smooth-spec, greyscale, ...
+        let diffuse = ordered.first().cloned();
+        let normal = ordered.get(1).cloned().or_else(|| pick_suffix(&all, "_n"));
+        let specular = ordered.get(2).cloned().or_else(|| pick_suffix(&all, "_s"));
+        (diffuse, normal, specular, all)
+    }
+}
+
+fn parse_material_file(path: &Path, label: &str, root: &Path) -> Result<MaterialEntry, StudioError> {
+    let bytes = std::fs::read(path)?;
+    let raw_format = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "bgsm".to_owned());
+    let trimmed = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .map(|index| &bytes[index..])
+        .unwrap_or(&bytes);
+    let (diffuse, normal, specular, textures) = parse_material_bytes(&bytes, &raw_format);
+    let format = if trimmed.first() == Some(&b'{') {
+        "json".to_owned()
+    } else {
+        raw_format
+    };
+    let data_path = material_data_path_from_file(path);
+    let name = Path::new(&data_path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| data_path.clone());
+    Ok(MaterialEntry {
+        name,
+        data_path,
+        format,
+        source_label: label.to_owned(),
+        source_path: path.display().to_string(),
+        root_path: root.display().to_string(),
+        diffuse,
+        normal,
+        specular,
+        textures,
+    })
+}
+
+/// Scan all material roots for `.bgsm`/`.bgem` files (binary or JSON).
+pub fn scan_materials(roots: &[MaterialRoot]) -> Vec<MaterialEntry> {
+    let mut files: Vec<(MaterialRoot, PathBuf)> = Vec::new();
+    for root in roots {
+        let mut material_dirs = collect_material_dirs(&root.path);
+        material_dirs.sort();
+        material_dirs.dedup();
+        for material_dir in material_dirs {
+            let mut found = Vec::new();
+            visit_materials(&material_dir, &mut found, 0);
+            for file in found {
+                files.push((root.clone(), file));
+            }
+        }
+    }
+    let mut entries: Vec<MaterialEntry> = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    for (root, file) in files {
+        let key = (
+            material_data_path_from_file(&file).to_ascii_lowercase(),
+            file.display().to_string(),
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Ok(entry) = parse_material_file(&file, &root.label, &root.path) {
+            entries.push(entry);
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.data_path.to_ascii_lowercase().cmp(&b.data_path.to_ascii_lowercase()))
+            .then_with(|| a.source_label.cmp(&b.source_label))
+    });
+    entries
+}
+
+/// Filter material entries by name/path/source label/texture path (all terms must match).
+pub fn filter_materials<'a>(entries: &'a [MaterialEntry], query: &str) -> Vec<&'a MaterialEntry> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|term| term.to_ascii_lowercase())
+        .collect();
+    if terms.is_empty() {
+        return entries.iter().collect();
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            let haystack = format!(
+                "{} {} {} {} {}",
+                entry.name,
+                entry.data_path,
+                entry.source_label,
+                entry.diffuse.as_deref().unwrap_or(""),
+                entry.textures.join(" ")
+            )
+            .to_ascii_lowercase();
+            terms.iter().all(|term| haystack.contains(term))
+        })
+        .collect()
+}
+
+/// Resolve a user/CLI material specification: an existing file path, a
+/// Data-relative path, or an unambiguous material name from `library`.
+pub fn resolve_material(library: &[MaterialEntry], spec: &str) -> Result<MaterialEntry, StudioError> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(StudioError::Invalid("material name/path is empty".to_owned()));
+    }
+    let path = Path::new(spec);
+    if path.is_file() {
+        let root = material_root_from_file(path);
+        return parse_material_file(path, "local", &root);
+    }
+    let lower = spec.to_ascii_lowercase();
+    let looks_like_path = lower.ends_with(".bgsm")
+        || lower.ends_with(".bgem")
+        || spec.contains('/')
+        || spec.contains('\\');
+    if looks_like_path {
+        let normalized = normalize_material_data_path(spec).ok_or_else(|| {
+            StudioError::Invalid(format!("invalid material path '{spec}'"))
+        })?;
+        if let Some(entry) = library
+            .iter()
+            .find(|entry| entry.data_path.eq_ignore_ascii_case(&normalized))
+        {
+            return Ok(entry.clone());
+        }
+        // A relative/absolute path that exists but was skipped by the extension
+        // check above.
+        if Path::new(&normalized).is_file() {
+            let root = material_root_from_file(Path::new(&normalized));
+            return parse_material_file(Path::new(&normalized), "local", &root);
+        }
+        return Err(StudioError::Invalid(format!(
+            "material '{normalized}' not found in the scanned material library"
+        )));
+    }
+    let matches: Vec<&MaterialEntry> = library
+        .iter()
+        .filter(|entry| {
+            entry.name.eq_ignore_ascii_case(spec)
+                || Path::new(&entry.data_path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(spec))
+        })
+        .collect();
+    match matches.len() {
+        0 => Err(StudioError::Invalid(format!(
+            "material '{spec}' not found (use a file path, Materials/... path, or exact material name)"
+        ))),
+        1 => Ok(matches[0].clone()),
+        count => {
+            let sample = matches
+                .iter()
+                .take(5)
+                .map(|entry| entry.data_path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(StudioError::Invalid(format!(
+                "material name '{spec}' is ambiguous ({count} matches: {sample}...); use the full Materials/... path"
+            )))
+        }
+    }
+}
+
+/// List material slots (shape, shader material, texture paths) of a NIF.
+pub fn inspect_nif_materials(path: &Path) -> Result<Vec<MaterialSlot>, StudioError> {
+    let nif = NifFile::open(path)?;
+    let names = nif.shape_names()?;
+    let mut slots = Vec::new();
+    for (index, shape) in names.into_iter().enumerate() {
+        let material = nif.shape_material(index as u32).unwrap_or_default();
+        let normalized_material = normalize_material_data_path(&material);
+        let texture_paths = nif.shape_texture_paths(index as u32).unwrap_or_default();
+        slots.push(MaterialSlot {
+            shape,
+            material,
+            normalized_material,
+            texture_paths,
+        });
+    }
+    Ok(slots)
+}
+
+fn assignment_matches(assignment: &MaterialAssignment, shape: &str, raw: &str, normalized: Option<&str>) -> bool {
+    if assignment.select.trim() == "*" {
+        return true;
+    }
+    if assignment.select.eq_ignore_ascii_case(shape) || assignment.select.eq_ignore_ascii_case(raw) {
+        return true;
+    }
+    if let (Some(select_norm), Some(norm)) = (
+        normalize_material_data_path(&assignment.select),
+        normalized,
+    ) && select_norm.eq_ignore_ascii_case(norm)
+    {
+        return true;
+    }
+    false
+}
+
+/// Copy `source` to `dest` while rewriting matching shapes' material paths.
+pub fn write_swapped_nif(
+    source: &Path,
+    dest: &Path,
+    assignments: &[MaterialAssignment],
+) -> Result<NifSwapReport, StudioError> {
+    if assignments.is_empty() {
+        return Err(StudioError::Invalid(
+            "no material swap assignments provided".to_owned(),
+        ));
+    }
+    let nif = NifFile::open(source)?;
+    let names = nif.shape_names()?;
+    let mut swapped = Vec::new();
+    let mut used = vec![false; assignments.len()];
+    for (index, shape) in names.iter().enumerate() {
+        let raw = nif.shape_material(index as u32).unwrap_or_default();
+        let normalized = normalize_material_data_path(&raw);
+        let Some((assignment_index, assignment)) = assignments
+            .iter()
+            .enumerate()
+            .find(|(_, assignment)| {
+                assignment_matches(assignment, shape, &raw, normalized.as_deref())
+            })
+        else {
+            continue;
+        };
+        let new_material = nif_material_path(&assignment.replacement)?;
+        nif.set_shape_material(index as u32, &new_material)?;
+        used[assignment_index] = true;
+        swapped.push(SwappedShape {
+            shape: shape.clone(),
+            original_material: raw,
+            original_normalized: normalized,
+            new_material,
+        });
+    }
+    if swapped.is_empty() {
+        return Err(StudioError::Invalid(format!(
+            "no shape in {} matched the material assignment(s)",
+            source.display()
+        )));
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    nif.save_to(dest)?;
+    let unmatched = assignments
+        .iter()
+        .zip(used)
+        .filter(|(_, used)| !used)
+        .map(|(assignment, _)| assignment.select.clone())
+        .collect();
+    Ok(NifSwapReport {
+        source: source.display().to_string(),
+        output: dest.display().to_string(),
+        swapped,
+        unmatched,
+    })
+}
+
+/// Compute a 4x4 average-colour swatch from a Data-relative diffuse texture path.
+pub fn texture_swatch(texture_path: &str, resolver: &AssetResolver) -> Option<Vec<[u8; 3]>> {
+    let bytes = resolver.read(texture_path).ok()??;
+    let (width, height, rgba) = dds::decode_dds(&bytes).ok()?;
+    let width = width as usize;
+    let height = height as usize;
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return None;
+    }
+    const GRID: usize = 4;
+    let mut grid = Vec::with_capacity(GRID * GRID);
+    for gy in 0..GRID {
+        for gx in 0..GRID {
+            let x0 = gx * width / GRID;
+            let x1 = ((gx + 1) * width / GRID).max(x0 + 1).min(width);
+            let y0 = gy * height / GRID;
+            let y1 = ((gy + 1) * height / GRID).max(y0 + 1).min(height);
+            let mut sum = [0u64; 3];
+            let mut count = 0u64;
+            let step_x = ((x1 - x0) / 4).max(1);
+            let step_y = ((y1 - y0) / 4).max(1);
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    let index = (y * width + x) * 4;
+                    sum[0] += rgba[index] as u64;
+                    sum[1] += rgba[index + 1] as u64;
+                    sum[2] += rgba[index + 2] as u64;
+                    count += 1;
+                    x += step_x;
+                }
+                y += step_y;
+            }
+            if count == 0 {
+                grid.push([32, 36, 44]);
+                continue;
+            }
+            let divisor = count.max(1);
+            grid.push([
+                (sum[0] / divisor) as u8,
+                (sum[1] / divisor) as u8,
+                (sum[2] / divisor) as u8,
+            ]);
+        }
+    }
+    Some(grid)
+}
+
+/// Compute a 4x4 average-colour swatch from the material's diffuse texture.
+pub fn material_swatch(entry: &MaterialEntry, resolver: &AssetResolver) -> Option<Vec<[u8; 3]>> {
+    let diffuse = entry.diffuse.as_ref()?;
+    texture_swatch(diffuse, resolver)
+}
+
+/// Deterministic fallback swatch when the diffuse texture is missing or uses an
+/// unsupported compression format (e.g. BC7).
+pub fn fallback_swatch(seed: &str) -> Vec<[u8; 3]> {
+    let mut hash: u32 = 0x811C_9DC5;
+    for byte in seed.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let base = [
+        70 + (hash & 0x7F) as u8,
+        70 + ((hash >> 8) & 0x7F) as u8,
+        70 + ((hash >> 16) & 0x7F) as u8,
+    ];
+    let mut grid = Vec::with_capacity(16);
+    for index in 0..16 {
+        let shade = 0.75 + (index % 4) as f32 * 0.06 + (index / 4) as f32 * 0.04;
+        grid.push([
+            (base[0] as f32 * shade).min(255.0) as u8,
+            (base[1] as f32 * shade).min(255.0) as u8,
+            (base[2] as f32 * shade).min(255.0) as u8,
+        ]);
+    }
+    grid
+}
+
+/// Copy replacement material files and their referenced textures into
+/// `dest_root` (a Data-layout root, e.g. `.../Data`).
+pub fn bundle_material_assets(
+    entries: &[MaterialEntry],
+    resolver: &AssetResolver,
+    dest_root: &Path,
+) -> Result<MaterialBundleReport, StudioError> {
+    let mut report = MaterialBundleReport::default();
+    let mut seen_materials = HashSet::new();
+    let mut seen_textures = HashSet::new();
+    for entry in entries {
+        if !seen_materials.insert(entry.data_path.to_ascii_lowercase()) {
+            continue;
+        }
+        let source = Path::new(&entry.source_path);
+        let dest = dest_root.join(&entry.data_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(source, &dest)?;
+        report.materials_copied.push(entry.data_path.clone());
+        for texture in &entry.textures {
+            if !seen_textures.insert(texture.to_ascii_lowercase()) {
+                continue;
+            }
+            match resolver.read(texture)? {
+                Some(bytes) => {
+                    let dest = dest_root.join(texture);
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&dest, &bytes)?;
+                    report.textures_copied.push(texture.clone());
+                }
+                None => report.missing_textures.push(texture.clone()),
+            }
+        }
+    }
+    report.materials_copied.sort();
+    report.textures_copied.sort();
+    report.missing_textures.sort();
+    Ok(report)
+}
+
+fn safe_data_relative(path: &str, fallback_prefix: &str) -> Result<String, StudioError> {
+    let normalized = path.trim().replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    if trimmed.is_empty()
+        || trimmed.split('/').any(|part| part == ".." || part == ".")
+        || trimmed.contains(':')
+    {
+        return Err(StudioError::Invalid(format!(
+            "invalid Data-relative path '{path}'"
+        )));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data/") {
+        return Ok(trimmed["data/".len()..].to_owned());
+    }
+    if lower.starts_with(&fallback_prefix.to_ascii_lowercase()) {
+        return Ok(trimmed.to_owned());
+    }
+    Ok(format!("{fallback_prefix}{trimmed}"))
+}
+
+/// Normalize a mesh path for a generated mod (`Meshes/...nif`).
+pub fn normalize_mesh_path(path: &str) -> Result<String, StudioError> {
+    let safe = safe_data_relative(path, "Meshes/")?;
+    if !safe.to_ascii_lowercase().ends_with(".nif") {
+        return Err(StudioError::Invalid(format!(
+            "mesh path must end with .nif: {path}"
+        )));
+    }
+    if safe.matches('/').count() == 0 {
+        return Ok(format!("Meshes/{safe}"));
+    }
+    let first = safe.split('/').next().unwrap_or("");
+    if first.eq_ignore_ascii_case("meshes") {
+        Ok(safe)
+    } else {
+        Ok(format!("Meshes/{safe}"))
+    }
+}
+
+/// Build a Data-layout zip for a static material swap: the modified NIF,
+/// replacement material file(s), and (unless disabled) their textures.
+pub fn build_material_swap_zip(
+    zip_path: &Path,
+    source_nif: &Path,
+    mesh_path: &str,
+    assignments: &[MaterialAssignment],
+    entries: &[MaterialEntry],
+    resolver: &AssetResolver,
+    bundle_textures: bool,
+) -> Result<MaterialSwapBuildReport, StudioError> {
+    let mesh_path = normalize_mesh_path(mesh_path)?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "modsmith-material-swap-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&temp_dir)?;
+    let temp_nif = temp_dir.join("swapped.nif");
+    let swap = match write_swapped_nif(source_nif, &temp_nif, assignments) {
+        Ok(mut report) => {
+            report.output = format!("Data/{mesh_path}");
+            report
+        }
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            return Err(error);
+        }
+    };
+    let mut files = Vec::new();
+    let mut materials = Vec::new();
+    let mut textures = Vec::new();
+    let mut missing_textures = Vec::new();
+    let zip_result = (|| -> Result<(), StudioError> {
+        let file = std::fs::File::create(zip_path)?;
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut add_bytes = |writer: &mut zip::ZipWriter<std::fs::File>, rel: &str, bytes: &[u8]| -> Result<(), StudioError> {
+            writer
+                .start_file(format!("Data/{rel}"), options)
+                .map_err(|error| StudioError::Io(format!("zip entry {rel}: {error}")))?;
+            std::io::Write::write_all(writer, bytes)?;
+            files.push(rel.to_owned());
+            Ok(())
+        };
+        let swapped_bytes = std::fs::read(&temp_nif)?;
+        add_bytes(&mut writer, &mesh_path, &swapped_bytes)?;
+        let mut seen_materials = HashSet::new();
+        let mut seen_textures = HashSet::new();
+        for entry in entries {
+            if !seen_materials.insert(entry.data_path.to_ascii_lowercase()) {
+                continue;
+            }
+            let bytes = std::fs::read(&entry.source_path)?;
+            let rel = normalize_material_data_path(&entry.data_path)
+                .ok_or_else(|| StudioError::Invalid("invalid material data path".to_owned()))?;
+            add_bytes(&mut writer, &rel, &bytes)?;
+            materials.push(rel);
+            if bundle_textures {
+                for texture in &entry.textures {
+                    if !seen_textures.insert(texture.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    match resolver.read(texture)? {
+                        Some(bytes) => {
+                            let rel = normalize_texture_path(texture)
+                                .ok_or_else(|| StudioError::Invalid("invalid texture path".to_owned()))?;
+                            add_bytes(&mut writer, &rel, &bytes)?;
+                            textures.push(rel);
+                        }
+                        None => missing_textures.push(texture.clone()),
+                    }
+                }
+            }
+        }
+        writer
+            .finish()
+            .map_err(|error| StudioError::Io(format!("finish zip: {error}")))?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    zip_result?;
+    materials.sort();
+    textures.sort();
+    missing_textures.sort();
+    files.sort();
+    Ok(MaterialSwapBuildReport {
+        mesh_path,
+        files,
+        swap,
+        materials,
+        textures,
+        missing_textures,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "modsmith-materials-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn json_material(diffuse: &str, normal: &str, specular: &str) -> Vec<u8> {
+        format!(
+            r#"{{"sDiffuseTexture":"{diffuse}","sNormalTexture":"{normal}","sSmoothSpecTexture":"{specular}"}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn normalizes_material_and_texture_paths() {
+        assert_eq!(
+            normalize_material_data_path(r"Data\Materials\Armor\Coat.BGSM").as_deref(),
+            Some("Materials/Armor/Coat.BGSM")
+        );
+        assert_eq!(
+            normalize_material_data_path("Armor/Coat.bgsm").as_deref(),
+            Some("Materials/Armor/Coat.bgsm")
+        );
+        assert_eq!(
+            normalize_texture_path(r"Data\Textures\Actors\Body_d.dds").as_deref(),
+            Some("Textures/Actors/Body_d.dds")
+        );
+        assert_eq!(
+            normalize_texture_path("Actors/Body_n.dds").as_deref(),
+            Some("Textures/Actors/Body_n.dds")
+        );
+        assert_eq!(
+            nif_material_path("Materials/Armor/Coat.BGSM").unwrap(),
+            r"Materials\Armor\Coat.BGSM"
+        );
+        assert!(nif_material_path("Materials/Armor/Coat.txt").is_err());
+    }
+
+    #[test]
+    fn parses_binary_bgsm_strings() {
+        // Minimal BGSM-like prefix with three length-prefixed texture strings.
+        let mut bytes = vec![0u8; 65];
+        bytes[0..4].copy_from_slice(b"BGSM");
+        for text in [
+            "Actors/Character/Body_d.dds",
+            "Actors/Character/Body_n.dds",
+            "Actors/Character/Body_s.dds",
+        ] {
+            let len = (text.len() + 1) as u32;
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.push(0);
+        }
+        let (diffuse, normal, specular, all) = parse_material_bytes(&bytes, "bgsm");
+        assert_eq!(diffuse.as_deref(), Some("Textures/Actors/Character/Body_d.dds"));
+        assert_eq!(normal.as_deref(), Some("Textures/Actors/Character/Body_n.dds"));
+        assert_eq!(specular.as_deref(), Some("Textures/Actors/Character/Body_s.dds"));
+        assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn scans_json_and_binary_materials_with_roots() {
+        let dir = temp_dir("scan");
+        let mod_a = dir.join("Mod A");
+        std::fs::create_dir_all(mod_a.join("Materials/Armor")).unwrap();
+        std::fs::write(
+            mod_a.join("Materials/Armor/Coat.bgsm"),
+            json_material("Armor/Coat_d.dds", "Armor/Coat_n.dds", "Armor/Coat_s.dds"),
+        )
+        .unwrap();
+        let mod_b = dir.join("Mod B");
+        std::fs::create_dir_all(mod_b.join("materials/Armor")).unwrap();
+        let mut binary = vec![0u8; 65];
+        binary[0..4].copy_from_slice(b"BGSM");
+        let text = "Armor/Skin_d.dds";
+        binary.extend_from_slice(&((text.len() + 1) as u32).to_le_bytes());
+        binary.extend_from_slice(text.as_bytes());
+        binary.push(0);
+        std::fs::write(mod_b.join("materials/Armor/Skin.bgsm"), binary).unwrap();
+        let roots = vec![
+            MaterialRoot { label: "Mod A".to_owned(), path: mod_a },
+            MaterialRoot { label: "Mod B".to_owned(), path: mod_b },
+        ];
+        let entries = scan_materials(&roots);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "Coat");
+        assert_eq!(entries[0].data_path, "Materials/Armor/Coat.bgsm");
+        assert_eq!(entries[0].format, "json");
+        assert_eq!(entries[0].source_label, "Mod A");
+        assert_eq!(entries[0].diffuse.as_deref(), Some("Textures/Armor/Coat_d.dds"));
+        assert_eq!(entries[1].name, "Skin");
+        assert_eq!(entries[1].diffuse.as_deref(), Some("Textures/Armor/Skin_d.dds"));
+        assert_eq!(entries[1].normal, None);
+        assert_eq!(entries[1].specular, None);
+        assert_eq!(filter_materials(&entries, "coat armor").len(), 1);
+        assert_eq!(resolve_material(&entries, "Coat").unwrap().data_path, "Materials/Armor/Coat.bgsm");
+        assert_eq!(
+            resolve_material(&entries, "materials/armor/skin.bgsm").unwrap().name,
+            "Skin"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_mesh_paths() {
+        assert_eq!(normalize_mesh_path("Meshes\\Armor\\Coat.nif").unwrap(), "Meshes/Armor/Coat.nif");
+        assert_eq!(normalize_mesh_path("Armor/Coat.nif").unwrap(), "Meshes/Armor/Coat.nif");
+        assert_eq!(normalize_mesh_path("Data/Meshes/Armor/Coat.nif").unwrap(), "Meshes/Armor/Coat.nif");
+        assert!(normalize_mesh_path("../evil.nif").is_err());
+        assert!(normalize_mesh_path("Meshes/Armor/Coat.txt").is_err());
+    }
+
+    #[test]
+    fn fallback_swatch_is_deterministic() {
+        assert_eq!(fallback_swatch("Armor/Coat"), fallback_swatch("Armor/Coat"));
+        assert_eq!(fallback_swatch("Armor/Coat").len(), 16);
+        assert_ne!(fallback_swatch("Armor/Coat"), fallback_swatch("Armor/Hat"));
+    }
+}

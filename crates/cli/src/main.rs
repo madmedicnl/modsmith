@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use modsmith_core::collections;
@@ -10,7 +10,7 @@ use modsmith_core::nxm;
 use modsmith_core::plugins;
 use modsmith_core::store::Store;
 use modsmith_studio::weights::{self, VertexSelection};
-use modsmith_studio::{assets, morph, plugin, render, slider};
+use modsmith_studio::{assets, materials, morph, plugin, render, slider};
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -430,6 +430,11 @@ enum StudioCommand {
         #[arg(long)]
         first_person_raw: bool,
     },
+    /// Scan, inspect and apply Fallout 4 material swaps (BGSM/BGEM)
+    Materials {
+        #[command(subcommand)]
+        command: MaterialsCommand,
+    },
     /// Apply slider morphs and optionally render an offscreen preview PNG
     Morph {
         #[arg(long)]
@@ -448,6 +453,69 @@ enum StudioCommand {
         width: u32,
         #[arg(long, default_value_t = 600)]
         height: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum MaterialsCommand {
+    /// Scan material roots for BGSM/BGEM files
+    Scan {
+        /// Data/mod root containing Materials/ (repeatable; default: FO4 mods + game Data)
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// Only list materials whose name/path/source/texture matches this text
+        #[arg(long)]
+        filter: Option<String>,
+        /// Override Fallout 4 install/Data directory for default roots
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+    },
+    /// Inspect material slots (shape, material path, texture paths) of a NIF
+    Inspect {
+        #[arg(long)]
+        nif: PathBuf,
+    },
+    /// Apply a static material swap to a NIF and/or build a store mod zip
+    Apply {
+        #[arg(long)]
+        nif: PathBuf,
+        /// Swap rule: "<selector>=<replacement>" where selector is "*", a shape
+        /// name or a material path; without "=" the replacement applies to all shapes.
+        #[arg(long = "replace")]
+        replaces: Vec<String>,
+        /// Extra material search roots (repeatable)
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// FO4 BA2 archive used to resolve replacement textures (repeatable)
+        #[arg(long = "ba2")]
+        ba2s: Vec<PathBuf>,
+        /// Write the modified NIF to this path (requires --yes to overwrite)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Data-relative mesh path for --install-mod (e.g. Meshes/Armor/Coat.nif)
+        #[arg(long)]
+        mesh_path: Option<String>,
+        /// Package the swapped NIF + materials + textures as a store mod
+        #[arg(long)]
+        install_mod: Option<String>,
+        /// Enable the installed mod in this profile (implies --install-mod)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Load-order category for the installed mod
+        #[arg(long, default_value = "OUTFITS & APPEARANCE")]
+        category: String,
+        /// Do not bundle textures referenced by the replacement material
+        #[arg(long)]
+        no_bundle_textures: bool,
+        /// Override Fallout 4 install/Data directory for default roots
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Show the swap plan without writing output/mod
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm overwriting an existing --out file
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -890,6 +958,124 @@ fn main() {
             std::process::exit(error.exit_code());
         }
     }
+}
+
+fn collect_material_roots(
+    explicit: &[PathBuf],
+    game_path: Option<&Path>,
+) -> Vec<materials::MaterialRoot> {
+    if !explicit.is_empty() {
+        return explicit
+            .iter()
+            .map(|root| materials::MaterialRoot {
+                label: root
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| root.display().to_string()),
+                path: root.clone(),
+            })
+            .collect();
+    }
+    let mut roots = Vec::new();
+    if let Ok(store) = Store::open_default()
+        && let Ok(mods) = store.list_mods()
+    {
+        for record in mods {
+            let is_fo4 = record
+                .game
+                .as_deref()
+                .and_then(modsmith_core::store::canonical_game)
+                .is_none_or(|game| game == "fo4");
+            if !is_fo4 {
+                continue;
+            }
+            let root = store.mod_root(&record.id);
+            if root.is_dir() {
+                roots.push(materials::MaterialRoot {
+                    label: record.name.clone(),
+                    path: root,
+                });
+            }
+        }
+    }
+    if let Ok(Some(fo4)) = games::detect_fo4(game_path) {
+        roots.push(materials::MaterialRoot {
+            label: "Fallout 4 Data".to_owned(),
+            path: PathBuf::from(fo4.data_dir),
+        });
+    }
+    roots
+}
+
+fn material_asset_resolver(
+    roots: &[materials::MaterialRoot],
+    nif: Option<&Path>,
+    local_entries: &[materials::MaterialEntry],
+    ba2s: &[PathBuf],
+) -> Result<assets::AssetResolver, CoreError> {
+    let mut dirs: Vec<PathBuf> = roots.iter().map(|root| root.path.clone()).collect();
+    for entry in local_entries {
+        let root = PathBuf::from(&entry.root_path);
+        if !dirs.contains(&root) {
+            dirs.push(root);
+        }
+    }
+    if let Some(nif) = nif {
+        let mut ancestor = nif.parent().map(Path::to_path_buf);
+        for _ in 0..4 {
+            let Some(dir) = ancestor else {
+                break;
+            };
+            if !dirs.contains(&dir) {
+                dirs.push(dir.clone());
+            }
+            ancestor = dir.parent().map(Path::to_path_buf);
+        }
+    }
+    assets::AssetResolver::new(&dirs, ba2s)
+        .map_err(|error| CoreError::Other(error.to_string()))
+}
+
+fn parse_replace_rule(rule: &str) -> Result<(String, String), CoreError> {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Invalid("empty --replace rule".to_owned()));
+    }
+    let (select, replacement) = match trimmed.split_once('=') {
+        Some((select, replacement)) => {
+            let select = select.trim();
+            (
+                if select.is_empty() { "*" } else { select }.to_owned(),
+                replacement.trim().to_owned(),
+            )
+        }
+        None => ("*".to_owned(), trimmed.to_owned()),
+    };
+    if replacement.is_empty() {
+        return Err(CoreError::Invalid(format!(
+            "missing replacement material in --replace '{rule}'"
+        )));
+    }
+    Ok((select, replacement))
+}
+
+fn derive_mesh_path(nif: &Path) -> Option<String> {
+    let components: Vec<String> = nif
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let index = components
+        .iter()
+        .rposition(|component| component.eq_ignore_ascii_case("meshes"))?;
+    let mut parts = components[index..].to_vec();
+    if let Some(first) = parts.first_mut() {
+        *first = "Meshes".to_owned();
+    }
+    Some(parts.join("/"))
 }
 
 fn json_output<T: serde::Serialize>(value: &T) -> Result<Output, AppError> {
@@ -2695,6 +2881,281 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 output.human = human;
                 Ok(output)
             }
+            StudioCommand::Materials { command } => match command {
+                MaterialsCommand::Scan {
+                    roots,
+                    filter,
+                    game_path,
+                } => {
+                    let material_roots = collect_material_roots(roots, game_path.as_deref());
+                    let entries = materials::scan_materials(&material_roots);
+                    let filtered: Vec<materials::MaterialEntry> = materials::filter_materials(
+                        &entries,
+                        filter.as_deref().unwrap_or(""),
+                    )
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                    let human = format!(
+                        "{} material(s) in {} root(s){}",
+                        filtered.len(),
+                        material_roots.len(),
+                        filter
+                            .as_deref()
+                            .filter(|text| !text.trim().is_empty())
+                            .map(|text| format!(" matching '{text}'"))
+                            .unwrap_or_default()
+                    );
+                    let mut output = json_output(&serde_json::json!({
+                        "roots": material_roots,
+                        "total": entries.len(),
+                        "materials": filtered,
+                    }))?;
+                    output.human = human;
+                    Ok(output)
+                }
+                MaterialsCommand::Inspect { nif } => {
+                    let slots = materials::inspect_nif_materials(nif)
+                        .map_err(|error| CoreError::Other(error.to_string()))?;
+                    let human = if slots.is_empty() {
+                        format!("{}: no shapes", nif.display())
+                    } else {
+                        slots
+                            .iter()
+                            .map(|slot| {
+                                format!(
+                                    "{}  material={}  textures={}",
+                                    slot.shape,
+                                    slot.normalized_material
+                                        .as_deref()
+                                        .unwrap_or(if slot.material.is_empty() { "(none)" } else { slot.material.as_str() }),
+                                    slot.texture_paths.len()
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    let mut output = json_output(&serde_json::json!({
+                        "nif": nif.display().to_string(),
+                        "slots": slots,
+                    }))?;
+                    output.human = human;
+                    Ok(output)
+                }
+                MaterialsCommand::Apply {
+                    nif,
+                    replaces,
+                    roots,
+                    ba2s,
+                    out,
+                    mesh_path,
+                    install_mod,
+                    profile,
+                    category,
+                    no_bundle_textures,
+                    game_path,
+                    dry_run,
+                    yes,
+                } => {
+                    if replaces.is_empty() {
+                        return Err(CoreError::Invalid(
+                            "provide at least one --replace rule".to_owned(),
+                        )
+                        .into());
+                    }
+                    if profile.is_some() && install_mod.is_none() {
+                        return Err(CoreError::Invalid(
+                            "--profile requires --install-mod".to_owned(),
+                        )
+                        .into());
+                    }
+                    if out.is_none() && install_mod.is_none() {
+                        return Err(CoreError::Invalid(
+                            "provide --out <file.nif> and/or --install-mod <name>".to_owned(),
+                        )
+                        .into());
+                    }
+                    if let Some(out_path) = out
+                        && out_path.exists()
+                        && !dry_run
+                        && !yes
+                    {
+                        return Err(CoreError::Invalid(format!(
+                            "output {} already exists (pass --yes to overwrite)",
+                            out_path.display()
+                        ))
+                        .into());
+                    }
+                    let material_roots = collect_material_roots(roots, game_path.as_deref());
+                    let library = materials::scan_materials(&material_roots);
+                    let mut assignments = Vec::new();
+                    let mut used_entries: Vec<materials::MaterialEntry> = Vec::new();
+                    for rule in replaces {
+                        let (select, replacement_spec) = parse_replace_rule(rule)?;
+                        let entry = materials::resolve_material(&library, &replacement_spec)
+                            .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                        if !used_entries.iter().any(|existing| {
+                            existing
+                                .data_path
+                                .eq_ignore_ascii_case(&entry.data_path)
+                        }) {
+                            used_entries.push(entry.clone());
+                        }
+                        assignments.push(materials::MaterialAssignment {
+                            select,
+                            replacement: entry.data_path.clone(),
+                        });
+                    }
+                    let resolver = material_asset_resolver(
+                        &material_roots,
+                        Some(nif),
+                        &used_entries,
+                        ba2s,
+                    )?;
+                    let mut output_nif = None;
+                    let mut swap_report = None;
+                    if let Some(out_path) = out {
+                        if *dry_run {
+                            let temp = std::env::temp_dir().join(format!(
+                                "modsmith-material-dry-{}-{}.nif",
+                                std::process::id(),
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0)
+                            ));
+                            let mut report = materials::write_swapped_nif(nif, &temp, &assignments)
+                                .map_err(|error| CoreError::Other(error.to_string()))?;
+                            let _ = std::fs::remove_file(&temp);
+                            report.output = out_path.display().to_string();
+                            swap_report = Some(report);
+                        } else {
+                            let report = materials::write_swapped_nif(nif, out_path, &assignments)
+                                .map_err(|error| CoreError::Other(error.to_string()))?;
+                            swap_report = Some(report);
+                            output_nif = Some(out_path.display().to_string());
+                        }
+                    }
+                    let mut built_zip_report = None;
+                    let mut installed_json = serde_json::Value::Null;
+                    if let Some(name) = install_mod {
+                        let mesh_path = match mesh_path {
+                            Some(path) => path.clone(),
+                            None => derive_mesh_path(nif).ok_or_else(|| {
+                                CoreError::Invalid(
+                                    "--mesh-path is required when the NIF path is not under a Meshes/ folder"
+                                        .to_owned(),
+                                )
+                            })?,
+                        };
+                        let nonce = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let temp_dir = std::env::temp_dir().join(format!(
+                            "modsmith-material-cli-{}-{nonce}",
+                            std::process::id()
+                        ));
+                        std::fs::create_dir_all(&temp_dir).map_err(CoreError::from)?;
+                        let zip_path = temp_dir.join("material-swap.zip");
+                        let report = materials::build_material_swap_zip(
+                            &zip_path,
+                            nif,
+                            &mesh_path,
+                            &assignments,
+                            &used_entries,
+                            &resolver,
+                            !*no_bundle_textures,
+                        )
+                        .map_err(|error| CoreError::Other(error.to_string()))?;
+                        if swap_report.is_none() {
+                            swap_report = Some(report.swap.clone());
+                        }
+                        if *dry_run {
+                            built_zip_report = Some(report);
+                        } else {
+                            let store = Store::open_default()?;
+                            if let Some(profile_name) = profile {
+                                let prof = store.load_profile(profile_name)?;
+                                if prof.game != "fo4" {
+                                    let _ = std::fs::remove_dir_all(&temp_dir);
+                                    return Err(CoreError::Invalid(format!(
+                                        "material swaps are Fallout 4 only (profile '{profile_name}' is '{}')",
+                                        prof.game
+                                    ))
+                                    .into());
+                                }
+                            }
+                            let outcome = store.add_archive(&zip_path, Some(name))?;
+                            let record = store.set_category(&outcome.record.id, Some(category))?;
+                            let mut enabled_in = None;
+                            if let Some(profile_name) = profile {
+                                store.enable_mod(profile_name, &record.id)?;
+                                enabled_in = Some(profile_name.clone());
+                            }
+                            installed_json = serde_json::json!({
+                                "id": record.id,
+                                "name": record.name,
+                                "category": record.category,
+                                "created": outcome.created,
+                                "enabled_in": enabled_in,
+                                "files": record.files.iter().map(|file| file.path.clone()).collect::<Vec<_>>(),
+                            });
+                            built_zip_report = Some(report);
+                        }
+                        let _ = std::fs::remove_dir_all(&temp_dir);
+                    }
+                    if swap_report.is_none()
+                        && let Some(out_path) = out
+                    {
+                        let _ = out_path;
+                    }
+                    let swap_note = swap_report
+                        .as_ref()
+                        .map(|report| {
+                            format!(
+                                "{} shape(s) swapped{}",
+                                report.swapped.len(),
+                                if report.unmatched.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(", unmatched selectors: {}", report.unmatched.join(", "))
+                                }
+                            )
+                        })
+                        .unwrap_or_else(|| "no swap performed".to_owned());
+                    let human = format!(
+                        "{}material swap: {}{}{}",
+                        if *dry_run { "(dry-run) " } else { "" },
+                        swap_note,
+                        if output_nif.is_some() {
+                            format!(", NIF -> {}", output_nif.as_deref().unwrap_or(""))
+                        } else {
+                            String::new()
+                        },
+                        if installed_json.is_null() {
+                            String::new()
+                        } else {
+                            format!(
+                                ", installed mod {} '{}'",
+                                installed_json["id"].as_str().unwrap_or(""),
+                                installed_json["name"].as_str().unwrap_or("")
+                            )
+                        }
+                    );
+                    let mut output = json_output(&serde_json::json!({
+                        "dry_run": dry_run,
+                        "nif": nif.display().to_string(),
+                        "swap": swap_report,
+                        "output_nif": output_nif,
+                        "mod_build": built_zip_report,
+                        "installed_mod": installed_json,
+                        "library_size": library.len(),
+                    }))?;
+                    output.human = human;
+                    Ok(output)
+                }
+            },
             StudioCommand::Morph {
                 dir,
                 set,
