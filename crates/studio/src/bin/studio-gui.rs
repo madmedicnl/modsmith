@@ -1679,6 +1679,32 @@ fn hit_rect(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
     x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
 }
 
+fn read_clipboard_text() -> Result<String, String> {
+    let candidates: [(&str, &[&str]); 3] = [
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+        ("xsel", &["--clipboard", "--output"]),
+    ];
+    let mut tried = Vec::new();
+    for (program, args) in candidates {
+        match std::process::Command::new(program).args(args).output() {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout).into_owned();
+                if !text.is_empty() {
+                    return Ok(text);
+                }
+                tried.push(format!("{program}: empty"));
+            }
+            Ok(output) => tried.push(format!("{program}: exit {}", output.status)),
+            Err(error) => tried.push(format!("{program}: {error}")),
+        }
+    }
+    Err(format!(
+        "clipboard paste unavailable ({}); type the URL or install wl-clipboard",
+        tried.join(", ")
+    ))
+}
+
 fn collection_slug_from_input(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3060,6 +3086,7 @@ struct App {
     play_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
     collections_open: bool,
     collections_slug: String,
+    collections_input_focus: bool,
     collections_optional: bool,
     collections_state: Option<collections::CollectionState>,
     collections_downloads: Vec<download::DownloadEntry>,
@@ -5666,6 +5693,7 @@ impl App {
         self.collections_open = true;
         self.collections_delete_confirm = None;
         self.collections_scroll = 0;
+        self.collections_input_focus = true;
         self.collections_message.clear();
         self.refresh_collections_data();
     }
@@ -5943,6 +5971,11 @@ impl App {
             || y < layout.y
             || y > layout.y + layout.height
         {
+            return;
+        }
+        if hit_rect(x, y, layout.field) {
+            self.collections_input_focus = true;
+            self.collections_message.clear();
             return;
         }
         if hit_rect(x, y, layout.install) {
@@ -10162,7 +10195,7 @@ impl App {
                 .collect();
             ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
             ui.logo(x + width - 42.0, y + 6.0, 28.0, 28.0, screen);
-            let subtitle: String = "Esc closes  |  Tab toggles optional  |  Enter installs collection"
+            let subtitle: String = "Type or Ctrl+V paste  |  Enter installs  |  Tab optional  |  Esc closes"
                 .chars()
                 .take(text_chars(width - 32.0, 0.92))
                 .collect();
@@ -10237,14 +10270,34 @@ impl App {
                 screen,
             );
             let (fx, fy, fw, fh) = layout.field;
+            if self.collections_input_focus {
+                ui.rect(
+                    fx - 1.0,
+                    fy - 1.0,
+                    fw + 2.0,
+                    fh + 2.0,
+                    [0.42, 0.58, 0.72],
+                    screen,
+                );
+            }
             ui.rect(fx, fy, fw, fh, [0.055, 0.07, 0.09], screen);
             let field_chars = text_chars((fw - 10.0).max(20.0), 1.0);
             if self.collections_slug.is_empty() {
-                let placeholder: String = "(slug or Nexus collection URL)"
+                if self.collections_input_focus {
+                    ui.text("_", fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
+                }
+                let placeholder: String = "(type or Ctrl+V paste a slug / Nexus collection URL)"
                     .chars()
                     .take(field_chars)
                     .collect();
-                ui.text(&placeholder, fx + 5.0, fy + 5.0, 1.0, [0.42, 0.48, 0.55], screen);
+                ui.text(
+                    &placeholder,
+                    fx + if self.collections_input_focus { 18.0 } else { 5.0 },
+                    fy + 5.0,
+                    1.0,
+                    [0.42, 0.48, 0.55],
+                    screen,
+                );
             } else {
                 let mut shown: String = self
                     .collections_slug
@@ -10455,7 +10508,7 @@ impl App {
                     screen,
                 );
             }
-            let footer: String = "click a download row to select; wheel scrolls; Delete asks confirmation"
+            let footer: String = "type / Ctrl+V paste in the field; click a download row to select; wheel scrolls; Delete asks confirmation"
                 .chars()
                 .take(text_chars(width - 32.0, 0.9))
                 .collect();
@@ -13185,6 +13238,9 @@ impl ApplicationHandler for App {
             self.begin_install_mod_archive(&path);
         }
         self.state = Some(state);
+        if let Some(state) = &self.state {
+            state.window.focus_window();
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {
@@ -14094,6 +14150,22 @@ impl App {
                                 dialog.message.clear();
                             }
                         }
+                        Key::Character(_)
+                            if self.modifiers.control_key() && key_is(&key, "v") =>
+                        {
+                            match read_clipboard_text() {
+                                Ok(text) => {
+                                    if let Some(dialog) = self.nexus_dialog.as_mut() {
+                                        dialog.input.push_str(text.trim());
+                                        dialog.files.clear();
+                                        dialog.selected = 0;
+                                        dialog.scroll = 0;
+                                        dialog.message.clear();
+                                    }
+                                }
+                                Err(error) => self.mods_status = error,
+                            }
+                        }
                         Key::Character(text)
                             if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
                         {
@@ -14200,6 +14272,34 @@ impl App {
                         }
                         return;
                     }
+                    if self.modifiers.control_key() && key_is(&key, "v") {
+                        self.collections_input_focus = true;
+                        match read_clipboard_text() {
+                            Ok(text) => {
+                                let cleaned = text
+                                    .trim()
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_owned();
+                                if cleaned.is_empty() {
+                                    self.collections_message =
+                                        "clipboard contains no text".to_owned();
+                                } else {
+                                    self.collections_slug.push_str(&cleaned);
+                                    self.collections_message.clear();
+                                }
+                            }
+                            Err(error) => self.collections_message = error,
+                        }
+                        return;
+                    }
+                    if self.modifiers.control_key() && key_is(&key, "u") {
+                        self.collections_slug.clear();
+                        self.collections_message.clear();
+                        return;
+                    }
                     match &key {
                         Key::Named(NamedKey::Escape) => {
                             self.collections_open = false;
@@ -14211,6 +14311,7 @@ impl App {
                         Key::Named(NamedKey::Enter) => self.start_collection_install(),
                         Key::Named(NamedKey::Backspace) => {
                             self.collections_slug.pop();
+                            self.collections_message.clear();
                         }
                         Key::Named(NamedKey::ArrowUp) => {
                             let layout = collections_layout(state.width, state.height, self.collection_warning_lines().len());
@@ -14233,7 +14334,9 @@ impl App {
                         Key::Character(text)
                             if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
                         {
+                            self.collections_input_focus = true;
                             self.collections_slug.push_str(text);
+                            self.collections_message.clear();
                         }
                         _ => {}
                     }
@@ -14562,6 +14665,18 @@ impl App {
                         Key::Named(NamedKey::Backspace) => {
                             if let Some(prompt) = &mut self.prompt {
                                 prompt.value.pop();
+                            }
+                        }
+                        Key::Character(_)
+                            if self.modifiers.control_key() && key_is(&key, "v") =>
+                        {
+                            match read_clipboard_text() {
+                                Ok(text) => {
+                                    if let Some(prompt) = &mut self.prompt {
+                                        prompt.value.push_str(text.trim());
+                                    }
+                                }
+                                Err(error) => self.status = error,
                             }
                         }
                         Key::Character(text) if !self.modifiers.control_key() => {
@@ -15758,6 +15873,7 @@ fn main() {
         play_result: std::sync::Arc::new(Mutex::new(None)),
         collections_open: false,
         collections_slug: String::new(),
+        collections_input_focus: false,
         collections_optional: false,
         collections_state: None,
         collections_downloads: Vec::new(),
