@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1347,6 +1348,8 @@ struct App {
     nexus_user: Option<String>,
     mod_context: Option<ModContextMenu>,
     profile_context: Option<ProfileContextMenu>,
+    play_in_progress: Option<String>,
+    play_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
 }
 
 impl App {
@@ -2285,6 +2288,119 @@ impl App {
         }
         self.mod_context = None;
         true
+    }
+
+    fn profile_play_rect(&self, row_y: f32) -> (f32, f32, f32, f32) {
+        let button_width = 54.0f32;
+        let button_height = (self.profile_row_height() - 8.0).max(16.0);
+        (MODS_PANEL_WIDTH - button_width - 10.0, row_y + 4.0, button_width, button_height)
+    }
+
+    fn poll_play_result(&mut self) {
+        let result = self
+            .play_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(result) = result {
+            self.play_in_progress = None;
+            self.refresh_mods();
+            self.mods_status = match result {
+                Ok(message) => message,
+                Err(error) => format!("Play failed: {error}"),
+            };
+        }
+    }
+
+    fn play_profile(&mut self, profile_name: &str) {
+        if let Some(active) = &self.play_in_progress {
+            self.mods_status = format!("already preparing/launching profile '{active}'...");
+            return;
+        }
+        if let Some(index) = self
+            .profiles
+            .iter()
+            .position(|profile| profile.name.eq_ignore_ascii_case(profile_name))
+        {
+            self.selected_profile = index;
+            self.mod_scroll = 0;
+            self.remember_selected_profile();
+        }
+        let name = profile_name.to_owned();
+        self.play_in_progress = Some(name.clone());
+        self.mods_status = format!(
+            "deploying + syncing + launching profile '{name}'... (this can take a while)"
+        );
+        let slot = self.play_result.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let store = Store::open_default().map_err(|e| e.to_string())?;
+                let profile = store.load_profile(&name).map_err(|e| e.to_string())?;
+                deploy::deploy(
+                    &store,
+                    &name,
+                    deploy::DeployOptions {
+                        game_path: None,
+                        dry_run: false,
+                        force: false,
+                        yes: false,
+                    },
+                )
+                .map_err(|e| format!("deploy failed: {e}"))?;
+                if profile.game == "fo4" {
+                    core_plugins::sync_plugins(&store, &name, None, None, false)
+                        .map_err(|e| format!("plugins sync failed: {e}"))?;
+                }
+                let app_id = match profile.game.as_str() {
+                    "fo4" => "377160",
+                    "cp2077" => "1091500",
+                    "starfield" => "1716740",
+                    other => return Err(format!("cannot launch unsupported game '{other}'")),
+                };
+                let mut candidates: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from("steam")];
+                if let Ok(home) = std::env::var("HOME") {
+                    let script = std::path::PathBuf::from(home)
+                        .join(".local/share/Steam/steam.sh");
+                    if script.is_file() {
+                        candidates.push(script);
+                    }
+                }
+                let mut launched = false;
+                for executable in &candidates {
+                    let command = std::process::Command::new(executable)
+                        .arg("-applaunch")
+                        .arg(app_id)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                    if command.is_ok() {
+                        launched = true;
+                        break;
+                    }
+                }
+                if !launched {
+                    let url = format!("steam://rungameid/{app_id}");
+                    launched = std::process::Command::new("xdg-open")
+                        .arg(&url)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .is_ok();
+                }
+                if !launched {
+                    return Err("could not launch Steam (tried steam, steam.sh and xdg-open)".to_owned());
+                }
+                Ok(format!(
+                    "deployed, synced and launched {} profile '{}' via Steam app {app_id}",
+                    profile.game, name
+                ))
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
     }
 
     fn refresh_mods(&mut self) {
@@ -3787,10 +3903,32 @@ impl App {
                 if selected {
                     ui.rect(4.0, y, MODS_PANEL_WIDTH - 12.0, profile_row_height - 3.0, [0.20, 0.26, 0.34], screen);
                 }
-                let label: String = profile.name.chars().take(24).collect();
+                let max_label = (((MODS_PANEL_WIDTH - 84.0) / (self.settings.mods_font_px * 0.62)).floor() as usize).max(6);
+                let label: String = profile.name.chars().take(max_label).collect();
                 ui.text(&label, 10.0, y + 2.0, font_scale, if selected { [1.0, 0.94, 0.74] } else { [0.82, 0.87, 0.92] }, screen);
                 let detail = format!("{}  ({} mod(s))", profile.game, profile.mods.len());
                 ui.text(&detail, 10.0, y + 2.0 + self.settings.mods_font_px + 1.0, detail_scale, [0.58, 0.66, 0.74], screen);
+                let (bx, by, bw, bh) = self.profile_play_rect(y);
+                let busy = self
+                    .play_in_progress
+                    .as_deref()
+                    .is_some_and(|active| active.eq_ignore_ascii_case(&profile.name));
+                ui.rect(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    if busy { [0.26, 0.22, 0.13] } else { [0.14, 0.30, 0.22] },
+                    screen,
+                );
+                ui.text(
+                    if busy { "..." } else { "Play" },
+                    bx + if busy { 18.0 } else { 12.0 },
+                    by + 3.0,
+                    0.95,
+                    if busy { [0.95, 0.85, 0.55] } else { [0.75, 0.95, 0.80] },
+                    screen,
+                );
             }
             if self.profiles.is_empty() {
                 ui.text("no profiles in store", 10.0, LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
@@ -4852,6 +4990,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_play_result();
         if self.quit_requested {
             event_loop.exit();
             return;
@@ -5052,6 +5191,13 @@ impl App {
                                 if y >= LIST_TOP - 8.0 && row >= 0.0 {
                                     let index = row as usize;
                                     if index < self.profiles.len() {
+                                        let row_y = LIST_TOP - 8.0 + index as f32 * self.profile_row_height();
+                                        let (bx, by, bw, bh) = self.profile_play_rect(row_y);
+                                        if x >= bx && x <= bx + bw && y >= by && y <= by + bh {
+                                            let name = self.profiles[index].name.clone();
+                                            self.play_profile(&name);
+                                            return;
+                                        }
                                         self.selected_profile = index;
                                         self.mod_scroll = 0;
                                         self.remember_selected_profile();
@@ -6291,6 +6437,8 @@ fn main() {
         nexus_user: None,
         mod_context: None,
         profile_context: None,
+        play_in_progress: None,
+        play_result: std::sync::Arc::new(Mutex::new(None)),
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();

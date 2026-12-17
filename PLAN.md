@@ -450,6 +450,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 55: profiel verwijderen via rechtermuis-menu)
 - `ProfileContextMenu` op de profielenlijst (rechtermuisklik): `Delete profile...` → bevestigingsmodal `ModsConfirm::DeleteProfile(name)`; `delete_profile_confirmed` weigert als deploy-manifest entries heeft (`purge first`), roept `Store::remove_profile` aan, ververst lijsten en werkt `last_profile`/selectie bij. Esc sluit profiel-/modcontextmenu. Docs bijgewerkt.
 
+### Fase 4 — resultaten (deel 56: Play-knop per profiel)
+- Mods-workspace: groene **Play**-knop per profielrij. `play_profile()` selecteert/onthoudt profiel en start een achtergrondthread die `deploy::deploy` (zonder force) + voor FO4 `plugins::sync_plugins` uitvoert en daarna het spel start via `steam -applaunch <appid>` (FO4 377160, CP2077 1091500, Starfield 1716740), fallback `~/.local/share/Steam/steam.sh` en `xdg-open steam://rungameid/<appid>`. `play_in_progress` voorkomt dubbele starts (knop toont `...`); `about_to_wait` pollt `play_result` via Arc<Mutex<...>>, ververst mods en zet status (`Play failed: ...` bij conflict/sync-fout vóór launch). GUI blijft responsief tijdens deploy.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
