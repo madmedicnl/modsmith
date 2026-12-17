@@ -242,7 +242,7 @@ impl Settings {
     }
 
     fn row_count() -> usize {
-        ACTION_COUNT + 8
+        ACTION_COUNT + 11
     }
 
     fn row_label(index: usize) -> String {
@@ -257,7 +257,10 @@ impl Settings {
                 4 => "Mods/profiles font size (px)".to_owned(),
                 5 => "Confirm before quitting".to_owned(),
                 6 => "Nexus API key".to_owned(),
-                _ => "Mods list: group by category".to_owned(),
+                7 => "Mods list: group by category".to_owned(),
+                8 => "Fallout 4 install path (Enter to set)".to_owned(),
+                9 => "Fallout 4 Proton/Wine prefix path".to_owned(),
+                _ => "Fallout 4 launch command (optional)".to_owned(),
             }
         }
     }
@@ -274,7 +277,8 @@ impl Settings {
                 4 => format!("{:.0} px", self.mods_font_px),
                 5 => if self.confirm_on_quit { "on" } else { "off" }.to_owned(),
                 6 => String::new(),
-                _ => if self.mods_group_by_category { "on" } else { "off" }.to_owned(),
+                7 => if self.mods_group_by_category { "on" } else { "off" }.to_owned(),
+                _ => String::new(),
             }
         }
     }
@@ -288,7 +292,10 @@ impl Settings {
         if offset == 6 {
             return;
         }
-        if offset >= 7 {
+        if offset >= 8 {
+            return;
+        }
+        if offset == 7 {
             self.mods_group_by_category = !self.mods_group_by_category;
             return;
         }
@@ -512,6 +519,9 @@ enum PromptAction {
     InstallMod,
     NewProfile,
     SetNexusKey,
+    SetFo4GamePath,
+    SetFo4PrefixPath,
+    SetFo4LaunchCommand,
 }
 
 struct Prompt {
@@ -2916,6 +2926,7 @@ struct App {
     studio_sidebar_peek: bool,
     nexus_key_set: bool,
     nexus_usage: Option<NexusUsage>,
+    game_paths: modsmith_core::config::GamePaths,
     nexus_user: Option<String>,
     mod_context: Option<ModContextMenu>,
     mod_drag: Option<ModDragState>,
@@ -3385,6 +3396,7 @@ impl App {
             "  Type path/name, Backspace deletes, Enter accepts, Esc cancels".to_owned(),
             "  Settings (File > Settings...): rebind keys with Enter, adjust values with Left/Right;".to_owned(),
             "    Nexus API key row opens a masked input and validates/saves it; usage (hourly/daily) is in the bottom bar".to_owned(),
+            "    Fallout 4 install path / Proton-Wine prefix / launch command rows: Enter opens a path/command prompt; empty clears to auto".to_owned(),
             "  F1 toggles this Controls / Help popup; Up/Down/PgUp/PgDn/wheel scroll it".to_owned(),
         ]
     }
@@ -6058,6 +6070,26 @@ impl App {
                 if profile.game == "fo4" {
                     core_plugins::sync_plugins(&store, &name, None, None, false)
                         .map_err(|e| format!("plugins sync failed: {e}"))?;
+                    let game_paths = modsmith_core::config::load_game_paths();
+                    if let Some(command) = game_paths
+                        .fo4_launch_command
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|command| !command.is_empty())
+                    {
+                        std::process::Command::new("sh")
+                            .arg("-c")
+                            .arg(command)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                            .map_err(|e| format!("custom launch command failed: {e}"))?;
+                        return Ok(format!(
+                            "deployed, synced and launched {} profile '{}' via custom launch command",
+                            profile.game, name
+                        ));
+                    }
                 }
                 let app_id = match profile.game.as_str() {
                     "fo4" => "377160",
@@ -7533,7 +7565,15 @@ impl App {
             return;
         };
         let value = prompt.value.trim().to_owned();
-        if value.is_empty() && prompt.action != PromptAction::SetNexusKey {
+        if value.is_empty()
+            && !matches!(
+                prompt.action,
+                PromptAction::SetNexusKey
+                    | PromptAction::SetFo4GamePath
+                    | PromptAction::SetFo4PrefixPath
+                    | PromptAction::SetFo4LaunchCommand
+            )
+        {
             self.status = "empty input".to_owned();
             return;
         }
@@ -7567,6 +7607,81 @@ impl App {
             }
             PromptAction::InstallMod => self.install_mod_archive(&value),
             PromptAction::NewProfile => self.create_profile_from_prompt(&value),
+            PromptAction::SetFo4GamePath => {
+                if value.is_empty() {
+                    self.game_paths.fo4_game_path = None;
+                } else {
+                    let path = expand_path(&value);
+                    if !path.is_dir() {
+                        self.status = format!(
+                            "Fallout 4 game path is not a directory: {}",
+                            path.display()
+                        );
+                        self.settings_open = true;
+                        self.settings_selected = ACTION_COUNT + 8;
+                        return;
+                    }
+                    let absolute = std::fs::canonicalize(&path).unwrap_or(path);
+                    self.game_paths.fo4_game_path = Some(absolute.display().to_string());
+                }
+                match modsmith_core::config::save_game_paths(&self.game_paths) {
+                    Ok(()) => {
+                        self.status = format!(
+                            "Fallout 4 install path: {}",
+                            self.game_paths
+                                .fo4_game_path
+                                .as_deref()
+                                .unwrap_or("(auto-detect)")
+                        );
+                    }
+                    Err(error) => self.status = format!("save game paths failed: {error}"),
+                }
+            }
+            PromptAction::SetFo4PrefixPath => {
+                if value.is_empty() {
+                    self.game_paths.fo4_prefix_path = None;
+                } else {
+                    let path = expand_path(&value);
+                    if !path.is_dir() {
+                        self.status = format!(
+                            "Proton/Wine prefix is not a directory: {}",
+                            path.display()
+                        );
+                        self.settings_open = true;
+                        self.settings_selected = ACTION_COUNT + 9;
+                        return;
+                    }
+                    let absolute = std::fs::canonicalize(&path).unwrap_or(path);
+                    self.game_paths.fo4_prefix_path = Some(absolute.display().to_string());
+                }
+                match modsmith_core::config::save_game_paths(&self.game_paths) {
+                    Ok(()) => {
+                        self.status = format!(
+                            "Fallout 4 Proton/Wine prefix: {}",
+                            self.game_paths
+                                .fo4_prefix_path
+                                .as_deref()
+                                .unwrap_or("(auto-detect)")
+                        );
+                    }
+                    Err(error) => self.status = format!("save game paths failed: {error}"),
+                }
+            }
+            PromptAction::SetFo4LaunchCommand => {
+                self.game_paths.fo4_launch_command = (!value.is_empty()).then(|| value.clone());
+                match modsmith_core::config::save_game_paths(&self.game_paths) {
+                    Ok(()) => {
+                        self.status = format!(
+                            "Fallout 4 launch command: {}",
+                            self.game_paths
+                                .fo4_launch_command
+                                .as_deref()
+                                .unwrap_or("(Steam default)")
+                        );
+                    }
+                    Err(error) => self.status = format!("save game paths failed: {error}"),
+                }
+            }
             PromptAction::SetNexusKey => {
                 if value.is_empty() {
                     match nexus::clear_api_key() {
@@ -10917,6 +11032,21 @@ impl App {
                     } else {
                         "not set — Enter to set".to_owned()
                     }
+                } else if index == ACTION_COUNT + 8 {
+                    self.game_paths
+                        .fo4_game_path
+                        .clone()
+                        .unwrap_or_else(|| "(auto-detect)".to_owned())
+                } else if index == ACTION_COUNT + 9 {
+                    self.game_paths
+                        .fo4_prefix_path
+                        .clone()
+                        .unwrap_or_else(|| "(auto-detect)".to_owned())
+                } else if index == ACTION_COUNT + 10 {
+                    self.game_paths
+                        .fo4_launch_command
+                        .clone()
+                        .unwrap_or_else(|| "(Steam default)".to_owned())
                 } else {
                     self.settings.row_value(index)
                 };
@@ -10935,7 +11065,25 @@ impl App {
                 let value_x = x + width - 195.0;
                 let value_chars = ((180.0 / (1.05 * DIALOG_FONT_SCALE * 6.3)).floor() as usize)
                     .max(8);
-                let value_short: String = value.chars().take(value_chars).collect();
+                let truncated_tail = if (index == ACTION_COUNT + 8
+                    || index == ACTION_COUNT + 9
+                    || index == ACTION_COUNT + 10)
+                    && value.chars().count() > value_chars
+                {
+                    let tail: String = value
+                        .chars()
+                        .rev()
+                        .take(value_chars.saturating_sub(1))
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    Some(format!("~{tail}"))
+                } else {
+                    None
+                };
+                let value_short: String = truncated_tail
+                    .unwrap_or_else(|| value.chars().take(value_chars).collect());
                 ui.text(&value_short, value_x, row_y, 1.05, color, screen);
             }
             let path_chars = (((width - 32.0) / (0.9 * DIALOG_FONT_SCALE * 6.3)).floor()
@@ -13146,6 +13294,33 @@ impl App {
                                     action: PromptAction::SetNexusKey,
                                     secret: true,
                                 });
+                            } else if self.settings_selected == ACTION_COUNT + 8 {
+                                self.settings_open = false;
+                                self.prompt = Some(Prompt {
+                                    title: "Fallout 4 install path".to_owned(),
+                                    hint: "Install dir or Data dir; Enter saves, empty Enter = auto-detect, Esc cancels".to_owned(),
+                                    value: self.game_paths.fo4_game_path.clone().unwrap_or_default(),
+                                    action: PromptAction::SetFo4GamePath,
+                                    secret: false,
+                                });
+                            } else if self.settings_selected == ACTION_COUNT + 9 {
+                                self.settings_open = false;
+                                self.prompt = Some(Prompt {
+                                    title: "Fallout 4 Proton/Wine prefix path".to_owned(),
+                                    hint: "Prefix dir containing drive_c (for Plugins.txt/INI); Enter saves, empty = auto, Esc cancels".to_owned(),
+                                    value: self.game_paths.fo4_prefix_path.clone().unwrap_or_default(),
+                                    action: PromptAction::SetFo4PrefixPath,
+                                    secret: false,
+                                });
+                            } else if self.settings_selected == ACTION_COUNT + 10 {
+                                self.settings_open = false;
+                                self.prompt = Some(Prompt {
+                                    title: "Fallout 4 launch command (optional)".to_owned(),
+                                    hint: "Command via sh -c when Play is pressed; empty = Steam default; Esc cancels".to_owned(),
+                                    value: self.game_paths.fo4_launch_command.clone().unwrap_or_default(),
+                                    action: PromptAction::SetFo4LaunchCommand,
+                                    secret: false,
+                                });
                             }
                         }
                         Key::Named(NamedKey::ArrowLeft) => {
@@ -14239,6 +14414,7 @@ fn main() {
         studio_sidebar_peek: false,
         nexus_key_set,
         nexus_usage,
+        game_paths: modsmith_core::config::load_game_paths(),
         nexus_user: None,
         mod_context: None,
         mod_drag: None,

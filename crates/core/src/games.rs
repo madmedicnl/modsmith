@@ -144,17 +144,42 @@ fn absolute_dir(path: &Path) -> Result<PathBuf> {
     Ok(std::fs::canonicalize(path)?)
 }
 
+fn configured_fo4_prefix() -> Option<PathBuf> {
+    if let Some(env_prefix) = std::env::var_os("MODSMITH_FO4_PREFIX")
+        && !env_prefix.is_empty()
+    {
+        let path = PathBuf::from(env_prefix);
+        return path.is_dir().then_some(path);
+    }
+    crate::config::load_game_paths()
+        .fo4_prefix_path
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+}
+
 /// Detect a Fallout 4 install. `override_path` may point at the install directory
-/// or directly at its Data directory.
+/// or directly at its Data directory. Precedence: CLI override, then
+/// `MODSMITH_FO4_PATH`, then persisted `game_paths.json`, then Steam
+/// auto-detection. The Proton/Wine prefix comes from `--prefix-path` at call
+/// sites, then `MODSMITH_FO4_PREFIX`, then persisted config, then Steam
+/// `compatdata/377160/pfx`.
 pub fn detect_fo4(override_path: Option<&Path>) -> Result<Option<GameInstall>> {
     if let Some(path) = override_path {
         let absolute = absolute_dir(path)?;
-        return Ok(Some(fo4_from_dir(&absolute, "override", None)));
+        let prefix = configured_fo4_prefix();
+        return Ok(Some(fo4_from_dir(&absolute, "override", prefix)));
     }
     if let Some(env_path) = std::env::var_os("MODSMITH_FO4_PATH")
         && !env_path.is_empty()
     {
         return detect_fo4(Some(Path::new(&env_path)));
+    }
+    if let Some(config_path) = crate::config::load_game_paths()
+        .fo4_game_path
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        return detect_fo4(Some(&config_path));
     }
     for library in steam_libraries() {
         let install = library
@@ -164,11 +189,96 @@ pub fn detect_fo4(override_path: Option<&Path>) -> Result<Option<GameInstall>> {
         if !install.is_dir() {
             continue;
         }
-        let prefix = steam_prefix(&library, FO4_APP_ID);
+        let prefix = configured_fo4_prefix().or_else(|| steam_prefix(&library, FO4_APP_ID));
         let source = format!("steam:{}", library.display());
         return Ok(Some(fo4_from_dir(&install, &source, prefix)));
     }
     Ok(None)
+}
+
+fn resolve_existing_ci(base: &Path, components: &[&str]) -> Option<PathBuf> {
+    let mut current = base.to_path_buf();
+    for component in components {
+        if !current.is_dir() {
+            return None;
+        }
+        let entries = std::fs::read_dir(&current).ok()?;
+        let mut chosen = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == *component {
+                chosen = Some(entry.path());
+                break;
+            }
+            if chosen.is_none() && name.eq_ignore_ascii_case(component) {
+                chosen = Some(entry.path());
+            }
+        }
+        current = chosen?;
+    }
+    Some(current)
+}
+
+fn prefix_users(prefix: &Path) -> Vec<PathBuf> {
+    let users = prefix.join("drive_c").join("users");
+    let mut list: Vec<PathBuf> = std::fs::read_dir(&users)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| !name.eq_ignore_ascii_case("Public") && !name.eq_ignore_ascii_case("Default"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    list.sort();
+    if let Some(steamuser) = list
+        .iter()
+        .find(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("steamuser")))
+        .cloned()
+    {
+        list.retain(|path| path != &steamuser);
+        list.insert(0, steamuser);
+    }
+    list
+}
+
+fn prefix_fallback_user(prefix: &Path) -> PathBuf {
+    prefix_users(prefix)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| prefix.join("drive_c").join("users").join("steamuser"))
+}
+
+/// Resolve the Fallout 4 `AppData/Local/Fallout4` directory inside a Wine/Proton
+/// prefix, supporting both Steam's `steamuser` and custom Wine user names.
+pub fn fo4_local_appdata_dir(prefix: &Path) -> PathBuf {
+    for user in prefix_users(prefix) {
+        if let Some(found) = resolve_existing_ci(&user, &["AppData", "Local", "Fallout4"]) {
+            return found;
+        }
+    }
+    prefix_fallback_user(prefix)
+        .join("AppData")
+        .join("Local")
+        .join("Fallout4")
+}
+
+/// Resolve `Documents/My Games/Fallout4` inside a Wine/Proton prefix.
+pub fn fo4_documents_dir(prefix: &Path) -> PathBuf {
+    for user in prefix_users(prefix) {
+        if let Some(found) = resolve_existing_ci(&user, &["Documents", "My Games", "Fallout4"]) {
+            return found;
+        }
+    }
+    prefix_fallback_user(prefix)
+        .join("Documents")
+        .join("My Games")
+        .join("Fallout4")
 }
 
 /// Detect a Cyberpunk 2077 install. The install root doubles as the data directory.
@@ -253,6 +363,23 @@ pub fn detect_all(override_path: Option<&Path>) -> Result<Vec<GameInstall>> {
 #[cfg(test)]
 mod nexus_id_tests {
     use super::*;
+
+    #[test]
+    fn resolves_wine_user_dirs_for_custom_prefixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("pfx");
+        let user = prefix.join("drive_c/users/alice");
+        std::fs::create_dir_all(user.join("AppData/Local/Fallout4")).unwrap();
+        std::fs::create_dir_all(user.join("Documents/My Games/Fallout4")).unwrap();
+        assert_eq!(fo4_local_appdata_dir(&prefix), user.join("AppData/Local/Fallout4"));
+        assert_eq!(fo4_documents_dir(&prefix), user.join("Documents/My Games/Fallout4"));
+        // Missing dirs fall back to steamuser when no user exists yet.
+        let empty = tmp.path().join("empty-prefix");
+        assert_eq!(
+            fo4_local_appdata_dir(&empty),
+            empty.join("drive_c/users/steamuser/AppData/Local/Fallout4")
+        );
+    }
 
     #[test]
     fn maps_nexus_game_ids() {

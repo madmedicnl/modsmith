@@ -301,7 +301,7 @@ De padprompt werkt met typen, `Backspace`, `Enter` (OK) en `Esc` (annuleren).
 - **Controls / Help (F1)**: de lange sneltoetsregel onderaan is vervangen door een korte hint (`F1: CONTROLS / HELP  TAB: MODE  ESC: QUIT`). **F1** of `File → Controls / Help... (F1)` opent een schaalbare popup met alle bediening per modus (Sliders/Edit/Weights), de actuele (eventueel aangepaste) toetsen uit Settings en muisgedrag; `Esc`/`F1` sluit, `↑`/`↓`/`PgUp`/`PgDn` of het wiel scrollt bij kleine vensters. De footer toont verder alleen tijdelijke statusmeldingen, afgekapt op de vensterbreedte.
 - **Nexus API-sleutel & usage-counter**: `File → Settings...` heeft onderaan de rij **Nexus API key**. Druk erop (`Enter`) voor een gemaskeerde invoerprompt; `Enter` slaat de sleutel op in `<config>/nexus_api_key` (chmod 0600) en valideert deze direct bij Nexus (naam/Premium worden gemeld). Lege `Enter` verwijdert de opgeslagen sleutel. De sleutel komt nooit in logs/JSON/settings. Alleen in het **Mods**-werkblad staat rechtsonder de Nexus API-usage: `Nexus API: hourly remaining/limit  daily remaining/limit` (of `not connected` / `key set (no usage yet)`); bij smalle vensters (<720px) komt de teller op een eigen regel boven de statusregel. De core leest de `X-RL-Hourly-*`/`X-RL-Daily-*` response-headers van iedere Nexus-aanroep en bewaart ze in `<config>/nexus_usage.json`; `F5` in Mods ververst de teller uit dat bestand.
 - **Dialoogvensters op laptop-resoluties**: alle modale vensters (File-menu-dialogen, Collections/Downloads, FOMOD, Load Preset, Import Clothing, Nexus, Prompt, Settings, Controls/Help, bevestigingen) gebruiken een **1,18× groter dialoogfont** (bodytekst ≈ 14 px in plaats van ≈ 12 px) met grotere titels en knoppen. Dialoogformaten worden op de venstermaat geklemd (`clamp`/`min(venster - 12)`), lange titels/hints/waarden worden dynamisch op de beschikbare breedte afgekapt en lijsten scrollen; opbouw en knoppen blijven binnen het venster bij smalle vensters (bijv. 798 px breed of 1024×600). De GUI kiest bij het starten automatisch een venstergrootte die op de primaire monitor past (max. 1280×800, 86% van de monitormaat, minimaal 640×480); `--window-size 1024x600` (of `WxH`) forceert een logische startmaat.
-- **Settings**: `File → Settings...` opent een instellingenpaneel (↑/↓ rij kiezen, Enter = toetsenbordbinding opnemen of boolean togglen, ←/→ = waarde aanpassen, Esc = sluiten/opslaan). Alle actietoetsen zijn om te binden (paspop, camera-reset, variant, undo/redo, preset save/next/reset, select/move/inflate/deflate/smooth, select-all/clear, nudge +/-) plus gevoeligheden: wiel-nudge pixels per klik, camerarotatiesnelheid, smooth-sterkte, inflate/deflate drag-schaal en **Confirm before quitting** (standaard `on`). Staat die aan, dan vragen `Esc`, `Q`, `Ctrl+Q`, File → Quit en het sluiten van het venster eerst om bevestiging (`Enter`/`Y` = stoppen, `Esc`/`N` = annuleren; bij onopgeslagen mesh-edits staat een duidelijke waarschuwing). Zet je hem in Settings op `off`, dan sluit alles direct zoals voorheen. Instellingen worden bewaard in `$XDG_CONFIG_HOME/modsmith/studio-gui.json` (of `~/.config/modsmith/studio-gui.json`), met `--settings <bestand>` te overschrijven; de modusvolgorde met Tab blijft vast (Sliders → Edit → Weights).
+- **Settings**: `File → Settings...` opent een instellingenpaneel (↑/↓ rij kiezen, Enter = toetsenbordbinding opnemen of boolean togglen, ←/→ = waarde aanpassen, Esc = sluiten/opslaan). Onderaan staan ook **Fallout 4 install path**, **Fallout 4 Proton/Wine prefix path** en **Fallout 4 launch command** (Enter opent een pad-/commandoprompt; leeg Enter wist naar auto-detectie; zie 7n). Alle actietoetsen zijn om te binden (paspop, camera-reset, variant, undo/redo, preset save/next/reset, select/move/inflate/deflate/smooth, select-all/clear, nudge +/-) plus gevoeligheden: wiel-nudge pixels per klik, camerarotatiesnelheid, smooth-sterkte, inflate/deflate drag-schaal en **Confirm before quitting** (standaard `on`). Staat die aan, dan vragen `Esc`, `Q`, `Ctrl+Q`, File → Quit en het sluiten van het venster eerst om bevestiging (`Enter`/`Y` = stoppen, `Esc`/`N` = annuleren; bij onopgeslagen mesh-edits staat een duidelijke waarschuwing). Zet je hem in Settings op `off`, dan sluit alles direct zoals voorheen. Instellingen worden bewaard in `$XDG_CONFIG_HOME/modsmith/studio-gui.json` (of `~/.config/modsmith/studio-gui.json`), met `--settings <bestand>` te overschrijven; de modusvolgorde met Tab blijft vast (Sliders → Edit → Weights).
 
 ## 7j. Mods & Profiles-workspace in de GUI
 
@@ -374,10 +374,55 @@ modsmith --json studio materials apply --nif <bron.nif> --replace "Armor/Coat.bg
 - `apply`: `--replace "<selector>=<vervanging>"` (herhaalbaar; selector `*`, een shape-naam of een materiaalpad; zonder `=` geldt de vervanging voor alle shapes). De vervanging mag een bestaand `.bgsm`/`.bgem`-pad, een `Materials/...`-pad uit de bibliotheek, of een eenduidige materiaalnaam zijn; bij meerdere matches met dezelfde naam volgt een ambiguous-fout met voorbeelden. `--out <bestand.nif>` schrijft alleen de swapped NIF (bestaand bestand overschrijven vereist `--yes`); `--install-mod <naam>` bouwt de Data-layout zip en zet die in de store (categorie via `--category`, standaard `OUTFITS & APPEARANCE`), met optionele `--profile` om te enabelen. `--mesh-path` is verplicht als het bronpad niet onder een `Meshes/`-map ligt; `--include-siblings` neemt bij `--install-mod` ook NIF's in dezelfde map mee die dezelfde te vervangen materialen gebruiken (bijv. `_1st.nif`); het JSON-rapport bevat dan `mesh_paths` en per NIF een entry in `swaps` (het oude `mesh_path`/`swap`-veld blijft de hoofd-NIF). `--no-bundle-textures` slaat texturen over (alleen materiaal + NIF); `--ba2 <bestand.ba2>` (herhaalbaar) laat textures uit archieven komen; `--dry-run` valideert en toont het plan (swap-report, mod_build-bestanden, library_size) zonder NIF/mod te schrijven.
 - **Beperkingen (eerste versie)**: statische swap via NIF-verwijzing; dynamische in-game skin-swaps via `OMOD`/`MSWP`-records en Workbench-mods zijn nog niet geïmplementeerd. First-person/sibling-NIF's in dezelfde map die hetzelfde materiaal gebruiken worden automatisch meegeswapt (GUI) of met `--include-siblings` (CLI); staat de first-person NIF in een andere map, draai `materials apply` dan ook op die `_1st.nif`. De swatches en 3D-preview gebruiken dezelfde DDS-decoder (BC1/2/3/4/5 + uncompressed); valt een BC7-diffuse van een vervangingsmateriaal daardoor niet te decoderen, dan blijft de 3D-preview het oude materiaal tonen, toont de swatch een fallback en wordt het materiaal wel gewoon gebundeld.
 
+## 7n. Eigen Fallout 4-locatie (GOG, custom install of Proton/Wine-prefix)
+
+Standaard zoekt ModSmith Fallout 4 in Steam-bibliotheken (`~/.local/share/Steam`, `~/.steam/steam` en `steamapps/libraryfolders.vdf`) en gebruikt het de Proton-prefix `steamapps/compatdata/377160/pfx`. Heb je Fallout 4 via **GOG**, een eigen Wine/Proton-prefix of een afwijkende map geïnstalleerd, dan kun je de paden vastleggen. Dat werkt voor zowel de GUI als de CLI.
+
+**Wat je nodig hebt**
+- **Game-map**: de map met `Fallout4.exe` en `Data/` (of direct de `Data`-map). Bij GOG/Lutris is dit bijvoorbeeld `.../drive_c/Games/Fallout 4` of de Linux-map waar de game staat.
+- **Proton/Wine-prefix**: de map die `drive_c` bevat (bij Steam: `.../steamapps/compatdata/377160/pfx`; bij Lutris/Wine: de prefix-map met `drive_c`). Hierin staan `Plugins.txt` (`drive_c/users/<gebruiker>/AppData/Local/Fallout4/Plugins.txt`) en de Fallout 4 INI's (`drive_c/users/<gebruiker>/Documents/My Games/Fallout4/`). ModSmith zoekt bestaande gebruikersmappen onder `drive_c/users/*` (dus ook een eigen Wine-gebruikersnaam naast `steamuser`); bestaan ze nog niet, dan valt hij terug op `steamuser`. Start de game eenmalig in die prefix zodat de mappen bestaan.
+- **Launch-opdracht (optioneel)**: alleen nodig als je de **Play**-knop in de GUI wilt gebruiken zonder Steam. De opdracht wordt bij Play via `sh -c <commando>` uitgevoerd, nadat deploy en `plugins sync` klaar zijn. Leeg laten = standaard Steam-launch (`steam -applaunch 377160`). Voorbeeld: een eigen script dat Proton/Wine + F4SE start.
+
+**GUI**
+1. Open `File → Settings...`.
+2. Scrol naar de drie rijen onderaan:
+   - **Fallout 4 install path (Enter to set)**
+   - **Fallout 4 Proton/Wine prefix path**
+   - **Fallout 4 launch command (optional)**
+3. Druk op `Enter` bij een rij, typ of plak het pad (of commando) en druk op `Enter`. Een leeg `Enter` wist de instelling en zet hem terug op auto-detectie; `Esc` annuleert.
+4. De waarden worden direct bewaard in `<config>/game_paths.json` en gebruikt door **Deploy**, **Play**, **Sync Plugins**, Collections (INI Tweaks), materiaalbibliotheek en alle verdere acties. Het configpad staat onderaan het Settings-venster.
+
+**CLI (headless/agents)**
+```sh
+# Bekijk huidige configuratie, env-overrides en de detectie-uitkomst
+modsmith config show
+modsmith --json config show
+
+# Stel paden in (bestaan ze niet, dan geeft ModSmith een duidelijke fout)
+modsmith --json config set \
+    --fo4-game-path "/pad/naar/Fallout 4" \
+    --fo4-prefix-path "/pad/naar/prefix" \
+    --fo4-launch-command "/pad/naar/start-fallout4.sh"
+
+# Eén of meer velden wissen (terug naar auto-detectie / Steam)
+modsmith --json config set --clear-fo4-game-path
+modsmith --json config set --clear-fo4-prefix-path --clear-fo4-launch-command
+```
+De configuratie staat in `<config>/game_paths.json` (`$MODSMITH_CONFIG_DIR/game_paths.json` of `~/.config/modsmith/game_paths.json`).
+
+**Volgorde van voorrang**
+- Game-map: `--game-path <map>` op een commando > `MODSMITH_FO4_PATH` > `game_paths.json` > Steam-auto-detectie.
+- Prefix: `--prefix-path <prefix>` (bij `deploy`/`plugins sync`/`collections install`) > `MODSMITH_FO4_PREFIX` > `game_paths.json` > Steam-`compatdata/377160/pfx`.
+
+`--game-path`/`--prefix-path` blijven dus handig voor een eenmalige override; `config set` is bedoeld voor blijvende instellingen (en is wat de GUI gebruikt). Controleer je instelling met `modsmith --json games detect` of `modsmith config show` (toont `install_dir`, `data_dir`, `prefix_dir` en `source`) en test daarna veilig met `deploy --dry-run` en `plugins sync --dry-run`.
+
 ## 8. Commando-overzicht
 
 ```sh
 modsmith --json games detect
+modsmith config show
+modsmith --json config set --fo4-game-path <map> --fo4-prefix-path <prefix> [--fo4-launch-command <cmd>]
+modsmith --json config set --clear-fo4-game-path --clear-fo4-prefix-path --clear-fo4-launch-command
 modsmith --json status
 modsmith --json mods add <archief> [--name N] [--fomod-choices keuzes.json]
 modsmith --json mods list

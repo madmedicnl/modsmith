@@ -81,7 +81,7 @@ pub struct PluginsSyncReport {
 /// case-sensitive, so always use that exact name; migrate a legacy lowercase
 /// `plugins.txt` if one exists.
 fn plugins_txt_path(prefix: &Path) -> Result<PathBuf> {
-    let dir = prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4");
+    let dir = games::fo4_local_appdata_dir(prefix);
     std::fs::create_dir_all(&dir)?;
     let canonical = dir.join("Plugins.txt");
     let mut legacy: Option<PathBuf> = None;
@@ -732,7 +732,7 @@ fn sync_user_downloaded_content(
     cc_present: &std::collections::BTreeMap<String, String>,
     dry_run: bool,
 ) -> Result<PathBuf> {
-    let path = prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4/UserDownloadedContent.txt");
+    let path = games::fo4_local_appdata_dir(prefix).join("UserDownloadedContent.txt");
     let existing = if path.is_file() {
         std::fs::read_to_string(&path)?
     } else {

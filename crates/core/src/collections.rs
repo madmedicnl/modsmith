@@ -1098,8 +1098,7 @@ pub fn install_collection(
             };
             match prefix {
                 Some(prefix) => {
-                    let ini_dir = prefix
-                        .join("drive_c/users/steamuser/Documents/My Games/Fallout4");
+                    let ini_dir = games::fo4_documents_dir(&prefix);
                     match ini::apply_tweaks(&ini_dir, &ini_tweaks, false) {
                         Ok(applied) => report.ini_tweaks_applied = applied,
                         Err(error) => report

@@ -37,6 +37,11 @@ enum Command {
         #[command(subcommand)]
         command: GamesCommand,
     },
+    /// Persistent game paths (Fallout 4 install/prefix/launch command)
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Manage mods in the content-addressed store
     Mods {
         #[command(subcommand)]
@@ -600,6 +605,33 @@ enum NexusCommand {
 }
 
 #[derive(Subcommand)]
+enum ConfigCommand {
+    /// Show configured game paths and environment overrides
+    Show,
+    /// Update persisted Fallout 4 paths (stored in <config>/game_paths.json)
+    Set {
+        /// Fallout 4 install directory or its Data directory (empty flag leaves unchanged)
+        #[arg(long)]
+        fo4_game_path: Option<PathBuf>,
+        /// Proton/Wine prefix directory containing drive_c
+        #[arg(long)]
+        fo4_prefix_path: Option<PathBuf>,
+        /// Custom launch command (run through sh -c); empty = Steam launch
+        #[arg(long)]
+        fo4_launch_command: Option<String>,
+        /// Remove the configured Fallout 4 install path (back to auto-detect)
+        #[arg(long)]
+        clear_fo4_game_path: bool,
+        /// Remove the configured prefix path
+        #[arg(long)]
+        clear_fo4_prefix_path: bool,
+        /// Remove the custom launch command
+        #[arg(long)]
+        clear_fo4_launch_command: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum GamesCommand {
     /// Detect supported game installations
     Detect {
@@ -1150,6 +1182,110 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 human,
             })
         }
+        Command::Config { command } => match command {
+            ConfigCommand::Show => {
+                let paths = modsmith_core::config::load_game_paths();
+                let config_path = modsmith_core::config::game_paths_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                let mut human = format!("config file: {config_path}");
+                if let Some(path) = &paths.fo4_game_path {
+                    human.push_str(&format!("\nFallout 4 install path: {path}"));
+                } else {
+                    human.push_str("\nFallout 4 install path: (auto-detect)");
+                }
+                if let Some(path) = &paths.fo4_prefix_path {
+                    human.push_str(&format!("\nProton/Wine prefix: {path}"));
+                } else {
+                    human.push_str("\nProton/Wine prefix: (auto-detect)");
+                }
+                if let Some(command) = &paths.fo4_launch_command {
+                    human.push_str(&format!("\nFallout 4 launch command: {command}"));
+                } else {
+                    human.push_str("\nFallout 4 launch command: (Steam default)");
+                }
+                if let Ok(Some(install)) = games::detect_fo4(None) {
+                    human.push_str(&format!(
+                        "\ndetected: {} (data: {}, prefix: {}, source: {})",
+                        install.install_dir,
+                        install.data_dir,
+                        install.prefix_dir.as_deref().unwrap_or("(none)"),
+                        install.source
+                    ));
+                }
+                let mut out = json_output(&serde_json::json!({
+                    "config_path": config_path,
+                    "paths": paths,
+                    "env": {
+                        "MODSMITH_FO4_PATH": std::env::var("MODSMITH_FO4_PATH").ok(),
+                        "MODSMITH_FO4_PREFIX": std::env::var("MODSMITH_FO4_PREFIX").ok(),
+                    }
+                }))?;
+                out.human = human;
+                Ok(out)
+            }
+            ConfigCommand::Set {
+                fo4_game_path,
+                fo4_prefix_path,
+                fo4_launch_command,
+                clear_fo4_game_path,
+                clear_fo4_prefix_path,
+                clear_fo4_launch_command,
+            } => {
+                let mut paths = modsmith_core::config::load_game_paths();
+                if *clear_fo4_game_path {
+                    paths.fo4_game_path = None;
+                }
+                if *clear_fo4_prefix_path {
+                    paths.fo4_prefix_path = None;
+                }
+                if *clear_fo4_launch_command {
+                    paths.fo4_launch_command = None;
+                }
+                if let Some(path) = fo4_game_path {
+                    if !path.is_dir() {
+                        return Err(CoreError::Invalid(format!(
+                            "Fallout 4 game path is not a directory: {}",
+                            path.display()
+                        ))
+                        .into());
+                    }
+                    let absolute = std::fs::canonicalize(path).map_err(CoreError::from)?;
+                    paths.fo4_game_path = Some(absolute.display().to_string());
+                }
+                if let Some(path) = fo4_prefix_path {
+                    if !path.is_dir() {
+                        return Err(CoreError::Invalid(format!(
+                            "Proton/Wine prefix is not a directory: {}",
+                            path.display()
+                        ))
+                        .into());
+                    }
+                    let absolute = std::fs::canonicalize(path).map_err(CoreError::from)?;
+                    paths.fo4_prefix_path = Some(absolute.display().to_string());
+                }
+                if let Some(command) = fo4_launch_command {
+                    let trimmed = command.trim().to_owned();
+                    paths.fo4_launch_command = (!trimmed.is_empty()).then_some(trimmed);
+                }
+                modsmith_core::config::save_game_paths(&paths)?;
+                let config_path = modsmith_core::config::game_paths_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                let human = format!(
+                    "saved game paths to {config_path}: game={} prefix={} launch_command={}",
+                    paths.fo4_game_path.as_deref().unwrap_or("(auto)"),
+                    paths.fo4_prefix_path.as_deref().unwrap_or("(auto)"),
+                    paths.fo4_launch_command.as_deref().unwrap_or("(Steam default)")
+                );
+                let mut out = json_output(&serde_json::json!({
+                    "config_path": config_path,
+                    "paths": paths,
+                }))?;
+                out.human = human;
+                Ok(out)
+            }
+        },
         Command::Mods { command } => {
             let store = Store::open_default()?;
             match command {
