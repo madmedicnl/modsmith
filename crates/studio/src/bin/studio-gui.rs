@@ -549,6 +549,7 @@ enum Workspace {
 enum ModsConfirm {
     Purge,
     RemoveMod(String),
+    DeleteProfile(String),
 }
 
 enum ModsRow {
@@ -561,6 +562,12 @@ struct ModContextMenu {
     x: f32,
     y: f32,
     category_submenu: bool,
+}
+
+struct ProfileContextMenu {
+    profile_name: String,
+    x: f32,
+    y: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1339,6 +1346,7 @@ struct App {
     nexus_usage: Option<NexusUsage>,
     nexus_user: Option<String>,
     mod_context: Option<ModContextMenu>,
+    profile_context: Option<ProfileContextMenu>,
 }
 
 impl App {
@@ -2125,6 +2133,63 @@ impl App {
                 }
             }
         }
+    }
+
+    fn profile_context_origin(&self, state_width: f32, state_height: f32) -> Option<(f32, f32)> {
+        let context = self.profile_context.as_ref()?;
+        let width = 200.0;
+        let height = 2.0 * MOD_CONTEXT_ITEM_H + 8.0;
+        let x = context.x.clamp(4.0, (state_width - width - 4.0).max(4.0));
+        let y = context.y.clamp(4.0, (state_height - height - 4.0).max(4.0));
+        Some((x, y))
+    }
+
+    fn handle_profile_context_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) -> bool {
+        let Some(context) = self.profile_context.as_ref() else {
+            return false;
+        };
+        let profile_name = context.profile_name.clone();
+        if let Some((mx, my)) = self.profile_context_origin(state_width, state_height) {
+            let width = 200.0;
+            let height = 2.0 * MOD_CONTEXT_ITEM_H + 8.0;
+            if x >= mx && x <= mx + width && y >= my && y <= my + height {
+                let row = ((y - my - 4.0) / MOD_CONTEXT_ITEM_H).floor() as isize;
+                if row == 1 {
+                    self.profile_context = None;
+                    self.mods_confirm = Some(ModsConfirm::DeleteProfile(profile_name));
+                }
+                return true;
+            }
+        }
+        self.profile_context = None;
+        true
+    }
+
+    fn delete_profile_confirmed(&mut self, profile_name: &str) {
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            if let Some(manifest) = deploy::load_manifest(&store, profile_name).map_err(|e| e.to_string())?
+                && !manifest.entries.is_empty()
+            {
+                return Err(format!(
+                    "profile '{profile_name}' is deployed; purge it first"
+                ));
+            }
+            let profile = store.remove_profile(profile_name).map_err(|e| e.to_string())?;
+            Ok(format!("deleted profile '{}' ({})", profile.name, profile.game))
+        })();
+        let previous = self.mods_profile_name();
+        self.refresh_mods();
+        if previous.as_deref() == Some(profile_name)
+            && let Some(name) = self.mods_profile_name()
+        {
+            self.settings.last_profile = Some(name);
+            self.save_settings();
+        }
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("delete profile failed: {error}"),
+        };
     }
 
     fn mod_context_main_origin(&self, state_width: f32, state_height: f32) -> Option<(f32, f32)> {
@@ -3863,6 +3928,26 @@ impl App {
             let usage_w = usage_short.chars().count() as f32 * 6.9;
             ui.text(&usage_short, (state.width - usage_w - 12.0).max(10.0), state.height - 22.0, 1.05, [0.58, 0.68, 0.75], screen);
         }
+        if let Some(context) = &self.profile_context {
+            let profile_name = context.profile_name.clone();
+            if let Some((mx, my)) = self.profile_context_origin(state.width, state.height) {
+                let width = 200.0;
+                let height = 2.0 * MOD_CONTEXT_ITEM_H + 8.0;
+                ui.rect(mx, my, width, height, [0.10, 0.12, 0.16], screen);
+                ui.rect(mx, my, width, 1.0, [0.34, 0.40, 0.48], screen);
+                let title: String = profile_name.chars().take(24).collect();
+                ui.text(&title, mx + 10.0, my + 5.0, 1.0, [1.0, 0.88, 0.60], screen);
+                let row_y = my + 4.0 + MOD_CONTEXT_ITEM_H;
+                let hovered = (self.cursor.x as f32) >= mx
+                    && (self.cursor.x as f32) <= mx + width
+                    && (self.cursor.y as f32) >= row_y
+                    && (self.cursor.y as f32) < row_y + MOD_CONTEXT_ITEM_H;
+                if hovered {
+                    ui.rect(mx + 2.0, row_y, width - 4.0, MOD_CONTEXT_ITEM_H - 1.0, [0.20, 0.26, 0.34], screen);
+                }
+                ui.text("Delete profile...", mx + 12.0, row_y + 5.0, 1.0, [0.95, 0.82, 0.78], screen);
+            }
+        }
         if let Some(context) = &self.mod_context {
             let mod_id = context.mod_id.clone();
             let rows_list = self.mods_display_rows();
@@ -3960,6 +4045,11 @@ impl App {
                     "Remove mod from the store?".to_owned(),
                     format!("Deletes {mod_id} from the store; must be disabled and undeployed."),
                     "ENTER / Y = REMOVE       ESC / N = CANCEL",
+                ),
+                ModsConfirm::DeleteProfile(name) => (
+                    "Delete profile?".to_owned(),
+                    format!("Deletes profile '{name}'; purge it first if it is deployed."),
+                    "ENTER / Y = DELETE       ESC / N = CANCEL",
                 ),
             };
             ui.text(&title, x + 16.0, y + 14.0, 1.4, [0.96, 0.96, 0.96], screen);
@@ -4893,6 +4983,10 @@ impl App {
                     } else if self.menu_open {
                         self.menu_open = false;
                     }
+                    if self.workspace == Workspace::Mods && self.profile_context.is_some() {
+                        self.handle_profile_context_click(x, y, state.width, state.height);
+                        return;
+                    }
                     if self.workspace == Workspace::Mods && self.mod_context.is_some() {
                         self.handle_mod_context_click(x, y, state.width, state.height);
                         return;
@@ -4922,6 +5016,20 @@ impl App {
                             return;
                         }
                         if button == MouseButton::Right {
+                            if self.mods_sidebar_expanded() && x <= MODS_PANEL_WIDTH && y >= LIST_TOP - 8.0 {
+                                let row = ((y - (LIST_TOP - 8.0)) / self.profile_row_height()).floor();
+                                if row >= 0.0 {
+                                    let index = row as usize;
+                                    if let Some(profile) = self.profiles.get(index) {
+                                        self.profile_context = Some(ProfileContextMenu {
+                                            profile_name: profile.name.clone(),
+                                            x,
+                                            y,
+                                        });
+                                    }
+                                }
+                                return;
+                            }
                             let list_top = self.mods_list_top(state.width);
                             if x > self.mods_sidebar_width() && y >= list_top {
                                 let row = ((y - list_top) / self.mod_row_height()).floor() as usize;
@@ -5480,13 +5588,15 @@ impl App {
                             match confirm {
                                 ModsConfirm::Purge => self.purge_profile(),
                                 ModsConfirm::RemoveMod(mod_id) => self.remove_mod_confirmed(&mod_id),
+                                ModsConfirm::DeleteProfile(name) => self.delete_profile_confirmed(&name),
                             }
                         }
                         return;
                     }
                     match &key {
                         Key::Named(NamedKey::Escape) => {
-                            if self.mod_context.is_some() {
+                            if self.profile_context.is_some() || self.mod_context.is_some() {
+                                self.profile_context = None;
                                 self.mod_context = None;
                             } else {
                                 self.request_quit();
@@ -6180,6 +6290,7 @@ fn main() {
         nexus_usage,
         nexus_user: None,
         mod_context: None,
+        profile_context: None,
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
