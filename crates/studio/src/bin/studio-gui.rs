@@ -29,19 +29,17 @@ const PANEL_WIDTH: f32 = 340.0;
 const ROW_HEIGHT: f32 = 30.0;
 const MENU_HEIGHT: f32 = 26.0;
 const FILE_BUTTON_WIDTH: f32 = 70.0;
-const STUDIO_TAB_X: f32 = 76.0;
+const MODS_TAB_X: f32 = 76.0;
+const MODS_TAB_W: f32 = 58.0;
+const STUDIO_TAB_X: f32 = 138.0;
 const STUDIO_TAB_W: f32 = 64.0;
-const MODS_TAB_X: f32 = 144.0;
-const MODS_TAB_W: f32 = 54.0;
-const WORKSPACE_TITLE_X: f32 = 208.0;
+const WORKSPACE_TITLE_X: f32 = 212.0;
 const MODS_PANEL_WIDTH: f32 = 300.0;
 const MODS_TOOLBAR_Y: f32 = 78.0;
 const MODS_BUTTON_H: f32 = 24.0;
 const MODS_BUTTON_W: f32 = 118.0;
 const MODS_BUTTON_GAP: f32 = 8.0;
 const MODS_LIST_TOP: f32 = 112.0;
-const MOD_ROW_HEIGHT: f32 = 26.0;
-const PROFILE_ROW_HEIGHT: f32 = 30.0;
 const MENU_WIDTH: f32 = 240.0;
 const MENU_ITEM_HEIGHT: f32 = 24.0;
 const LAYERS_WIDTH: f32 = 210.0;
@@ -106,6 +104,7 @@ struct Settings {
     rotate_speed: f32,
     smooth_strength: f32,
     inflate_drag_scale: f32,
+    mods_font_px: f32,
     confirm_on_quit: bool,
 }
 
@@ -133,6 +132,7 @@ impl Default for Settings {
             rotate_speed: 0.008,
             smooth_strength: 0.25,
             inflate_drag_scale: 1.0,
+            mods_font_px: 10.0,
             confirm_on_quit: true,
         }
     }
@@ -205,7 +205,7 @@ impl Settings {
     }
 
     fn row_count() -> usize {
-        ACTION_COUNT + 5
+        ACTION_COUNT + 6
     }
 
     fn row_label(index: usize) -> String {
@@ -217,6 +217,7 @@ impl Settings {
                 1 => "Camera rotate speed (rad/px)".to_owned(),
                 2 => "Smooth strength".to_owned(),
                 3 => "Inflate/deflate drag scale".to_owned(),
+                4 => "Mods/profiles font size (px)".to_owned(),
                 _ => "Confirm before quitting".to_owned(),
             }
         }
@@ -231,6 +232,7 @@ impl Settings {
                 1 => format!("{:.4}", self.rotate_speed),
                 2 => format!("{:.2}", self.smooth_strength),
                 3 => format!("{:.2}", self.inflate_drag_scale),
+                4 => format!("{:.0} px", self.mods_font_px),
                 _ => if self.confirm_on_quit { "on" } else { "off" }.to_owned(),
             }
         }
@@ -238,8 +240,12 @@ impl Settings {
 
     fn adjust_numeric(&mut self, index: usize, direction: f32) {
         let offset = index.saturating_sub(ACTION_COUNT);
-        if offset >= 4 {
+        if offset >= 5 {
             self.confirm_on_quit = !self.confirm_on_quit;
+            return;
+        }
+        if offset == 4 {
+            self.mods_font_px = (self.mods_font_px + direction * 1.0).clamp(7.0, 24.0);
             return;
         }
         match offset {
@@ -341,8 +347,8 @@ struct Args {
     /// Settings JSON path (default: $XDG_CONFIG_HOME/modsmith/studio-gui.json)
     #[arg(long)]
     settings: Option<PathBuf>,
-    /// Start workspace: studio (default) or mods
-    #[arg(long, default_value = "studio")]
+    /// Start workspace: mods (default) or studio
+    #[arg(long, default_value = "mods")]
     start_workspace: String,
 }
 
@@ -1634,6 +1640,9 @@ impl App {
             "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+E Export NIF".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
+            "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod row to toggle,".to_owned(),
+            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins; F5 refresh, Tab -> Studio.".to_owned(),
+            "  Mods list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 10px".to_owned(),
             String::new(),
             "SLIDERS MODE".to_owned(),
             "  Up/Down select slider, Left/Right adjust value, click/drag the track".to_owned(),
@@ -2676,6 +2685,18 @@ impl App {
         self.status.clear();
     }
 
+    fn mod_row_height(&self) -> f32 {
+        (self.settings.mods_font_px + 14.0).max(24.0)
+    }
+
+    fn profile_row_height(&self) -> f32 {
+        (self.settings.mods_font_px + 18.0).max(28.0)
+    }
+
+    fn mods_font_scale(&self) -> f32 {
+        self.settings.mods_font_px / 12.0
+    }
+
     fn selected_shape_index(&self) -> Option<usize> {
         self.session
             .set()
@@ -3037,8 +3058,8 @@ impl App {
         }
         ui.text("File", 12.0, 6.0, 1.5, [0.95, 0.95, 0.95], screen);
         for (label, x, width, active) in [
-            ("Studio", STUDIO_TAB_X, STUDIO_TAB_W, self.workspace == Workspace::Studio),
             ("Mods", MODS_TAB_X, MODS_TAB_W, self.workspace == Workspace::Mods),
+            ("Studio", STUDIO_TAB_X, STUDIO_TAB_W, self.workspace == Workspace::Studio),
         ] {
             ui.rect(
                 x,
@@ -3053,7 +3074,7 @@ impl App {
         if self.workspace == Workspace::Mods {
             ui.text(
                 right_hint_active,
-                state.width - 150.0,
+                state.width - 210.0,
                 6.0,
                 1.1,
                 [0.58, 0.68, 0.74],
@@ -3108,19 +3129,22 @@ impl App {
         ui.rect(MODS_PANEL_WIDTH - 2.0, MENU_HEIGHT, 2.0, state.height - MENU_HEIGHT, [0.22, 0.26, 0.32], screen);
         ui.text("PROFILES", 10.0, TITLE_Y, 1.45, [0.95, 0.95, 0.95], screen);
         ui.text("Click a profile to inspect/toggle mods", 10.0, SUBTITLE_Y, 1.0, [0.65, 0.72, 0.80], screen);
+        let profile_row_height = self.profile_row_height();
+        let font_scale = self.mods_font_scale();
+        let detail_scale = ((self.settings.mods_font_px - 2.0).max(7.0)) / 12.0;
         for (index, profile) in self.profiles.iter().enumerate() {
-            let y = LIST_TOP - 8.0 + index as f32 * PROFILE_ROW_HEIGHT;
-            if y + PROFILE_ROW_HEIGHT > state.height - 32.0 {
+            let y = LIST_TOP - 8.0 + index as f32 * profile_row_height;
+            if y + profile_row_height > state.height - 32.0 {
                 break;
             }
             let selected = index == self.selected_profile;
             if selected {
-                ui.rect(4.0, y, MODS_PANEL_WIDTH - 12.0, PROFILE_ROW_HEIGHT - 3.0, [0.20, 0.26, 0.34], screen);
+                ui.rect(4.0, y, MODS_PANEL_WIDTH - 12.0, profile_row_height - 3.0, [0.20, 0.26, 0.34], screen);
             }
-            let label: String = profile.name.chars().take(26).collect();
-            ui.text(&label, 10.0, y + 3.0, 1.2, if selected { [1.0, 0.94, 0.74] } else { [0.82, 0.87, 0.92] }, screen);
+            let label: String = profile.name.chars().take(28).collect();
+            ui.text(&label, 10.0, y + 2.0, font_scale, if selected { [1.0, 0.94, 0.74] } else { [0.82, 0.87, 0.92] }, screen);
             let detail = format!("{}  ({} mod(s))", profile.game, profile.mods.len());
-            ui.text(&detail, 10.0, y + 15.0, 0.85, [0.58, 0.66, 0.74], screen);
+            ui.text(&detail, 10.0, y + 2.0 + self.settings.mods_font_px + 1.0, detail_scale, [0.58, 0.66, 0.74], screen);
         }
         if self.profiles.is_empty() {
             ui.text("no profiles in store", 10.0, LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
@@ -3137,7 +3161,10 @@ impl App {
             screen,
         );
         ui.text(
-            "Click a mod row to enable/disable it; deploy after changes",
+            &format!(
+                "Click a mod row to enable/disable  |  Ctrl +/-: font {:.0}px  Ctrl+0: 10px reset",
+                self.settings.mods_font_px
+            ),
             MODS_PANEL_WIDTH + 16.0,
             SUBTITLE_Y,
             1.0,
@@ -3150,38 +3177,38 @@ impl App {
             ui.rect(x, MODS_TOOLBAR_Y, MODS_BUTTON_W, MODS_BUTTON_H, [0.14, 0.19, 0.25], screen);
             ui.text(label, x + 10.0, MODS_TOOLBAR_Y + 5.0, 1.05, [0.90, 0.94, 0.97], screen);
         }
-        let visible = ((state.height - MODS_LIST_TOP - 34.0) / MOD_ROW_HEIGHT).floor().max(1.0) as usize;
+        let mod_row_height = self.mod_row_height();
+        let visible = ((state.height - MODS_LIST_TOP - 34.0) / mod_row_height).floor().max(1.0) as usize;
         for row in 0..visible {
             let index = self.mod_scroll + row;
             let Some((record, enabled)) = list.get(index) else {
                 break;
             };
-            let y = MODS_LIST_TOP + row as f32 * MOD_ROW_HEIGHT;
-            if index == self.mod_scroll && self.mod_scroll > 0 {
-                // keep marker
-            }
+            let y = MODS_LIST_TOP + row as f32 * mod_row_height;
             if (row % 2) == 0 {
-                ui.rect(MODS_PANEL_WIDTH + 8.0, y - 1.0, state.width - MODS_PANEL_WIDTH - 16.0, MOD_ROW_HEIGHT - 2.0, [0.065, 0.08, 0.105], screen);
+                ui.rect(MODS_PANEL_WIDTH + 8.0, y - 1.0, state.width - MODS_PANEL_WIDTH - 16.0, mod_row_height - 2.0, [0.065, 0.08, 0.105], screen);
             }
             ui.text(
                 &format!("[{}]", if *enabled { "x" } else { " " }),
                 MODS_PANEL_WIDTH + 14.0,
-                y + 4.0,
-                1.1,
+                y + 3.0,
+                font_scale,
                 if *enabled { [0.60, 0.92, 0.65] } else { [0.48, 0.53, 0.58] },
                 screen,
             );
-            let name: String = record.name.chars().take(48).collect();
+            let max_name_chars = (((state.width - MODS_PANEL_WIDTH - 330.0).max(120.0)) / (self.settings.mods_font_px * 0.62)).max(12.0) as usize;
+            let name: String = record.name.chars().take(max_name_chars).collect();
             ui.text(
                 &name,
-                MODS_PANEL_WIDTH + 48.0,
-                y + 4.0,
-                1.05,
+                MODS_PANEL_WIDTH + 46.0,
+                y + 3.0,
+                font_scale,
                 if *enabled { [0.92, 0.95, 0.97] } else { [0.62, 0.67, 0.72] },
                 screen,
             );
             let meta = format!("{}  [{}]", record.id, record.category.as_deref().unwrap_or("-"));
-            ui.text(&meta, state.width - 250.0, y + 4.0, 0.9, [0.55, 0.63, 0.70], screen);
+            let meta_short: String = meta.chars().take(36).collect();
+            ui.text(&meta_short, state.width - 240.0, y + 4.0, detail_scale, [0.55, 0.63, 0.70], screen);
         }
         if list.is_empty() {
             ui.text("no mods loaded from store", MODS_PANEL_WIDTH + 16.0, MODS_LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
@@ -4114,7 +4141,7 @@ impl App {
                         }
                         if button == MouseButton::Left {
                             if x <= MODS_PANEL_WIDTH {
-                                let row = ((y - (LIST_TOP - 8.0)) / PROFILE_ROW_HEIGHT).floor();
+                                let row = ((y - (LIST_TOP - 8.0)) / self.profile_row_height()).floor();
                                 if y >= LIST_TOP - 8.0 && row >= 0.0 {
                                     let index = row as usize;
                                     if index < self.profiles.len() {
@@ -4136,7 +4163,7 @@ impl App {
                                     }
                                 }
                             } else if y >= MODS_LIST_TOP {
-                                let row = ((y - MODS_LIST_TOP) / MOD_ROW_HEIGHT).floor() as usize;
+                                let row = ((y - MODS_LIST_TOP) / self.mod_row_height()).floor() as usize;
                                 let index = self.mod_scroll + row;
                                 let list = self.mods_display_list();
                                 if let Some((record, _)) = list.get(index) {
@@ -4321,7 +4348,7 @@ impl App {
                         return;
                     }
                     let list_len = self.mods_display_list().len();
-                    let visible = ((state.height - MODS_LIST_TOP - 34.0) / MOD_ROW_HEIGHT).floor().max(1.0) as usize;
+                    let visible = ((state.height - MODS_LIST_TOP - 34.0) / self.mod_row_height()).floor().max(1.0) as usize;
                     let max_scroll = list_len.saturating_sub(visible);
                     if dy < 0.0 {
                         self.mod_scroll = (self.mod_scroll + 3).min(max_scroll);
@@ -4504,7 +4531,7 @@ impl App {
                         Key::Named(NamedKey::Enter) => {
                             if self.settings_selected < ACTION_COUNT {
                                 self.capturing_binding = Some(self.settings_selected);
-                            } else if self.settings_selected >= ACTION_COUNT + 4 {
+                            } else if self.settings_selected >= ACTION_COUNT + 5 {
                                 self.settings.confirm_on_quit = !self.settings.confirm_on_quit;
                                 self.save_settings();
                             }
@@ -4577,6 +4604,32 @@ impl App {
                         }
                         "b" => {
                             self.open_build_dialog();
+                            return;
+                        }
+                        "+" | "=" => {
+                            self.settings.mods_font_px =
+                                (self.settings.mods_font_px + 1.0).clamp(7.0, 24.0);
+                            self.save_settings();
+                            let msg = format!("mods font size: {:.0}px", self.settings.mods_font_px);
+                            self.status = msg.clone();
+                            self.mods_status = msg;
+                            return;
+                        }
+                        "-" | "_" => {
+                            self.settings.mods_font_px =
+                                (self.settings.mods_font_px - 1.0).clamp(7.0, 24.0);
+                            self.save_settings();
+                            let msg = format!("mods font size: {:.0}px", self.settings.mods_font_px);
+                            self.status = msg.clone();
+                            self.mods_status = msg;
+                            return;
+                        }
+                        "0" => {
+                            self.settings.mods_font_px = 10.0;
+                            self.save_settings();
+                            let msg = "mods font size: 10px (default)".to_owned();
+                            self.status = msg.clone();
+                            self.mods_status = msg;
                             return;
                         }
                         "e" => {

@@ -396,6 +396,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - `do_build_mod` en overige modals schakelen waar nodig naar Studio; quit-bevestiging en purge-confirm worden in beide werkbladen getekend. Mods-smoke tegen de live store (alleen lezen): exit 0.
 - Nog niet: mods installeren/verwijderen, collecties, downloads en drag-and-drop load-order in de GUI (CLI blijft volledig).
 
+### Fase 4 — resultaten (deel 41: Mods voor Studio, 10px mod/profielen-letter en Ctrl +/-/0)
+- Werkbladtabs omgedraaid: **Mods** staat vóór Studio en is de standaard startup (`--start-workspace mods` default, `studio` override). Modus-tabs kloppen in topbar, klikgebieden en hulp.
+- Mods-workspace: profiel- en modnamen standaard 10 px (`mods_font_px`, Settings-rij `Mods/profiles font size (px)`, bereik 7-24); rijhoogtes (`mod_row_height`/`profile_row_height`) schalen dynamisch mee met fontgrootte. `Ctrl +`/`=` en `Ctrl -`/`_` passen 1 px aan, `Ctrl+0` reset naar 10 px; direct opgeslagen in settings en statusregel toont de nieuwe grootte. Metateksten schalen 2 px kleiner; namen worden afgekapt op vensterbreedte.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
