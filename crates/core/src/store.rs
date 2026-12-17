@@ -994,6 +994,8 @@ const DATA_FOLDERS: &[&str] = &[
     "seq",
     "facegen",
     "f4se",
+    "mcm",
+    "menus",
     "creationkitplatformextended",
     // Cyberpunk 2077 top-level data folders.
     "archive",
@@ -1631,6 +1633,36 @@ mod game_scope_tests {
             store
                 .add_archive_with_data_root(&archive, None, None, None, Some("../Variant A"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn keeps_top_level_mcm_folder_when_importing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("minimal.zip");
+        write_test_zip(
+            &archive,
+            &[
+                ("MCM/Config/FallUIHUD/settings.ini", b"config"),
+                ("MCM/Settings/FallUIHUD.ini", b"settings"),
+            ],
+        );
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let outcome = store
+            .add_archive_with_data_root(&archive, Some("Minimal"), None, None, None)
+            .unwrap();
+        let paths: Vec<&str> = outcome
+            .record
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "MCM/Config/FallUIHUD/settings.ini",
+                "MCM/Settings/FallUIHUD.ini"
+            ]
         );
     }
 

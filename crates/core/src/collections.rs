@@ -245,12 +245,34 @@ pub fn load_mod_order_edges(store: &Store, profile_name: &str) -> Result<Vec<(St
         .unwrap_or_default())
 }
 
+fn normalize_rule_identifier(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    for ext in [".zip", ".7z", ".rar"] {
+        if let Some(stripped) = lower.strip_suffix(ext) {
+            return stripped.to_owned();
+        }
+    }
+    lower
+}
+
+fn rule_identifier_matches(wanted: &str, candidate: &str) -> bool {
+    let wanted = normalize_rule_identifier(wanted);
+    let candidate = normalize_rule_identifier(candidate);
+    if wanted.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    wanted == candidate
+        || wanted
+            .strip_prefix(candidate.as_str())
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
 fn rule_reference_identifiers(value: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |raw: &str| {
-        let trimmed = raw.trim().to_ascii_lowercase();
-        if !trimmed.is_empty() && !out.contains(&trimmed) {
-            out.push(trimmed);
+        let normalized = normalize_rule_identifier(raw);
+        if !normalized.is_empty() && !out.contains(&normalized) {
+            out.push(normalized);
         }
     };
     if let Some(text) = value.as_str() {
@@ -300,33 +322,35 @@ fn reference_matches_manifest_item(reference: &serde_json::Value, item: &Collect
     {
         return true;
     }
+    if let Some(tag) = reference.get("tag").and_then(|v| v.as_str())
+        && item
+            .source
+            .tag
+            .as_deref()
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(tag.trim()))
+    {
+        return true;
+    }
     let refs = rule_reference_identifiers(reference);
     if refs.is_empty() {
         return false;
     }
-    let mut ids: Vec<String> = vec![item.name.trim().to_ascii_lowercase()];
+    let mut ids: Vec<String> = vec![normalize_rule_identifier(&item.name)];
     if let Some(value) = &item.source.logical_filename {
-        let lower = value.trim().to_ascii_lowercase();
+        let lower = normalize_rule_identifier(value);
         if !lower.is_empty() && !ids.contains(&lower) {
             ids.push(lower);
         }
     }
     if let Some(value) = &item.source.file_expression {
-        let lower = value.trim().to_ascii_lowercase();
+        let lower = normalize_rule_identifier(value);
         if !lower.is_empty() && !ids.contains(&lower) {
             ids.push(lower);
         }
     }
     for reference_id in &refs {
         for candidate in &ids {
-            if reference_id == candidate {
-                return true;
-            }
-            // Vortex idHints look like "<logical name>-<modId>-<version>-<timestamp>".
-            if reference_id
-                .strip_prefix(candidate.as_str())
-                .is_some_and(|rest| rest.starts_with('-'))
-            {
+            if rule_identifier_matches(reference_id, candidate) {
                 return true;
             }
         }
@@ -352,21 +376,20 @@ fn resolve_rule_mod(
     // External rule: match enabled profile records by name/filename/ID.
     let refs = rule_reference_identifiers(reference);
     for record in records {
-        let mut ids = vec![record.name.trim().to_ascii_lowercase(), record.id.to_ascii_lowercase()];
+        let mut ids = vec![
+            normalize_rule_identifier(&record.name),
+            normalize_rule_identifier(&record.id),
+        ];
         if let Some(nexus) = &record.nexus {
             if let Some(file_name) = &nexus.file_name {
-                ids.push(file_name.trim().to_ascii_lowercase());
+                ids.push(normalize_rule_identifier(file_name));
             }
             ids.push(format!("{}-{}", nexus.mod_id, nexus.file_id));
         }
-        if refs.iter().any(|wanted| {
-            ids.iter().any(|candidate| {
-                wanted == candidate
-                    || wanted
-                        .strip_prefix(candidate.as_str())
-                        .is_some_and(|rest| rest.starts_with('-'))
-            })
-        }) {
+        if refs
+            .iter()
+            .any(|wanted| ids.iter().any(|candidate| rule_identifier_matches(wanted, candidate)))
+        {
             return Some((record.id.clone(), record.name.clone()));
         }
     }
@@ -1548,4 +1571,32 @@ mod tests {
         )
         .is_none());
     }
+    #[test]
+    fn mod_rule_identifiers_match_bundle_tags_and_zip_suffixes() {
+        let item = CollectionMod {
+            name: "[Module 02 - Settings] FallUI - Minimal.zip".to_owned(),
+            source: CollectionModSource {
+                kind: Some("bundle".to_owned()),
+                file_expression: Some(
+                    "Bundled - [Module 02 - Settings] FallUI - Minimal.zip (v_63_)".to_owned(),
+                ),
+                tag: Some("N_ykpPtEGz".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(reference_matches_manifest_item(
+            &serde_json::json!({"fileExpression": "[Module 02 - Settings] FallUI - Minimal"}),
+            &item
+        ));
+        assert!(reference_matches_manifest_item(
+            &serde_json::json!({"tag": "N_ykpPtEGz", "fileExpression": "something else"}),
+            &item
+        ));
+        assert!(!reference_matches_manifest_item(
+            &serde_json::json!({"fileExpression": "[Module 05 - Settings] FallUI - Minimal"}),
+            &item
+        ));
+    }
+
 }

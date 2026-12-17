@@ -44,6 +44,10 @@ fn key_for(root: &str, target: &str) -> String {
     }
 }
 
+fn normalize_key(key: &str) -> String {
+    key.to_ascii_lowercase()
+}
+
 fn root_name(deploy_root: Option<&str>) -> &'static str {
     match deploy_root {
         Some(value) if value.eq_ignore_ascii_case("game") => "game",
@@ -446,7 +450,7 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         .map(|m| {
             m.entries
                 .iter()
-                .map(|e| (e.key(), e.clone()))
+                .map(|e| (normalize_key(&e.key()), e.clone()))
                 .collect()
         })
         .unwrap_or_default();
@@ -498,7 +502,7 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
             } else {
                 file.path.clone()
             };
-            let key = key_for(file_root, &target);
+            let key = normalize_key(&key_for(file_root, &target));
             desired.insert(
                 key,
                 PlannedFile {
@@ -579,7 +583,7 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     let mut skipped_modified = Vec::new();
     for entry in existing.values() {
         let key = entry.key();
-        if desired.contains_key(&key) {
+        if desired.contains_key(&normalize_key(&key)) {
             continue;
         }
         let target_path = entry_path(&data_dir, &entry.root, &entry.target);
@@ -646,7 +650,11 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     }
 
     let mut new_entries: Vec<DeployEntry> = Vec::new();
-    for (key, planned) in &desired {
+    // Preserve the original manifest-path ordering (case-sensitive) so the
+    // first-created directory casing remains deterministic on Linux.
+    let mut ordered_desired: Vec<(&String, &PlannedFile)> = desired.iter().collect();
+    ordered_desired.sort_by_key(|(_, planned)| key_for(&planned.root, &planned.target));
+    for (key, planned) in ordered_desired {
         let action = actions.get(key).cloned().unwrap_or(Action::Create);
         let target_path = entry_path(&data_dir, &planned.root, &planned.target);
         let old_backup = existing.get(key).and_then(|e| e.backup.clone());
@@ -706,12 +714,15 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     }
     let mut all_entries = new_entries;
     for kept in stale_keep {
-        let key = kept.key();
-        if !all_entries.iter().any(|e| e.key() == key) {
+        let key = normalize_key(&kept.key());
+        if !all_entries
+            .iter()
+            .any(|e| normalize_key(&e.key()) == key)
+        {
             all_entries.push(kept);
         }
     }
-    all_entries.sort_by_key(|entry| entry.key());
+    all_entries.sort_by_key(|entry| normalize_key(&entry.key()));
     let manifest = DeployManifest {
         profile: profile.name.clone(),
         game: profile.game.clone(),
@@ -818,4 +829,21 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deploy_keys_are_case_insensitive() {
+        assert_eq!(
+            normalize_key(&key_for("data", "Textures/Actors/Character/FemaleBody_d.dds")),
+            normalize_key(&key_for("data", "textures/actors/character/femalebody_d.dds"))
+        );
+        assert_eq!(
+            normalize_key(&key_for("game", "F4SE/Plugins/Foo.dll")),
+            normalize_key(&key_for("game", "f4se/plugins/foo.dll"))
+        );
+    }
 }
