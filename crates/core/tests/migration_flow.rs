@@ -16,13 +16,21 @@ fn write_file(path: &Path, content: &[u8]) {
 }
 
 fn sample_mo2_instance(root: &Path) {
+    write_file(
+        &root.join("categories.dat"),
+        b"5|Clothing|0\n9|Gameplay|0\n45|Home/Settlement|43\n",
+    );
+    write_file(
+        &root.join("nexuscatmap.dat"),
+        b"-1|Clothing|9\n-1|Crafting - Home/Settlement|45\n-1|Armour|5\n",
+    );
     let mods = root.join("mods");
     // Alpha: standard Data-layout mod with Nexus metadata.
     write_file(&mods.join("Alpha/Textures/alpha.dds"), b"alpha-tex");
     write_file(&mods.join("Alpha/alpha.esp"), b"alpha-esp");
     write_file(
         &mods.join("Alpha/meta.ini"),
-        b"[General]\ngameName=Fallout4\nmodid=123\ninstallationFile=alpha.zip\n\n[installedFiles]\nsize=1\n1\\modid=123\n1\\fileid=456\n",
+        b"[General]\ngameName=Fallout4\nmodid=123\ninstallationFile=alpha.zip\ncategory=\"-1,\"\nnexusCategory=45\n\n[installedFiles]\nsize=1\n1\\modid=123\n1\\fileid=456\n",
     );
     // Beta: mixed Data + game-root via RootBuilder root/, plus excluded fomod/meta.
     write_file(&mods.join("Beta/Data/Meshes/beta.nif"), b"beta-nif");
@@ -30,9 +38,16 @@ fn sample_mo2_instance(root: &Path) {
     write_file(&mods.join("Beta/root/f4se_loader.exe"), b"loader");
     write_file(&mods.join("Beta/root/Plugins/loader.dll"), b"loader-dll");
     write_file(&mods.join("Beta/fomod/ModuleConfig.xml"), b"<config/>");
-    write_file(&mods.join("Beta/meta.ini"), b"[General]\ngameName=Fallout4\n");
-    // Gamma: disabled mod.
+    write_file(
+        &mods.join("Beta/meta.ini"),
+        b"[General]\ngameName=Fallout4\ncategory=\"9,\"\nnexusCategory=9\n",
+    );
+    // Gamma: disabled mod with MO2 category only (fallback when Nexus is absent).
     write_file(&mods.join("Gamma/Meshes/gamma.nif"), b"gamma-nif");
+    write_file(
+        &mods.join("Gamma/meta.ini"),
+        b"[General]\ngameName=Fallout4\ncategory=\"5,\"\n",
+    );
 
     let profile = root.join("profiles/Default");
     write_file(
@@ -75,6 +90,22 @@ fn mo2_profile_import_restores_order_mods_plugins_and_ini_tweaks() {
     assert_eq!(dry.plugins_enabled, 1);
     assert!(dry.warnings.iter().any(|w| w.contains("MissingMod")));
     assert!(dry.warnings.iter().any(|w| w.contains("unmanaged")));
+    assert_eq!(dry.categories_assigned, 3);
+    assert_eq!(dry.categories_uncategorized, 0);
+    assert!(dry.category_aliases.iter().any(|a| {
+        a.source == "nexus"
+            && a.alias == "Crafting - Home/Settlement"
+            && a.target == "WORLD CHANGES"
+            && a.mods == 1
+    }));
+    // Nexus category takes precedence over the differently numbered MO2 internal category.
+    assert!(dry.category_aliases.iter().any(|a| {
+        a.source == "nexus" && a.alias == "Clothing" && a.target == "OUTFITS & APPEARANCE"
+    }));
+    assert!(dry.category_aliases.iter().any(|a| {
+        a.source == "mo2" && a.alias == "Clothing" && a.target == "OUTFITS & APPEARANCE"
+    }));
+    assert_eq!(dry.category_assignments.len(), 3);
     assert!(store.list_profiles().unwrap().is_empty());
     assert!(store.list_mods().unwrap().is_empty());
 
@@ -117,6 +148,8 @@ fn mo2_profile_import_restores_order_mods_plugins_and_ini_tweaks() {
         .unwrap();
     let alpha = store.load_mod(alpha_id).unwrap();
     assert_eq!(alpha.game.as_deref(), Some("fo4"));
+    assert_eq!(alpha.category.as_deref(), Some("WORLD CHANGES"));
+    assert_eq!(alpha.nexus_category.as_deref(), Some("Crafting - Home/Settlement"));
     let nexus = alpha.nexus.as_ref().unwrap();
     assert_eq!(nexus.mod_id, 123);
     assert_eq!(nexus.file_id, 456);
@@ -133,6 +166,8 @@ fn mo2_profile_import_restores_order_mods_plugins_and_ini_tweaks() {
         .find(|id| store.load_mod(id).unwrap().name == "Beta")
         .unwrap();
     let beta = store.load_mod(beta_id).unwrap();
+    assert_eq!(beta.category.as_deref(), Some("OUTFITS & APPEARANCE"));
+    assert_eq!(beta.nexus_category.as_deref(), Some("Clothing"));
     assert!(beta.files.iter().all(|f| !f.path.to_ascii_lowercase().contains("fomod")));
     assert!(beta.files.iter().all(|f| f.path != "meta.ini"));
     let mesh = beta.files.iter().find(|f| f.path == "Meshes/beta.nif").unwrap();
@@ -149,6 +184,7 @@ fn mo2_profile_import_restores_order_mods_plugins_and_ini_tweaks() {
     let all_mods = store.list_mods().unwrap();
     assert_eq!(all_mods.len(), 3);
     let gamma = all_mods.iter().find(|m| m.name == "Gamma").unwrap();
+    assert_eq!(gamma.category.as_deref(), Some("OUTFITS & APPEARANCE"));
     assert!(!profile.mods.contains(&gamma.id));
 
     let state = load_collection_state(&store, "Default").unwrap().unwrap();

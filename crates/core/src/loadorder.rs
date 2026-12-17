@@ -55,9 +55,188 @@ pub fn category_label(category: Option<&str>) -> &str {
     }
 }
 
+/// Explicit aliases for MO2 internal category names and Nexus Mods category
+/// labels (Fallout 4 / common Bethesda categories). Values are canonical
+/// ModSmith load-order categories; matched case-/punctuation-insensitively.
+pub const CATEGORY_ALIASES: &[(&str, &str)] = &[
+    // FOUNDATION
+    ("Fallout 4", "FOUNDATION"),
+    ("Foundation", "FOUNDATION"),
+    ("Essential", "FOUNDATION"),
+    ("Core", "FOUNDATION"),
+    // PATCHES & FIXES
+    ("Bug Fixes", "PATCHES & FIXES"),
+    ("Bugfixes", "PATCHES & FIXES"),
+    ("Fixes", "PATCHES & FIXES"),
+    ("Performance", "PATCHES & FIXES"),
+    // PATCHES
+    ("Patches", "PATCHES"),
+    ("Patch", "PATCHES"),
+    // FRAMEWORKS
+    ("Utilities", "FRAMEWORKS"),
+    ("Utility", "FRAMEWORKS"),
+    ("Frameworks", "FRAMEWORKS"),
+    ("Framework", "FRAMEWORKS"),
+    ("Libraries", "FRAMEWORKS"),
+    ("Library", "FRAMEWORKS"),
+    ("Tools", "FRAMEWORKS"),
+    ("Tool", "FRAMEWORKS"),
+    ("Script Extenders", "FRAMEWORKS"),
+    ("Modders resources", "FRAMEWORKS"),
+    ("Modders Resources", "FRAMEWORKS"),
+    ("Modders Resources and Tutorials", "FRAMEWORKS"),
+    // UI / HUD
+    ("UI", "UI / HUD"),
+    ("User Interface", "UI / HUD"),
+    ("Interface", "UI / HUD"),
+    ("HUD", "UI / HUD"),
+    ("Pip-Boy", "UI / HUD"),
+    ("Pip Boy", "UI / HUD"),
+    ("Menus", "UI / HUD"),
+    ("Fonts", "UI / HUD"),
+    // AUDIO
+    ("Audio", "AUDIO"),
+    ("Audio - SFX", "AUDIO"),
+    ("Audio - Music", "AUDIO"),
+    ("Audio - Misc", "AUDIO"),
+    ("Audio - Voice", "AUDIO"),
+    ("Music", "AUDIO"),
+    ("Voice", "AUDIO"),
+    ("Radio", "AUDIO"),
+    ("Sounds", "AUDIO"),
+    ("Sound", "AUDIO"),
+    // VISUALS
+    ("Visuals", "VISUALS"),
+    ("Visuals and Graphics", "VISUALS"),
+    ("Models & Textures", "VISUALS"),
+    ("Models and Textures", "VISUALS"),
+    ("Textures", "VISUALS"),
+    ("Graphics", "VISUALS"),
+    ("Lighting", "VISUALS"),
+    ("Weather & Lighting", "VISUALS"),
+    ("Weather and Lighting", "VISUALS"),
+    ("ENB Presets", "VISUALS"),
+    ("ReShade Presets", "VISUALS"),
+    ("Shader Presets", "VISUALS"),
+    ("Visual Effects", "VISUALS"),
+    ("Videos and Trailers", "VISUALS"),
+    // GAMEPLAY
+    ("Gameplay", "GAMEPLAY"),
+    ("Animation", "GAMEPLAY"),
+    ("Animations", "GAMEPLAY"),
+    ("Poses", "GAMEPLAY"),
+    ("Combat", "GAMEPLAY"),
+    ("Crafting", "GAMEPLAY"),
+    ("Crafting - Other", "GAMEPLAY"),
+    ("Overhauls", "GAMEPLAY"),
+    ("Perks", "GAMEPLAY"),
+    ("Skills & Levelling", "GAMEPLAY"),
+    ("Skills and Leveling", "GAMEPLAY"),
+    ("Quests", "GAMEPLAY"),
+    ("Quests and Adventures", "GAMEPLAY"),
+    ("Companions", "GAMEPLAY"),
+    ("Creatures", "GAMEPLAY"),
+    ("Creatures, Mounts, & Vehicles", "GAMEPLAY"),
+    ("Creatures, Mounts, and Vehicles", "GAMEPLAY"),
+    ("Vehicles", "GAMEPLAY"),
+    ("Factions", "GAMEPLAY"),
+    ("Immersion", "GAMEPLAY"),
+    ("Cheats", "GAMEPLAY"),
+    ("Cheats and God items", "GAMEPLAY"),
+    ("Stealth", "GAMEPLAY"),
+    ("Races & Classes", "GAMEPLAY"),
+    ("Races and Classes", "GAMEPLAY"),
+    ("Magic", "GAMEPLAY"),
+    ("Shouts", "GAMEPLAY"),
+    ("Items", "GAMEPLAY"),
+    ("Items (Food, Drinks, Chems, etc)", "GAMEPLAY"),
+    ("Mercantile", "GAMEPLAY"),
+    ("NPC", "GAMEPLAY"),
+    ("NPCs", "GAMEPLAY"),
+    ("NPC - Vendors", "GAMEPLAY"),
+    ("Collectables", "GAMEPLAY"),
+    ("Collectibles, Treasure Hunts, and Puzzles", "GAMEPLAY"),
+    ("VR", "GAMEPLAY"),
+    // WEAPONS & ARMOR
+    ("Armour", "WEAPONS & ARMOR"),
+    ("Armor", "WEAPONS & ARMOR"),
+    ("Power Armor", "WEAPONS & ARMOR"),
+    ("Power Armour", "WEAPONS & ARMOR"),
+    ("Weapons", "WEAPONS & ARMOR"),
+    ("Weapons and Armour", "WEAPONS & ARMOR"),
+    ("Weapons and Armor", "WEAPONS & ARMOR"),
+    ("Weapon & Armour Sets", "WEAPONS & ARMOR"),
+    ("Weapon & Armor Sets", "WEAPONS & ARMOR"),
+    ("Ammo", "WEAPONS & ARMOR"),
+    ("Equipment", "WEAPONS & ARMOR"),
+    ("Crafting - Equipment", "WEAPONS & ARMOR"),
+    // OUTFITS & APPEARANCE
+    ("Clothing", "OUTFITS & APPEARANCE"),
+    ("Outfits", "OUTFITS & APPEARANCE"),
+    ("Apparel", "OUTFITS & APPEARANCE"),
+    ("Vanity", "OUTFITS & APPEARANCE"),
+    ("Jewelry", "OUTFITS & APPEARANCE"),
+    ("Backpacks", "OUTFITS & APPEARANCE"),
+    ("Body, Face, & Hair", "OUTFITS & APPEARANCE"),
+    ("Body, Face, and Hair", "OUTFITS & APPEARANCE"),
+    ("Tattoos", "OUTFITS & APPEARANCE"),
+    ("Character Presets", "OUTFITS & APPEARANCE"),
+    ("Makeup", "OUTFITS & APPEARANCE"),
+    // WORLD CHANGES
+    ("Home/Settlement", "WORLD CHANGES"),
+    ("Crafting - Home/Settlement", "WORLD CHANGES"),
+    ("Player Settlement", "WORLD CHANGES"),
+    ("Player Homes", "WORLD CHANGES"),
+    ("Castles & Mansions", "WORLD CHANGES"),
+    ("Castles and Mansions", "WORLD CHANGES"),
+    ("Settlements", "WORLD CHANGES"),
+    ("Sim Settlements", "WORLD CHANGES"),
+    ("Sim Settlements 2", "WORLD CHANGES"),
+    ("Transfer Settlement Blueprints", "WORLD CHANGES"),
+    ("Cities", "WORLD CHANGES"),
+    ("Locations", "WORLD CHANGES"),
+    ("Locations - New", "WORLD CHANGES"),
+    ("Locations - Vanilla", "WORLD CHANGES"),
+    ("Environment", "WORLD CHANGES"),
+    ("Landscape Changes", "WORLD CHANGES"),
+    ("Buildings", "WORLD CHANGES"),
+    ("New Lands", "WORLD CHANGES"),
+    ("Cells", "WORLD CHANGES"),
+    ("Interiors", "WORLD CHANGES"),
+];
+
+fn alias_key(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch == '&' {
+            out.push_str(" and ");
+        } else if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(' ');
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Map an MO2 or Nexus category alias explicitly onto a ModSmith category.
+pub fn category_from_alias(raw: &str) -> Option<&'static str> {
+    let key = alias_key(raw);
+    if key.is_empty() {
+        return None;
+    }
+    CATEGORY_ALIASES
+        .iter()
+        .find(|(alias, _)| alias_key(alias) == key)
+        .map(|(_, category)| *category)
+}
+
 /// Map common Nexus Mods category labels (e.g. from a collection metadata
 /// file's `details.category`) onto ModSmith's deploy-order categories.
 pub fn category_from_nexus(raw: &str) -> Option<&'static str> {
+    if let Some(mapped) = category_from_alias(raw) {
+        return Some(mapped);
+    }
     let value = raw.trim().to_ascii_lowercase();
     if value.is_empty() {
         return None;
@@ -280,6 +459,13 @@ mod tests {
         assert_eq!(category_from_nexus("Models and Textures"), Some("VISUALS"));
         assert_eq!(category_from_nexus("Player Settlement"), Some("WORLD CHANGES"));
         assert_eq!(category_from_nexus("Miscellaneous"), None);
+        assert_eq!(category_from_alias("Home/Settlement"), Some("WORLD CHANGES"));
+        assert_eq!(category_from_alias("Body, Face, & Hair"), Some("OUTFITS & APPEARANCE"));
+        assert_eq!(category_from_alias("Body, Face, and Hair"), Some("OUTFITS & APPEARANCE"));
+        assert_eq!(category_from_alias("Crafting - Home/Settlement"), Some("WORLD CHANGES"));
+        assert_eq!(category_from_alias("Models & Textures"), Some("VISUALS"));
+        assert_eq!(category_from_alias("Pip-Boy"), Some("UI / HUD"));
+        assert_eq!(category_from_alias("Miscellaneous"), None);
     }
 
     #[test]

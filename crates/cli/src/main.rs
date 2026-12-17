@@ -991,6 +991,26 @@ fn manager_import_human(report: &modsmith_core::migration::ManagerImportReport) 
             targets.join(", ")
         ));
     }
+    human.push_str(&format!(
+        "\ncategories: {} assigned, {} uncategorized",
+        report.categories_assigned, report.categories_uncategorized
+    ));
+    for alias in &report.category_aliases {
+        let examples = if alias.examples.is_empty() {
+            String::new()
+        } else {
+            format!("; e.g. {}", alias.examples.join(", "))
+        };
+        human.push_str(&format!(
+            "\n  {:<5} {} -> {} ({} mod{}{})",
+            alias.source,
+            if alias.alias.is_empty() { "(none)" } else { &alias.alias },
+            alias.target,
+            alias.mods,
+            if alias.mods == 1 { "" } else { "s" },
+            examples
+        ));
+    }
     for warning in &report.warnings {
         human.push_str(&format!("\n  warning: {warning}"));
     }

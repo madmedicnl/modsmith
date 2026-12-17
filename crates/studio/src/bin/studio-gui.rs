@@ -7117,6 +7117,12 @@ impl App {
                 String::new()
             }
         );
+        if report.categories_assigned > 0 || report.categories_uncategorized > 0 {
+            message.push_str(&format!(
+                "; categories {} assigned/{} uncategorized",
+                report.categories_assigned, report.categories_uncategorized
+            ));
+        }
         if !report.file_load_orders.is_empty() {
             message.push_str(&format!(
                 "; file load order {}",

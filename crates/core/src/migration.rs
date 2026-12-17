@@ -71,6 +71,14 @@ pub struct ManagerImportReport {
     pub plugins_ordered: usize,
     pub plugins_enabled: usize,
     #[serde(default)]
+    pub categories_assigned: usize,
+    #[serde(default)]
+    pub categories_uncategorized: usize,
+    #[serde(default)]
+    pub category_aliases: Vec<CategoryAliasUsage>,
+    #[serde(default)]
+    pub category_assignments: Vec<CategoryAssignment>,
+    #[serde(default)]
     pub file_load_orders: Vec<String>,
     #[serde(default)]
     pub ini_tweaks_applied: Vec<IniApplied>,
@@ -78,11 +86,34 @@ pub struct ManagerImportReport {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CategoryAssignment {
+    pub mod_name: String,
+    pub category: String,
+    pub matched_by: String,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CategoryAliasUsage {
+    /// `nexus`, `mo2`, `vortex` or `unmapped`.
+    pub source: String,
+    pub alias: String,
+    pub target: String,
+    pub mods: usize,
+    #[serde(default)]
+    pub examples: Vec<String>,
+}
+
 struct ManagerModInput {
     source_dir: PathBuf,
     name: String,
     nexus: Option<NexusRef>,
     source_label: String,
+    category: Option<String>,
+    nexus_category: Option<String>,
+    category_source: String,
+    category_alias: String,
 }
 
 struct ImportPlanData {
@@ -312,6 +343,54 @@ fn finalize_import(
         .flat_map(|item| item.plan.iter())
         .map(|file| file.size)
         .sum();
+    let mut category_assignments: Vec<CategoryAssignment> = Vec::new();
+    let mut alias_counts: BTreeMap<(String, String, String), (usize, Vec<String>)> = BTreeMap::new();
+    let mut categories_assigned = 0usize;
+    let mut categories_uncategorized = 0usize;
+    for item in prepared.iter().flatten() {
+        let category = item
+            .input
+            .category
+            .clone()
+            .unwrap_or_else(|| crate::loadorder::UNCATEGORIZED.to_owned());
+        if item.input.category.is_some() {
+            categories_assigned += 1;
+        } else {
+            categories_uncategorized += 1;
+        }
+        category_assignments.push(CategoryAssignment {
+            mod_name: item.input.name.clone(),
+            category: category.clone(),
+            matched_by: item.input.category_source.clone(),
+            alias: item.input.category_alias.clone(),
+        });
+        let key = (
+            item.input.category_source.clone(),
+            item.input.category_alias.clone(),
+            category,
+        );
+        let entry = alias_counts.entry(key).or_insert_with(|| (0, Vec::new()));
+        entry.0 += 1;
+        if entry.1.len() < 4 {
+            entry.1.push(item.input.name.clone());
+        }
+    }
+    let mut category_aliases: Vec<CategoryAliasUsage> = alias_counts
+        .into_iter()
+        .map(|((source, alias, target), (mods, examples))| CategoryAliasUsage {
+            source,
+            alias,
+            target,
+            mods,
+            examples,
+        })
+        .collect();
+    category_aliases.sort_by(|a, b| {
+        crate::loadorder::category_rank(Some(&a.target))
+            .cmp(&crate::loadorder::category_rank(Some(&b.target)))
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.alias.to_ascii_lowercase().cmp(&b.alias.to_ascii_lowercase()))
+    });
 
     let mut file_load_orders = std::mem::take(&mut data.file_load_orders);
     if data.game == "cp2077"
@@ -378,6 +457,10 @@ fn finalize_import(
         bytes: bytes_total,
         plugins_ordered: data.plugins.len(),
         plugins_enabled: data.plugins.iter().filter(|plugin| plugin.enabled).count(),
+        categories_assigned,
+        categories_uncategorized,
+        category_aliases,
+        category_assignments,
         file_load_orders: file_load_orders.iter().map(|order| order.id.clone()).collect(),
         ini_tweaks_applied: Vec::new(),
         warnings,
@@ -429,10 +512,10 @@ fn finalize_import(
                 files,
                 nexus: prepared_mod.input.nexus.clone(),
                 fomod: None,
-                category: None,
+                category: prepared_mod.input.category.clone(),
                 deploy_root: None,
                 game: Some(data.game.to_owned()),
-                nexus_category: None,
+                nexus_category: prepared_mod.input.nexus_category.clone(),
                 data_root: Some(String::new()),
             };
             let target_dir = store.mods_dir().join(&id);
@@ -442,6 +525,24 @@ fn finalize_import(
                     && existing.name == record.name
                     && file_files_intact(store, &existing) =>
                 {
+                    let mut updated = existing;
+                    let mut metadata_changed = false;
+                    if record.category.is_some() && updated.category != record.category {
+                        updated.category = record.category.clone();
+                        metadata_changed = true;
+                    }
+                    if record.nexus_category.is_some()
+                        && updated.nexus_category != record.nexus_category
+                    {
+                        updated.nexus_category = record.nexus_category.clone();
+                        metadata_changed = true;
+                    }
+                    if metadata_changed {
+                        write_json_atomic(
+                            &store.mods_dir().join(&id).join("meta.json"),
+                            &updated,
+                        )?;
+                    }
                     report.mods_reused += 1;
                     mod_ids[index] = Some(id);
                     let _ = std::fs::remove_dir_all(&mod_temp);
@@ -797,6 +898,7 @@ pub fn import_mo2_profile(
             )));
         };
     let mods_dir = instance_root.join("mods");
+    let category_maps = load_mo2_category_maps(&instance_root);
     let game = match options.game {
         Some(raw) => canonical_game(raw).ok_or_else(|| {
             Error::Invalid(format!("unknown game '{raw}' (known: fo4, cp2077, starfield)"))
@@ -874,13 +976,19 @@ pub fn import_mo2_profile(
         };
         let enabled = sign == '+';
         let mod_dir = available_mods[&actual_name].clone();
-        let nexus = read_mo2_meta_nexus(&mod_dir, game);
+        let meta = read_mo2_meta(&mod_dir, game, &category_maps);
+        let (category, category_source, category_alias) =
+            resolve_category_hint(meta.nexus_category_name.as_deref(), &meta.mo2_category_names);
         let index = candidates.len();
         candidates.push(ManagerModInput {
             source_dir: mod_dir.clone(),
             name: actual_name,
-            nexus,
+            nexus: meta.nexus,
             source_label: format!("mo2:{}", mod_dir.display()),
+            category,
+            nexus_category: meta.nexus_category_name,
+            category_source,
+            category_alias,
         });
         if enabled {
             enabled_top_to_bottom.push(index);
@@ -974,12 +1082,73 @@ fn list_dir_names(dir: &Path) -> String {
     }
 }
 
-fn read_mo2_meta_nexus(mod_dir: &Path, game: &str) -> Option<NexusRef> {
-    let meta = find_entry_ci(mod_dir, "meta.ini")?;
-    let text = std::fs::read_to_string(meta).ok()?;
+#[derive(Default)]
+struct Mo2CategoryMaps {
+    internal: BTreeMap<String, String>,
+    nexus: BTreeMap<String, String>,
+}
+
+struct Mo2Meta {
+    nexus: Option<NexusRef>,
+    mo2_category_names: Vec<String>,
+    nexus_category_name: Option<String>,
+}
+
+fn load_mo2_category_maps(instance_root: &Path) -> Mo2CategoryMaps {
+    let mut maps = Mo2CategoryMaps::default();
+    if let Some(path) = find_entry_ci(instance_root, "categories.dat")
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+            if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+                maps.internal
+                    .insert(parts[0].to_owned(), parts[1].to_owned());
+            }
+        }
+    }
+    if let Some(path) = find_entry_ci(instance_root, "nexuscatmap.dat")
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+            if parts.len() < 3 || parts[1].is_empty() {
+                continue;
+            }
+            // MO2's cache format is `-1|<name>|<nexusCategoryId>` (some older
+            // files put the numeric id first); pick the positive numeric cell.
+            let id = parts
+                .iter()
+                .find(|part| part.parse::<u64>().is_ok_and(|id| id > 0))
+                .map(|part| part.to_string());
+            if let Some(id) = id {
+                maps.nexus.insert(id, parts[1].to_owned());
+            }
+        }
+    }
+    maps
+}
+
+fn read_mo2_meta(mod_dir: &Path, game: &str, maps: &Mo2CategoryMaps) -> Mo2Meta {
+    let Some(meta) = find_entry_ci(mod_dir, "meta.ini") else {
+        return Mo2Meta {
+            nexus: None,
+            mo2_category_names: Vec::new(),
+            nexus_category_name: None,
+        };
+    };
+    let Ok(text) = std::fs::read_to_string(meta) else {
+        return Mo2Meta {
+            nexus: None,
+            mo2_category_names: Vec::new(),
+            nexus_category_name: None,
+        };
+    };
     let mut mod_id = None;
     let mut file_id = None;
     let mut file_name = None;
+    let mut category_raw: Option<String> = None;
+    let mut nexus_category_id: Option<String> = None;
     let mut section = String::new();
     let mut first_installed = false;
     for raw in text.lines() {
@@ -992,12 +1161,16 @@ fn read_mo2_meta_nexus(mod_dir: &Path, game: &str) -> Option<NexusRef> {
             continue;
         };
         let key = key.trim().to_ascii_lowercase();
-        let value = value.trim();
+        let value = value.trim().trim_matches('"');
         if section == "general" {
-            if key == "modid" {
-                mod_id = value.parse::<u64>().ok().filter(|id| *id > 0);
-            } else if key == "installationfile" && !value.is_empty() {
-                file_name = Some(value.to_owned());
+            match key.as_str() {
+                "modid" => mod_id = value.parse::<u64>().ok().filter(|id| *id > 0),
+                "installationfile" if !value.is_empty() => file_name = Some(value.to_owned()),
+                "category" => category_raw = Some(value.to_owned()),
+                "nexuscategory" => {
+                    nexus_category_id = Some(value.to_owned()).filter(|v| !v.is_empty())
+                }
+                _ => {}
             }
         } else if section == "installedfiles" && !first_installed {
             let leaf = key.rsplit('\\').next().unwrap_or(&key);
@@ -1007,15 +1180,66 @@ fn read_mo2_meta_nexus(mod_dir: &Path, game: &str) -> Option<NexusRef> {
             }
         }
     }
-    let mod_id = mod_id?;
-    let file_id = file_id.unwrap_or(0);
-    Some(NexusRef {
+    let mut mo2_category_names: Vec<String> = Vec::new();
+    if let Some(raw) = category_raw {
+        for token in raw.split(',') {
+            let token = token.trim();
+            if token.is_empty() || token == "-1" || token == "0" {
+                continue;
+            }
+            let name = if let Some(name) = maps.internal.get(token) {
+                Some(name.clone())
+            } else if token.parse::<i64>().is_err() {
+                Some(token.to_owned())
+            } else {
+                None
+            };
+            if let Some(name) = name
+                && !mo2_category_names
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                mo2_category_names.push(name);
+            }
+        }
+    }
+    let nexus_category_name = nexus_category_id
+        .as_deref()
+        .filter(|id| *id != "0" && *id != "-1")
+        .and_then(|id| maps.nexus.get(id).cloned());
+    let nexus = mod_id.map(|mod_id| NexusRef {
         game: game.to_owned(),
         mod_id,
-        file_id,
+        file_id: file_id.unwrap_or(0),
         file_name,
         collection: None,
-    })
+    });
+    Mo2Meta {
+        nexus,
+        mo2_category_names,
+        nexus_category_name,
+    }
+}
+
+fn resolve_category_hint(
+    nexus_category: Option<&str>,
+    mo2_categories: &[String],
+) -> (Option<String>, String, String) {
+    if let Some(name) = nexus_category
+        && let Some(category) = crate::loadorder::category_from_nexus(name)
+    {
+        return (Some(category.to_owned()), "nexus".to_owned(), name.to_owned());
+    }
+    for name in mo2_categories {
+        if let Some(category) = crate::loadorder::category_from_nexus(name) {
+            return (Some(category.to_owned()), "mo2".to_owned(), name.clone());
+        }
+    }
+    let alias = nexus_category
+        .map(str::to_owned)
+        .or_else(|| mo2_categories.first().cloned())
+        .unwrap_or_default();
+    (None, "unmapped".to_owned(), alias)
 }
 
 fn load_vortex_state(input: &Path) -> Result<(serde_json::Value, PathBuf)> {
@@ -1593,12 +1817,24 @@ pub fn import_vortex_profile(
             }),
             _ => None,
         };
+        let category_label = attributes
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let (category, category_source, category_alias) =
+            resolve_category_hint(category_label.as_deref(), &[]);
         let index = candidates.len();
         candidates.push(ManagerModInput {
             source_dir: mod_dir.clone(),
             name,
             nexus,
             source_label: format!("vortex:{}", mod_dir.display()),
+            category,
+            nexus_category: category_label,
+            category_source,
+            category_alias,
         });
         if enabled {
             enabled_order.push(index);
