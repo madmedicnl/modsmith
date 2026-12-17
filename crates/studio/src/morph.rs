@@ -232,6 +232,45 @@ impl MorphSession {
         })
     }
 
+    /// Start an empty outfit project that only shows the preview mannequin.
+    /// No NIF is written until clothing is imported/created.
+    pub fn empty(base_dir: &Path, name: &str) -> Self {
+        let mut safe = String::new();
+        for ch in name.chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                safe.push(ch);
+            } else if !safe.ends_with('_') {
+                safe.push('_');
+            }
+        }
+        let safe = safe.trim_matches('_');
+        let safe = if safe.is_empty() { "NewOutfit" } else { safe };
+        let set = SliderSet {
+            name: name.to_owned(),
+            data_folder: safe.to_owned(),
+            source_file: format!("{safe}.nif"),
+            output_path: "Meshes/Actors/Character/CharacterAssets".to_owned(),
+            output_file: safe.to_owned(),
+            gen_weights: false,
+            prevent_morph_file: false,
+            shapes: Vec::new(),
+            sliders: Vec::new(),
+        };
+        let source_nif = source_nif_path(base_dir, &set);
+        Self {
+            base_dir: base_dir.to_path_buf(),
+            set,
+            base_meshes: Vec::new(),
+            original_indices: Vec::new(),
+            shapes: Vec::new(),
+            values: Vec::new(),
+            small_values: Vec::new(),
+            apply_zaps: true,
+            warnings: Vec::new(),
+            source_nif,
+        }
+    }
+
     pub fn set(&self) -> &SliderSet {
         &self.set
     }

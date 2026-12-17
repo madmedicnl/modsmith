@@ -399,11 +399,19 @@ struct Args {
     /// Start with the FOMOD Configure dialog open for this mod id (Mods workspace)
     #[arg(long)]
     open_fomod: Option<String>,
+    /// Start with a new empty-mannequin Studio project
+    #[arg(long)]
+    new_empty: bool,
+    /// Start with the Import Clothing dialog open (Studio workspace)
+    #[arg(long)]
+    open_import: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
+    New,
     Open,
+    ImportClothing,
     SaveProject,
     SaveProjectAs,
     BuildMod,
@@ -417,8 +425,10 @@ enum MenuAction {
 }
 
 impl MenuAction {
-    const ALL: [MenuAction; 11] = [
+    const ALL: [MenuAction; 13] = [
+        MenuAction::New,
         MenuAction::Open,
+        MenuAction::ImportClothing,
         MenuAction::SaveProject,
         MenuAction::SaveProjectAs,
         MenuAction::BuildMod,
@@ -433,7 +443,9 @@ impl MenuAction {
 
     fn label(self) -> &'static str {
         match self {
+            MenuAction::New => "New (empty mannequin)  (Ctrl+N)",
             MenuAction::Open => "Open...  (Ctrl+O)",
+            MenuAction::ImportClothing => "Import Clothing...  (Ctrl+I)",
             MenuAction::SaveProject => "Save Project  (Ctrl+S)",
             MenuAction::SaveProjectAs => "Save Project As...  (Ctrl+Shift+S)",
             MenuAction::BuildMod => "Build Mod...  (Ctrl+B)",
@@ -579,6 +591,119 @@ struct ProfileContextMenu {
     profile_name: String,
     x: f32,
     y: f32,
+}
+
+struct ImportCandidate {
+    path: PathBuf,
+    label: String,
+}
+
+struct ImportDialog {
+    candidates: Vec<ImportCandidate>,
+    filtered: Vec<usize>,
+    selected: usize,
+    scroll: usize,
+    filter: String,
+    message: String,
+}
+
+fn refresh_import_filter(dialog: &mut ImportDialog) {
+    let query = dialog.filter.trim().to_ascii_lowercase();
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    dialog.filtered = dialog
+        .candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            let haystack = candidate.label.to_ascii_lowercase();
+            terms.iter().all(|term| haystack.contains(term))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if dialog.filtered.is_empty() {
+        dialog.selected = 0;
+    } else {
+        dialog.selected = dialog.selected.min(dialog.filtered.len() - 1);
+    }
+    dialog.scroll = 0;
+}
+
+fn build_import_dialog() -> ImportDialog {
+    let mut dialog = ImportDialog {
+        candidates: Vec::new(),
+        filtered: Vec::new(),
+        selected: 0,
+        scroll: 0,
+        filter: String::new(),
+        message: String::new(),
+    };
+    match Store::open_default() {
+        Ok(store) => {
+            for (mod_name, _mod_id, relative_path, path) in
+                modsmith_studio::import::discover_store_nifs(&store)
+            {
+                let label = format!("[{}] {}", mod_name, relative_path);
+                dialog.candidates.push(ImportCandidate { path, label });
+            }
+            if dialog.candidates.is_empty() {
+                dialog.message =
+                    "no .nif files found in installed mods; you can also type a .nif path and press Enter"
+                        .to_owned();
+            }
+        }
+        Err(error) => {
+            dialog.message = format!(
+                "store unavailable: {error}; type a .nif path and press Enter"
+            );
+        }
+    }
+    refresh_import_filter(&mut dialog);
+    dialog
+}
+
+struct ImportLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    field: (f32, f32, f32, f32),
+    list_top: f32,
+    row_height: f32,
+    max_rows: usize,
+    import: (f32, f32, f32, f32),
+    cancel: (f32, f32, f32, f32),
+}
+
+fn import_layout(state_width: f32, state_height: f32) -> ImportLayout {
+    let width = (state_width - 70.0)
+        .clamp(420.0, 860.0)
+        .min((state_width - 12.0).max(300.0));
+    let height = (state_height - 60.0)
+        .clamp(360.0, 680.0)
+        .min((state_height - 12.0).max(260.0));
+    let x = ((state_width - width) * 0.5).max(0.0);
+    let y = ((state_height - height) * 0.5).max(0.0);
+    let field = (x + 16.0, y + 66.0, width - 32.0, 24.0);
+    let list_top = y + 106.0;
+    let row_height = 20.0;
+    let max_rows = (((y + height - 84.0 - list_top) / row_height)
+        .floor()
+        .max(1.0)) as usize;
+    let button_y = y + height - 40.0;
+    let cancel = (x + width - 16.0 - 78.0, button_y, 78.0, 24.0);
+    let import = (cancel.0 - 8.0 - 92.0, button_y, 92.0, 24.0);
+    ImportLayout {
+        x,
+        y,
+        width,
+        height,
+        field,
+        list_top,
+        row_height,
+        max_rows,
+        import,
+        cancel,
+    }
 }
 
 struct CollectionsLayout {
@@ -1793,6 +1918,7 @@ struct App {
     collections_delete_confirm: Option<String>,
     collections_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
     fomod_dialog: Option<FomodDialog>,
+    import_dialog: Option<ImportDialog>,
 }
 
 impl App {
@@ -2154,6 +2280,7 @@ impl App {
             format!("  File menu: click 'File'. Save preset [{}]  Next preset [{}]  Reset sliders [{}]", st.save_preset, st.next_preset, st.reset_sliders),
             format!("  Undo [{}]  Redo [{}]  Toggle mannequin body [{}]  Front view/camera reset [{}]", st.undo, st.redo, st.toggle_body, st.camera_reset),
             format!("  Toggle big/small weights [{}];  Tab cycles modes: Sliders -> Edit -> Weights", st.toggle_variant),
+            "  File > New = empty mannequin (Ctrl+N); Import Clothing... from installed mods or a .nif path (Ctrl+I)".to_owned(),
             "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+E Export NIF".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
@@ -2230,6 +2357,10 @@ impl App {
     }
 
     fn conform_to_mannequin(&mut self, state: &mut WindowState) {
+        if self.session.set().shapes.is_empty() || !self.session.source_nif().is_file() {
+            self.status = "nothing to conform yet: File > New + Import Clothing... first".to_owned();
+            return;
+        }
         let Some(mannequin) = &self.mannequin else {
             self.status = "no mannequin body loaded (start with --mannequin-set)".to_owned();
             return;
@@ -2310,6 +2441,9 @@ impl App {
         let mod_name = dialog.mod_name.trim().to_owned();
         if mod_name.is_empty() {
             return Err("mod name is empty".to_owned());
+        }
+        if self.session.set().shapes.is_empty() || !self.session.source_nif().is_file() {
+            return Err("nothing to build yet: File > New + Import Clothing... first".to_owned());
         }
         let craft_name = dialog.craft_name.trim().to_owned();
         let set = self.session.set().clone();
@@ -3752,6 +3886,11 @@ impl App {
 
     fn open_build_dialog(&mut self) {
         self.workspace = Workspace::Studio;
+        if self.session.set().shapes.is_empty() || !self.session.source_nif().is_file() {
+            self.menu_open = false;
+            self.status = "nothing to build yet: File > New + Import Clothing... first".to_owned();
+            return;
+        }
         let set_name = self.session.set().name.clone();
         self.build_dialog = Some(BuildDialog {
             selected: 0,
@@ -3765,8 +3904,261 @@ impl App {
         self.menu_open = false;
     }
 
+    fn new_outfit_project_dir(&self) -> PathBuf {
+        let base = Store::open_default()
+            .map(|store| store.root().join("studio"))
+            .unwrap_or_else(|_| std::env::temp_dir().join("modsmith-studio"));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        base.join(format!("new-outfit-{stamp}"))
+    }
+
+    fn new_empty_outfit(&mut self, state: &mut WindowState) {
+        self.workspace = Workspace::Studio;
+        let project_dir = self.new_outfit_project_dir();
+        self.project_dir = project_dir;
+        self.args.dir = self.project_dir.clone();
+        self.session = MorphSession::empty(&self.project_dir, "New Outfit");
+        self.presets.clear();
+        self.preset_index = None;
+        let resolver = self.texture_resolver(&self.project_dir);
+        let mut new_textures = Vec::new();
+        let new_shape_textures = HashMap::new();
+        let mut new_mannequin_textures = HashMap::new();
+        if let Some(resolver) = &resolver
+            && let Some(mannequin) = &self.mannequin
+        {
+            load_textures_from_nif(
+                mannequin.session.source_nif(),
+                resolver,
+                &mut new_textures,
+                &mut new_mannequin_textures,
+            );
+        }
+        self.textures = new_textures;
+        self.shape_textures = new_shape_textures;
+        self.mannequin_textures = new_mannequin_textures;
+        self.editor = None;
+        self.paint_bone = 0;
+        self.selected = 0;
+        self.scroll = 0;
+        self.edit_shape.clear();
+        self.edit_tool = EditTool::Select;
+        self.edit_selection.clear();
+        self.edit_undo.clear();
+        self.edit_redo.clear();
+        self.selection_box = None;
+        self.dragging_select = false;
+        self.dragging_edit = false;
+        self.edit_dirty = false;
+        self.edit_drag_offsets.clear();
+        self.paint_mode = "add".to_owned();
+        self.mode = Mode::Sliders;
+        self.rebuild_gpu(state);
+        let mannequin_note = if self.mannequin.is_some() {
+            "mannequin preview visible"
+        } else {
+            "no mannequin loaded (launch with --mannequin-set to preview a body)"
+        };
+        self.menu_open = false;
+        self.status = format!(
+            "new empty outfit with {mannequin_note}; File > Import Clothing... (Ctrl+I) to add pieces"
+        );
+    }
+
+    fn open_clothing_import_dialog(&mut self) {
+        self.workspace = Workspace::Studio;
+        self.menu_open = false;
+        self.settings_open = false;
+        self.import_dialog = Some(build_import_dialog());
+        self.status =
+            "import clothing: Up/Down select, type to filter, Enter imports, Esc cancels".to_owned();
+    }
+
+    fn move_import_selection(&mut self, state: &WindowState, down: bool) {
+        let layout = import_layout(state.width, state.height);
+        let Some(dialog) = self.import_dialog.as_mut() else {
+            return;
+        };
+        if dialog.filtered.is_empty() {
+            return;
+        }
+        if down {
+            dialog.selected = (dialog.selected + 1).min(dialog.filtered.len() - 1);
+        } else {
+            dialog.selected = dialog.selected.saturating_sub(1);
+        }
+        let visible = layout.max_rows.max(1);
+        if dialog.selected < dialog.scroll {
+            dialog.scroll = dialog.selected;
+        } else if dialog.selected >= dialog.scroll + visible {
+            dialog.scroll = dialog.selected + 1 - visible;
+        }
+        let max_scroll = dialog.filtered.len().saturating_sub(visible);
+        dialog.scroll = dialog.scroll.min(max_scroll);
+    }
+
+    fn handle_import_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
+        let layout = import_layout(state.width, state.height);
+        if hit_rect(x, y, layout.import) {
+            self.import_selected_from_dialog(state);
+            return;
+        }
+        if hit_rect(x, y, layout.cancel) {
+            self.import_dialog = None;
+            self.status = "import cancelled".to_owned();
+            return;
+        }
+        if x < layout.x
+            || x > layout.x + layout.width
+            || y < layout.list_top
+            || y > layout.list_top + layout.max_rows as f32 * layout.row_height
+        {
+            return;
+        }
+        let Some(dialog) = self.import_dialog.as_mut() else {
+            return;
+        };
+        let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
+        let start = dialog.scroll.min(max_scroll);
+        let row = ((y - layout.list_top) / layout.row_height).floor() as usize;
+        let index = start + row;
+        if row < layout.max_rows && index < dialog.filtered.len() {
+            dialog.selected = index;
+            dialog.message.clear();
+        }
+    }
+
+    fn import_selected_from_dialog(&mut self, state: &mut WindowState) {
+        let Some(dialog) = self.import_dialog.as_ref() else {
+            return;
+        };
+        let raw_filter = dialog.filter.trim().trim_matches('"').to_owned();
+        let direct_path = if raw_filter.is_empty() {
+            None
+        } else {
+            let candidate = expand_path(&raw_filter);
+            candidate.is_file().then_some(candidate)
+        };
+        let path = direct_path.or_else(|| {
+            dialog
+                .filtered
+                .get(dialog.selected)
+                .and_then(|index| dialog.candidates.get(*index))
+                .map(|candidate| candidate.path.clone())
+        });
+        let Some(path) = path else {
+            if let Some(dialog) = self.import_dialog.as_mut() {
+                dialog.message = "no clothing piece selected".to_owned();
+            }
+            return;
+        };
+        match self.import_clothing_nif(state, &path.display().to_string()) {
+            Ok(message) => {
+                self.import_dialog = None;
+                self.status = message;
+            }
+            Err(error) => {
+                if let Some(dialog) = self.import_dialog.as_mut() {
+                    dialog.message = error.clone();
+                }
+                self.status = error;
+            }
+        }
+    }
+
+    fn import_clothing_nif(
+        &mut self,
+        state: &mut WindowState,
+        raw: &str,
+    ) -> Result<String, String> {
+        let path = expand_path(raw.trim().trim_matches('"'));
+        if !path.is_file() {
+            return Err(format!("clothing NIF not found: {}", path.display()));
+        }
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nif"))
+        {
+            return Err(format!("not a .nif file: {}", path.display()));
+        }
+        if self.edit_dirty {
+            return Err(
+                "save or discard the current unsaved mesh edits before importing clothing"
+                    .to_owned(),
+            );
+        }
+        let mut ancestor = path.parent().map(Path::to_path_buf);
+        for _ in 0..4 {
+            let Some(dir) = ancestor else {
+                break;
+            };
+            if !self.args.texture_dirs.iter().any(|existing| existing == &dir) {
+                self.args.texture_dirs.push(dir.clone());
+            }
+            ancestor = dir.parent().map(Path::to_path_buf);
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("clothing.nif")
+            .to_owned();
+        let empty_outfit = self.session.set().shapes.is_empty()
+            && self.session.base_meshes().is_empty();
+        let set_name = self.session.set().name.clone();
+        if empty_outfit {
+            let dir = self.project_dir.clone();
+            let report = modsmith_studio::import::create_static_project(&dir, "New Outfit", &path)
+                .map_err(|error| error.to_string())?;
+            self.open_project(state, dir, Some(&report.set_name));
+            if !self.status.starts_with("opened ") {
+                return Err(format!(
+                    "imported shapes but opening the new project failed: {}",
+                    self.status
+                ));
+            }
+            let names = report.shape_names.join(", ");
+            let message = format!(
+                "imported {} clothing shape(s) from {file_name} into '{}': {names} (static outfit; TAB -> Edit mode)",
+                report.shapes_added, report.set_name
+            );
+            self.status = message.clone();
+            Ok(message)
+        } else if self.session.set().sliders.is_empty() {
+            let dir = self.project_dir.clone();
+            let report = modsmith_studio::import::append_nif_to_project(&dir, &set_name, &path)
+                .map_err(|error| error.to_string())?;
+            self.open_project(state, dir, Some(&set_name));
+            if !self.status.starts_with("opened ") {
+                return Err(format!(
+                    "appended shapes but reopening the project failed: {}",
+                    self.status
+                ));
+            }
+            let message = format!(
+                "appended {} clothing shape(s) from {file_name} to '{set_name}' ({} total shapes) (static outfit; TAB -> Edit mode)",
+                report.shapes_added, report.shapes_total
+            );
+            self.status = message.clone();
+            Ok(message)
+        } else {
+            Err(
+                "current project has BodySlide sliders; use File > New (empty mannequin) before importing clothing pieces from other mods"
+                    .to_owned(),
+            )
+        }
+    }
+
     fn trigger_menu_action(&mut self, action: MenuAction, state: &mut WindowState) {
         match action {
+            MenuAction::New => {
+                self.workspace = Workspace::Studio;
+                self.new_empty_outfit(state);
+            }
+            MenuAction::ImportClothing => self.open_clothing_import_dialog(),
             MenuAction::Open | MenuAction::SaveProjectAs | MenuAction::ExportNif | MenuAction::SavePresetAs => {
                 self.open_prompt(action);
             }
@@ -4024,6 +4416,10 @@ impl App {
     }
 
     fn save_project_as(&mut self, state: &mut WindowState, dest: PathBuf) {
+        if !self.project_dir.is_dir() || self.session.set().shapes.is_empty() {
+            self.status = "new project is empty: import clothing first".to_owned();
+            return;
+        }
         if dest.exists() {
             if !dest.is_dir() {
                 self.status = format!("{} exists and is not a directory", dest.display());
@@ -4064,6 +4460,10 @@ impl App {
     }
 
     fn export_nif(&mut self, raw: &str) {
+        if self.session.set().shapes.is_empty() || !self.session.source_nif().is_file() {
+            self.status = "nothing to export yet: File > Import Clothing... first".to_owned();
+            return;
+        }
         let mut path = expand_path(raw);
         if path.extension().is_none() {
             path = path.with_extension("nif");
@@ -4102,6 +4502,33 @@ impl App {
             Ok(()) => self.status = format!("exported NIF to {}", path.display()),
             Err(error) => self.status = format!("export failed: {error}"),
         }
+    }
+
+    fn rebuild_gpu(&mut self, state: &mut WindowState) {
+        self.sync_mannequin();
+        let (vertices, indices, ranges) = self.mesh_data();
+        let (mut max_vertices, mut max_indices) = self.session.max_mesh_counts();
+        if let Some(mannequin) = &self.mannequin {
+            let (extra_vertices, extra_indices) = mannequin.session.max_mesh_counts();
+            max_vertices += extra_vertices;
+            max_indices += extra_indices;
+        }
+        let device = state.gpu.device.clone();
+        let queue = state.gpu.queue.clone();
+        let gpu = create_gpu(
+            device,
+            queue,
+            state.config.format,
+            &vertices,
+            &indices,
+            max_vertices.max(65535),
+            max_indices.max(262144),
+            &self.font,
+            &self.textures,
+        );
+        state.gpu = gpu;
+        state.draw_ranges = ranges;
+        self.apply_values_from_session(state);
     }
 
     fn open_project(&mut self, state: &mut WindowState, dir: PathBuf, set_name: Option<&str>) {
@@ -4227,30 +4654,7 @@ impl App {
         self.status = format!("opened {} / {}", self.project_dir.display(), set.name);
 
         // Rebuild GPU buffers/textures for the newly opened project.
-        self.sync_mannequin();
-        let (vertices, indices, ranges) = self.mesh_data();
-        let (mut max_vertices, mut max_indices) = self.session.max_mesh_counts();
-        if let Some(mannequin) = &self.mannequin {
-            let (extra_vertices, extra_indices) = mannequin.session.max_mesh_counts();
-            max_vertices += extra_vertices;
-            max_indices += extra_indices;
-        }
-        let device = state.gpu.device.clone();
-        let queue = state.gpu.queue.clone();
-        let gpu = create_gpu(
-            device,
-            queue,
-            state.config.format,
-            &vertices,
-            &indices,
-            max_vertices.max(65535),
-            max_indices.max(262144),
-            &self.font,
-            &self.textures,
-        );
-        state.gpu = gpu;
-        state.draw_ranges = ranges;
-        self.apply_values_from_session(state);
+        self.rebuild_gpu(state);
     }
 
     fn switch_mode(&mut self, mode: Mode) {
@@ -4662,19 +5066,30 @@ impl App {
         state.draw_ranges = ranges;
         let title = match self.mode {
             Mode::Sliders => {
-                let s = &self.session.set().sliders[self.selected];
-                let variant = if self.session.set().gen_weights {
-                    if self.small_mode { " [small]" } else { " [big]" }
+                if let Some(s) = self.session.set().sliders.get(self.selected) {
+                    let variant = if self.session.set().gen_weights {
+                        if self.small_mode { " [small]" } else { " [big]" }
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "ModSmith Studio — Sliders — {} — {}: {:.0}%{}",
+                        self.session.set().name,
+                        s.name,
+                        self.current_value(self.selected),
+                        variant
+                    )
+                } else if self.session.set().shapes.is_empty() {
+                    format!(
+                        "ModSmith Studio — {} — empty mannequin (File > Import Clothing)",
+                        self.session.set().name
+                    )
                 } else {
-                    ""
-                };
-                format!(
-                    "ModSmith Studio — Sliders — {} — {}: {:.0}%{}",
-                    self.session.set().name,
-                    s.name,
-                    self.current_value(self.selected),
-                    variant
-                )
+                    format!(
+                        "ModSmith Studio — {} — static outfit (no sliders; TAB Edit)",
+                        self.session.set().name
+                    )
+                }
             }
             Mode::Weights => {
                 let bone = self
@@ -5643,7 +6058,8 @@ impl App {
             dirty_mark,
             self.project_dir.display()
         );
-        let shown_title: String = project_title.chars().take(62).collect();
+        let title_chars = (((state.width - WORKSPACE_TITLE_X - 150.0) / 7.2).floor() as usize).max(18);
+        let shown_title: String = project_title.chars().take(title_chars).collect();
         ui.text(
             &shown_title,
             WORKSPACE_TITLE_X,
@@ -5750,6 +6166,72 @@ impl App {
                     if index == self.paint_bone { [1.0, 0.9, 0.8] } else { [0.8, 0.8, 0.82] },
                     screen,
                 );
+            }
+        } else if count == 0 {
+            let empty_outfit = self.session.set().shapes.is_empty();
+            if empty_outfit {
+                let title: String = format!("EMPTY OUTFIT  {}", self.session.set().name)
+                    .chars()
+                    .take(26)
+                    .collect();
+                ui.text(&title, 10.0, TITLE_Y, 1.3, [0.95, 0.95, 0.95], screen);
+                ui.text(
+                    "EMPTY - File > Import Clothing... (Ctrl+I)",
+                    10.0,
+                    SUBTITLE_Y,
+                    0.95,
+                    [1.0, 0.86, 0.55],
+                    screen,
+                );
+                let hint_lines = [
+                    "New empty outfit project",
+                    "File > Import Clothing... adds a piece",
+                    "or paste a .nif path in the import dialog",
+                    "TAB: Edit mode once a piece is imported",
+                    "F1: controls/help",
+                ];
+                for (index, line) in hint_lines.iter().enumerate() {
+                    let text: String = line.chars().take(44).collect();
+                    ui.text(
+                        &text,
+                        10.0,
+                        LIST_TOP + index as f32 * 22.0,
+                        1.0,
+                        if index == 0 { [0.82, 0.88, 0.94] } else { [0.65, 0.72, 0.80] },
+                        screen,
+                    );
+                }
+            } else {
+                let title: String = format!("STATIC OUTFIT  {}", self.session.set().name)
+                    .chars()
+                    .take(28)
+                    .collect();
+                ui.text(&title, 10.0, TITLE_Y, 1.3, [0.95, 0.95, 0.95], screen);
+                ui.text(
+                    "STATIC - no sliders; TAB: Edit  F1: help",
+                    10.0,
+                    SUBTITLE_Y,
+                    0.95,
+                    [1.0, 0.86, 0.55],
+                    screen,
+                );
+                let hint_lines = [
+                    "No BodySlide slider data for this outfit",
+                    "TAB: Edit mode to sculpt/delete/conform",
+                    "Import Clothing... appends more pieces",
+                    "Build Mod... packages this static outfit",
+                ];
+                for (index, line) in hint_lines.iter().enumerate() {
+                    let text: String = line.chars().take(44).collect();
+                    ui.text(
+                        &text,
+                        10.0,
+                        LIST_TOP + index as f32 * 22.0,
+                        1.0,
+                        if index == 0 { [0.82, 0.88, 0.94] } else { [0.65, 0.72, 0.80] },
+                        screen,
+                    );
+                }
             }
         } else {
             let title = format!(
@@ -6195,6 +6677,126 @@ impl App {
                 ui.text(&error_short, x + 16.0, y + height - 24.0, 0.98, [1.0, 0.55, 0.42], screen);
             }
         }
+        if let Some(dialog) = &self.import_dialog {
+            let layout = import_layout(state.width, state.height);
+            let x = layout.x;
+            let y = layout.y;
+            let width = layout.width;
+            let height = layout.height;
+            let text_chars = |pixel_width: f32, scale: f32| -> usize {
+                ((pixel_width / (scale * 6.3)).floor() as usize).max(4)
+            };
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            let title: String = "Import Clothing from Mods"
+                .chars()
+                .take(text_chars(width - 84.0, 1.4))
+                .collect();
+            ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
+            ui.logo(x + width - 42.0, y + 6.0, 28.0, 28.0, screen);
+            let subtitle: String = "Up/Down select | type to filter or paste a .nif path | Enter imports | Esc cancels"
+                .chars()
+                .take(text_chars(width - 32.0, 0.92))
+                .collect();
+            ui.text(&subtitle, x + 16.0, y + 34.0, 0.92, [0.65, 0.72, 0.80], screen);
+            let (fx, fy, fw, fh) = layout.field;
+            ui.rect(fx, fy, fw, fh, [0.055, 0.07, 0.09], screen);
+            let field_chars = text_chars((fw - 10.0).max(20.0), 1.0);
+            if dialog.filter.is_empty() {
+                let placeholder: String = "(type to filter mods/NIFs or paste a .nif path)"
+                    .chars()
+                    .take(field_chars)
+                    .collect();
+                ui.text(&placeholder, fx + 5.0, fy + 5.0, 1.0, [0.42, 0.48, 0.55], screen);
+            } else {
+                let mut shown: String = dialog
+                    .filter
+                    .chars()
+                    .take(field_chars.saturating_sub(1))
+                    .collect();
+                shown.push('_');
+                ui.text(&shown, fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
+            }
+            let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
+            let start = dialog.scroll.min(max_scroll);
+            if dialog.filtered.is_empty() {
+                let empty: String = if dialog.filter.is_empty() {
+                    "no .nif files found in installed mods; type a .nif path above"
+                } else {
+                    "no matching clothing NIFs (type a full .nif path above to import directly)"
+                }
+                .chars()
+                .take(text_chars(width - 32.0, 0.98))
+                .collect();
+                ui.text(&empty, x + 16.0, layout.list_top, 0.98, [0.60, 0.68, 0.76], screen);
+            } else {
+                for row in 0..layout.max_rows {
+                    let position = start + row;
+                    let Some(candidate_index) = dialog.filtered.get(position).copied() else {
+                        break;
+                    };
+                    let Some(candidate) = dialog.candidates.get(candidate_index) else {
+                        continue;
+                    };
+                    let row_y = layout.list_top + row as f32 * layout.row_height;
+                    let selected = position == dialog.selected;
+                    if selected {
+                        ui.rect(
+                            x + 12.0,
+                            row_y - 1.0,
+                            width - 24.0,
+                            layout.row_height - 2.0,
+                            [0.20, 0.26, 0.34],
+                            screen,
+                        );
+                    }
+                    let label: String = candidate
+                        .label
+                        .chars()
+                        .take(text_chars(width - 44.0, 0.96))
+                        .collect();
+                    ui.text(
+                        &label,
+                        x + 16.0,
+                        row_y + 2.0,
+                        0.96,
+                        if selected {
+                            [1.0, 0.94, 0.74]
+                        } else {
+                            [0.80, 0.86, 0.90]
+                        },
+                        screen,
+                    );
+                }
+            }
+            let info = if dialog.message.is_empty() {
+                format!(
+                    "{} candidate(s) in installed mods{}",
+                    dialog.candidates.len(),
+                    if dialog.filtered.len() != dialog.candidates.len() {
+                        format!(" ({} shown)", dialog.filtered.len())
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                dialog.message.clone()
+            };
+            let info: String = info.chars().take(text_chars(width - 32.0, 0.95)).collect();
+            let info_color = if dialog.message.is_empty() {
+                [0.60, 0.68, 0.76]
+            } else {
+                [1.0, 0.68, 0.52]
+            };
+            ui.text(&info, x + 16.0, y + height - 64.0, 0.95, info_color, screen);
+            let (ix, iy, iw, ih) = layout.import;
+            ui.rect(ix, iy, iw, ih, [0.14, 0.30, 0.22], screen);
+            ui.text("Import", ix + 16.0, iy + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
+            let (cx, cy, cw, ch) = layout.cancel;
+            ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
+            ui.text("Cancel", cx + 14.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
+        }
         if self.confirm_quit_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
             let width = (state.width - 100.0).clamp(380.0, 560.0);
@@ -6395,6 +6997,14 @@ impl ApplicationHandler for App {
             draw_ranges: initial_ranges,
         };
         self.apply_values_from_session(&mut state);
+        if self.args.new_empty {
+            self.args.new_empty = false;
+            self.new_empty_outfit(&mut state);
+        }
+        if self.args.open_import {
+            self.args.open_import = false;
+            self.open_clothing_import_dialog();
+        }
         self.state = Some(state);
     }
 
@@ -6414,6 +7024,7 @@ impl ApplicationHandler for App {
             self.workspace == Workspace::Mods
                 && !self.menu_open
                 && !self.collections_open
+                && self.import_dialog.is_none()
                 && self.fomod_dialog.is_none()
                 && self.mod_context.is_none()
                 && self.profile_context.is_none()
@@ -6538,6 +7149,12 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
+                    if self.import_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_import_click(x, y, state);
+                        }
+                        return;
+                    }
                     if self.fomod_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_fomod_click(x, y, state.width, state.height);
@@ -6916,6 +7533,18 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.import_dialog.is_some() {
+                    let layout = import_layout(state.width, state.height);
+                    if let Some(dialog) = self.import_dialog.as_mut() {
+                        let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
+                        if dy < 0.0 {
+                            dialog.scroll = (dialog.scroll + 3).min(max_scroll);
+                        } else if dy > 0.0 {
+                            dialog.scroll = dialog.scroll.saturating_sub(3);
+                        }
+                    }
+                    return;
+                }
                 if self.fomod_dialog.is_some() {
                     let layout = fomod_layout(state.width, state.height);
                     if let Some(dialog) = self.fomod_dialog.as_mut() {
@@ -7002,6 +7631,35 @@ impl App {
                         self.status = "quit cancelled".to_owned();
                     } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
                         event_loop.exit();
+                    }
+                    return;
+                }
+                if self.import_dialog.is_some() {
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.import_dialog = None;
+                            self.status = "import cancelled".to_owned();
+                        }
+                        Key::Named(NamedKey::Enter) => self.import_selected_from_dialog(state),
+                        Key::Named(NamedKey::ArrowUp) => self.move_import_selection(state, false),
+                        Key::Named(NamedKey::ArrowDown) => self.move_import_selection(state, true),
+                        Key::Named(NamedKey::Backspace) => {
+                            if let Some(dialog) = self.import_dialog.as_mut() {
+                                dialog.filter.pop();
+                                refresh_import_filter(dialog);
+                                dialog.message.clear();
+                            }
+                        }
+                        Key::Character(text)
+                            if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                        {
+                            if let Some(dialog) = self.import_dialog.as_mut() {
+                                dialog.filter.push_str(text);
+                                refresh_import_filter(dialog);
+                                dialog.message.clear();
+                            }
+                        }
+                        _ => {}
                     }
                     return;
                 }
@@ -7255,6 +7913,14 @@ impl App {
                         _ => String::new(),
                     };
                     match lower.as_str() {
+                        "n" => {
+                            self.new_empty_outfit(state);
+                            return;
+                        }
+                        "i" => {
+                            self.open_clothing_import_dialog();
+                            return;
+                        }
                         "o" => {
                             self.open_prompt(MenuAction::Open);
                             return;
@@ -8042,6 +8708,7 @@ fn main() {
         collections_delete_confirm: None,
         collections_result: std::sync::Arc::new(Mutex::new(None)),
         fomod_dialog: None,
+        import_dialog: None,
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
@@ -8136,6 +8803,48 @@ mod tests {
         assert!(!mod_checkbox_hit(panel + 40.0, panel));
         assert!(!mod_checkbox_hit(panel + 88.0, panel));
         assert!(!mod_checkbox_hit(panel + 150.0, panel));
+    }
+
+    #[test]
+    fn import_dialog_filter_and_layout() {
+        let mut dialog = ImportDialog {
+            candidates: vec![
+                ImportCandidate {
+                    path: PathBuf::from("/tmp/a.nif"),
+                    label: "[Armor Mod] Meshes/Armor/Piece.nif".to_owned(),
+                },
+                ImportCandidate {
+                    path: PathBuf::from("/tmp/b.nif"),
+                    label: "[Outfit Mod] Meshes/Clothes/Coat.nif".to_owned(),
+                },
+            ],
+            filtered: Vec::new(),
+            selected: 1,
+            scroll: 0,
+            filter: String::new(),
+            message: String::new(),
+        };
+        refresh_import_filter(&mut dialog);
+        assert_eq!(dialog.filtered.len(), 2);
+        assert_eq!(dialog.selected, 1);
+        dialog.filter = "armor coat".to_owned();
+        refresh_import_filter(&mut dialog);
+        assert!(dialog.filtered.is_empty());
+        dialog.filter = "coat".to_owned();
+        refresh_import_filter(&mut dialog);
+        assert_eq!(dialog.filtered, vec![1]);
+        assert_eq!(dialog.selected, 0);
+        let layout = import_layout(1280.0, 800.0);
+        assert!(layout.x >= 0.0 && layout.y >= 0.0);
+        assert!(layout.x + layout.width <= 1280.0);
+        assert!(layout.y + layout.height <= 800.0);
+        assert!(layout.max_rows >= 1);
+        assert!(hit_rect(layout.import.0 + 1.0, layout.import.1 + 1.0, layout.import));
+        let small = import_layout(400.0, 300.0);
+        assert!(small.x + small.width <= 400.0);
+        assert!(small.y + small.height <= 300.0);
+        assert!(small.import.0 >= small.x);
+        assert!(small.cancel.0 + small.cancel.2 <= small.x + small.width);
     }
 
     #[test]

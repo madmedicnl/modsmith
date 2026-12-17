@@ -326,6 +326,13 @@ Bovenin de GUI staan nu twee werkbladen: **Mods** (standaard bij openen) en **St
 
 Het logo staat in `assets/modsmith-logo.png` (1254 x 1254 RGBA, transparante achtergrond), met geschaalde iconen `modsmith-logo-512/256/128/64/32/16.png` en `assets/modsmith.ico` voor Windows. `studio-gui` embedt het 128px-icoon: het logo staat 20 x 20 px links in de topbar vóór het woord `File` en wordt via `winit::window::Icon` als venstericoon gezet (op Wayland bepaalt de desktop/.desktop-integratie het taakbalkicoon; de PNG's en het `.ico` staan klaar voor packaging).
 
+## 7l. Studio: File > New (lege mannequin) en kleding importeren uit mods
+
+- **File → New (empty mannequin) (Ctrl+N)**: start een nieuw leeg outfit-project met de geladen preview-mannequin (start de GUI met `--mannequin-set <BodySlide-set>` om een body te zien; zonder mannequin blijft de viewport leeg met een melding). De outfit heeft nul shapes/sliders; de titel toont `New Outfit` en de projectmap wordt pas aangemaakt bij de eerste import (`<data>/studio/new-outfit-<timestamp>`). `Export NIF`, `Build Mod...`, `Save Project As` en `Conform` weigeren netjes tot er kleding is geïmporteerd.
+- **File → Import Clothing... (Ctrl+I)**: opent een modale importdialoog. Bovenaan staan alle `.nif`-bestanden uit de geïnstalleerde ModSmith-storemods (`[modnaam] Meshes/...nif`); typ om te filteren op mod/pad, `↑`/`↓` kiest, `Enter` of **Import** importeert, `Esc`/Cancel sluit. Je kunt in het filterveld ook direct een `.nif`-pad (of `~/...`) plakken en `Enter` geven; dat bestand wordt dan direct geïmporteerd. Muisklik op een rij selecteert; muiswiel scrollt.
+- **Importgedrag**: de eerste import in een leeg project maakt een zelfstandig BodySlide-formaat project (`SliderSets/*.osp`, `ShapeData/.../<naam>.nif`, `SliderPresets/`) met alle shapes uit de gekozen NIF als **statische** shapes (geen sliderdata/OSD). Volgende imports in een project zonder sliders voegen shapes toe aan dezelfde bron-NIF en `.osp` (botsende shapenamen krijgen `_2`, `_3`, ...); een project met BodySlide-sliders vraagt eerst om File → New. De bronmap van de NIF wordt toegevoegd aan de textuurzoekpaden (naast `--texture-dir`/`--texture-ba2`), zodat textures uit dezelfde mod direct in de preview verschijnen. In Sliders-modus staat bij een statisch project `STATIC - no sliders; TAB: Edit`; met `Tab` ga je naar Edit (sculpten/verwijderen/conform), Weights en daarna Build Mod/Export NIF; de mannequin blijft altijd preview-only en wordt nooit geëxporteerd.
+- **CLI (headless)**: `modsmith --json studio import-clothing --out-dir <projectmap> --name "New Outfit" --nif <bestand.nif>` maakt zo'n project; voeg `--append --name "New Outfit"` toe om nog een kledingstuk toe te voegen.
+
 ## 8. Commando-overzicht
 
 ```sh

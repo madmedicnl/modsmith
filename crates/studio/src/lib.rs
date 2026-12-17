@@ -2,6 +2,7 @@ pub mod assets;
 pub mod batch;
 pub mod dds;
 pub mod font;
+pub mod import;
 pub mod mashup;
 pub mod morph;
 pub mod nif;

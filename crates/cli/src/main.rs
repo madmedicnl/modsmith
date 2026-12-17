@@ -288,6 +288,21 @@ enum StudioCommand {
         #[arg(long, default_value_t = 0)]
         smooth: usize,
     },
+    /// Create or append a static Studio project from a clothing NIF (e.g. from another mod)
+    ImportClothing {
+        /// Output project directory (SliderSets/, ShapeData/, SliderPresets/)
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Project/slider set name (default: "New Outfit" when creating)
+        #[arg(long)]
+        name: Option<String>,
+        /// Clothing/outfit NIF to import
+        #[arg(long)]
+        nif: PathBuf,
+        /// Append shapes to an existing project set instead of creating a new project
+        #[arg(long)]
+        append: bool,
+    },
     /// Create a standalone mashup slider set from shapes of multiple slider sets
     Mashup {
         /// Name of the new slider set / mod
@@ -1827,6 +1842,39 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     "project_dir": target_root.display().to_string(),
                     "osd_path": osd_path_str,
                 }))?;
+                out.human = human;
+                Ok(out)
+            }
+            StudioCommand::ImportClothing {
+                out_dir,
+                name,
+                nif,
+                append,
+            } => {
+                let report = if *append {
+                    let set_name = name.as_deref().ok_or_else(|| {
+                        CoreError::Invalid(
+                            "--append requires --name of the existing project set".to_owned(),
+                        )
+                    })?;
+                    modsmith_studio::import::append_nif_to_project(out_dir, set_name, nif)
+                } else {
+                    modsmith_studio::import::create_static_project(
+                        out_dir,
+                        name.as_deref().unwrap_or("New Outfit"),
+                        nif,
+                    )
+                }
+                .map_err(|error| CoreError::Other(error.to_string()))?;
+                let human = format!(
+                    "{} {} clothing shape(s) -> {}, {} total shape(s) in set '{}'",
+                    if report.appended { "appended" } else { "imported" },
+                    report.shapes_added,
+                    report.project_dir,
+                    report.shapes_total,
+                    report.set_name
+                );
+                let mut out = json_output(&report)?;
                 out.human = human;
                 Ok(out)
             }
