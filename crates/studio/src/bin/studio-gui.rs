@@ -1335,6 +1335,7 @@ struct App {
     nexus_usage: Option<NexusUsage>,
     nexus_user: Option<String>,
     mod_context: Option<ModContextMenu>,
+    collapsed_categories: BTreeSet<String>,
 }
 
 impl App {
@@ -2303,6 +2304,9 @@ impl App {
                     category: category.to_owned(),
                     count: members.len(),
                 });
+                if self.collapsed_categories.contains(category) {
+                    continue;
+                }
                 for (record, enabled, load_number) in members {
                     rows.push(ModsRow::Mod { record: Box::new(record), enabled, load_number });
                 }
@@ -2313,8 +2317,10 @@ impl App {
             }
             if !disabled.is_empty() {
                 rows.push(ModsRow::Header { category: "DISABLED".to_owned(), count: disabled.len() });
-                for record in disabled {
-                    rows.push(ModsRow::Mod { record: Box::new(record), enabled: false, load_number: None });
+                if !self.collapsed_categories.contains("DISABLED") {
+                    for record in disabled {
+                        rows.push(ModsRow::Mod { record: Box::new(record), enabled: false, load_number: None });
+                    }
                 }
             }
         }
@@ -3663,8 +3669,9 @@ impl App {
             let y = list_top + row as f32 * mod_row_height;
             match entry {
                 ModsRow::Header { category, count } => {
+                    let collapsed = self.collapsed_categories.contains(category);
                     ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.12, 0.15, 0.20], screen);
-                    let header = format!("> {category}  ({count})");
+                    let header = format!("[{}] {category}  ({count})", if collapsed { "+" } else { "-" });
                     ui.text(&header, mods_panel + 14.0, y + 3.0, (font_scale * 0.92).max(0.75), [1.0, 0.86, 0.58], screen);
                 }
                 ModsRow::Mod { record, enabled, load_number } => {
@@ -4871,9 +4878,22 @@ impl App {
                                 let row = ((y - self.mods_list_top(state.width)) / self.mod_row_height()).floor() as usize;
                                 let index = self.mod_scroll + row;
                                 let rows_list = self.mods_display_rows();
-                                if let Some(ModsRow::Mod { record, .. }) = rows_list.get(index) {
-                                    let mod_id = record.id.clone();
-                                    self.toggle_mod(&mod_id);
+                                match rows_list.get(index) {
+                                    Some(ModsRow::Mod { record, .. }) => {
+                                        let mod_id = record.id.clone();
+                                        self.toggle_mod(&mod_id);
+                                    }
+                                    Some(ModsRow::Header { category, .. }) => {
+                                        let category = category.clone();
+                                        if self.collapsed_categories.contains(&category) {
+                                            self.collapsed_categories.remove(&category);
+                                            self.mods_status = format!("category expanded: {category}");
+                                        } else {
+                                            self.collapsed_categories.insert(category.clone());
+                                            self.mods_status = format!("category collapsed: {category}");
+                                        }
+                                    }
+                                    None => {}
                                 }
                             }
                         }
@@ -6036,6 +6056,7 @@ fn main() {
         nexus_usage,
         nexus_user: None,
         mod_context: None,
+        collapsed_categories: BTreeSet::new(),
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();

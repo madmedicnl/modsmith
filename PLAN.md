@@ -438,6 +438,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 51: laatst actieve profiel onthouden)
 - `Settings.last_profile: Option<String>`; bij profielkeuze (klik in profielenlijst of `New Profile...`) wordt het profiel direct opgeslagen via `remember_selected_profile()`. Bij eerste `refresh_mods` na start wordt `last_profile` (case-insensitive) gekozen; zonder geschiedenis valt hij terug op het profiel met de meeste mods (praktisch fallout4 i.p.v. alfabetisch eerste cyberpunk2077). Documentatie bijgewerkt.
 
+### Fase 4 — resultaten (deel 52: inklapbare categoriekoppen in Mods-lijst)
+- `App.collapsed_categories: BTreeSet<String>`; `mods_display_rows()` slaat leden van ingeklapte categorieën over (ook `DISABLED`-kop in laadvolgorde-weergave); koppen tonen `[-]` uitgeklapt / `[+]` ingeklapt met totaal aantal mods; klikken op een kop togglet de categorie en meldt dit in de statusregel. Klikken op modregels/contextmenu blijven ongewijzigd; staat blijft behouden bij refresh.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
