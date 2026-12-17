@@ -423,6 +423,12 @@ enum StudioCommand {
         /// Duplicate OutputPath/OutputFile policy: skip (default: skip all conflicting sets), first, last, error
         #[arg(long, default_value = "skip")]
         on_conflict: String,
+        /// Optional first-person source NIF; for each built set a morphed `<OutputFile>_1st.nif` is written next to it
+        #[arg(long)]
+        first_person_nif: Option<PathBuf>,
+        /// Copy --first-person-nif raw for every set instead of morphed with that set's preset
+        #[arg(long)]
+        first_person_raw: bool,
     },
     /// Apply slider morphs and optionally render an offscreen preview PNG
     Morph {
@@ -2561,6 +2567,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 install_mod,
                 profile,
                 on_conflict,
+                first_person_nif,
+                first_person_raw,
             } => {
                 let mod_name = install_mod
                     .clone()
@@ -2605,6 +2613,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     excludes,
                     on_conflict,
                     &build_root,
+                    first_person_nif.as_deref(),
+                    *first_person_raw,
                 )
                 .map_err(|e| CoreError::Other(e.to_string()))?;
                 let mut installed_json = serde_json::Value::Null;

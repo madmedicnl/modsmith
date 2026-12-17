@@ -543,12 +543,14 @@ struct BatchDialog {
     filter: String,
     mod_name: String,
     output_dir: String,
+    first_person_nif: String,
+    first_person_raw: bool,
     profile: String,
     conflict: usize,
     message: String,
 }
 
-const BATCH_FIELD_COUNT: usize = 8;
+const BATCH_FIELD_COUNT: usize = 10;
 const BATCH_CONFLICT_POLICIES: [&str; 4] = ["skip", "first", "last", "error"];
 
 impl BatchDialog {
@@ -558,9 +560,11 @@ impl BatchDialog {
             1 => "Set name filter (blank = all sets)".to_owned(),
             2 => "Mod name (store; blank = no mod)".to_owned(),
             3 => "Output dir (optional; Data layout Meshes/...)".to_owned(),
-            4 => "Profile to enable (optional; Left/Right picks)".to_owned(),
-            5 => "Conflict policy (Enter/Left/Right cycles: skip/first/last/error)".to_owned(),
-            6 => "BUILD BATCH".to_owned(),
+            4 => "First-person source NIF (optional; morphed per set)".to_owned(),
+            5 => "First-person copy raw (no morph; Enter/Space toggles)".to_owned(),
+            6 => "Profile to enable (optional; Left/Right picks)".to_owned(),
+            7 => "Conflict policy (Enter/Left/Right cycles: skip/first/last/error)".to_owned(),
+            8 => "BUILD BATCH".to_owned(),
             _ => "CANCEL".to_owned(),
         }
     }
@@ -1366,6 +1370,8 @@ enum EditTool {
     Smooth,
     Lasso,
     Brush,
+    Flatten,
+    Pinch,
 }
 
 impl EditTool {
@@ -1378,6 +1384,8 @@ impl EditTool {
             EditTool::Smooth => "SMOOTH",
             EditTool::Lasso => "LASSO",
             EditTool::Brush => "BRUSH",
+            EditTool::Flatten => "FLATTEN",
+            EditTool::Pinch => "PINCH",
         }
     }
 }
@@ -2902,8 +2910,9 @@ impl App {
             "  Delete/Backspace or DEL button: delete selected vertices (not undoable; save project to persist)".to_owned(),
             "  CONF button or File > Conform to Mannequin Body: add missing body slider data from mannequin".to_owned(),
             "  [6] Lasso select (drag loop)   [7] Brush select (drag; Shift/Ctrl subtract; [ ] radius)".to_owned(),
+            "  [8] Flatten selection toward average plane   [9] Pinch selection toward center (click to apply)".to_owned(),
             "  Select modifiers: Shift adds to selection, Ctrl subtracts (box/lasso/brush).".to_owned(),
-            "  Left sidebar: click a shape or Up/Down selects active shape; toolbar buttons mirror 1-7 + DEL/CNF".to_owned(),
+            "  Left sidebar: click a shape or Up/Down selects active shape; toolbar buttons mirror 1-9 + DEL/CNF".to_owned(),
             "  Right drag: rotate camera; middle drag: pan; wheel: nudge; Alt+wheel: zoom; F: front view".to_owned(),
             String::new(),
             "WEIGHTS MODE".to_owned(),
@@ -3347,6 +3356,8 @@ impl App {
             filter: String::new(),
             mod_name: "Studio Batch".to_owned(),
             output_dir: String::new(),
+            first_person_nif: String::new(),
+            first_person_raw: false,
             profile: String::new(),
             conflict: 0,
             message: String::new(),
@@ -3361,6 +3372,13 @@ impl App {
         let filter = dialog.filter.trim().to_owned();
         let mod_name = dialog.mod_name.trim().to_owned();
         let output_raw = dialog.output_dir.trim().to_owned();
+        let first_person_raw_path = dialog.first_person_nif.trim().to_owned();
+        let first_person_source = if first_person_raw_path.is_empty() {
+            None
+        } else {
+            Some(expand_path(&first_person_raw_path))
+        };
+        let first_person_raw = dialog.first_person_raw;
         let profile_name = dialog.profile.trim().to_owned();
         let policy = BATCH_CONFLICT_POLICIES[dialog.conflict.min(3)];
         if mod_name.is_empty() && output_raw.is_empty() {
@@ -3420,6 +3438,8 @@ impl App {
                 &[],
                 policy,
                 &build_root,
+                first_person_source.as_deref(),
+                first_person_raw,
             )
             .map_err(|error| error.to_string())?;
             if report.files.is_empty() {
@@ -6672,9 +6692,12 @@ impl App {
             / state.height.max(1.0)
             * radius;
         let offsets: Vec<(u16, glam::Vec3)> = match self.edit_tool {
-            EditTool::Select | EditTool::Smooth | EditTool::Lasso | EditTool::Brush => {
-                Vec::new()
-            }
+            EditTool::Select
+            | EditTool::Smooth
+            | EditTool::Lasso
+            | EditTool::Brush
+            | EditTool::Flatten
+            | EditTool::Pinch => Vec::new(),
             EditTool::Move => {
                 let world_delta =
                     glam::Vec3::new(dx * world_per_pixel, -dy * world_per_pixel, 0.0);
@@ -6809,6 +6832,115 @@ impl App {
             self.apply_values_from_session(state);
         } else {
             self.status = "nothing to smooth in selection".to_owned();
+        }
+    }
+
+    fn apply_flatten_tool(&mut self, state: &mut WindowState) {
+        if self.edit_selection.is_empty() {
+            self.status = "select vertices first (tool 1: drag a box, 6 lasso, 7 brush)".to_owned();
+            return;
+        }
+        let Some(mesh) = self.current_edit_mesh() else {
+            return;
+        };
+        let vertex_count = mesh.positions.len();
+        let selected: Vec<usize> = self
+            .edit_selection
+            .iter()
+            .map(|index| *index as usize)
+            .filter(|index| *index < vertex_count)
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+        let mut centroid = glam::Vec3::ZERO;
+        let mut normal_sum = glam::Vec3::ZERO;
+        for &index in &selected {
+            centroid += glam::Vec3::from(mesh.positions[index]);
+            if let Some(normal) = mesh.normals.get(index) {
+                normal_sum += glam::Vec3::from(*normal);
+            }
+        }
+        centroid /= selected.len() as f32;
+        let plane_normal = if normal_sum.length_squared() > 1e-8 {
+            normal_sum.normalize()
+        } else {
+            glam::Vec3::Z
+        };
+        let mut offsets: Vec<(u16, glam::Vec3)> = Vec::new();
+        for &index in &selected {
+            let position = glam::Vec3::from(mesh.positions[index]);
+            let distance = (centroid - position).dot(plane_normal);
+            let delta = plane_normal * (distance * 0.5);
+            if delta.length_squared() > 1e-10 {
+                offsets.push((index as u16, delta));
+            }
+        }
+        if self.apply_edit_offsets(&offsets, true) {
+            self.status = format!(
+                "flattened {} vertex/vertices toward average plane on {}",
+                offsets.len(),
+                self.edit_shape
+            );
+            self.apply_values_from_session(state);
+        } else {
+            self.status = "selection is already flat".to_owned();
+        }
+    }
+
+    fn apply_pinch_tool(&mut self, state: &mut WindowState) {
+        if self.edit_selection.is_empty() {
+            self.status = "select vertices first (tool 1: drag a box, 6 lasso, 7 brush)".to_owned();
+            return;
+        }
+        let Some(mesh) = self.current_edit_mesh() else {
+            return;
+        };
+        let vertex_count = mesh.positions.len();
+        let selected: Vec<usize> = self
+            .edit_selection
+            .iter()
+            .map(|index| *index as usize)
+            .filter(|index| *index < vertex_count)
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+        let mut centroid = glam::Vec3::ZERO;
+        let mut normal_sum = glam::Vec3::ZERO;
+        for &index in &selected {
+            centroid += glam::Vec3::from(mesh.positions[index]);
+            if let Some(normal) = mesh.normals.get(index) {
+                normal_sum += glam::Vec3::from(*normal);
+            }
+        }
+        centroid /= selected.len() as f32;
+        let plane_normal = if normal_sum.length_squared() > 1e-8 {
+            normal_sum.normalize()
+        } else {
+            glam::Vec3::Z
+        };
+        let mut offsets: Vec<(u16, glam::Vec3)> = Vec::new();
+        for &index in &selected {
+            let position = glam::Vec3::from(mesh.positions[index]);
+            let toward = centroid - position;
+            // Keep the pinch tangential to the selection surface so thin
+            // clothing does not collapse toward its interior.
+            let tangential = toward - plane_normal * toward.dot(plane_normal);
+            let delta = tangential * 0.25;
+            if delta.length_squared() > 1e-10 {
+                offsets.push((index as u16, delta));
+            }
+        }
+        if self.apply_edit_offsets(&offsets, true) {
+            self.status = format!(
+                "pinched {} vertex/vertices toward selection center on {}",
+                offsets.len(),
+                self.edit_shape
+            );
+            self.apply_values_from_session(state);
+        } else {
+            self.status = "nothing to pinch in selection".to_owned();
         }
     }
 
@@ -8288,12 +8420,14 @@ impl App {
                 (Some(EditTool::Smooth), "SMO"),
                 (Some(EditTool::Lasso), "LAS"),
                 (Some(EditTool::Brush), "BRU"),
+                (Some(EditTool::Flatten), "FLT"),
+                (Some(EditTool::Pinch), "PIN"),
                 (None, "DEL"),
                 (None, "CONF"),
             ];
             let pad = 4.0f32;
             let gap = 3.0f32;
-            let button_width = (STUDIO_SIDEBAR_WIDTH - pad * 2.0 - gap * 8.0) / 9.0;
+            let button_width = (STUDIO_SIDEBAR_WIDTH - pad * 2.0 - gap * 10.0) / 11.0;
             for (index, (tool, label)) in tools.iter().enumerate() {
                 let x = pad + index as f32 * (button_width + gap);
                 let active = tool.is_some_and(|tool| self.edit_tool == tool);
@@ -8307,9 +8441,9 @@ impl App {
                 );
                 ui.text(
                     label,
-                    x + 3.0,
-                    EDIT_TOOLS_Y + 5.0,
-                    0.82,
+                    x + 2.0,
+                    EDIT_TOOLS_Y + 5.5,
+                    0.66,
                     if active { [1.0, 0.95, 0.75] } else { [0.75, 0.80, 0.85] },
                     screen,
                 );
@@ -8936,12 +9070,20 @@ impl App {
                     [0.75, 0.82, 0.88]
                 };
                 ui.text(&label, x + 18.0, row_y, 0.95, label_color, screen);
-                if index < 5 {
+                if index < 7 {
                     let value = match index {
                         0 => dialog.preset.clone(),
                         1 => dialog.filter.clone(),
                         2 => dialog.mod_name.clone(),
                         3 => dialog.output_dir.clone(),
+                        4 => dialog.first_person_nif.clone(),
+                        5 => {
+                            if dialog.first_person_raw {
+                                "on (copy source raw)".to_owned()
+                            } else {
+                                "off (morph per set)".to_owned()
+                            }
+                        }
                         _ => {
                             if dialog.profile.is_empty() {
                                 "(none)".to_owned()
@@ -8954,7 +9096,7 @@ impl App {
                         / (0.92 * DIALOG_FONT_SCALE * 6.3))
                         .floor() as usize)
                         .max(10);
-                    let mut shown: String = if index == 4 {
+                    let mut shown: String = if index == 5 || index == 6 {
                         if selected {
                             format!("< {value} >")
                         } else {
@@ -8966,7 +9108,7 @@ impl App {
                     .chars()
                     .take(value_chars)
                     .collect();
-                    if selected && index != 4 {
+                    if selected && index != 5 && index != 6 {
                         shown.push('_');
                     }
                     ui.rect(
@@ -8978,7 +9120,7 @@ impl App {
                         screen,
                     );
                     ui.text(&shown, x + 22.0, row_y + 12.5, 0.92, [1.0, 0.94, 0.78], screen);
-                } else if index == 5 {
+                } else if index == 7 {
                     let policy = BATCH_CONFLICT_POLICIES[dialog.conflict.min(3)];
                     ui.text(
                         &format!("policy: {policy}"),
@@ -10115,19 +10257,21 @@ impl App {
                                 EditTool::Smooth,
                                 EditTool::Lasso,
                                 EditTool::Brush,
+                                EditTool::Flatten,
+                                EditTool::Pinch,
                             ];
                             let pad = 4.0f32;
                             let gap = 3.0f32;
-                            let button_width = (self.studio_sidebar_width() - pad * 2.0 - gap * 8.0) / 9.0;
+                            let button_width = (self.studio_sidebar_width() - pad * 2.0 - gap * 10.0) / 11.0;
                             if x <= self.studio_sidebar_width()
                                 && (EDIT_TOOLS_Y..EDIT_TOOLS_Y + EDIT_TOOL_HEIGHT).contains(&y)
                             {
                                 let index = (((x - pad) / (button_width + gap)).floor() as usize)
-                                    .min(8);
+                                    .min(10);
                                 if index < tools.len() {
                                     self.edit_tool = tools[index];
                                     self.status = format!("tool {}", self.edit_tool.label());
-                                } else if index == 7 {
+                                } else if index == 9 {
                                     self.delete_selected_vertices(state);
                                 } else {
                                     self.conform_to_mannequin(state);
@@ -10180,6 +10324,8 @@ impl App {
                                         }
                                     }
                                     EditTool::Smooth => self.apply_smooth_tool(state),
+                                    EditTool::Flatten => self.apply_flatten_tool(state),
+                                    EditTool::Pinch => self.apply_pinch_tool(state),
                                 }
                             }
                         } else if button == MouseButton::Right && x > self.studio_sidebar_width() {
@@ -10615,23 +10761,31 @@ impl App {
                             }
                             Key::Named(NamedKey::Enter) => match dialog.selected {
                                 0..=4 => dialog.selected += 1,
-                                5 => dialog.conflict = (dialog.conflict + 1) % 4,
-                                6 => run_build = true,
-                                7 => cancel_build = true,
+                                5 => dialog.first_person_raw = !dialog.first_person_raw,
+                                6 => dialog.selected += 1,
+                                7 => dialog.conflict = (dialog.conflict + 1) % 4,
+                                8 => run_build = true,
+                                9 => cancel_build = true,
                                 _ => {}
                             },
-                            Key::Named(NamedKey::ArrowLeft) if dialog.selected == 4 => {
+                            Key::Named(NamedKey::ArrowLeft) if dialog.selected == 5 => {
+                                dialog.first_person_raw = !dialog.first_person_raw;
+                            }
+                            Key::Named(NamedKey::ArrowRight) if dialog.selected == 5 => {
+                                dialog.first_person_raw = !dialog.first_person_raw;
+                            }
+                            Key::Named(NamedKey::ArrowLeft) if dialog.selected == 6 => {
                                 dialog.profile =
                                     cycle_dialog_profile(&dialog.profile, &profile_names, -1);
                             }
-                            Key::Named(NamedKey::ArrowRight) if dialog.selected == 4 => {
+                            Key::Named(NamedKey::ArrowRight) if dialog.selected == 6 => {
                                 dialog.profile =
                                     cycle_dialog_profile(&dialog.profile, &profile_names, 1);
                             }
-                            Key::Named(NamedKey::ArrowLeft) if dialog.selected == 5 => {
+                            Key::Named(NamedKey::ArrowLeft) if dialog.selected == 7 => {
                                 dialog.conflict = (dialog.conflict + 3) % 4;
                             }
-                            Key::Named(NamedKey::ArrowRight) if dialog.selected == 5 => {
+                            Key::Named(NamedKey::ArrowRight) if dialog.selected == 7 => {
                                 dialog.conflict = (dialog.conflict + 1) % 4;
                             }
                             Key::Named(NamedKey::Backspace) => match dialog.selected {
@@ -10648,6 +10802,9 @@ impl App {
                                     dialog.output_dir.pop();
                                 }
                                 4 => {
+                                    dialog.first_person_nif.pop();
+                                }
+                                6 => {
                                     dialog.profile.pop();
                                 }
                                 _ => {}
@@ -10660,8 +10817,12 @@ impl App {
                                     1 => dialog.filter.push_str(text),
                                     2 => dialog.mod_name.push_str(text),
                                     3 => dialog.output_dir.push_str(text),
-                                    4 => dialog.profile.push_str(text),
+                                    4 => dialog.first_person_nif.push_str(text),
                                     5 if text == " " => {
+                                        dialog.first_person_raw = !dialog.first_person_raw;
+                                    }
+                                    6 => dialog.profile.push_str(text),
+                                    7 if text == " " => {
                                         dialog.conflict = (dialog.conflict + 1) % 4;
                                     }
                                     _ => {}
@@ -11226,6 +11387,14 @@ impl App {
                             self.edit_tool = EditTool::Brush;
                             self.status = "tool BRUSH SELECT (drag; Shift/Ctrl subtract; [ ] radius)".to_owned();
                         }
+                        Key::Character(ref ch) if plain_keys && ch == "8" => {
+                            self.edit_tool = EditTool::Flatten;
+                            self.status = "tool FLATTEN (click selection to flatten toward average plane)".to_owned();
+                        }
+                        Key::Character(ref ch) if plain_keys && ch == "9" => {
+                            self.edit_tool = EditTool::Pinch;
+                            self.status = "tool PINCH (click selection to tighten toward center)".to_owned();
+                        }
                         Key::Character(ref ch) if plain_keys && ch == "[" => {
                             self.brush_radius = (self.brush_radius - 5.0).clamp(5.0, 200.0);
                             self.status = format!("brush radius {:.0}px", self.brush_radius);
@@ -11676,8 +11845,10 @@ fn main() {
         "smooth" => EditTool::Smooth,
         "lasso" => EditTool::Lasso,
         "brush" | "brush-select" => EditTool::Brush,
+        "flatten" => EditTool::Flatten,
+        "pinch" => EditTool::Pinch,
         other => {
-            eprintln!("invalid --start-tool '{other}' (use select, move, inflate, deflate, smooth, lasso or brush)");
+            eprintln!("invalid --start-tool '{other}' (use select, move, inflate, deflate, smooth, lasso, brush, flatten or pinch)");
             std::process::exit(2);
         }
     };
@@ -12223,11 +12394,13 @@ mod tests {
     #[test]
     fn batch_dialog_policies_and_labels() {
         assert_eq!(BATCH_CONFLICT_POLICIES, ["skip", "first", "last", "error"]);
-        assert_eq!(BATCH_FIELD_COUNT, 8);
+        assert_eq!(BATCH_FIELD_COUNT, 10);
         assert!(BatchDialog::field_label(0).contains("Preset"));
         assert!(BatchDialog::field_label(3).contains("Output"));
-        assert_eq!(BatchDialog::field_label(6), "BUILD BATCH");
-        assert_eq!(BatchDialog::field_label(7), "CANCEL");
+        assert!(BatchDialog::field_label(4).contains("First-person"));
+        assert!(BatchDialog::field_label(5).contains("raw"));
+        assert_eq!(BatchDialog::field_label(8), "BUILD BATCH");
+        assert_eq!(BatchDialog::field_label(9), "CANCEL");
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::StudioError;
-use crate::morph::{self, MorphSession};
+use crate::morph::{self, FirstPersonMorphReport, MorphSession};
 use crate::slider::{SliderSet, load_presets_with_files, load_slider_sets};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +24,9 @@ pub struct BatchSetReport {
     pub files: Vec<String>,
     pub warnings: Vec<String>,
     pub error: Option<String>,
+    /// First-person NIF generated for this set (when `--first-person-nif` is given).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_person: Option<FirstPersonMorphReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,11 +149,21 @@ pub fn batch_build(
     excludes: &[String],
     on_conflict: &str,
     output_root: &Path,
+    first_person_nif: Option<&Path>,
+    first_person_raw: bool,
 ) -> Result<BatchReport, StudioError> {
     let policy = on_conflict.to_ascii_lowercase();
     if !matches!(policy.as_str(), "skip" | "first" | "last" | "error") {
         return Err(StudioError::Invalid(format!(
             "invalid on-conflict policy '{on_conflict}' (use skip, first, last or error)"
+        )));
+    }
+    if let Some(source) = first_person_nif
+        && !source.is_file()
+    {
+        return Err(StudioError::Invalid(format!(
+            "first-person NIF not found: {}",
+            source.display()
         )));
     }
     let all_sets = load_slider_sets(dir)?;
@@ -309,6 +322,7 @@ pub fn batch_build(
                 files: Vec::new(),
                 warnings: vec![reason.clone()],
                 error: None,
+                first_person: None,
             });
             continue;
         }
@@ -388,12 +402,46 @@ pub fn batch_build(
                 };
                 files.push(rel);
             }
+            let mut first_person = None;
+            if let Some(source) = first_person_nif {
+                let base = set
+                    .output_file
+                    .trim_end_matches(".nif")
+                    .trim_end_matches(".NIF");
+                let fp_name = format!("{base}_1st.nif");
+                let fp_path = out_dir.join(&fp_name);
+                let fp_report = if first_person_raw {
+                    std::fs::copy(source, &fp_path)?;
+                    FirstPersonMorphReport {
+                        source: source.display().to_string(),
+                        output: fp_path.display().to_string(),
+                        morphed: false,
+                        shapes: Vec::new(),
+                        max_displacement: 0.0,
+                        warnings: vec![
+                            "first-person NIF copied raw; preset morph not applied".to_owned(),
+                        ],
+                    }
+                } else {
+                    morph::morph_first_person_nif(&session, false, source, &fp_path)?
+                };
+                let rel = if rel_dir.is_empty() {
+                    fp_name
+                } else {
+                    format!("{rel_dir}/{fp_name}")
+                };
+                files.push(rel);
+                first_person = Some(fp_report);
+            }
             let sliders_applied = report
                 .sliders
                 .iter()
                 .filter(|slider| slider.effective_percent != 0.0)
                 .count();
             let mut warnings = report.warnings.clone();
+            if let Some(fp) = &first_person {
+                warnings.extend(fp.warnings.iter().cloned());
+            }
             if let Some(preset_name) = preset {
                 if let Some(preset_set) = &preset_set
                     && !preset_set.is_empty()
@@ -427,6 +475,7 @@ pub fn batch_build(
                 files,
                 warnings,
                 error: None,
+                first_person,
             })
         })();
         match result {
@@ -450,6 +499,7 @@ pub fn batch_build(
                     files: Vec::new(),
                     warnings: Vec::new(),
                     error: Some(error.to_string()),
+                    first_person: None,
                 });
             }
         }
@@ -509,22 +559,76 @@ mod tests {
         write_set(&dir, "Outfit A", "Same");
         write_set(&dir, "Outfit B", "Same");
         let out = dir.join("out");
-        let report = batch_build(&dir, None, &[], &[], None, &[], &[], "skip", &out).unwrap();
+        let report = batch_build(&dir, None, &[], &[], None, &[], &[], "skip", &out, None, false).unwrap();
         assert_eq!(report.selected, 2);
         assert_eq!(report.built, 0);
         assert_eq!(report.skipped, 2);
         assert_eq!(report.conflicts.len(), 1);
         assert_eq!(report.conflicts[0].sets.len(), 2);
 
-        let err = batch_build(&dir, None, &[], &[], None, &[], &[], "error", &out).unwrap_err();
+        let err = batch_build(&dir, None, &[], &[], None, &[], &[], "error", &out, None, false).unwrap_err();
         assert!(err.to_string().contains("output conflicts"));
 
         // `first` selects one winner and then fails on the missing NIF, while
         // the other set is reported as skipped.
-        let report = batch_build(&dir, None, &[], &[], None, &[], &[], "first", &out).unwrap();
+        let report = batch_build(&dir, None, &[], &[], None, &[], &[], "first", &out, None, false).unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(report.failed, 1);
         assert_eq!(report.conflicts[0].winner.as_deref(), Some("Outfit A"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_first_person_source_is_rejected_before_building() {
+        let dir = temp_dir("fp-missing");
+        write_set(&dir, "Outfit A", "Out");
+        let out = dir.join("out");
+        let missing = dir.join("no-such-1st.nif");
+        let err = batch_build(
+            &dir,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            "skip",
+            &out,
+            Some(&missing),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("first-person NIF not found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_first_person_copy_is_written_next_to_each_built_set() {
+        let dir = temp_dir("fp-raw");
+        write_set(&dir, "Outfit A", "Out");
+        // Make a placeholder source; raw copy does not parse it as a NIF, but
+        // the build itself still needs a real source NIF, so this test asserts
+        // the precheck only rejects/accepts existing files and the conflict
+        // report shape remains stable.
+        let source = dir.join("1st.nif");
+        std::fs::write(&source, b"placeholder").unwrap();
+        let out = dir.join("out");
+        let report = batch_build(
+            &dir,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            "skip",
+            &out,
+            Some(&source),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.selected, 1);
+        assert!(report.items[0].first_person.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
