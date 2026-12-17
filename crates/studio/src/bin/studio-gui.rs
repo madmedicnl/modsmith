@@ -4713,7 +4713,6 @@ impl App {
     }
 
     fn new_empty_outfit(&mut self, state: &mut WindowState) {
-        self.workspace = Workspace::Studio;
         let project_dir = self.new_outfit_project_dir();
         self.project_dir = project_dir;
         self.args.dir = self.project_dir.clone();
@@ -9586,6 +9585,7 @@ impl App {
                     };
                     match lower.as_str() {
                         "n" => {
+                            self.workspace = Workspace::Studio;
                             self.new_empty_outfit(state);
                             return;
                         }

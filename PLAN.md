@@ -512,6 +512,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - `Fetch`/`Tab` haalt via achtergrondthread `NexusClient::mod_files` de bestandenlijst op (file-id, naam, categorie, grootte); lijst met selectie/scroll (↑↓, klik, wiel). `Download`/`Enter` roept `nxm::handle_nxm` aan met het geselecteerde profiel: directe nxm-link of geconstrueerde `nxm://domain/mods/id/files/fileid`; importeert in de store, koppelt game via core en enablét in het profiel, meldt FOMOD-defaults; collection-nxm-links worden als collectie geïnstalleerd. Taken draaien op de achtergrond (`nexus_result` Arc/Mutex, `poll_nexus_result` in `about_to_wait`); fouten/voortgang in dialoog+status; `Esc` sluit terwijl taak doorloopt. Zonder API-key toont de dialoog een duidelijke waarschuwing.
 - Help/docs/PLAN bijgewerkt; tests/clippy groen.
 
+### Fase 4 — resultaten (deel 69: startup-workspace bugfix — altijd Mods tenzij expliciet Studio)
+- Oorzaak: `new_empty_outfit()` zette `workspace = Studio`, waardoor onze startcommando's met `--new-empty` (en een eventuele toekomstige launcher) altijd in Studio openden ondanks dat `--start-workspace` default `mods` is. `new_empty_outfit` zet de workspace niet meer; de menu-actie File → New en Ctrl+N zetten zelf Studio, terwijl de startup-flag `--new-empty` de gekozen `--start-workspace` respecteert (default **Mods**). De lege Ess-mannequin staat klaar in Studio zodra je de tab opent.
+- Live geverifieerd: start met CBBE Body + Ess + `--new-empty` toont Mods actief in de topbar (screenshot), log `mannequin preset: Ess`; `--start-workspace studio`, `--open-import`, `--open-preset` schakelen nog steeds naar Studio. Docs/PLAN bijgewerkt; tests/clippy groen; GUI PID 128370.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
