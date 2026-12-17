@@ -409,6 +409,9 @@ struct Args {
     /// Start with the Import Clothing dialog open (Studio workspace)
     #[arg(long)]
     open_import: bool,
+    /// Start with the Load Preset dialog open (Studio workspace)
+    #[arg(long)]
+    open_preset: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -420,6 +423,7 @@ enum MenuAction {
     SaveProjectAs,
     BuildMod,
     ExportNif,
+    LoadPreset,
     SavePreset,
     SavePresetAs,
     Conform,
@@ -429,7 +433,7 @@ enum MenuAction {
 }
 
 impl MenuAction {
-    const ALL: [MenuAction; 13] = [
+    const ALL: [MenuAction; 14] = [
         MenuAction::New,
         MenuAction::Open,
         MenuAction::ImportClothing,
@@ -437,6 +441,7 @@ impl MenuAction {
         MenuAction::SaveProjectAs,
         MenuAction::BuildMod,
         MenuAction::ExportNif,
+        MenuAction::LoadPreset,
         MenuAction::SavePreset,
         MenuAction::SavePresetAs,
         MenuAction::Conform,
@@ -454,6 +459,7 @@ impl MenuAction {
             MenuAction::SaveProjectAs => "Save Project As...  (Ctrl+Shift+S)",
             MenuAction::BuildMod => "Build Mod...  (Ctrl+B)",
             MenuAction::ExportNif => "Export NIF...  (Ctrl+E)",
+            MenuAction::LoadPreset => "Load Preset...  (Ctrl+L)",
             MenuAction::SavePreset => "Save Preset",
             MenuAction::SavePresetAs => "Save Preset As...",
             MenuAction::Conform => "Conform to Mannequin Body",
@@ -706,6 +712,93 @@ fn import_layout(state_width: f32, state_height: f32) -> ImportLayout {
         row_height,
         max_rows,
         import,
+        cancel,
+    }
+}
+
+struct PresetDialog {
+    order: Vec<usize>,
+    filtered: Vec<usize>,
+    selected: usize,
+    scroll: usize,
+    filter: String,
+    message: String,
+}
+
+fn refresh_preset_filter(dialog: &mut PresetDialog, presets: &[slider::Preset]) {
+    let query = dialog.filter.trim().to_ascii_lowercase();
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    let previous = dialog
+        .filtered
+        .get(dialog.selected)
+        .copied();
+    dialog.filtered = dialog
+        .order
+        .iter()
+        .copied()
+        .filter(|index| {
+            let Some(preset) = presets.get(*index) else {
+                return false;
+            };
+            let haystack = format!("{} {}", preset.set, preset.name).to_ascii_lowercase();
+            terms.iter().all(|term| haystack.contains(term))
+        })
+        .collect();
+    if let Some(previous) = previous
+        && let Some(position) = dialog.filtered.iter().position(|index| *index == previous)
+    {
+        dialog.selected = position;
+        return;
+    }
+    if dialog.filtered.is_empty() {
+        dialog.selected = 0;
+    } else {
+        dialog.selected = dialog.selected.min(dialog.filtered.len() - 1);
+    }
+    dialog.scroll = 0;
+}
+
+struct PresetLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    field: (f32, f32, f32, f32),
+    list_top: f32,
+    row_height: f32,
+    max_rows: usize,
+    load: (f32, f32, f32, f32),
+    cancel: (f32, f32, f32, f32),
+}
+
+fn preset_layout(state_width: f32, state_height: f32) -> PresetLayout {
+    let width = (state_width - 70.0)
+        .clamp(420.0, 860.0)
+        .min((state_width - 12.0).max(300.0));
+    let height = (state_height - 60.0)
+        .clamp(360.0, 680.0)
+        .min((state_height - 12.0).max(260.0));
+    let x = ((state_width - width) * 0.5).max(0.0);
+    let y = ((state_height - height) * 0.5).max(0.0);
+    let field = (x + 16.0, y + 66.0, width - 32.0, 24.0);
+    let list_top = y + 106.0;
+    let row_height = 20.0;
+    let max_rows = (((y + height - 84.0 - list_top) / row_height)
+        .floor()
+        .max(1.0)) as usize;
+    let button_y = y + height - 40.0;
+    let cancel = (x + width - 16.0 - 78.0, button_y, 78.0, 24.0);
+    let load = (cancel.0 - 8.0 - 92.0, button_y, 92.0, 24.0);
+    PresetLayout {
+        x,
+        y,
+        width,
+        height,
+        field,
+        list_top,
+        row_height,
+        max_rows,
+        load,
         cancel,
     }
 }
@@ -1831,6 +1924,7 @@ struct App {
     args: Args,
     session: MorphSession,
     presets: Vec<slider::Preset>,
+    startup_presets: Vec<slider::Preset>,
     preset_index: Option<usize>,
     selected: usize,
     scroll: usize,
@@ -1926,6 +2020,7 @@ struct App {
     collections_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
     fomod_dialog: Option<FomodDialog>,
     import_dialog: Option<ImportDialog>,
+    preset_dialog: Option<PresetDialog>,
 }
 
 impl App {
@@ -2289,6 +2384,8 @@ impl App {
             format!("  Toggle big/small weights [{}];  Tab cycles modes: Sliders -> Edit -> Weights", st.toggle_variant),
             "  File > New = empty mannequin (Ctrl+N); Import Clothing... from installed mods or a .nif path (Ctrl+I)".to_owned(),
             "  Empty mannequin starts with the game/body preview preset (auto; override with --mannequin-preset NAME or none)".to_owned(),
+            "  File > Load Preset... (Ctrl+L): pick/filter a preset; on an empty/static mannequin it sets the game/body".to_owned(),
+            "    preset, on an outfit project it sets the outfit sliders (Up/Down, Enter Load, Esc cancel).".to_owned(),
             "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+E Export NIF".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
@@ -3929,7 +4026,6 @@ impl App {
         self.project_dir = project_dir;
         self.args.dir = self.project_dir.clone();
         self.session = MorphSession::empty(&self.project_dir, "New Outfit");
-        self.presets.clear();
         self.preset_index = None;
         let resolver = self.texture_resolver(&self.project_dir);
         let mut new_textures = Vec::new();
@@ -4169,6 +4265,264 @@ impl App {
         }
     }
 
+    fn preset_target_is_outfit(&self) -> bool {
+        self.session.slider_count() > 0
+    }
+
+    fn open_preset_dialog(&mut self) {
+        self.workspace = Workspace::Studio;
+        self.menu_open = false;
+        self.settings_open = false;
+        let target_outfit = self.preset_target_is_outfit();
+        let target_set = if target_outfit {
+            Some(self.session.set().name.clone())
+        } else {
+            self.mannequin
+                .as_ref()
+                .map(|mannequin| mannequin.session.set().name.clone())
+        };
+        let target_current = if target_outfit {
+            self.preset_index
+                .and_then(|index| self.presets.get(index))
+                .map(|preset| preset.name.clone())
+        } else {
+            self.mannequin
+                .as_ref()
+                .and_then(|mannequin| mannequin.preset_name.clone())
+        };
+        let mut order: Vec<usize> = (0..self.presets.len()).collect();
+        if let Some(set_name) = &target_set {
+            let mannequin_set = if target_outfit {
+                None
+            } else {
+                self.mannequin.as_ref().map(|mannequin| mannequin.session.set())
+            };
+            order.sort_by_key(|index| {
+                let preset = &self.presets[*index];
+                let set_match = preset.set.eq_ignore_ascii_case(set_name);
+                if target_outfit {
+                    !set_match
+                } else {
+                    let overlap = mannequin_set
+                        .map(|set| preset_slider_overlap(preset, set))
+                        .unwrap_or(0);
+                    let compatible = (set_match && overlap > 0) || overlap >= 5;
+                    !compatible
+                }
+            });
+        }
+        let selected = target_current
+            .and_then(|name| {
+                order
+                    .iter()
+                    .position(|index| self.presets[*index].name.eq_ignore_ascii_case(&name))
+            })
+            .unwrap_or(0);
+        let message = if self.presets.is_empty() {
+            "no presets found in the project/BodySlide directories".to_owned()
+        } else if !target_outfit && self.mannequin.is_none() {
+            "no mannequin loaded; load onto a project with sliders or start with --mannequin-set"
+                .to_owned()
+        } else {
+            String::new()
+        };
+        let filtered = order.clone();
+        self.preset_dialog = Some(PresetDialog {
+            order,
+            filtered,
+            selected,
+            scroll: 0,
+            filter: String::new(),
+            message,
+        });
+        self.status =
+            "load preset: Up/Down select, type to filter, Enter loads, Esc cancels".to_owned();
+    }
+
+    fn move_preset_selection(&mut self, state: &WindowState, down: bool) {
+        let layout = preset_layout(state.width, state.height);
+        let Some(dialog) = self.preset_dialog.as_mut() else {
+            return;
+        };
+        if dialog.filtered.is_empty() {
+            return;
+        }
+        if down {
+            dialog.selected = (dialog.selected + 1).min(dialog.filtered.len() - 1);
+        } else {
+            dialog.selected = dialog.selected.saturating_sub(1);
+        }
+        let visible = layout.max_rows.max(1);
+        if dialog.selected < dialog.scroll {
+            dialog.scroll = dialog.selected;
+        } else if dialog.selected >= dialog.scroll + visible {
+            dialog.scroll = dialog.selected + 1 - visible;
+        }
+        let max_scroll = dialog.filtered.len().saturating_sub(visible);
+        dialog.scroll = dialog.scroll.min(max_scroll);
+    }
+
+    fn handle_preset_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
+        let layout = preset_layout(state.width, state.height);
+        if hit_rect(x, y, layout.load) {
+            self.load_selected_preset(state);
+            return;
+        }
+        if hit_rect(x, y, layout.cancel) {
+            self.preset_dialog = None;
+            self.status = "load preset cancelled".to_owned();
+            return;
+        }
+        if x < layout.x
+            || x > layout.x + layout.width
+            || y < layout.list_top
+            || y > layout.list_top + layout.max_rows as f32 * layout.row_height
+        {
+            return;
+        }
+        let Some(dialog) = self.preset_dialog.as_mut() else {
+            return;
+        };
+        let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
+        let start = dialog.scroll.min(max_scroll);
+        let row = ((y - layout.list_top) / layout.row_height).floor() as usize;
+        let index = start + row;
+        if row < layout.max_rows && index < dialog.filtered.len() {
+            dialog.selected = index;
+            dialog.message.clear();
+        }
+    }
+
+    fn load_selected_preset(&mut self, state: &mut WindowState) {
+        let Some(dialog) = self.preset_dialog.as_ref() else {
+            return;
+        };
+        let Some(index) = dialog.filtered.get(dialog.selected).copied() else {
+            if let Some(dialog) = self.preset_dialog.as_mut() {
+                dialog.message = "no preset selected".to_owned();
+            }
+            return;
+        };
+        match self.apply_preset_index(state, index) {
+            Ok(message) => {
+                self.preset_dialog = None;
+                self.status = message;
+            }
+            Err(error) => {
+                if let Some(dialog) = self.preset_dialog.as_mut() {
+                    dialog.message = error.clone();
+                }
+                self.status = error;
+            }
+        }
+    }
+
+    fn apply_preset_index(
+        &mut self,
+        state: &mut WindowState,
+        index: usize,
+    ) -> Result<String, String> {
+        let Some(preset) = self.presets.get(index).cloned() else {
+            return Err(format!("preset #{index} not found"));
+        };
+        if self.session.slider_count() > 0 {
+            let gen_weights = self.session.set().gen_weights;
+            self.push_history();
+            self.session.reset_defaults();
+            let mut applied = 0usize;
+            let mut missing = 0usize;
+            for (name, value, size) in &preset.values {
+                if size.eq_ignore_ascii_case("small") {
+                    if gen_weights {
+                        if self.session.set_small_value_by_name(name, *value) {
+                            applied += 1;
+                        } else {
+                            missing += 1;
+                        }
+                    }
+                } else if self.session.set_value_by_name(name, *value) {
+                    applied += 1;
+                } else {
+                    missing += 1;
+                }
+            }
+            self.preset_index = Some(index);
+            let set_match = preset
+                .set
+                .eq_ignore_ascii_case(&self.session.set().name);
+            let message = format!(
+                "loaded preset '{}' onto outfit '{}' ({} value(s) applied{}{})",
+                preset.name,
+                self.session.set().name,
+                applied,
+                if missing > 0 {
+                    format!(", {missing} unknown skipped")
+                } else {
+                    String::new()
+                },
+                if set_match {
+                    String::new()
+                } else {
+                    "; preset set differs".to_owned()
+                }
+            );
+            self.apply_values_from_session(state);
+            Ok(message)
+        } else {
+            let Some(mannequin) = self.mannequin.as_mut() else {
+                return Err(
+                    "no mannequin loaded and outfit has no sliders; start with --mannequin-set or open a BodySlide project"
+                        .to_owned(),
+                );
+            };
+            mannequin.session.reset_defaults();
+            let gen_weights = mannequin.session.set().gen_weights;
+            let mut applied = 0usize;
+            let mut missing = 0usize;
+            for (name, value, size) in &preset.values {
+                if size.eq_ignore_ascii_case("small") {
+                    if gen_weights {
+                        if mannequin.session.set_small_value_by_name(name, *value) {
+                            applied += 1;
+                        } else {
+                            missing += 1;
+                        }
+                    }
+                } else if mannequin.session.set_value_by_name(name, *value) {
+                    applied += 1;
+                } else {
+                    missing += 1;
+                }
+            }
+            let (big, small) = mannequin.session.values_snapshot();
+            mannequin.preset_name = Some(preset.name.clone());
+            mannequin.preset_big = big;
+            mannequin.preset_small = small;
+            let set_match = preset
+                .set
+                .eq_ignore_ascii_case(&mannequin.session.set().name);
+            let mannequin_name = mannequin.session.set().name.clone();
+            let message = format!(
+                "loaded preset '{}' onto mannequin '{}' ({} value(s) applied{}{})",
+                preset.name,
+                mannequin_name,
+                applied,
+                if missing > 0 {
+                    format!(", {missing} unknown skipped")
+                } else {
+                    String::new()
+                },
+                if set_match {
+                    String::new()
+                } else {
+                    "; preset set differs".to_owned()
+                }
+            );
+            self.apply_values_from_session(state);
+            Ok(message)
+        }
+    }
+
     fn trigger_menu_action(&mut self, action: MenuAction, state: &mut WindowState) {
         match action {
             MenuAction::New => {
@@ -4176,6 +4530,7 @@ impl App {
                 self.new_empty_outfit(state);
             }
             MenuAction::ImportClothing => self.open_clothing_import_dialog(),
+            MenuAction::LoadPreset => self.open_preset_dialog(),
             MenuAction::Open | MenuAction::SaveProjectAs | MenuAction::ExportNif | MenuAction::SavePresetAs => {
                 self.open_prompt(action);
             }
@@ -4387,7 +4742,9 @@ impl App {
         let path = slider::preset_save_path(&self.project_dir, &name);
         match slider::write_presets_file(&path, std::slice::from_ref(&preset)) {
             Ok(()) => {
-                self.presets = slider::load_presets(&self.project_dir);
+                let mut loaded = slider::load_presets(&self.project_dir);
+                merge_presets(&mut loaded, &self.startup_presets);
+                self.presets = loaded;
                 self.status = format!(
                     "saved preset '{}' ({} values) to {}",
                     preset.name,
@@ -4607,10 +4964,17 @@ impl App {
         }
         new_session.set_zap_removal(self.mode != Mode::Edit);
         let mut new_presets = slider::load_presets(&dir);
+        merge_presets(&mut new_presets, &self.startup_presets);
         if let Some(mannequin_dir) = self.args.mannequin_dir.as_deref()
             && mannequin_dir != dir
         {
-            new_presets.extend(slider::load_presets(mannequin_dir));
+            let extra = slider::load_presets(mannequin_dir);
+            merge_presets(&mut new_presets, &extra);
+        }
+        if let Some(mannequin) = &self.mannequin {
+            let body_dir = mannequin.session.base_dir().to_path_buf();
+            let extra = slider::load_presets(&body_dir);
+            merge_presets(&mut new_presets, &extra);
         }
         let resolver = self.texture_resolver(&dir);
         let mut new_textures = Vec::new();
@@ -6814,6 +7178,164 @@ impl App {
             ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
             ui.text("Cancel", cx + 14.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
         }
+        if let Some(dialog) = &self.preset_dialog {
+            let layout = preset_layout(state.width, state.height);
+            let x = layout.x;
+            let y = layout.y;
+            let width = layout.width;
+            let height = layout.height;
+            let text_chars = |pixel_width: f32, scale: f32| -> usize {
+                ((pixel_width / (scale * 6.3)).floor() as usize).max(4)
+            };
+            let target_outfit = self.preset_target_is_outfit();
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            let title: String = "Load Preset"
+                .chars()
+                .take(text_chars(width - 84.0, 1.4))
+                .collect();
+            ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
+            ui.logo(x + width - 42.0, y + 6.0, 28.0, 28.0, screen);
+            let target_text = if target_outfit {
+                format!(
+                    "Target: outfit '{}' -- applies preset sliders (game/body preset selects separately)",
+                    self.session.set().name
+                )
+            } else if let Some(mannequin) = &self.mannequin {
+                format!(
+                    "Target: empty mannequin '{}' (game/body preset; current: {})",
+                    mannequin.session.set().name,
+                    mannequin.preset_name.as_deref().unwrap_or("body defaults")
+                )
+            } else {
+                "Target: no mannequin loaded".to_owned()
+            };
+            let target_text: String = target_text
+                .chars()
+                .take(text_chars(width - 32.0, 0.92))
+                .collect();
+            ui.text(
+                &target_text,
+                x + 16.0,
+                y + 34.0,
+                0.92,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
+            let (fx, fy, fw, fh) = layout.field;
+            ui.rect(fx, fy, fw, fh, [0.055, 0.07, 0.09], screen);
+            let field_chars = text_chars((fw - 10.0).max(20.0), 1.0);
+            if dialog.filter.is_empty() {
+                let placeholder: String = "(type to filter presets by name/set)"
+                    .chars()
+                    .take(field_chars)
+                    .collect();
+                ui.text(&placeholder, fx + 5.0, fy + 5.0, 1.0, [0.42, 0.48, 0.55], screen);
+            } else {
+                let mut shown: String = dialog
+                    .filter
+                    .chars()
+                    .take(field_chars.saturating_sub(1))
+                    .collect();
+                shown.push('_');
+                ui.text(&shown, fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
+            }
+            let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
+            let start = dialog.scroll.min(max_scroll);
+            if dialog.filtered.is_empty() {
+                let empty: String = if self.presets.is_empty() {
+                    "no presets found in the project/BodySlide directories"
+                } else {
+                    "no presets match the filter"
+                }
+                .chars()
+                .take(text_chars(width - 32.0, 0.98))
+                .collect();
+                ui.text(&empty, x + 16.0, layout.list_top, 0.98, [0.60, 0.68, 0.76], screen);
+            } else {
+                for row in 0..layout.max_rows {
+                    let position = start + row;
+                    let Some(candidate_index) = dialog.filtered.get(position).copied() else {
+                        break;
+                    };
+                    let Some(preset) = self.presets.get(candidate_index) else {
+                        continue;
+                    };
+                    let row_y = layout.list_top + row as f32 * layout.row_height;
+                    let selected = position == dialog.selected;
+                    if selected {
+                        ui.rect(
+                            x + 12.0,
+                            row_y - 1.0,
+                            width - 24.0,
+                            layout.row_height - 2.0,
+                            [0.20, 0.26, 0.34],
+                            screen,
+                        );
+                    }
+                    let current = if target_outfit {
+                        self.preset_index == Some(candidate_index)
+                    } else {
+                        self.mannequin
+                            .as_ref()
+                            .and_then(|mannequin| mannequin.preset_name.as_deref())
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&preset.name))
+                    };
+                    let label = format!(
+                        "{}[{}] {}  ({} value(s))",
+                        if current { "* " } else { "  " },
+                        preset.set,
+                        preset.name,
+                        preset.values.len()
+                    );
+                    let label: String = label
+                        .chars()
+                        .take(text_chars(width - 44.0, 0.96))
+                        .collect();
+                    ui.text(
+                        &label,
+                        x + 16.0,
+                        row_y + 2.0,
+                        0.96,
+                        if selected {
+                            [1.0, 0.94, 0.74]
+                        } else if current {
+                            [0.78, 0.90, 0.80]
+                        } else {
+                            [0.80, 0.86, 0.90]
+                        },
+                        screen,
+                    );
+                }
+            }
+            let info = if dialog.message.is_empty() {
+                format!(
+                    "{} preset(s) available{}",
+                    self.presets.len(),
+                    if dialog.filtered.len() != self.presets.len() {
+                        format!(" ({} shown)", dialog.filtered.len())
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                dialog.message.clone()
+            };
+            let info: String = info.chars().take(text_chars(width - 32.0, 0.95)).collect();
+            let info_color = if dialog.message.is_empty() {
+                [0.60, 0.68, 0.76]
+            } else {
+                [1.0, 0.68, 0.52]
+            };
+            ui.text(&info, x + 16.0, y + height - 64.0, 0.95, info_color, screen);
+            let (lx, ly, lw, lh) = layout.load;
+            ui.rect(lx, ly, lw, lh, [0.14, 0.30, 0.22], screen);
+            ui.text("Load", lx + 22.0, ly + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
+            let (cx, cy, cw, ch) = layout.cancel;
+            ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
+            ui.text("Cancel", cx + 14.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
+        }
         if self.confirm_quit_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
             let width = (state.width - 100.0).clamp(380.0, 560.0);
@@ -7022,6 +7544,10 @@ impl ApplicationHandler for App {
             self.args.open_import = false;
             self.open_clothing_import_dialog();
         }
+        if self.args.open_preset {
+            self.args.open_preset = false;
+            self.open_preset_dialog();
+        }
         self.state = Some(state);
     }
 
@@ -7042,6 +7568,7 @@ impl ApplicationHandler for App {
                 && !self.menu_open
                 && !self.collections_open
                 && self.import_dialog.is_none()
+                && self.preset_dialog.is_none()
                 && self.fomod_dialog.is_none()
                 && self.mod_context.is_none()
                 && self.profile_context.is_none()
@@ -7166,6 +7693,12 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
+                    if self.preset_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_preset_click(x, y, state);
+                        }
+                        return;
+                    }
                     if self.import_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_import_click(x, y, state);
@@ -7550,6 +8083,18 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.preset_dialog.is_some() {
+                    let layout = preset_layout(state.width, state.height);
+                    if let Some(dialog) = self.preset_dialog.as_mut() {
+                        let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
+                        if dy < 0.0 {
+                            dialog.scroll = (dialog.scroll + 3).min(max_scroll);
+                        } else if dy > 0.0 {
+                            dialog.scroll = dialog.scroll.saturating_sub(3);
+                        }
+                    }
+                    return;
+                }
                 if self.import_dialog.is_some() {
                     let layout = import_layout(state.width, state.height);
                     if let Some(dialog) = self.import_dialog.as_mut() {
@@ -7648,6 +8193,35 @@ impl App {
                         self.status = "quit cancelled".to_owned();
                     } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
                         event_loop.exit();
+                    }
+                    return;
+                }
+                if self.preset_dialog.is_some() {
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.preset_dialog = None;
+                            self.status = "load preset cancelled".to_owned();
+                        }
+                        Key::Named(NamedKey::Enter) => self.load_selected_preset(state),
+                        Key::Named(NamedKey::ArrowUp) => self.move_preset_selection(state, false),
+                        Key::Named(NamedKey::ArrowDown) => self.move_preset_selection(state, true),
+                        Key::Named(NamedKey::Backspace) => {
+                            if let Some(dialog) = self.preset_dialog.as_mut() {
+                                dialog.filter.pop();
+                                refresh_preset_filter(dialog, &self.presets);
+                                dialog.message.clear();
+                            }
+                        }
+                        Key::Character(text)
+                            if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                        {
+                            if let Some(dialog) = self.preset_dialog.as_mut() {
+                                dialog.filter.push_str(text);
+                                refresh_preset_filter(dialog, &self.presets);
+                                dialog.message.clear();
+                            }
+                        }
+                        _ => {}
                     }
                     return;
                 }
@@ -7974,6 +8548,10 @@ impl App {
                             self.settings.mods_font_px = 14.0;
                             self.save_settings();
                             self.mods_status = "mods font size: 14px (default)".to_owned();
+                            return;
+                        }
+                        "l" => {
+                            self.open_preset_dialog();
                             return;
                         }
                         "e" => {
@@ -8375,6 +8953,17 @@ impl App {
 
 }
 
+fn merge_presets(target: &mut Vec<slider::Preset>, extra: &[slider::Preset]) {
+    for preset in extra {
+        if !target.iter().any(|existing| {
+            existing.name.eq_ignore_ascii_case(&preset.name)
+                && existing.set.eq_ignore_ascii_case(&preset.set)
+        }) {
+            target.push(preset.clone());
+        }
+    }
+}
+
 fn preset_slider_overlap(preset: &slider::Preset, set: &slider::SliderSet) -> usize {
     let names: BTreeSet<String> = set
         .sliders
@@ -8753,6 +9342,7 @@ fn main() {
     let mut app = App {
         args,
         session,
+        startup_presets: presets.clone(),
         presets,
         preset_index: None,
         selected: 0,
@@ -8849,6 +9439,7 @@ fn main() {
         collections_result: std::sync::Arc::new(Mutex::new(None)),
         fomod_dialog: None,
         import_dialog: None,
+        preset_dialog: None,
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
@@ -9068,6 +9659,52 @@ mod tests {
             &[("Demo Width", 40.0), ("Demo Lift", 30.0), ("Demo Body Depth", 25.0)],
         )];
         assert_eq!(choose_mannequin_preset(&demo, &demo_presets, Some("Demo Preset"), None), None);
+    }
+
+    #[test]
+    fn preset_dialog_filter_and_layout() {
+        use modsmith_studio::slider::Preset;
+        let presets = vec![
+            Preset {
+                name: "CBBE Curvy".to_owned(),
+                set: "CBBE Body".to_owned(),
+                values: vec![("Breasts".to_owned(), 30.0, "big".to_owned())],
+            },
+            Preset {
+                name: "Ess".to_owned(),
+                set: "CBBE Pussy".to_owned(),
+                values: vec![("Breasts".to_owned(), 36.0, "big".to_owned())],
+            },
+        ];
+        let mut dialog = PresetDialog {
+            order: vec![0, 1],
+            filtered: vec![0, 1],
+            selected: 1,
+            scroll: 0,
+            filter: String::new(),
+            message: String::new(),
+        };
+        refresh_preset_filter(&mut dialog, &presets);
+        assert_eq!(dialog.filtered, vec![0, 1]);
+        dialog.filter = "curvy".to_owned();
+        refresh_preset_filter(&mut dialog, &presets);
+        assert_eq!(dialog.filtered, vec![0]);
+        dialog.filter = "pussy ess".to_owned();
+        refresh_preset_filter(&mut dialog, &presets);
+        assert_eq!(dialog.filtered, vec![1]);
+        dialog.filter = "missing".to_owned();
+        refresh_preset_filter(&mut dialog, &presets);
+        assert!(dialog.filtered.is_empty());
+        let layout = preset_layout(1280.0, 800.0);
+        assert!(layout.x >= 0.0 && layout.y >= 0.0);
+        assert!(layout.x + layout.width <= 1280.0);
+        assert!(layout.y + layout.height <= 800.0);
+        assert!(layout.max_rows >= 1);
+        assert!(hit_rect(layout.load.0 + 1.0, layout.load.1 + 1.0, layout.load));
+        let small = preset_layout(400.0, 300.0);
+        assert!(small.x + small.width <= 400.0);
+        assert!(small.y + small.height <= 300.0);
+        assert!(small.cancel.0 + small.cancel.2 <= small.x + small.width);
     }
 
     #[test]
