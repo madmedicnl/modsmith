@@ -497,6 +497,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - GUI-arg `--preset-file <bestand.xml>` (repeatable) toegevoegd: leest en valideert preset-XML via `slider::parse_presets` (fout/leeg -> exit 3), merget met `merge_presets` in de geladen presets én `startup_presets` (beschikbaar in Load Preset en voor `--mannequin-preset`, blijft behouden na Open/New/Save Preset). `--mannequin-preset`-validatie ziet deze presets nu ook.
 - Live gecontroleerd met de game-preset `Ess` uit `CBBE EXPORT/Tools/BodySlide/SliderPresets/Ess.xml`: GUI gestart met CBBE Body + `--preset-file Ess.xml --mannequin-preset Ess --new-empty`; log `mannequin preset: Ess`, screenshot toont CBBE-body met Ess-vorm. Unittest voor merge-dedupe toegevoegd; docs/help bijgewerkt.
 
+### Fase 4 — resultaten (deel 66: bugfix 3D-aspect bij uitgeklapte sidebar)
+- Oorzaak van “model vervormd als het panel zichtbaar is”: `compute_mvp` gebruikte `(window_width - sidebar_width) / height` als perspectief-aspect, terwijl NDC over de volle vensterbreedte loopt en het beeld alleen met `sidebar_width/window_width` in NDC naar rechts verschoven werd. Daardoor werd horizontaal effectief twee keer door de resterende viewport-aspect gedeeld: bij een 340px-paneel op 798px venster was het model ~1.74x horizontaal uitgerekt; met ingeklapte zijbalk (16px) viel het nauwelijks op.
+- Fix: `camera_aspect = state.width / state.height` (volle venster, gelijke pixel-schaal x/y), `panel_shift_ndc = sidebar_width / width` (clamped) voor de verschuiving naar het midden van het rechter viewport. `paint_at_cursor`, selectie-outline en box-select gebruiken dezelfde MVP en blijven dus uitgelijnd.
+- Live geverifieerd met CBBE Body + Ess en uitgeklapte zijbalk: verhoudingen kloppen; screenshot gecontroleerd. Docs/PLAN bijgewerkt; tests/clippy groen; GUI PID 123356.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

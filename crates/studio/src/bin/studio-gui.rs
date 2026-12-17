@@ -2290,13 +2290,18 @@ impl App {
 
     fn compute_mvp(&self, state: &WindowState) -> Mat4 {
         let model = self.compute_model();
-        let camera_aspect = (state.width - self.studio_sidebar_width()).max(1.0) / state.height.max(1.0);
+        // NDC spans the full window width; the sidebar is an opaque UI overlay
+        // and the projection is shifted right by half the sidebar below. Using
+        // the remaining viewport width as aspect here would divide by the
+        // aspect twice and stretch the model horizontally whenever the sidebar
+        // is expanded.
+        let camera_aspect = state.width.max(1.0) / state.height.max(1.0);
         let eye = Vec3::new(0.0, 0.0, 2.6 / self.zoom);
         let look = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
         let view = Mat4::from_translation(Vec3::new(-self.pan_x, -self.pan_y, 0.0)) * look;
         let projection = Mat4::perspective_rh(45f32.to_radians(), camera_aspect, 0.05, 40.0);
-        let panel_ndc = (self.studio_sidebar_width() / state.width) * 2.0;
-        let offset = Mat4::from_translation(Vec3::new(panel_ndc * 0.5, 0.0, 0.0));
+        let panel_shift_ndc = (self.studio_sidebar_width() / state.width).clamp(0.0, 1.0);
+        let offset = Mat4::from_translation(Vec3::new(panel_shift_ndc, 0.0, 0.0));
         offset * projection * view * model
     }
 
