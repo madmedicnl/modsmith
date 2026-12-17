@@ -441,6 +441,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 52: inklapbare categoriekoppen in Mods-lijst)
 - `App.collapsed_categories: BTreeSet<String>`; `mods_display_rows()` slaat leden van ingeklapte categorieën over (ook `DISABLED`-kop in laadvolgorde-weergave); koppen tonen `[-]` uitgeklapt / `[+]` ingeklapt met totaal aantal mods; klikken op een kop togglet de categorie en meldt dit in de statusregel. Klikken op modregels/contextmenu blijven ongewijzigd; staat blijft behouden bij refresh.
 
+### Fase 4 — resultaten (deel 53: categorie in-/uitklapstatus persistent)
+- `Settings.collapsed_categories: Vec<String>` (serde default) in `studio-gui.json`; `category_collapsed()`/`toggle_category_collapsed()` gebruiken deze lijst en slaan direct op bij klikken. Herstart laadt dezelfde ingeklapte categorieën. Settings-roundtrip-test uitgebreid.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

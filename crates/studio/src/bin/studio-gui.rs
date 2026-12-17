@@ -110,6 +110,8 @@ struct Settings {
     mods_group_by_category: bool,
     confirm_on_quit: bool,
     last_profile: Option<String>,
+    #[serde(default)]
+    collapsed_categories: Vec<String>,
     settings_version: Option<u32>,
 }
 
@@ -141,6 +143,7 @@ impl Default for Settings {
             mods_group_by_category: true,
             confirm_on_quit: true,
             last_profile: None,
+            collapsed_categories: Vec::new(),
             settings_version: Some(3),
         }
     }
@@ -1335,7 +1338,6 @@ struct App {
     nexus_usage: Option<NexusUsage>,
     nexus_user: Option<String>,
     mod_context: Option<ModContextMenu>,
-    collapsed_categories: BTreeSet<String>,
 }
 
 impl App {
@@ -2250,6 +2252,30 @@ impl App {
         }
     }
 
+    fn category_collapsed(&self, category: &str) -> bool {
+        self.settings
+            .collapsed_categories
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case(category))
+    }
+
+    fn toggle_category_collapsed(&mut self, category: &str) -> bool {
+        if let Some(index) = self
+            .settings
+            .collapsed_categories
+            .iter()
+            .position(|value| value.eq_ignore_ascii_case(category))
+        {
+            self.settings.collapsed_categories.remove(index);
+            self.save_settings();
+            false
+        } else {
+            self.settings.collapsed_categories.push(category.to_owned());
+            self.save_settings();
+            true
+        }
+    }
+
     fn mod_record_matches_profile(&self, record: &ModRecord) -> bool {
         let Some(profile) = self.profiles.get(self.selected_profile) else {
             return true;
@@ -2309,7 +2335,7 @@ impl App {
                     category: category.to_owned(),
                     count: members.len(),
                 });
-                if self.collapsed_categories.contains(category) {
+                if self.category_collapsed(category) {
                     continue;
                 }
                 for (record, enabled, load_number) in members {
@@ -2322,7 +2348,7 @@ impl App {
             }
             if !disabled.is_empty() {
                 rows.push(ModsRow::Header { category: "DISABLED".to_owned(), count: disabled.len() });
-                if !self.collapsed_categories.contains("DISABLED") {
+                if !self.category_collapsed("DISABLED") {
                     for record in disabled {
                         rows.push(ModsRow::Mod { record: Box::new(record), enabled: false, load_number: None });
                     }
@@ -3675,7 +3701,7 @@ impl App {
             let y = list_top + row as f32 * mod_row_height;
             match entry {
                 ModsRow::Header { category, count } => {
-                    let collapsed = self.collapsed_categories.contains(category);
+                    let collapsed = self.category_collapsed(category);
                     ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.12, 0.15, 0.20], screen);
                     let header = format!("[{}] {category}  ({count})", if collapsed { "+" } else { "-" });
                     ui.text(&header, mods_panel + 14.0, y + 3.0, (font_scale * 0.92).max(0.75), [1.0, 0.86, 0.58], screen);
@@ -4891,13 +4917,12 @@ impl App {
                                     }
                                     Some(ModsRow::Header { category, .. }) => {
                                         let category = category.clone();
-                                        if self.collapsed_categories.contains(&category) {
-                                            self.collapsed_categories.remove(&category);
-                                            self.mods_status = format!("category expanded: {category}");
+                                        let collapsed = self.toggle_category_collapsed(&category);
+                                        self.mods_status = if collapsed {
+                                            format!("category collapsed: {category}")
                                         } else {
-                                            self.collapsed_categories.insert(category.clone());
-                                            self.mods_status = format!("category collapsed: {category}");
-                                        }
+                                            format!("category expanded: {category}")
+                                        };
                                     }
                                     None => {}
                                 }
@@ -6062,7 +6087,6 @@ fn main() {
         nexus_usage,
         nexus_user: None,
         mod_context: None,
-        collapsed_categories: BTreeSet::new(),
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
@@ -6093,6 +6117,10 @@ mod tests {
         assert!((loaded.rotate_speed - 0.012).abs() < 1e-6);
         assert_eq!(loaded.mods_font_px, 14.0);
         assert_eq!(loaded.last_profile, None);
+        let mut collapse_test = Settings::default();
+        collapse_test.collapsed_categories.push("FOUNDATION".to_owned());
+        collapse_test.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).collapsed_categories, vec!["FOUNDATION".to_owned()]);
         let legacy = r#"{"mods_font_px":10.0}"#;
         std::fs::write(&path, legacy).unwrap();
         let migrated = Settings::load(&path);
