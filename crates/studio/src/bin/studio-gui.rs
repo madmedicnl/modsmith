@@ -525,7 +525,7 @@ impl BuildDialog {
             0 => "Mod name (store)",
             1 => "Craftable item name (blank = asset-only mod)",
             2 => "First-person NIF path (optional; morphed with current preset)",
-            3 => "Profile to enable (optional)",
+            3 => "Profile to enable (optional; Left/Right picks)",
             4 => "Bundle textures from texture-dir/BA2",
             5 => "BUILD MOD",
             _ => "CANCEL",
@@ -555,7 +555,7 @@ impl BatchDialog {
             1 => "Set name filter (blank = all sets)".to_owned(),
             2 => "Mod name (store; blank = no mod)".to_owned(),
             3 => "Output dir (optional; Data layout Meshes/...)".to_owned(),
-            4 => "Profile to enable (optional)".to_owned(),
+            4 => "Profile to enable (optional; Left/Right picks)".to_owned(),
             5 => "Conflict policy (Enter/Left/Right cycles: skip/first/last/error)".to_owned(),
             6 => "BUILD BATCH".to_owned(),
             _ => "CANCEL".to_owned(),
@@ -2134,6 +2134,19 @@ fn create_gpu(
     }
 }
 
+fn cycle_dialog_profile(current: &str, profile_names: &[String], direction: i32) -> String {
+    let mut options: Vec<String> = Vec::with_capacity(profile_names.len() + 1);
+    options.push(String::new());
+    options.extend(profile_names.iter().cloned());
+    let index = options
+        .iter()
+        .position(|option| option.eq_ignore_ascii_case(current.trim()))
+        .unwrap_or(0);
+    let length = options.len() as i32;
+    let next = ((index as i32 + direction).rem_euclid(length)) as usize;
+    options[next].clone()
+}
+
 fn parse_window_size(raw: &str) -> Option<(f64, f64)> {
     let lowered = raw.trim().to_ascii_lowercase();
     let (width, height) = lowered.split_once('x')?;
@@ -3123,6 +3136,7 @@ impl App {
         self.workspace = Workspace::Studio;
         self.menu_open = false;
         self.settings_open = false;
+        self.ensure_profiles_loaded();
         if !self.project_dir.join("SliderSets").is_dir() {
             self.status =
                 "batch build needs a BodySlide project directory (File > Open first)".to_owned();
@@ -4672,6 +4686,17 @@ impl App {
         rows
     }
 
+    fn ensure_profiles_loaded(&mut self) {
+        if let Ok(store) = Store::open_default()
+            && let Ok(profiles) = store.list_profiles()
+        {
+            self.profiles = profiles;
+            if self.selected_profile >= self.profiles.len() {
+                self.selected_profile = 0;
+            }
+        }
+    }
+
     fn remember_selected_profile(&mut self) {
         if let Some(name) = self.mods_profile_name()
             && self.settings.last_profile.as_deref() != Some(name.as_str())
@@ -5067,6 +5092,7 @@ impl App {
 
     fn open_build_dialog(&mut self) {
         self.workspace = Workspace::Studio;
+        self.ensure_profiles_loaded();
         if self.session.set().shapes.is_empty() || !self.session.source_nif().is_file() {
             self.menu_open = false;
             self.status = "nothing to build yet: File > New + Import Clothing... first".to_owned();
@@ -8491,7 +8517,7 @@ impl App {
             let hint_chars = (((width - 32.0) / (0.86 * DIALOG_FONT_SCALE * 6.3)).floor()
                 as usize)
                 .max(12);
-            let hint: String = "UP/DOWN FIELD   TYPE TO EDIT   ENTER NEXT/CYCLE/BUILD   LEFT/RIGHT CYCLE POLICY   ESC CANCEL"
+            let hint: String = "UP/DOWN FIELD   TYPE EDIT   ENTER NEXT/CYCLE/BUILD   LEFT/RIGHT PROFILE OR POLICY   ESC CANCEL"
                 .chars()
                 .take(hint_chars)
                 .collect();
@@ -8531,14 +8557,31 @@ impl App {
                         1 => dialog.filter.clone(),
                         2 => dialog.mod_name.clone(),
                         3 => dialog.output_dir.clone(),
-                        _ => dialog.profile.clone(),
+                        _ => {
+                            if dialog.profile.is_empty() {
+                                "(none)".to_owned()
+                            } else {
+                                dialog.profile.clone()
+                            }
+                        }
                     };
                     let value_chars = (((width - 44.0)
                         / (0.92 * DIALOG_FONT_SCALE * 6.3))
                         .floor() as usize)
                         .max(10);
-                    let mut shown: String = value.chars().take(value_chars).collect();
-                    if selected {
+                    let mut shown: String = if index == 4 {
+                        if selected {
+                            format!("< {value} >")
+                        } else {
+                            value
+                        }
+                    } else {
+                        value
+                    }
+                    .chars()
+                    .take(value_chars)
+                    .collect();
+                    if selected && index != 4 {
                         shown.push('_');
                     }
                     ui.rect(
@@ -8600,7 +8643,7 @@ impl App {
             let hint_chars = (((width - 32.0) / (0.92 * DIALOG_FONT_SCALE * 6.3)).floor()
                 as usize)
                 .max(12);
-            let hint: String = "UP/DOWN FIELD   TYPE TO EDIT   ENTER NEXT/TOGGLE/BUILD   ESC CANCEL"
+            let hint: String = "UP/DOWN FIELD   TYPE EDIT   ENTER NEXT/TOGGLE/BUILD   LEFT/RIGHT PROFILE   ESC CANCEL"
                 .chars()
                 .take(hint_chars)
                 .collect();
@@ -8633,14 +8676,31 @@ impl App {
                         0 => dialog.mod_name.clone(),
                         1 => dialog.craft_name.clone(),
                         2 => dialog.first_person.clone(),
-                        _ => dialog.profile.clone(),
+                        _ => {
+                            if dialog.profile.is_empty() {
+                                "(none)".to_owned()
+                            } else {
+                                dialog.profile.clone()
+                            }
+                        }
                     };
                     let value_chars = (((width - 44.0)
                         / (0.95 * DIALOG_FONT_SCALE * 6.3))
                         .floor() as usize)
                         .max(10);
-                    let mut shown: String = value.chars().take(value_chars).collect();
-                    if selected {
+                    let mut shown: String = if index == 3 {
+                        if selected {
+                            format!("< {value} >")
+                        } else {
+                            value
+                        }
+                    } else {
+                        value
+                    }
+                    .chars()
+                    .take(value_chars)
+                    .collect();
+                    if selected && index != 3 {
                         shown.push('_');
                     }
                     ui.rect(
@@ -10098,6 +10158,8 @@ impl App {
                 if self.batch_dialog.is_some() {
                     let mut run_build = false;
                     let mut cancel_build = false;
+                    let profile_names: Vec<String> =
+                        self.profiles.iter().map(|profile| profile.name.clone()).collect();
                     if let Some(dialog) = &mut self.batch_dialog {
                         match &key {
                             Key::Named(NamedKey::Escape) => cancel_build = true,
@@ -10115,6 +10177,14 @@ impl App {
                                 7 => cancel_build = true,
                                 _ => {}
                             },
+                            Key::Named(NamedKey::ArrowLeft) if dialog.selected == 4 => {
+                                dialog.profile =
+                                    cycle_dialog_profile(&dialog.profile, &profile_names, -1);
+                            }
+                            Key::Named(NamedKey::ArrowRight) if dialog.selected == 4 => {
+                                dialog.profile =
+                                    cycle_dialog_profile(&dialog.profile, &profile_names, 1);
+                            }
                             Key::Named(NamedKey::ArrowLeft) if dialog.selected == 5 => {
                                 dialog.conflict = (dialog.conflict + 3) % 4;
                             }
@@ -10168,6 +10238,8 @@ impl App {
                 if self.build_dialog.is_some() {
                     let mut run_build = false;
                     let mut cancel_build = false;
+                    let profile_names: Vec<String> =
+                        self.profiles.iter().map(|profile| profile.name.clone()).collect();
                     if let Some(dialog) = &mut self.build_dialog {
                         match &key {
                             Key::Named(NamedKey::Escape) => cancel_build = true,
@@ -10176,6 +10248,14 @@ impl App {
                             }
                             Key::Named(NamedKey::ArrowDown) => {
                                 dialog.selected = (dialog.selected + 1).min(BUILD_FIELD_COUNT - 1);
+                            }
+                            Key::Named(NamedKey::ArrowLeft) if dialog.selected == 3 => {
+                                dialog.profile =
+                                    cycle_dialog_profile(&dialog.profile, &profile_names, -1);
+                            }
+                            Key::Named(NamedKey::ArrowRight) if dialog.selected == 3 => {
+                                dialog.profile =
+                                    cycle_dialog_profile(&dialog.profile, &profile_names, 1);
                             }
                             Key::Named(NamedKey::Enter) => match dialog.selected {
                                 0..=3 => dialog.selected += 1,
@@ -11362,6 +11442,8 @@ fn main() {
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
+    } else {
+        app.ensure_profiles_loaded();
     }
     if app.args.open_collections {
         app.open_collections_dialog();
@@ -11671,6 +11753,16 @@ mod tests {
         );
         assert!(reorder_in_category(&list, "A", "A", true).is_none());
         assert!(reorder_in_category(&list, "A", "X", true).is_none());
+    }
+
+    #[test]
+    fn cycles_dialog_profile_choices() {
+        let names = vec!["fallout4".to_owned(), "cp2077".to_owned()];
+        assert_eq!(cycle_dialog_profile("", &names, 1), "fallout4");
+        assert_eq!(cycle_dialog_profile("fallout4", &names, 1), "cp2077");
+        assert_eq!(cycle_dialog_profile("cp2077", &names, 1), "");
+        assert_eq!(cycle_dialog_profile("", &names, -1), "cp2077");
+        assert_eq!(cycle_dialog_profile("unknown", &names, 1), "fallout4");
     }
 
     #[test]
