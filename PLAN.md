@@ -400,6 +400,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Werkbladtabs omgedraaid: **Mods** staat vóór Studio en is de standaard startup (`--start-workspace mods` default, `studio` override). Modus-tabs kloppen in topbar, klikgebieden en hulp.
 - Mods-workspace: profiel- en modnamen standaard 10 px (`mods_font_px`, Settings-rij `Mods/profiles font size (px)`, bereik 7-24); rijhoogtes (`mod_row_height`/`profile_row_height`) schalen dynamisch mee met fontgrootte. `Ctrl +`/`=` en `Ctrl -`/`_` passen 1 px aan, `Ctrl+0` reset naar 10 px; direct opgeslagen in settings en statusregel toont de nieuwe grootte. Metateksten schalen 2 px kleiner; namen worden afgekapt op vensterbreedte.
 
+### Fase 4 — resultaten (deel 42: Ctrl+/-/0 fix in Mods + 12px default met migratie)
+- Bug: de Mods-workspace-keyhandler stond vóór de Ctrl-sneltoetsen en retourneerde altijd, waardoor Ctrl+O/S/B/E en Ctrl +/-/0 in Mods niet werkten. Ctrl-blok vóór de Mods-keyhandler geplaatst; Ctrl +/-/0 is bewust beperkt tot het Mods-werkblad (Studio-font zoomt niet mee).
+- Standaard lettergrootte voor profielen/mods verhoogd van 10 naar 12 px (meta 10 px, rijhoogte schaalt dynamisch); Ctrl+0 reset naar 12 px. Settings krijgen `settings_version`; bij laden van een oude config (geen versie) met de oude 10px-default wordt die automatisch naar 12 px gemigreerd zonder overige gebruikersinstellingen aan te tasten. Unittest voor legacy-migratie toegevoegd.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

@@ -305,7 +305,7 @@ Bovenin de GUI staan nu twee werkbladen: **Mods** (standaard bij openen) en **St
   - `Purge` vraagt eerst om bevestiging (`Enter`/`Y` = purgen, `Esc`/`N` = annuleren) en draait daarna `deploy::purge`.
   - `Sync Plugins` draait `plugins::sync_plugins` voor Fallout 4-profielen.
 - **Modlijst**: ingeschakelde mods staan bovenaan in effectieve laadvolgorde (categorie + enable-volgorde), daaronder de uitgeschakelde mods alfabetisch. Klik op een modregel om die mod in het geselecteerde profiel te enablen/disablen; disablen parkeert direct actieve DLL's via `deactivate_mod_dlls` (zelfde veiligheid als de CLI).
-- **Lettergrootte**: profielnamen en modnamen in dit werkblad staan standaard op **10 px**; met **Ctrl + / Ctrl -** wijzig je de grootte in stappen van 1 px (7-24 px), **Ctrl+0** zet terug naar 10 px. De rijhoogte schaalt mee, en de waarde wordt bewaard in Settings (`Mods/profiles font size (px)`).
+- **Lettergrootte**: profielnamen en modnamen in dit werkblad staan standaard op **12 px** (meta-regels 10 px); met **Ctrl + / Ctrl -** (alleen in het Mods-werkblad, niet in Studio) wijzig je de grootte in stappen van 1 px (7-24 px), **Ctrl+0** zet terug naar 12 px. De rijhoogte schaalt mee, en de waarde wordt bewaard in Settings (`Mods/profiles font size (px)`).
 - `F5` ververst de lijsten, het muiswiel scrollt de modlijst, de statusregel onderaan toont resultaten/fouten. `Ctrl+B` (Build Mod), `File → Open/...` en `File → Settings...` schakelen automatisch naar Studio waar hun dialogen wonen.
 - Nog niet in dit werkblad: mods installeren/verwijderen, collecties en downloadbeheer (blijven CLI), en drag-and-drop volgorde/categorie wijzigen.
 

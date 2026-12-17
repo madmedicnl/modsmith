@@ -106,6 +106,7 @@ struct Settings {
     inflate_drag_scale: f32,
     mods_font_px: f32,
     confirm_on_quit: bool,
+    settings_version: Option<u32>,
 }
 
 impl Default for Settings {
@@ -132,8 +133,9 @@ impl Default for Settings {
             rotate_speed: 0.008,
             smooth_strength: 0.25,
             inflate_drag_scale: 1.0,
-            mods_font_px: 10.0,
+            mods_font_px: 12.0,
             confirm_on_quit: true,
+            settings_version: Some(2),
         }
     }
 }
@@ -141,11 +143,25 @@ impl Default for Settings {
 impl Settings {
     fn load(path: &Path) -> Self {
         match std::fs::read(path) {
-            Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-                Ok(settings) => settings,
-                Err(error) => {
-                    eprintln!("settings {}: {error}; using defaults", path.display());
-                    Settings::default()
+            Ok(bytes) => {
+                let legacy = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .is_some_and(|value| value.get("settings_version").is_none());
+                match serde_json::from_slice::<Settings>(&bytes) {
+                    Ok(mut settings) => {
+                        // v2: the old 10px default was too small; migrate old configs.
+                        if legacy || settings.settings_version.unwrap_or(0) < 2 {
+                            if (settings.mods_font_px - 10.0).abs() < 0.01 {
+                                settings.mods_font_px = 12.0;
+                            }
+                            settings.settings_version = Some(2);
+                        }
+                        settings
+                    }
+                    Err(error) => {
+                        eprintln!("settings {}: {error}; using defaults", path.display());
+                        Settings::default()
+                    }
                 }
             },
             Err(_) => Settings::default(),
@@ -1642,7 +1658,7 @@ impl App {
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod row to toggle,".to_owned(),
             "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins; F5 refresh, Tab -> Studio.".to_owned(),
-            "  Mods list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 10px".to_owned(),
+            "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 12px".to_owned(),
             String::new(),
             "SLIDERS MODE".to_owned(),
             "  Up/Down select slider, Left/Right adjust value, click/drag the track".to_owned(),
@@ -3162,7 +3178,7 @@ impl App {
         );
         ui.text(
             &format!(
-                "Click a mod row to enable/disable  |  Ctrl +/-: font {:.0}px  Ctrl+0: 10px reset",
+                "Click a mod row to enable/disable  |  Ctrl +/-: font {:.0}px  Ctrl+0: 12px reset",
                 self.settings.mods_font_px
             ),
             MODS_PANEL_WIDTH + 16.0,
@@ -4554,6 +4570,62 @@ impl App {
                     }
                     return;
                 }
+                let plain_keys = !self.modifiers.control_key() && !self.modifiers.alt_key();
+                if self.modifiers.control_key() {
+                    let lower = match &key {
+                        Key::Character(text) => text.to_ascii_lowercase(),
+                        _ => String::new(),
+                    };
+                    match lower.as_str() {
+                        "o" => {
+                            self.open_prompt(MenuAction::Open);
+                            return;
+                        }
+                        "s" => {
+                            if self.modifiers.shift_key() {
+                                self.open_prompt(MenuAction::SaveProjectAs);
+                            } else {
+                                self.save_project();
+                            }
+                            return;
+                        }
+                        "b" => {
+                            self.open_build_dialog();
+                            return;
+                        }
+                        "+" | "=" if self.workspace == Workspace::Mods => {
+                            self.settings.mods_font_px =
+                                (self.settings.mods_font_px + 1.0).clamp(7.0, 24.0);
+                            self.save_settings();
+                            self.mods_status =
+                                format!("mods font size: {:.0}px", self.settings.mods_font_px);
+                            return;
+                        }
+                        "-" | "_" if self.workspace == Workspace::Mods => {
+                            self.settings.mods_font_px =
+                                (self.settings.mods_font_px - 1.0).clamp(7.0, 24.0);
+                            self.save_settings();
+                            self.mods_status =
+                                format!("mods font size: {:.0}px", self.settings.mods_font_px);
+                            return;
+                        }
+                        "0" if self.workspace == Workspace::Mods => {
+                            self.settings.mods_font_px = 12.0;
+                            self.save_settings();
+                            self.mods_status = "mods font size: 12px (default)".to_owned();
+                            return;
+                        }
+                        "e" => {
+                            self.open_prompt(MenuAction::ExportNif);
+                            return;
+                        }
+                        "q" => {
+                            self.request_quit();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if self.workspace == Workspace::Mods {
                     if let Some(confirm) = self.mods_confirm {
                         if matches!(&key, Key::Named(NamedKey::Escape)) || key_is(&key, "n") {
@@ -4582,66 +4654,6 @@ impl App {
                         _ => {}
                     }
                     return;
-                }
-                let plain_keys = !self.modifiers.control_key() && !self.modifiers.alt_key();
-                if self.modifiers.control_key() {
-                    let lower = match &key {
-                        Key::Character(text) => text.to_ascii_lowercase(),
-                        _ => String::new(),
-                    };
-                    match lower.as_str() {
-                        "o" => {
-                            self.open_prompt(MenuAction::Open);
-                            return;
-                        }
-                        "s" => {
-                            if self.modifiers.shift_key() {
-                                self.open_prompt(MenuAction::SaveProjectAs);
-                            } else {
-                                self.save_project();
-                            }
-                            return;
-                        }
-                        "b" => {
-                            self.open_build_dialog();
-                            return;
-                        }
-                        "+" | "=" => {
-                            self.settings.mods_font_px =
-                                (self.settings.mods_font_px + 1.0).clamp(7.0, 24.0);
-                            self.save_settings();
-                            let msg = format!("mods font size: {:.0}px", self.settings.mods_font_px);
-                            self.status = msg.clone();
-                            self.mods_status = msg;
-                            return;
-                        }
-                        "-" | "_" => {
-                            self.settings.mods_font_px =
-                                (self.settings.mods_font_px - 1.0).clamp(7.0, 24.0);
-                            self.save_settings();
-                            let msg = format!("mods font size: {:.0}px", self.settings.mods_font_px);
-                            self.status = msg.clone();
-                            self.mods_status = msg;
-                            return;
-                        }
-                        "0" => {
-                            self.settings.mods_font_px = 10.0;
-                            self.save_settings();
-                            let msg = "mods font size: 10px (default)".to_owned();
-                            self.status = msg.clone();
-                            self.mods_status = msg;
-                            return;
-                        }
-                        "e" => {
-                            self.open_prompt(MenuAction::ExportNif);
-                            return;
-                        }
-                        "q" => {
-                            self.request_quit();
-                            return;
-                        }
-                        _ => {}
-                    }
                 }
                 match &key {
                     Key::Named(NamedKey::F1) => {
@@ -5335,6 +5347,12 @@ mod tests {
         let loaded = Settings::load(&path);
         assert_eq!(loaded.binding(0), "m");
         assert!((loaded.rotate_speed - 0.012).abs() < 1e-6);
+        assert_eq!(loaded.mods_font_px, 12.0);
+        let legacy = r#"{"mods_font_px":10.0}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let migrated = Settings::load(&path);
+        assert_eq!(migrated.mods_font_px, 12.0);
+        assert_eq!(migrated.settings_version, Some(2));
         assert!(key_is(&Key::Character("M".into()), "m"));
         assert!(key_is(&Key::Character("=".into()), "+"));
         assert!(!key_is(&Key::Character("x".into()), "m"));
