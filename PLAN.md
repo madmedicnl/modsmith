@@ -519,6 +519,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 70: Mods-weergaveknop duidelijk maken — View: Load Order / View: Category)
 - Verwarring: de knop toonde de huidige stand (`View: Cat` / `View: Order`, bij smal venster `Cat`/`Order`), waardoor niet duidelijk was dat je kon wisselen naar platte laadvolgorde. Knop toont nu de actie/bestemming: `View: Load Order` (bij categoriegroepering) / `View: Category` (bij platte weergave), smal `Load Order` / `Category`; titel boven de lijst blijft de huidige sortering tonen (`sorted by category` / `sorted by load order`). Hover-tooltip noemt de View-knop. Docs bijgewerkt met uitleg dat categorieweergave ook laadvolgorde is (categorieën in vaste laadvolgorde, binnen categorie effectieve `#n`-volgorde).
 
+### Fase 4 — resultaten (deel 71: automatische Nexus-categorie bij downloads — Mods-workspace compleet)
+- Core: `games::nexus_game_id` (FO4 1151, CP2077 3333, Starfield 4187) + `NexusClient::mod_category(game_id, mod_id)` via GraphQL `mod(modId, gameId) { name category }`. `nxm::handle_nxm` haalt na het importeren van een Nexus-mod best-effort de mod-categorie op, slaat die op via `Store::set_nexus_category` (vult `nexus_category` en mapt naar laadvolgorde-categorie als `category` nog leeg is) en laat de download nooit falen als dit mislukt. GUI-Nexus-downloadmelding toont de categorie. Unit-test voor game-id-mapping; live GraphQL-query gecontroleerd (CBBE mod 15 -> "Body, Face, and Hair").
+- Hiermee is de Mods-workspace functioneel af: profielen/mods beheren, game-filter, categorie/laadvolgorde (drag-and-drop + menu), select/toggle `[x]`, FOMOD-configuratie, Play/deploy/sync, collecties (inspect/dry-run + install), downloads import/delete, Nexus API-key/usage, Nexus Download-dialoog (nxm/URL) en automatische Nexus-categorie. Volgende stap: Studio afwerken (o.a. batch-build-dialoog, sculpting, texturen) en daarna de material-swap-feature voor beginners.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

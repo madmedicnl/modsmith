@@ -131,7 +131,7 @@ pub fn handle_nxm(
                 credentials.as_ref(),
                 None,
             )?;
-            let record = store.add_archive_with_source(
+            let mut record = store.add_archive_with_source(
                 std::path::Path::new(&download.path),
                 None,
                 Some(NexusRef {
@@ -142,6 +142,14 @@ pub fn handle_nxm(
                     collection: None,
                 }),
             )?;
+            // Best effort: remember the real Nexus mod-page category and map it
+            // to a load-order category when the mod has no explicit category yet.
+            if let Some(game_id) = games::nexus_game_id(game)
+                && let Ok(Some(category)) = client.mod_category(game_id, mod_id)
+                && let Ok(updated) = store.set_nexus_category(&record.record.id, &category)
+            {
+                record.record = updated;
+            }
             let mut enabled_in = None;
             if let Some(name) = profile_name {
                 store.enable_mod(name, &record.record.id)?;

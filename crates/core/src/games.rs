@@ -30,6 +30,16 @@ pub fn nexus_domain(game_id: &str) -> Option<&'static str> {
     }
 }
 
+/// Numeric Nexus game id used by the Nexus GraphQL API (`mod(gameId, modId)`).
+pub fn nexus_game_id(game_id: &str) -> Option<u64> {
+    match game_id {
+        "fo4" => Some(1151),
+        "cp2077" => Some(3333),
+        "starfield" => Some(4187),
+        _ => None,
+    }
+}
+
 pub fn game_from_domain(domain: &str) -> Option<&'static str> {
     match domain.to_ascii_lowercase().as_str() {
         "fallout4" => Some("fo4"),
@@ -237,4 +247,18 @@ pub fn detect_all(override_path: Option<&Path>) -> Result<Vec<GameInstall>> {
         found.push(game);
     }
     Ok(found)
+}
+
+
+#[cfg(test)]
+mod nexus_id_tests {
+    use super::*;
+
+    #[test]
+    fn maps_nexus_game_ids() {
+        assert_eq!(nexus_game_id("fo4"), Some(1151));
+        assert_eq!(nexus_game_id("cp2077"), Some(3333));
+        assert_eq!(nexus_game_id("starfield"), Some(4187));
+        assert_eq!(nexus_game_id("unknown"), None);
+    }
 }

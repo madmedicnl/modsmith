@@ -442,6 +442,28 @@ impl NexusClient {
         Err(last_error.unwrap_or_else(|| NexusError::Api("GraphQL request failed".to_owned())))
     }
 
+    /// Fetch the Nexus mod-page category label (e.g. "Body, Face, and Hair",
+    /// "Models and Textures") for a mod via GraphQL. Returns `None` when Nexus
+    /// has no category or the field is empty.
+    pub fn mod_category(
+        &self,
+        game_id: u64,
+        mod_id: u64,
+    ) -> Result<Option<String>, NexusError> {
+        let query = format!(
+            "query {{ mod(modId: {mod_id}, gameId: {game_id}) {{ name category }} }}"
+        );
+        let data = self.graphql(&query, serde_json::json!({}))?;
+        let category = data
+            .get("mod")
+            .and_then(|value| value.get("category"))
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|category| !category.is_empty())
+            .map(str::to_owned);
+        Ok(category)
+    }
+
     /// Fetch a collection revision by slug, optionally pinned to a revision number.
     pub fn collection_revision(
         &self,

@@ -3436,14 +3436,20 @@ impl App {
                         .as_str()
                         .unwrap_or("download");
                     let bytes = value["download"]["bytes"].as_u64().unwrap_or(0);
+                    let category = record["category"]
+                        .as_str()
+                        .or_else(|| record["nexus_category"].as_str());
                     let mut message = format!(
-                        "Nexus {} mod '{}' ({}) from {} ({}), enabled in '{}'",
+                        "Nexus {} mod '{}' ({}) from {} ({}), enabled in '{}'{}",
                         if created { "installed" } else { "existing" },
                         name,
                         id,
                         file_name,
                         format_bytes(bytes),
-                        profile_name
+                        profile_name,
+                        category
+                            .map(|category| format!(", category {category}"))
+                            .unwrap_or_default()
                     );
                     if value["fomod_hint"].as_str().is_some() {
                         message.push_str(
