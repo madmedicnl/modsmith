@@ -8,6 +8,8 @@ use clap::Parser;
 use glam::{Mat4, Vec3, Vec4};
 use modsmith_core::loadorder;
 use modsmith_core::store::{ModRecord, Profile, Store};
+use modsmith_core::collections;
+use modsmith_core::download;
 use modsmith_core::nexus::{self, NexusClient, NexusUsage};
 use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::AssetResolver;
@@ -389,6 +391,9 @@ struct Args {
     /// Start workspace: mods (default) or studio
     #[arg(long, default_value = "mods")]
     start_workspace: String,
+    /// Start with the Mods Collections & Downloads dialog open (screenshot/agent testing)
+    #[arg(long)]
+    open_collections: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -569,6 +574,123 @@ struct ProfileContextMenu {
     profile_name: String,
     x: f32,
     y: f32,
+}
+
+struct CollectionsLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    field: (f32, f32, f32, f32),
+    optional: (f32, f32, f32, f32),
+    install: (f32, f32, f32, f32),
+    actions: [(f32, f32, f32, f32); 3],
+    list_top: f32,
+    row_height: f32,
+    max_rows: usize,
+}
+
+fn collections_layout(state_width: f32, state_height: f32) -> CollectionsLayout {
+    let width = (state_width - 70.0)
+        .clamp(320.0, 860.0)
+        .min((state_width - 12.0).max(240.0));
+    let height = (state_height - 60.0)
+        .clamp(300.0, 620.0)
+        .min((state_height - 12.0).max(240.0));
+    let x = ((state_width - width) * 0.5).max(0.0);
+    let y = ((state_height - height) * 0.5).max(0.0);
+    let field_y = y + 134.0;
+    let button_width = 78.0;
+    let optional_width = 110.0;
+    let field_width = (width - 32.0 - optional_width - button_width - 20.0).max(50.0);
+    let field = (x + 16.0, field_y, field_width, 24.0);
+    let optional = (
+        field.0 + field.2 + 8.0,
+        field_y,
+        optional_width,
+        24.0,
+    );
+    let install = (
+        x + width - 16.0 - button_width,
+        field_y,
+        button_width,
+        24.0,
+    );
+    let gap = 6.0;
+    let action_width = ((width - 32.0 - 2.0 * gap) / 3.0).max(40.0);
+    let action_y = y + height - 42.0;
+    let actions = [
+        (x + 16.0, action_y, action_width, 24.0),
+        (x + 16.0 + action_width + gap, action_y, action_width, 24.0),
+        (x + 16.0 + 2.0 * (action_width + gap), action_y, action_width, 24.0),
+    ];
+    let list_top = y + 208.0;
+    let row_height = 20.0;
+    let max_rows = (((y + height - 48.0 - list_top) / row_height)
+        .floor()
+        .max(1.0)) as usize;
+    CollectionsLayout {
+        x,
+        y,
+        width,
+        height,
+        field,
+        optional,
+        install,
+        actions,
+        list_top,
+        row_height,
+        max_rows,
+    }
+}
+
+fn hit_rect(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
+    x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
+}
+
+fn collection_slug_from_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some((_, rest)) = trimmed.split_once("/collections/") {
+        rest.split(['/', '?', '#']).next().unwrap_or("")
+    } else if let Some(rest) = trimmed.strip_prefix("nxm://") {
+        let mut segments = rest.split('/');
+        let _domain = segments.next()?;
+        let kind = segments.next()?;
+        if !kind.eq_ignore_ascii_case("collections") {
+            return None;
+        }
+        segments.next()?
+    } else {
+        trimmed
+    };
+    if !candidate.is_empty()
+        && candidate
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        Some(candidate.to_owned())
+    } else {
+        None
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1486,6 +1608,17 @@ struct App {
     profile_context: Option<ProfileContextMenu>,
     play_in_progress: Option<String>,
     play_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
+    collections_open: bool,
+    collections_slug: String,
+    collections_optional: bool,
+    collections_state: Option<collections::CollectionState>,
+    collections_downloads: Vec<download::DownloadEntry>,
+    collections_selected_download: Option<usize>,
+    collections_scroll: usize,
+    collections_busy: bool,
+    collections_message: String,
+    collections_delete_confirm: Option<String>,
+    collections_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
 }
 
 impl App {
@@ -1851,8 +1984,10 @@ impl App {
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod row to toggle,".to_owned(),
-            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile;".to_owned(),
+            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections;".to_owned(),
             "    View: Cat/Order toggles category grouping vs load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
+            "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional;".to_owned(),
+            "      click a download to select, Import selected / Delete selected (confirm), wheel scrolls, Esc closes.".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
             "  Sidebar pin: click 'P' in the top-right corner of the sidebar to pin/unpin it;".to_owned(),
             "    unpinned collapses to a thin left bar — hover the left edge to peek (default pinned).".to_owned(),
@@ -2448,7 +2583,235 @@ impl App {
         }
     }
 
+    fn open_collections_dialog(&mut self) {
+        self.workspace = Workspace::Mods;
+        self.menu_open = false;
+        self.collections_open = true;
+        self.collections_delete_confirm = None;
+        self.collections_scroll = 0;
+        self.collections_message.clear();
+        self.refresh_collections_data();
+    }
+
+    fn refresh_collections_data(&mut self) {
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                self.collections_downloads.clear();
+                self.collections_state = None;
+                self.collections_selected_download = None;
+                self.collections_message = format!("store unavailable: {error}");
+                return;
+            }
+        };
+        self.collections_downloads = download::list_downloads(&store).unwrap_or_default();
+        self.collections_state = None;
+        let mut state_error = None;
+        if let Some(profile_name) = self.mods_profile_name() {
+            match collections::load_collection_state(&store, &profile_name) {
+                Ok(state) => self.collections_state = state,
+                Err(error) => state_error = Some(format!("collection state error: {error}")),
+            }
+        }
+        if self.collections_downloads.is_empty() {
+            self.collections_selected_download = None;
+        } else if let Some(index) = self.collections_selected_download {
+            self.collections_selected_download =
+                Some(index.min(self.collections_downloads.len() - 1));
+        }
+        if let Some(error) = state_error {
+            self.collections_message = error;
+        }
+    }
+
+    fn poll_collections_result(&mut self) {
+        let result = self
+            .collections_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(result) = result {
+            self.collections_busy = false;
+            self.refresh_mods();
+            self.refresh_collections_data();
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => format!("collection install failed: {error}"),
+            };
+            self.mods_status = message.clone();
+            self.collections_message = message;
+        }
+    }
+
+    fn start_collection_install(&mut self) {
+        if self.collections_busy {
+            self.collections_message =
+                "already installing a collection... (downloads run in the background)".to_owned();
+            return;
+        }
+        let Some(slug) = collection_slug_from_input(&self.collections_slug) else {
+            self.collections_message =
+                "enter a collection slug or Nexus collection URL first".to_owned();
+            return;
+        };
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.collections_message = "no profile selected".to_owned();
+            return;
+        };
+        let include_optional = self.collections_optional;
+        self.collections_busy = true;
+        self.collections_message = format!(
+            "installing collection '{slug}' into profile '{profile_name}'... (downloads mods; GUI stays responsive)"
+        );
+        self.mods_status = self.collections_message.clone();
+        let slot = self.collections_result.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let store = Store::open_default().map_err(|e| e.to_string())?;
+                let client = NexusClient::from_config().map_err(|e| e.to_string())?;
+                let report = collections::install_collection(
+                    &store,
+                    &client,
+                    &slug,
+                    None,
+                    &profile_name,
+                    false,
+                    include_optional,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut message = format!(
+                    "installed '{}' ({}) r{} into '{}': {} installed, {} reused, {} optional skipped, {} unsupported skipped, {} error(s)",
+                    report.name,
+                    report.slug,
+                    report.revision,
+                    report.profile,
+                    report.mods_installed,
+                    report.mods_reused,
+                    report.mods_skipped_optional,
+                    report.mods_skipped_unsupported,
+                    report.errors.len()
+                );
+                if !report.fomod_defaulted.is_empty() {
+                    message.push_str(&format!(
+                        "; {} FOMOD mod(s) used default options",
+                        report.fomod_defaulted.len()
+                    ));
+                }
+                if let Some(first) = report.errors.first() {
+                    message.push_str(&format!("; first error: {first}"));
+                }
+                Ok(message)
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+    }
+
+    fn delete_download_confirmed(&mut self, path: &str) {
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            download::delete_download_file(&store, Path::new(path)).map_err(|e| e.to_string())?;
+            let name = Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(path);
+            Ok(format!("deleted download {name}"))
+        })();
+        self.refresh_collections_data();
+        self.collections_message = match result {
+            Ok(message) => message,
+            Err(error) => format!("delete download failed: {error}"),
+        };
+        self.mods_status = self.collections_message.clone();
+    }
+
+    fn handle_collections_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        state_width: f32,
+        state_height: f32,
+    ) {
+        if self.collections_delete_confirm.is_some() {
+            return;
+        }
+        let layout = collections_layout(state_width, state_height);
+        if x < layout.x
+            || x > layout.x + layout.width
+            || y < layout.y
+            || y > layout.y + layout.height
+        {
+            return;
+        }
+        if hit_rect(x, y, layout.install) {
+            self.start_collection_install();
+            return;
+        }
+        if hit_rect(x, y, layout.optional) {
+            self.collections_optional = !self.collections_optional;
+            return;
+        }
+        if hit_rect(x, y, layout.actions[2]) {
+            self.refresh_mods();
+            self.refresh_collections_data();
+            self.collections_message = "downloads refreshed".to_owned();
+            self.mods_status = self.collections_message.clone();
+            return;
+        }
+        if hit_rect(x, y, layout.actions[0]) {
+            if self.collections_busy {
+                self.collections_message =
+                    "wait for the collection install to finish".to_owned();
+                return;
+            }
+            if let Some(index) = self.collections_selected_download
+                && let Some(entry) = self.collections_downloads.get(index).cloned()
+            {
+                self.install_mod_archive(&entry.path);
+                self.refresh_collections_data();
+                self.collections_message = self.mods_status.clone();
+            } else {
+                self.collections_message = "select a download first".to_owned();
+            }
+            return;
+        }
+        if hit_rect(x, y, layout.actions[1]) {
+            if self.collections_busy {
+                self.collections_message =
+                    "wait for the collection install to finish".to_owned();
+                return;
+            }
+            if let Some(index) = self.collections_selected_download
+                && let Some(entry) = self.collections_downloads.get(index)
+            {
+                self.collections_delete_confirm = Some(entry.path.clone());
+            } else {
+                self.collections_message = "select a download first".to_owned();
+            }
+            return;
+        }
+        if y >= layout.list_top {
+            let row = ((y - layout.list_top) / layout.row_height).floor() as usize;
+            let max_scroll = self
+                .collections_downloads
+                .len()
+                .saturating_sub(layout.max_rows);
+            let start = self.collections_scroll.min(max_scroll);
+            let index = start + row;
+            if row < layout.max_rows && index < self.collections_downloads.len() {
+                self.collections_selected_download = Some(index);
+            }
+        }
+    }
+
     fn play_profile(&mut self, profile_name: &str) {
+        if self.collections_busy {
+            self.mods_status =
+                "collection install is running in the background; wait before launching".to_owned();
+            return;
+        }
         if let Some(active) = &self.play_in_progress {
             self.mods_status = format!("already preparing/launching profile '{active}'...");
             return;
@@ -3495,10 +3858,10 @@ impl App {
         let available = (state_width - main_x - 16.0).max(80.0);
         let gap = 6.0f32;
         let min_width = 86.0f32;
-        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 7);
+        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 8);
         let button_width = ((available - gap * (cols - 1) as f32) / cols as f32).min(118.0);
         let mut rects = Vec::new();
-        for index in 0..7 {
+        for index in 0..8 {
             let row = index / cols;
             let col = index % cols;
             let x = main_x + 16.0 + col as f32 * (button_width + gap);
@@ -3513,8 +3876,8 @@ impl App {
         let available = (state_width - main_x - 16.0).max(80.0);
         let gap = 6.0f32;
         let min_width = 86.0f32;
-        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 7);
-        7usize.div_ceil(cols)
+        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 8);
+        8usize.div_ceil(cols)
     }
 
     fn mods_list_top(&self, state_width: f32) -> f32 {
@@ -4111,6 +4474,7 @@ impl App {
             "Add Mod...",
             "New Profile...",
             if self.settings.mods_group_by_category { "View: Cat" } else { "View: Order" },
+            "Collections...",
         ];
         for (index, x, y, width, height) in self.mods_button_rects(state.width) {
             ui.rect(x, y, width, height, [0.14, 0.19, 0.25], screen);
@@ -4120,6 +4484,7 @@ impl App {
                 4 if width < 100.0 => "Add Mod",
                 5 if width < 100.0 => "New Prof",
                 6 if width < 96.0 => if self.settings.mods_group_by_category { "Cat" } else { "Order" },
+                7 if width < 110.0 => "Collections",
                 _ => raw,
             };
             let max_chars = (((width - 10.0) / 6.5).floor() as usize).max(3);
@@ -4331,6 +4696,313 @@ impl App {
             let detail_short: String = detail.chars().take(76).collect();
             ui.text(&detail_short, x + 16.0, y + 46.0, 1.0, [1.0, 0.72, 0.50], screen);
             ui.text(hint, x + 16.0, y + 92.0, 1.1, [0.85, 0.90, 0.95], screen);
+        }
+        if self.collections_open {
+            let layout = collections_layout(state.width, state.height);
+            let x = layout.x;
+            let y = layout.y;
+            let width = layout.width;
+            let height = layout.height;
+            let text_chars = |pixel_width: f32, scale: f32| -> usize {
+                ((pixel_width / (scale * 6.3)).floor() as usize).max(4)
+            };
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            let title: String = "Nexus Collections & Downloads"
+                .chars()
+                .take(text_chars(width - 84.0, 1.4))
+                .collect();
+            ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
+            ui.logo(x + width - 42.0, y + 6.0, 28.0, 28.0, screen);
+            let subtitle: String = "Esc closes  |  Tab toggles optional  |  Enter installs collection"
+                .chars()
+                .take(text_chars(width - 32.0, 0.92))
+                .collect();
+            ui.text(&subtitle, x + 16.0, y + 32.0, 0.92, [0.65, 0.72, 0.80], screen);
+            ui.text(
+                "INSTALLED COLLECTION (selected profile)",
+                x + 16.0,
+                y + 56.0,
+                1.0,
+                [1.0, 0.88, 0.62],
+                screen,
+            );
+            let profile_label = self
+                .mods_profile_name()
+                .unwrap_or_else(|| "(no profile)".to_owned());
+            if let Some(collection) = &self.collections_state {
+                let line1 = format!(
+                    "{} ({}) r{} -- {} manifest mod(s)",
+                    collection.name,
+                    collection.slug,
+                    collection.revision,
+                    collection.manifest.mods.len()
+                );
+                let line1: String = line1.chars().take(text_chars(width - 32.0, 1.05)).collect();
+                ui.text(&line1, x + 16.0, y + 74.0, 1.05, [0.92, 0.95, 0.97], screen);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                let age_secs = now.saturating_sub(collection.installed_at);
+                let age = if age_secs < 3600 {
+                    format!("{}m", age_secs / 60)
+                } else if age_secs < 86_400 {
+                    format!("{}h", age_secs / 3600)
+                } else {
+                    format!("{}d", age_secs / 86_400)
+                };
+                let line2 = format!(
+                    "profile '{}' | domain {} | installed {} ago | {}",
+                    collection.profile, collection.domain, age, collection.slug
+                );
+                let line2: String = line2.chars().take(text_chars(width - 32.0, 0.95)).collect();
+                ui.text(&line2, x + 16.0, y + 92.0, 0.95, [0.58, 0.66, 0.74], screen);
+            } else {
+                let line = format!(
+                    "none for profile '{}' -- install a collection below",
+                    profile_label
+                );
+                let line: String = line.chars().take(text_chars(width - 32.0, 1.0)).collect();
+                ui.text(&line, x + 16.0, y + 76.0, 1.0, [0.58, 0.66, 0.74], screen);
+            }
+            ui.text(
+                "INSTALL COLLECTION (Nexus slug or URL)",
+                x + 16.0,
+                y + 116.0,
+                1.0,
+                [1.0, 0.88, 0.62],
+                screen,
+            );
+            let (fx, fy, fw, fh) = layout.field;
+            ui.rect(fx, fy, fw, fh, [0.055, 0.07, 0.09], screen);
+            let field_chars = text_chars((fw - 10.0).max(20.0), 1.0);
+            if self.collections_slug.is_empty() {
+                let placeholder: String = "(slug or Nexus collection URL)"
+                    .chars()
+                    .take(field_chars)
+                    .collect();
+                ui.text(&placeholder, fx + 5.0, fy + 5.0, 1.0, [0.42, 0.48, 0.55], screen);
+            } else {
+                let mut shown: String = self
+                    .collections_slug
+                    .chars()
+                    .take(field_chars.saturating_sub(1))
+                    .collect();
+                shown.push('_');
+                ui.text(&shown, fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
+            }
+            let (ox, oy, ow, oh) = layout.optional;
+            ui.rect(
+                ox,
+                oy,
+                ow,
+                oh,
+                if self.collections_optional {
+                    [0.18, 0.26, 0.22]
+                } else {
+                    [0.10, 0.13, 0.17]
+                },
+                screen,
+            );
+            let optional = format!(
+                "[{}] Optional",
+                if self.collections_optional { "x" } else { " " }
+            );
+            let optional: String = optional.chars().take(text_chars(ow - 8.0, 0.9)).collect();
+            ui.text(
+                &optional,
+                ox + 4.0,
+                oy + 6.0,
+                0.9,
+                if self.collections_optional {
+                    [0.85, 0.95, 0.88]
+                } else {
+                    [0.68, 0.75, 0.82]
+                },
+                screen,
+            );
+            let (ix, iy, iw, ih) = layout.install;
+            ui.rect(
+                ix,
+                iy,
+                iw,
+                ih,
+                if self.collections_busy {
+                    [0.26, 0.22, 0.13]
+                } else {
+                    [0.14, 0.30, 0.22]
+                },
+                screen,
+            );
+            ui.text(
+                if self.collections_busy { "..." } else { "Install" },
+                ix + if self.collections_busy { 32.0 } else { 16.0 },
+                iy + 6.0,
+                1.0,
+                if self.collections_busy {
+                    [0.95, 0.85, 0.55]
+                } else {
+                    [0.78, 0.96, 0.84]
+                },
+                screen,
+            );
+            let message: String = self
+                .collections_message
+                .chars()
+                .take(text_chars(width - 32.0, 0.95))
+                .collect();
+            let message_color = if self.collections_message.contains("failed")
+                || self.collections_message.contains("error")
+            {
+                [1.0, 0.62, 0.48]
+            } else if self.collections_busy {
+                [0.95, 0.85, 0.58]
+            } else {
+                [0.68, 0.84, 0.72]
+            };
+            ui.text(&message, x + 16.0, y + 166.0, 0.95, message_color, screen);
+            ui.text(
+                "DOWNLOADS (stored under <data>/downloads)",
+                x + 16.0,
+                y + 190.0,
+                1.0,
+                [1.0, 0.88, 0.62],
+                screen,
+            );
+            let max_scroll = self
+                .collections_downloads
+                .len()
+                .saturating_sub(layout.max_rows);
+            let start = self.collections_scroll.min(max_scroll);
+            if self.collections_downloads.is_empty() {
+                let empty: String = "no downloaded archives yet (collection installs and nxm downloads appear here)"
+                    .chars()
+                    .take(text_chars(width - 32.0, 0.95))
+                    .collect();
+                ui.text(&empty, x + 16.0, layout.list_top, 0.95, [0.55, 0.62, 0.68], screen);
+            } else {
+                for row in 0..layout.max_rows {
+                    let index = start + row;
+                    let Some(entry) = self.collections_downloads.get(index) else {
+                        break;
+                    };
+                    let row_y = layout.list_top + row as f32 * layout.row_height;
+                    let selected = self.collections_selected_download == Some(index);
+                    if selected {
+                        ui.rect(
+                            x + 12.0,
+                            row_y - 1.0,
+                            width - 24.0,
+                            layout.row_height - 2.0,
+                            [0.20, 0.26, 0.34],
+                            screen,
+                        );
+                    }
+                    let label = format!(
+                        "[{:>9}] {}",
+                        format_bytes(entry.bytes),
+                        entry.relative_path
+                    );
+                    let label: String = label
+                        .chars()
+                        .take(text_chars(width - 44.0, 0.95))
+                        .collect();
+                    ui.text(
+                        &label,
+                        x + 16.0,
+                        row_y + 2.0,
+                        0.95,
+                        if selected {
+                            [1.0, 0.94, 0.74]
+                        } else {
+                            [0.80, 0.86, 0.90]
+                        },
+                        screen,
+                    );
+                }
+            }
+            let action_labels = if layout.actions[0].2 < 110.0 {
+                ["Import", "Delete...", "Refresh"]
+            } else {
+                ["Import selected", "Delete selected...", "Refresh"]
+            };
+            for (index, rect) in layout.actions.iter().enumerate() {
+                ui.rect(
+                    rect.0,
+                    rect.1,
+                    rect.2,
+                    rect.3,
+                    if index == 1 {
+                        [0.25, 0.14, 0.14]
+                    } else {
+                        [0.14, 0.19, 0.25]
+                    },
+                    screen,
+                );
+                let label: String = action_labels[index]
+                    .chars()
+                    .take(text_chars(rect.2 - 12.0, 1.0))
+                    .collect();
+                ui.text(
+                    &label,
+                    rect.0 + 6.0,
+                    rect.1 + 6.0,
+                    1.0,
+                    if index == 1 {
+                        [0.98, 0.78, 0.74]
+                    } else {
+                        [0.90, 0.94, 0.97]
+                    },
+                    screen,
+                );
+            }
+            let footer: String = "click a download row to select; wheel scrolls; Delete asks confirmation"
+                .chars()
+                .take(text_chars(width - 32.0, 0.9))
+                .collect();
+            ui.text(
+                &footer,
+                x + 16.0,
+                y + height - 15.0,
+                0.9,
+                [0.52, 0.60, 0.68],
+                screen,
+            );
+            if let Some(path) = &self.collections_delete_confirm {
+                ui.rect(0.0, 0.0, state.width, state.height, [0.02, 0.025, 0.04], screen);
+                let confirm_width = (state.width - 110.0).clamp(360.0, 520.0);
+                let confirm_height = 130.0;
+                let cx = (state.width - confirm_width) * 0.5;
+                let cy = (state.height - confirm_height) * 0.5;
+                ui.rect(cx, cy, confirm_width, confirm_height, [0.12, 0.14, 0.18], screen);
+                ui.rect(cx, cy, confirm_width, 2.0, [0.35, 0.42, 0.50], screen);
+                ui.text(
+                    "Delete downloaded archive?",
+                    cx + 16.0,
+                    cy + 14.0,
+                    1.4,
+                    [0.96, 0.96, 0.96],
+                    screen,
+                );
+                let shown: String = Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(path)
+                    .chars()
+                    .take(66)
+                    .collect();
+                ui.text(&shown, cx + 16.0, cy + 48.0, 1.0, [1.0, 0.72, 0.50], screen);
+                ui.text(
+                    "ENTER / Y = DELETE      ESC / N = CANCEL",
+                    cx + 16.0,
+                    cy + 88.0,
+                    1.05,
+                    [0.85, 0.90, 0.95],
+                    screen,
+                );
+            }
         }
         if self.confirm_quit_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
@@ -5131,6 +5803,7 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_play_result();
+        self.poll_collections_result();
         if self.quit_requested {
             event_loop.exit();
             return;
@@ -5227,6 +5900,12 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
+                    if self.collections_open {
+                        if button == MouseButton::Left {
+                            self.handle_collections_click(x, y, state.width, state.height);
+                        }
+                        return;
+                    }
                     if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() {
                         return;
                     }
@@ -5291,6 +5970,12 @@ impl App {
                         return;
                     }
                     if self.workspace == Workspace::Mods {
+                        if self.collections_busy {
+                            self.mods_status =
+                                "collection install is running in the background; wait before changing mods"
+                                    .to_owned();
+                            return;
+                        }
                         if self.mods_confirm.is_some() {
                             return;
                         }
@@ -5390,6 +6075,7 @@ impl App {
                                             "view: mods sorted by load order".to_owned()
                                         };
                                     }
+                                    7 => self.open_collections_dialog(),
                                     _ => {}
                                 }
                             } else if y >= self.mods_list_top(state.width) {
@@ -5574,6 +6260,19 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.collections_open {
+                    let layout = collections_layout(state.width, state.height);
+                    let max_scroll = self
+                        .collections_downloads
+                        .len()
+                        .saturating_sub(layout.max_rows);
+                    if dy < 0.0 {
+                        self.collections_scroll = (self.collections_scroll + 3).min(max_scroll);
+                    } else if dy > 0.0 {
+                        self.collections_scroll = self.collections_scroll.saturating_sub(3);
+                    }
+                    return;
+                }
                 if self.controls_open {
                     if dy < 0.0 {
                         self.controls_scroll = self.controls_scroll.saturating_add(((-dy).ceil() as usize).max(1));
@@ -5634,6 +6333,63 @@ impl App {
                         self.status = "quit cancelled".to_owned();
                     } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
                         event_loop.exit();
+                    }
+                    return;
+                }
+                if self.collections_open {
+                    if let Some(path) = self.collections_delete_confirm.clone() {
+                        if matches!(&key, Key::Named(NamedKey::Escape)) || key_is(&key, "n") {
+                            self.collections_delete_confirm = None;
+                            self.collections_message = "delete cancelled".to_owned();
+                        } else if matches!(&key, Key::Named(NamedKey::Enter))
+                            || key_is(&key, "y")
+                        {
+                            self.collections_delete_confirm = None;
+                            if self.collections_busy {
+                                self.collections_message =
+                                    "cannot delete while collection install is running".to_owned();
+                            } else {
+                                self.delete_download_confirmed(&path);
+                            }
+                        }
+                        return;
+                    }
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.collections_open = false;
+                            self.collections_delete_confirm = None;
+                        }
+                        Key::Named(NamedKey::Tab) => {
+                            self.collections_optional = !self.collections_optional;
+                        }
+                        Key::Named(NamedKey::Enter) => self.start_collection_install(),
+                        Key::Named(NamedKey::Backspace) => {
+                            self.collections_slug.pop();
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            let layout = collections_layout(state.width, state.height);
+                            let max_scroll = self
+                                .collections_downloads
+                                .len()
+                                .saturating_sub(layout.max_rows);
+                            self.collections_scroll =
+                                self.collections_scroll.saturating_sub(1).min(max_scroll);
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            let layout = collections_layout(state.width, state.height);
+                            let max_scroll = self
+                                .collections_downloads
+                                .len()
+                                .saturating_sub(layout.max_rows);
+                            self.collections_scroll =
+                                (self.collections_scroll + 1).min(max_scroll);
+                        }
+                        Key::Character(text)
+                            if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                        {
+                            self.collections_slug.push_str(text);
+                        }
+                        _ => {}
                     }
                     return;
                 }
@@ -5865,6 +6621,14 @@ impl App {
                     }
                 }
                 if self.workspace == Workspace::Mods {
+                    if self.collections_busy
+                        && !matches!(&key, Key::Named(NamedKey::F1) | Key::Named(NamedKey::Tab))
+                    {
+                        self.mods_status =
+                            "collection install is running in the background; wait before changing mods"
+                                .to_owned();
+                        return;
+                    }
                     if let Some(confirm) = self.mods_confirm.clone() {
                         if matches!(&key, Key::Named(NamedKey::Escape)) || key_is(&key, "n") {
                             self.mods_confirm = None;
@@ -6579,9 +7343,23 @@ fn main() {
         profile_context: None,
         play_in_progress: None,
         play_result: std::sync::Arc::new(Mutex::new(None)),
+        collections_open: false,
+        collections_slug: String::new(),
+        collections_optional: false,
+        collections_state: None,
+        collections_downloads: Vec::new(),
+        collections_selected_download: None,
+        collections_scroll: 0,
+        collections_busy: false,
+        collections_message: String::new(),
+        collections_delete_confirm: None,
+        collections_result: std::sync::Arc::new(Mutex::new(None)),
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
+    }
+    if app.args.open_collections {
+        app.open_collections_dialog();
     }
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");
@@ -6622,5 +7400,39 @@ mod tests {
         assert!(key_is(&Key::Character("=".into()), "+"));
         assert!(!key_is(&Key::Character("x".into()), "m"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn collection_slug_and_layout_helpers() {
+        assert_eq!(
+            collection_slug_from_input("iszwwe").as_deref(),
+            Some("iszwwe")
+        );
+        assert_eq!(
+            collection_slug_from_input("https://www.nexusmods.com/fallout4/collections/abc123?x=1")
+                .as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            collection_slug_from_input("nxm://fallout4/collections/slug-1/revisions/42")
+                .as_deref(),
+            Some("slug-1")
+        );
+        assert_eq!(collection_slug_from_input("bad slug"), None);
+        assert_eq!(collection_slug_from_input("nxm://fallout4/mods/1/files/2"), None);
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+        let layout = collections_layout(1280.0, 800.0);
+        assert!(layout.x >= 0.0 && layout.y >= 0.0);
+        assert!(layout.x + layout.width <= 1280.0);
+        assert!(layout.y + layout.height <= 800.0);
+        assert!(layout.max_rows >= 1);
+        assert!(hit_rect(layout.install.0 + 1.0, layout.install.1 + 1.0, layout.install));
+        let small = collections_layout(500.0, 360.0);
+        assert!(small.x >= 0.0 && small.y >= 0.0);
+        assert!(small.x + small.width <= 500.0);
+        assert!(small.y + small.height <= 360.0);
+        assert!(small.actions[0].0 + small.actions[0].2 <= small.x + small.width);
     }
 }

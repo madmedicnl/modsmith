@@ -458,6 +458,12 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - GUI: `studio-gui` embedt `modsmith-logo-128.png`, decodeert die via de bestaande `png`-crate, tekent het logo 24x24 in de topbar (UI-shader uitgebreid met logo-textuur/bindings en `kind`-vertexveld voor RGBA-quads) en zet hetzelfde beeld als venstericoon (`winit::window::Icon::from_rgba`). Werkbladtitel x verschoven naar 240px; overbodige em-dash in Mods-titel vervangen door ASCII-hyphen (font heeft geen U+2014).
 - Core download-voorbereiding voor de volgende GUI-stap: `download::list_downloads` en `download::delete_download_file` (weigert paden buiten `<data>/downloads`, ruimt lege mappen op) met unittest.
 
+### Fase 4 — resultaten (deel 58: Collections & Downloads-dialoog in Mods)
+- Nieuwe 8e toolbar-knop `Collections...` (responsieve wrapping 8 knoppen) opent een modale Collections & Downloads-dialoog (`collections_open`, ook via `--open-collections` voor screenshots/agents). Bovenaan toont hij de geïnstalleerde `CollectionState` van het geselecteerde profiel (naam/slug/revisie/manifest-modcount/leeftijd/domein); daaronder een invoerveld voor slug of Nexus-URL (parser `collection_slug_from_input` ondersteunt `https://.../collections/<slug>`, `nxm://.../collections/...` en losse slugs), `[ ] Optional`-toggle (`Tab`) en `Install` (`Enter`).
+- Collectie-install draait in een achtergrondthread (`collections::install_collection` met Nexus-client, `include_optional`, geen dry-run), GUI blijft responsief; `about_to_wait` pollt `collections_result`, ververst mods/collectiestatus en meldt aantallen + FOMOD-defaults/first error. Tijdens de installatie blokkeren Mods-muis/key-acties en Play met een statusmelding; dialoog mag met Esc dicht en het eindresultaat komt in de footer.
+- Downloads-sectie toont `download::list_downloads` (grootte + relatief pad), selectie per klik, wiel/↑↓ scroll, `[Refresh]`, `[Import selected]` (bestaande `install_mod_archive`-flow) en `[Delete selected...]` met bevestigingsmodal (`ModsConfirm`-stijl in de dialoog, Enter/Y vs Esc/N) via veilige `download::delete_download_file`.
+- Helper-tests toegevoegd voor slug-parsing, byte-format en dialog-layout (groot/klein venster); live visuele screenshot met echte store toont bestaande collectie (`is2qjo` r6) en downloads-lijst. Docs bijgewerkt.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
