@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -42,7 +43,7 @@ const MODS_TAB_X: f32 = 76.0;
 const MODS_TAB_W: f32 = 58.0;
 const STUDIO_TAB_X: f32 = 138.0;
 const STUDIO_TAB_W: f32 = 64.0;
-const WORKSPACE_TITLE_X: f32 = 240.0;
+const WORKSPACE_TITLE_X: f32 = 212.0;
 const MODS_PANEL_WIDTH: f32 = 300.0;
 const MODS_TOOLBAR_Y: f32 = 78.0;
 const MODS_BUTTON_H: f32 = 24.0;
@@ -695,6 +696,10 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+fn mod_checkbox_hit(x: f32, mods_panel: f32) -> bool {
+    x >= mods_panel + 48.0 && x <= mods_panel + 86.0
 }
 
 struct FomodDialog {
@@ -1758,8 +1763,11 @@ struct App {
     profiles: Vec<Profile>,
     mods: Vec<ModRecord>,
     selected_profile: usize,
+    selected_mod: Option<String>,
     mod_scroll: usize,
     mods_status: String,
+    mods_tooltip_until: Option<Instant>,
+    mods_tooltip_hovering: bool,
     mods_loaded: bool,
     mods_confirm: Option<ModsConfirm>,
     mods_sidebar_pinned: bool,
@@ -2149,7 +2157,9 @@ impl App {
             "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+E Export NIF".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
-            "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod row to toggle,".to_owned(),
+            "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod name selects,".to_owned(),
+            "    click the [x] checkbox to enable/disable; right-click a mod for actions; hovering the mod list".to_owned(),
+            "    briefly shows the controls tooltip (2 seconds).".to_owned(),
             "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections;".to_owned(),
             "    View: Cat/Order toggles category grouping vs load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
             "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional;".to_owned(),
@@ -3217,6 +3227,9 @@ impl App {
             .iter()
             .position(|profile| profile.name.eq_ignore_ascii_case(profile_name))
         {
+            if self.selected_profile != index {
+                self.selected_mod = None;
+            }
             self.selected_profile = index;
             self.mod_scroll = 0;
             self.remember_selected_profile();
@@ -3326,6 +3339,14 @@ impl App {
                 }
                 if self.selected_profile >= self.profiles.len() {
                     self.selected_profile = 0;
+                }
+                if let Some(selected) = self.selected_mod.clone()
+                    && !self
+                        .mods
+                        .iter()
+                        .any(|record| record.id == selected && self.mod_record_matches_profile(record))
+                {
+                    self.selected_mod = None;
                 }
                 self.mods_loaded = true;
                 self.mods_status = format!(
@@ -3842,6 +3863,7 @@ impl App {
                 .position(|profile| profile.name.eq_ignore_ascii_case(name))
         {
             self.selected_profile = index;
+            self.selected_mod = None;
             self.mod_scroll = 0;
             self.remember_selected_profile();
         }
@@ -4710,7 +4732,8 @@ impl App {
         if self.menu_open {
             ui.rect(0.0, 0.0, FILE_BUTTON_WIDTH, MENU_HEIGHT, [0.20, 0.24, 0.30], screen);
         }
-        ui.text("File", 12.0, 6.0, 1.5, [0.95, 0.95, 0.95], screen);
+        ui.logo(4.0, 3.0, 20.0, 20.0, screen);
+        ui.text("File", 29.0, 6.0, 1.35, [0.95, 0.95, 0.95], screen);
         for (label, x, width, active) in [
             ("Mods", MODS_TAB_X, MODS_TAB_W, self.workspace == Workspace::Mods),
             ("Studio", STUDIO_TAB_X, STUDIO_TAB_W, self.workspace == Workspace::Studio),
@@ -4725,7 +4748,6 @@ impl App {
             );
             ui.text(label, x + 8.0, 6.0, 1.25, if active { [1.0, 0.94, 0.72] } else { [0.70, 0.76, 0.82] }, screen);
         }
-        ui.logo(212.0, 1.0, 24.0, 24.0, screen);
         if self.workspace == Workspace::Mods {
             ui.text(
                 right_hint_active,
@@ -4851,17 +4873,6 @@ impl App {
             [0.95, 0.95, 0.95],
             screen,
         );
-        ui.text(
-            &format!(
-                "Click a mod row to enable/disable  |  Ctrl +/-: font {:.0}px  Ctrl+0: 14px reset",
-                self.settings.mods_font_px
-            ),
-            mods_panel + 16.0,
-            SUBTITLE_Y,
-            1.0,
-            [0.65, 0.72, 0.80],
-            screen,
-        );
         let buttons = [
             "Refresh",
             "Deploy",
@@ -4905,7 +4916,11 @@ impl App {
                     ui.text(&header, mods_panel + 14.0, y + 3.0, (font_scale * 0.92).max(0.75), [1.0, 0.86, 0.58], screen);
                 }
                 ModsRow::Mod { record, enabled, load_number } => {
-                    if (row % 2) == 0 {
+                    let selected = self.selected_mod.as_deref() == Some(record.id.as_str());
+                    if selected {
+                        ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.16, 0.23, 0.32], screen);
+                        ui.rect(mods_panel + 8.0, y - 1.0, 3.0, mod_row_height - 2.0, [0.55, 0.80, 0.95], screen);
+                    } else if (row % 2) == 0 {
                         ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.065, 0.08, 0.105], screen);
                     }
                     let number_text = load_number
@@ -4935,7 +4950,13 @@ impl App {
                         mods_panel + 88.0,
                         y + 3.0,
                         font_scale,
-                        if *enabled { [0.92, 0.95, 0.97] } else { [0.62, 0.67, 0.72] },
+                        if selected {
+                            [1.0, 0.96, 0.80]
+                        } else if *enabled {
+                            [0.92, 0.95, 0.97]
+                        } else {
+                            [0.62, 0.67, 0.72]
+                        },
                         screen,
                     );
                     if !self.settings.mods_group_by_category {
@@ -4948,6 +4969,36 @@ impl App {
         if rows_list.is_empty() {
             let game_note = self.profiles.get(self.selected_profile).map(|p| p.game.as_str()).unwrap_or("");
             ui.text(&format!("no mods for game '{}' in the store", game_note), mods_panel + 16.0, list_top, 1.05, [0.65, 0.72, 0.80], screen);
+        }
+        if self.mods_tooltip_hovering
+            && let Some(until) = self.mods_tooltip_until
+            && Instant::now() < until
+        {
+            let hint_text = format!(
+                "Click [x] to enable/disable  |  click mod name to select  |  right-click: actions  |  Ctrl +/-: font {:.0}px, Ctrl+0: 14px reset",
+                self.settings.mods_font_px
+            );
+            let scale = 0.95f32;
+            let char_w = scale * 12.0 * 0.6;
+            let max_chars = (((state.width - 44.0) / char_w).floor() as usize).max(16);
+            let shown: String = hint_text.chars().take(max_chars).collect();
+            let tooltip_width = shown.chars().count() as f32 * char_w + 20.0;
+            let tx = (self.cursor.x as f32 + 12.0)
+                .clamp(8.0, (state.width - tooltip_width - 8.0).max(8.0));
+            let ty = (self.cursor.y as f32 + 18.0).clamp(
+                list_top + 4.0,
+                (state.height - 34.0 - 24.0).max(list_top + 4.0),
+            );
+            ui.rect(
+                tx - 1.0,
+                ty - 1.0,
+                tooltip_width + 2.0,
+                26.0,
+                [0.36, 0.44, 0.54],
+                screen,
+            );
+            ui.rect(tx, ty, tooltip_width, 24.0, [0.07, 0.09, 0.13], screen);
+            ui.text(&shown, tx + 8.0, ty + 6.0, scale, [0.93, 0.95, 0.98], screen);
         }
         let status = if self.mods_status.is_empty() { "F5: refresh   Tab: Studio   Ctrl+B: Build Mod   F1: controls" } else { self.mods_status.as_str() };
         let usage = self.nexus_usage_text();
@@ -6358,6 +6409,39 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_play_result();
         self.poll_collections_result();
+        let now = Instant::now();
+        let over_mod_list = if let Some(state) = &self.state {
+            self.workspace == Workspace::Mods
+                && !self.menu_open
+                && !self.collections_open
+                && self.fomod_dialog.is_none()
+                && self.mod_context.is_none()
+                && self.profile_context.is_none()
+                && self.mods_confirm.is_none()
+                && self.prompt.is_none()
+                && !self.settings_open
+                && !self.confirm_quit_open
+                && !self.controls_open
+                && self.build_dialog.is_none()
+                && self.cursor.x as f32 > self.mods_sidebar_width()
+                && self.cursor.x as f32 <= state.width
+                && (self.cursor.y as f32) >= self.mods_list_top(state.width)
+                && (self.cursor.y as f32) < state.height - 30.0
+        } else {
+            false
+        };
+        if over_mod_list {
+            if !self.mods_tooltip_hovering {
+                self.mods_tooltip_hovering = true;
+                self.mods_tooltip_until = Some(now + Duration::from_secs(2));
+            }
+        } else {
+            self.mods_tooltip_hovering = false;
+            self.mods_tooltip_until = None;
+        }
+        if self.mods_tooltip_until.is_some_and(|until| now >= until) {
+            self.mods_tooltip_until = None;
+        }
         if self.quit_requested {
             event_loop.exit();
             return;
@@ -6560,6 +6644,7 @@ impl App {
                                 let index = self.mod_scroll + row;
                                 let rows_list = self.mods_display_rows();
                                 if let Some(ModsRow::Mod { record, .. }) = rows_list.get(index) {
+                                    self.selected_mod = Some(record.id.clone());
                                     self.mod_context = Some(ModContextMenu {
                                         mod_id: record.id.clone(),
                                         x,
@@ -6584,6 +6669,7 @@ impl App {
                                             return;
                                         }
                                         self.selected_profile = index;
+                                        self.selected_mod = None;
                                         self.mod_scroll = 0;
                                         self.remember_selected_profile();
                                     }
@@ -6645,7 +6731,17 @@ impl App {
                                 match rows_list.get(index) {
                                     Some(ModsRow::Mod { record, .. }) => {
                                         let mod_id = record.id.clone();
-                                        self.toggle_mod(&mod_id);
+                                        let mod_name = record.name.clone();
+                                        let panel = self.mods_sidebar_width();
+                                        self.selected_mod = Some(mod_id.clone());
+                                        if mod_checkbox_hit(x, panel) {
+                                            self.toggle_mod(&mod_id);
+                                        } else {
+                                            self.mods_status = format!(
+                                                "selected mod '{}' ({}) -- click [x] to toggle, right-click for actions",
+                                                mod_name, mod_id
+                                            );
+                                        }
                                     }
                                     Some(ModsRow::Header { category, .. }) => {
                                         let category = category.clone();
@@ -7916,8 +8012,11 @@ fn main() {
         profiles: Vec::new(),
         mods: Vec::new(),
         selected_profile: 0,
+        selected_mod: None,
         mod_scroll: 0,
         mods_status: String::new(),
+        mods_tooltip_until: None,
+        mods_tooltip_hovering: false,
         mods_loaded: false,
         mods_confirm: None,
         mods_sidebar_pinned: true,
@@ -8026,6 +8125,17 @@ mod tests {
         assert!(small.x + small.width <= 500.0);
         assert!(small.y + small.height <= 360.0);
         assert!(small.actions[0].0 + small.actions[0].2 <= small.x + small.width);
+    }
+
+    #[test]
+    fn mod_checkbox_hit_only_targets_checkbox() {
+        let panel = 300.0;
+        assert!(mod_checkbox_hit(panel + 48.0, panel));
+        assert!(mod_checkbox_hit(panel + 54.0, panel));
+        assert!(mod_checkbox_hit(panel + 86.0, panel));
+        assert!(!mod_checkbox_hit(panel + 40.0, panel));
+        assert!(!mod_checkbox_hit(panel + 88.0, panel));
+        assert!(!mod_checkbox_hit(panel + 150.0, panel));
     }
 
     #[test]

@@ -469,6 +469,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - `FomodDialog` toont stappen/groepen/opties uit `record.fomod.config` met huidige selectie uit `record.fomod.selected` (defaults als fallback), cursor, scroll en foutmelding. Selectie-semantiek: SelectExactlyOne (radio), SelectAny (vrij togglen), SelectAtLeastOne (minimaal 1), SelectAll (vast/dim). `↑↓` cursor, `Space`/klik toggelt, wiel scrollt, `Enter`/Apply bouwt collection-format JSON (`{"type":"fomod","options":[...]}`) en roept `Store::configure_fomod` aan; daarna refresh + melding `deploy profile to apply`; core-fallback (`auto_selected`/reason) wordt gemeld. `Esc`/Cancel sluit.
 - Live visuele check op bestaande FOMOD-mod (`d7401a582442d49e`, Armor Cheat Map) toont 1 stap/1 groep/6 opties en huidige selectie; toggle-semantiek en layout met unittests gedekt. Docs/help bijgewerkt.
 
+### Fase 4 — resultaten (deel 60: modrij selecteren i.p.v. togglen, checkbox-hit en hover-tooltip)
+- Modlijst: linkermuisklik op een modrij selecteert alleen (`selected_mod: Option<String>`, rij-highlight + accentbalk, naam goud; status meldt selectie). Alleen een klik op het `[x]`-vakje (`mod_checkbox_hit`: x binnen `mods_panel+48..86`) roept `toggle_mod` aan; disablen parkeert nog steeds DLL's. Rechtermuisklik selecteert de mod ook; selectie wordt gewist bij profielwissel en gevalideerd na `refresh_mods`.
+- Hintregel boven de Mods-knoppen verwijderd; hover-tooltip verschijnt 2 seconden zodra de cursor de modlijst binnengaat (`about_to_wait` houdt `mods_tooltip_hovering`/`mods_tooltip_until` bij, verdwijnt bij verlaten en reset bij opnieuw binnengaan, niet tijdens modals/contextmenu's). Tooltip volgt de cursor, clamped binnen het venster, en toont selecteren/toggelen/rechtermuismenu + Ctrl +/-/0 font.
+- Branding: logo verplaatst van naast de werkbladnaam naar links in de topbar vóór `File` (20x20 op x=4, `File` op x=29, werkbladtitel terug op x=212). Docs/help en test voor checkbox-hit toegevoegd.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
