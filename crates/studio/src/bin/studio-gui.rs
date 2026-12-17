@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -27,6 +27,10 @@ const LIST_TOP: f32 = 64.0;
 const TRACK_LEFT: f32 = 205.0;
 const TRACK_RIGHT: f32 = 325.0;
 const WINDOW_BG: [f32; 4] = [0.04, 0.05, 0.07, 1.0];
+/// NIF characters face +Y; after the Z-up→Y-up conversion and a 180° yaw
+/// turn they face the camera straight-on (front view).
+const DEFAULT_YAW: f32 = std::f32::consts::PI;
+const DEFAULT_PITCH: f32 = 0.0;
 
 #[derive(Parser)]
 #[command(name = "studio-gui", about = "ModSmith Studio: native Wayland slider preview (BodySlide-compatible)")]
@@ -59,6 +63,15 @@ struct Args {
     /// FO4 BA2 archive used to resolve preview textures (repeatable)
     #[arg(long = "texture-ba2")]
     texture_ba2s: Vec<PathBuf>,
+    /// Body slider set used ONLY as a preview mannequin/reference (never exported)
+    #[arg(long)]
+    mannequin_set: Option<String>,
+    /// BodySlide directory for --mannequin-set (defaults to --dir)
+    #[arg(long)]
+    mannequin_dir: Option<PathBuf>,
+    /// Start with the preview mannequin hidden (toggle with B)
+    #[arg(long)]
+    mannequin_hidden: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -667,6 +680,11 @@ struct WindowState {
     draw_ranges: Vec<MeshDrawRange>,
 }
 
+struct Mannequin {
+    session: MorphSession,
+    visible: bool,
+}
+
 struct App {
     args: Args,
     session: MorphSession,
@@ -699,9 +717,66 @@ struct App {
     redo: Vec<(Vec<f32>, Vec<f32>)>,
     textures: Vec<LoadedTexture>,
     shape_textures: HashMap<String, usize>,
+    mannequin: Option<Mannequin>,
+    mannequin_textures: HashMap<String, usize>,
 }
 
 impl App {
+    fn mannequin_meshes(&self, visible_only: bool) -> Vec<Mesh> {
+        let Some(mannequin) = &self.mannequin else {
+            return Vec::new();
+        };
+        if visible_only && !mannequin.visible {
+            return Vec::new();
+        }
+        if self.small_mode && mannequin.session.set().gen_weights {
+            mannequin.session.morphed_meshes_small()
+        } else {
+            mannequin.session.morphed_meshes()
+        }
+    }
+
+    /// Copy the current outfit slider values to matching mannequin sliders.
+    /// The mannequin keeps its own preset values for body-only sliders.
+    fn sync_mannequin(&mut self) {
+        let Some(mannequin) = &mut self.mannequin else {
+            return;
+        };
+        let outfit_sliders: Vec<(String, f32, f32)> = self
+            .session
+            .set()
+            .sliders
+            .iter()
+            .enumerate()
+            .map(|(index, slider)| {
+                (
+                    slider.name.clone(),
+                    self.session.value(index),
+                    self.session.small_value(index),
+                )
+            })
+            .collect();
+        let mannequin_names: Vec<String> = mannequin
+            .session
+            .set()
+            .sliders
+            .iter()
+            .map(|slider| slider.name.clone())
+            .collect();
+        for (name, big, small) in outfit_sliders {
+            if !mannequin_names
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            mannequin.session.set_value_by_name(&name, big);
+            if mannequin.session.set().gen_weights {
+                mannequin.session.set_small_value_by_name(&name, small);
+            }
+        }
+    }
+
     fn current_meshes(&self) -> Vec<Mesh> {
         if self.small_mode {
             self.session.morphed_meshes_small()
@@ -738,11 +813,12 @@ impl App {
     }
 
     fn mesh_data(&self) -> (Vec<MeshVertex>, Vec<u32>, Vec<MeshDrawRange>) {
-        let meshes = self.current_meshes();
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         let mut ranges = Vec::new();
-        for mesh in &meshes {
+
+        let outfit_meshes = self.current_meshes();
+        for mesh in &outfit_meshes {
             let base = vertices.len() as u32;
             let paint_this = self.mode == Mode::Weights
                 && self
@@ -785,6 +861,38 @@ impl App {
                 });
             }
         }
+
+        // Reference mannequin: preview-only geometry, never part of the weight
+        // editor or any export.
+        let mannequin_meshes = self.mannequin_meshes(true);
+        for mesh in &mannequin_meshes {
+            let base = vertices.len() as u32;
+            let texture = self
+                .mannequin_textures
+                .get(&mesh.name.to_ascii_lowercase())
+                .copied();
+            let has_uv = mesh.uvs.len() == mesh.positions.len();
+            let use_texture = texture.is_some() && has_uv;
+            let first_index = indices.len() as u32;
+            for (index, (p, n)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
+                let uv = if has_uv { mesh.uvs[index] } else { [0.0, 0.0] };
+                vertices.push(MeshVertex {
+                    position: *p,
+                    normal: *n,
+                    weight: 0.0,
+                    uv,
+                    textured: if use_texture { 1.0 } else { 0.0 },
+                });
+            }
+            indices.extend(mesh.indices.iter().map(|index| index + base));
+            if !mesh.indices.is_empty() {
+                ranges.push(MeshDrawRange {
+                    first_index,
+                    index_count: mesh.indices.len() as u32,
+                    texture: if use_texture { texture } else { None },
+                });
+            }
+        }
         (vertices, indices, ranges)
     }
 
@@ -803,7 +911,10 @@ impl App {
     }
 
     fn compute_model(&self) -> Mat4 {
-        let meshes = self.current_meshes();
+        let mut meshes = self.current_meshes();
+        // Include the body reference in the framing even when hidden, so
+        // toggling the mannequin does not change the zoom/center.
+        meshes.extend(self.mannequin_meshes(false));
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         for mesh in &meshes {
@@ -888,6 +999,7 @@ impl App {
     }
 
     fn apply_values_from_session(&mut self, state: &mut WindowState) {
+        self.sync_mannequin();
         let (vertices, indices, ranges) = self.mesh_data();
         state
             .gpu
@@ -1029,7 +1141,7 @@ impl App {
         }
         let footer = if self.mode == Mode::Weights {
             if self.status.is_empty() {
-                "LEFT PAINT  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  F RESET  ESC QUIT".to_owned()
+                "LEFT PAINT  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  F RESET  B BODY  ESC QUIT".to_owned()
             } else {
                 self.status.clone()
             }
@@ -1037,7 +1149,7 @@ impl App {
             self.status.clone()
         } else {
             format!(
-                "SHOWING {}-{} OF {}  |  LEFT ROTATE  RIGHT PAN  WHEEL ZOOM  F RESET  S SAVE PRESET  ESC QUIT",
+                "SHOWING {}-{} OF {}  |  LEFT ROTATE  RIGHT PAN  WHEEL ZOOM  F RESET  S SAVE PRESET  B BODY  ESC QUIT",
                 self.scroll + 1,
                 (self.scroll + visible).min(count),
                 count
@@ -1126,6 +1238,7 @@ impl ApplicationHandler for App {
         if self.state.is_some() {
             return;
         }
+        self.sync_mannequin();
         let attributes = Window::default_attributes()
             .with_title(format!("ModSmith Studio — {}", self.session.set().name))
             .with_inner_size(LogicalSize::new(1280.0, 800.0));
@@ -1163,7 +1276,12 @@ impl ApplicationHandler for App {
         };
         surface.configure(&device, &config);
         let (initial_vertices, initial_indices, initial_ranges) = self.mesh_data();
-        let (max_vertices, max_indices) = self.session.max_mesh_counts();
+        let (mut max_vertices, mut max_indices) = self.session.max_mesh_counts();
+        if let Some(mannequin) = &self.mannequin {
+            let (extra_vertices, extra_indices) = mannequin.session.max_mesh_counts();
+            max_vertices += extra_vertices;
+            max_indices += extra_indices;
+        }
         let gpu = create_gpu(
             device,
             queue,
@@ -1341,11 +1459,28 @@ impl App {
                         return;
                     }
                     Key::Character(ch) if ch.eq_ignore_ascii_case("f") => {
-                        self.yaw = 0.55;
-                        self.pitch = -0.25;
+                        self.yaw = DEFAULT_YAW;
+                        self.pitch = DEFAULT_PITCH;
                         self.pan_x = 0.0;
                         self.pan_y = 0.0;
                         self.zoom = 1.0;
+                        return;
+                    }
+                    Key::Character(ch) if ch.eq_ignore_ascii_case("b") => {
+                        if let Some(mannequin) = &mut self.mannequin {
+                            mannequin.visible = !mannequin.visible;
+                            self.status = if mannequin.visible {
+                                "mannequin body ON (preview only, never exported)".to_owned()
+                            } else {
+                                "mannequin body OFF".to_owned()
+                            };
+                        } else {
+                            self.status =
+                                "no mannequin body (start with --mannequin-set \"CBBE Body\")"
+                                    .to_owned();
+                        }
+                        let st = &mut *state;
+                        self.apply_values_from_session(st);
                         return;
                     }
                     Key::Character(ch) if ch.eq_ignore_ascii_case("v") => {
@@ -1583,6 +1718,79 @@ impl App {
 
 }
 
+fn apply_setup(
+    session: &mut MorphSession,
+    presets: &[slider::Preset],
+    preset_name: Option<&str>,
+    values: &[(String, f32)],
+) {
+    if let Some(preset_name) = preset_name
+        && let Some(found) = presets
+            .iter()
+            .find(|preset| preset.name.eq_ignore_ascii_case(preset_name))
+    {
+        for (name, value, size) in &found.values {
+            if size.eq_ignore_ascii_case("small") {
+                if session.set().gen_weights {
+                    session.set_small_value_by_name(name, *value);
+                }
+            } else {
+                session.set_value_by_name(name, *value);
+            }
+        }
+    }
+    for (name, value) in values {
+        session.set_value_by_name(name, *value);
+    }
+}
+
+fn load_textures_from_nif(
+    nif_path: &Path,
+    resolver: &AssetResolver,
+    textures: &mut Vec<LoadedTexture>,
+    map: &mut HashMap<String, usize>,
+) {
+    let Ok(nif) = NifFile::open(nif_path) else {
+        return;
+    };
+    let names = nif.shape_names().unwrap_or_default();
+    for (index, shape_name) in names.iter().enumerate() {
+        let paths = nif.shape_texture_paths(index as u32).unwrap_or_default();
+        let lower = |path: &&String| path.to_ascii_lowercase();
+        let diffuse = paths
+            .iter()
+            .find(|path| lower(path).ends_with("_d.dds"))
+            .or_else(|| {
+                paths.iter().find(|path| {
+                    let low = lower(path);
+                    !low.ends_with("_n.dds") && !low.ends_with("_s.dds")
+                })
+            })
+            .or_else(|| paths.first());
+        let Some(relative) = diffuse else {
+            continue;
+        };
+        match resolver.read(relative) {
+            Ok(Some(bytes)) => match dds::decode_dds(&bytes) {
+                Ok((width, height, rgba)) => {
+                    let texture_index = textures.len();
+                    textures.push(LoadedTexture {
+                        width,
+                        height,
+                        rgba,
+                    });
+                    map.insert(shape_name.to_ascii_lowercase(), texture_index);
+                }
+                Err(error) => eprintln!("texture '{relative}': {error}"),
+            },
+            Ok(None) => eprintln!(
+                "texture not found: '{relative}' (use --texture-dir <Data-map> or --texture-ba2 <archive.ba2>)"
+            ),
+            Err(error) => eprintln!("texture '{relative}': {error}"),
+        }
+    }
+}
+
 fn main() {
     let args = Args::parse();
     let dir = args.dir.clone();
@@ -1595,22 +1803,21 @@ fn main() {
             std::process::exit(3);
         })
         .clone();
-    let presets = slider::load_presets(&dir);
-    let mut session = MorphSession::load(&dir, &set).expect("load source NIF/OSD");
-    if let Some(preset_name) = &args.preset {
-        let found = presets
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(preset_name))
-            .unwrap_or_else(|| {
-                eprintln!("preset '{preset_name}' not found");
-                std::process::exit(3);
-            });
-        for (name, value, size) in &found.values {
-            if !size.eq_ignore_ascii_case("small") {
-                session.set_value_by_name(name, *value);
-            }
-        }
+    let mut presets = slider::load_presets(&dir);
+    if let Some(mannequin_dir) = args.mannequin_dir.as_deref()
+        && mannequin_dir != dir
+    {
+        presets.extend(slider::load_presets(mannequin_dir));
     }
+    if let Some(preset_name) = &args.preset
+        && !presets
+            .iter()
+            .any(|preset| preset.name.eq_ignore_ascii_case(preset_name))
+    {
+        eprintln!("preset '{preset_name}' not found");
+        std::process::exit(3);
+    }
+    let mut values: Vec<(String, f32)> = Vec::new();
     for pair in &args.values {
         let Some((name, value)) = pair.split_once('=') else {
             eprintln!("invalid --value '{pair}' (expected Name=Percent)");
@@ -1620,8 +1827,43 @@ fn main() {
             eprintln!("invalid slider value '{value}'");
             std::process::exit(2);
         });
-        session.set_value_by_name(name.trim(), value);
+        values.push((name.trim().to_owned(), value));
     }
+    let mut session = MorphSession::load(&dir, &set).expect("load source NIF/OSD");
+    apply_setup(&mut session, &presets, args.preset.as_deref(), &values);
+
+    let mannequin = if let Some(mannequin_name) = args.mannequin_set.as_deref() {
+        let mannequin_dir = args.mannequin_dir.clone().unwrap_or_else(|| dir.clone());
+        let mannequin_sets =
+            slider::load_slider_sets(&mannequin_dir).expect("load mannequin slider sets");
+        let mannequin_set = mannequin_sets
+            .values()
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(mannequin_name))
+            .unwrap_or_else(|| {
+                eprintln!(
+                    "mannequin slider set '{}' not found in {}",
+                    mannequin_name,
+                    mannequin_dir.display()
+                );
+                std::process::exit(3);
+            })
+            .clone();
+        let mut mannequin_session =
+            MorphSession::load(&mannequin_dir, &mannequin_set).expect("load mannequin NIF/OSD");
+        apply_setup(
+            &mut mannequin_session,
+            &presets,
+            args.preset.as_deref(),
+            &values,
+        );
+        Some(Mannequin {
+            session: mannequin_session,
+            visible: !args.mannequin_hidden,
+        })
+    } else {
+        None
+    };
+
     // Preview textures: search explicit dirs/BA2s plus ancestors of the
     // BodySlide dir (a mod's Textures/ folder often sits above Tools/BodySlide).
     let mut texture_search_dirs = args.texture_dirs.clone();
@@ -1642,44 +1884,21 @@ fn main() {
     };
     let mut textures: Vec<LoadedTexture> = Vec::new();
     let mut shape_textures: HashMap<String, usize> = HashMap::new();
-    if let Some(resolver) = &resolver
-        && let Ok(nif) = NifFile::open(session.source_nif())
-    {
-        let names = nif.shape_names().unwrap_or_default();
-        for (index, shape_name) in names.iter().enumerate() {
-            let paths = nif.shape_texture_paths(index as u32).unwrap_or_default();
-            let lower = |path: &&String| path.to_ascii_lowercase();
-            let diffuse = paths
-                .iter()
-                .find(|path| lower(path).ends_with("_d.dds"))
-                .or_else(|| {
-                    paths.iter().find(|path| {
-                        let low = lower(path);
-                        !low.ends_with("_n.dds") && !low.ends_with("_s.dds")
-                    })
-                })
-                .or_else(|| paths.first());
-            let Some(relative) = diffuse else {
-                continue;
-            };
-            match resolver.read(relative) {
-                Ok(Some(bytes)) => match dds::decode_dds(&bytes) {
-                    Ok((width, height, rgba)) => {
-                        let texture_index = textures.len();
-                        textures.push(LoadedTexture {
-                            width,
-                            height,
-                            rgba,
-                        });
-                        shape_textures.insert(shape_name.to_ascii_lowercase(), texture_index);
-                    }
-                    Err(error) => eprintln!("texture '{relative}': {error}"),
-                },
-                Ok(None) => eprintln!(
-                    "texture not found: '{relative}' (use --texture-dir <Data-map> or --texture-ba2 <archive.ba2>)"
-                ),
-                Err(error) => eprintln!("texture '{relative}': {error}"),
-            }
+    let mut mannequin_textures: HashMap<String, usize> = HashMap::new();
+    if let Some(resolver) = &resolver {
+        load_textures_from_nif(
+            session.source_nif(),
+            resolver,
+            &mut textures,
+            &mut shape_textures,
+        );
+        if let Some(mannequin) = &mannequin {
+            load_textures_from_nif(
+                mannequin.session.source_nif(),
+                resolver,
+                &mut textures,
+                &mut mannequin_textures,
+            );
         }
     }
     if textures.is_empty() {
@@ -1688,9 +1907,10 @@ fn main() {
         );
     } else {
         eprintln!(
-            "preview textures: {} loaded for {} shape(s)",
+            "preview textures: {} loaded ({} outfit shape(s), {} mannequin shape(s))",
             textures.len(),
-            shape_textures.len()
+            shape_textures.len(),
+            mannequin_textures.len()
         );
     }
 
@@ -1718,8 +1938,8 @@ fn main() {
         preset_index: None,
         selected: 0,
         scroll: 0,
-        yaw: 0.55,
-        pitch: -0.25,
+        yaw: DEFAULT_YAW,
+        pitch: DEFAULT_PITCH,
         pan_x: 0.0,
         pan_y: 0.0,
         zoom: 1.0,
@@ -1743,6 +1963,8 @@ fn main() {
         redo: Vec::new(),
         textures,
         shape_textures,
+        mannequin,
+        mannequin_textures,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");

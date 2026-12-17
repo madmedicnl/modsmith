@@ -38,7 +38,25 @@ pub struct MashupReport {
     pub osd_files_copied: usize,
     pub output_path: String,
     pub output_file: String,
+    /// Body/reference shapes that were selected but are never exported into an
+    /// outfit (use them as a preview mannequin instead).
+    #[serde(default)]
+    pub excluded_body_shapes: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+/// Body sets are reference geometry (the body mod builds them); an outfit
+/// mashup must only export clothing/armor shapes.
+fn is_body_slider_set(set: &SliderSet) -> bool {
+    let stem = set
+        .output_file
+        .trim_end_matches(".nif")
+        .trim_end_matches(".NIF")
+        .to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "femalebody" | "malebody" | "1stpersonfemalebody" | "1stpersonmalebody"
+    )
 }
 
 fn safe_file_name(name: &str) -> String {
@@ -109,6 +127,7 @@ pub fn create_mashup(
     }
     let safe_name = safe_file_name(name);
     let mut warnings = Vec::new();
+    let mut excluded_body_shapes: Vec<String> = Vec::new();
     let mut selected: Vec<SelectedShape> = Vec::new();
     let mut first_set: Option<SliderSet> = None;
     let mut first_source_dir: Option<PathBuf> = None;
@@ -178,11 +197,15 @@ pub fn create_mashup(
                 set.name
             )));
         }
-        if first_set.is_none() {
-            first_set = Some(set.clone());
-            first_source_dir = Some(part.source_dir.clone());
-        }
         for attr in chosen_attrs {
+            if is_body_slider_set(&set) {
+                excluded_body_shapes.push(format!("{}::{}", set.name, attr.name));
+                warnings.push(format!(
+                    "body/reference shape '{}' from set '{}' was not exported; use a body set as preview mannequin (--mannequin-set) instead",
+                    attr.name, set.name
+                ));
+                continue;
+            }
             let Some(actual) = find_nif_shape(&attr.name) else {
                 warnings.push(format!(
                     "shape '{}' from set '{}' not present in {}; skipped",
@@ -192,6 +215,10 @@ pub fn create_mashup(
                 ));
                 continue;
             };
+            if first_set.is_none() {
+                first_set = Some(set.clone());
+                first_source_dir = Some(part.source_dir.clone());
+            }
             selected.push(SelectedShape {
                 part_index,
                 source_dir: part.source_dir.clone(),
@@ -206,6 +233,12 @@ pub fn create_mashup(
         }
     }
     if selected.is_empty() {
+        if !excluded_body_shapes.is_empty() {
+            return Err(StudioError::Invalid(format!(
+                "no outfit shapes selected; body/reference shapes are preview-only and were excluded: {}",
+                excluded_body_shapes.join(", ")
+            )));
+        }
         return Err(StudioError::Invalid("no shapes could be selected".to_owned()));
     }
     let first_set = first_set.expect("first set");
@@ -467,6 +500,7 @@ pub fn create_mashup(
         osd_files_copied: copied_files.len(),
         output_path,
         output_file,
+        excluded_body_shapes,
         warnings,
     })
 }
@@ -479,5 +513,24 @@ mod tests {
     fn escapes_xml_and_sanitizes_names() {
         assert_eq!(xml_escape("A & B <x> \"q\" 's'"), "A &amp; B &lt;x&gt; &quot;q&quot; &apos;s&apos;");
         assert_eq!(safe_file_name("My Mod: v1.2!"), "My_Mod__v1.2");
+    }
+
+    #[test]
+    fn detects_body_sets_but_not_outfits() {
+        let mut set = SliderSet {
+            name: "CBBE Body".to_owned(),
+            data_folder: "CBBE".to_owned(),
+            source_file: "CBBEBody.nif".to_owned(),
+            output_path: "Meshes/Actors/Character/CharacterAssets".to_owned(),
+            output_file: "FemaleBody".to_owned(),
+            gen_weights: false,
+            prevent_morph_file: false,
+            shapes: Vec::new(),
+            sliders: Vec::new(),
+        };
+        assert!(is_body_slider_set(&set));
+        set.name = "CBBE Automatron - Mechanist".to_owned();
+        set.output_file = "MechanistBody".to_owned();
+        assert!(!is_body_slider_set(&set));
     }
 }

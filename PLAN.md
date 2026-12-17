@@ -329,6 +329,12 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Texturen in de GUI-preview: nieuwe DDS-decoder (`dds.rs`, DXT1/DXT3/DXT5/BC1/BC2/BC3 + uncompressed 24/32-bit), `AssetResolver` in `assets.rs` (losse mappen case-insensitief + BA2 zonder extract naar schijf), en per-shape diffuse `_d.dds` loading uit het bron-NIF. `studio-gui` krijgt `--texture-dir` en `--texture-ba2` (herhaalbaar; ancestor-mappen van `--dir` worden automatisch meegenomen). Mesh-shader heeft UV + texture-bindings per draw-range; shapes zonder texture vallen terug op de oude teal-shading; weight-heatmap blijft werken. Live smoke: demo-set met 2 shapes, 2 textures geladen uit gedeployde `Data`, 20 frames exit 0 (<1 s).
 - Nog niet: BC7/BC5-diffuse (BC5 is normals; niet nodig voor diffuse), normale/specular maps, alpha-cutout discard, en de fantoom/paspopin-body in de GUI.
 
+### Fase 4 — resultaten (deel 25: frontview-start + fantoom/paspopin in GUI; body niet in outfits)
+- `studio-gui` start nu in frontview (`DEFAULT_YAW = π`, `DEFAULT_PITCH = 0`; NIF-front is +Y, na Z-up→Y-up conversie en 180° yaw kijkt het model recht naar de camera); `F` reset naar dezelfde frontview.
+- Fantoom/paspopin: `--mannequin-set "<body-set>" [--mannequin-dir <map>] [--mannequin-hidden]` laadt een tweede `MorphSession` (bijv. `CBBE Body`) als preview-referentie. Dezelfde preset/values worden op beide toegepast; `sync_mannequin` kopieert gedeelde sliderwaarden vanuit de outfit, bodiesliders die alleen in de body-set zitten houden hun presetwaarde. **B** toggelt de paspop aan/uit; de camera-inklijsting (`compute_model`) neemt de body altijd mee zodat in-/uitschakelen niet zoomt. De mannequin krijgt eigen texturen uit zijn bron-NIF en heeft `weight=0` (niet in de weight-editor); de mannequin-sessie wordt nergens geëxporteerd.
+- `studio mashup` sluit bodysets (`FemaleBody`/`MaleBody`/1st-person bodies) uit van export: shapes worden overgeslagen en gerapporteerd in `excluded_body_shapes` + warnings; `first_set` (OutputPath/OutputFile) komt pas van de eerste echte outfitshape. Live GUI-smoke met gesplitste demo (Mechanist-only outfit + CBBE-only paspop): 2 textures geladen, 20 frames exit 0; met `--mannequin-hidden` ook exit 0.
+- Nog niet: mannequin-body sliders los in de GUI bedienen (nu preset/gedeelde sliders), en de in-game hip-clipping-testmod vervangen door een outfit-only build.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
