@@ -507,6 +507,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Collections-dialoog: knoppenrij uitgebreid naar 4 (`Check (dry-run)`, `Import selected`, `Delete selected...`, `Refresh`, responsief/afgekapt). `Check (dry-run)` start `start_collection_preview`: achtergrondthread roept `collections::inspect_collection` (geen downloads/install) via Nexus-client met game-domein van het geselecteerde profiel; meldt naam/slug/revisie, required/optional mod-bestanden en hoeveel er met Optional aan/uit verwerkt zouden worden. Foutmelding in poll veralgemeend naar `collection task failed`.
 - Help/docs bijgewerkt. Backlog-item genoteerd: **Material swap voor beginners** (eenvoudige GUI voor materiaal-/swap-wissels met previews en 1-klik toepassen, plus headless CLI-equivalent) — gepland na afronden Mods/Studio.
 
+### Fase 4 — resultaten (deel 68: Nexus Download-dialoog in Mods)
+- 9e toolbar-knop `Nexus...` (responsieve wrapping 9 knoppen) + `--open-nexus` opent een modale Nexus Download-dialoog. Invoerveld accepteert `nxm://...` links, Nexus mod-URL's (`https://www.nexusmods.com/<domain>/mods/<id>?file_id=...`) en shorthand `domain:mod_id[:file_id]` (`parse_nexus_mod_input`, unittest).
+- `Fetch`/`Tab` haalt via achtergrondthread `NexusClient::mod_files` de bestandenlijst op (file-id, naam, categorie, grootte); lijst met selectie/scroll (↑↓, klik, wiel). `Download`/`Enter` roept `nxm::handle_nxm` aan met het geselecteerde profiel: directe nxm-link of geconstrueerde `nxm://domain/mods/id/files/fileid`; importeert in de store, koppelt game via core en enablét in het profiel, meldt FOMOD-defaults; collection-nxm-links worden als collectie geïnstalleerd. Taken draaien op de achtergrond (`nexus_result` Arc/Mutex, `poll_nexus_result` in `about_to_wait`); fouten/voortgang in dialoog+status; `Esc` sluit terwijl taak doorloopt. Zonder API-key toont de dialoog een duidelijke waarschuwing.
+- Help/docs/PLAN bijgewerkt; tests/clippy groen.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

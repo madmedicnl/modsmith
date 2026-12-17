@@ -13,6 +13,7 @@ use modsmith_core::collections;
 use modsmith_core::download;
 use modsmith_core::fomod::FomodStep;
 use modsmith_core::nexus::{self, NexusClient, NexusUsage};
+use modsmith_core::nxm;
 use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::AssetResolver;
 use modsmith_studio::dds;
@@ -415,6 +416,9 @@ struct Args {
     /// Start with the Load Preset dialog open (Studio workspace)
     #[arg(long)]
     open_preset: bool,
+    /// Start with the Nexus Download dialog open (Mods workspace)
+    #[arg(long)]
+    open_nexus: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -866,6 +870,136 @@ fn preset_layout(state_width: f32, state_height: f32) -> PresetLayout {
         max_rows,
         browse,
         load,
+        cancel,
+    }
+}
+
+#[derive(Clone)]
+struct NexusFileCandidate {
+    file_id: u64,
+    label: String,
+}
+
+struct NexusDownloadDialog {
+    input: String,
+    files: Vec<NexusFileCandidate>,
+    selected: usize,
+    scroll: usize,
+    message: String,
+}
+
+enum NexusUiResult {
+    Files(Vec<NexusFileCandidate>),
+    Installed(String),
+}
+
+fn parse_nexus_mod_input(raw: &str) -> Option<(String, u64, Option<u64>)> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.starts_with("nxm://") {
+        return None;
+    }
+    let mut domain = None;
+    let mut mod_id = None;
+    let mut file_id = None;
+    if let Some(rest) = trimmed
+        .strip_prefix("https://www.nexusmods.com/")
+        .or_else(|| trimmed.strip_prefix("http://www.nexusmods.com/"))
+        .or_else(|| trimmed.strip_prefix("https://nexusmods.com/"))
+        .or_else(|| trimmed.strip_prefix("http://nexusmods.com/"))
+    {
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
+        if segments.len() >= 3 && segments[1].eq_ignore_ascii_case("mods") {
+            domain = Some(segments[0].to_ascii_lowercase());
+            mod_id = segments[2].parse().ok();
+        }
+        for pair in query.split('&') {
+            if let Some((key, value)) = pair.split_once('=')
+                && key.eq_ignore_ascii_case("file_id")
+            {
+                file_id = value.parse().ok();
+            }
+        }
+    } else {
+        let parts: Vec<&str> = if trimmed.contains(':') {
+            trimmed.split(':').collect()
+        } else {
+            trimmed.split_whitespace().collect()
+        };
+        if parts.len() >= 2 {
+            domain = Some(parts[0].to_ascii_lowercase());
+            mod_id = parts[1].parse().ok();
+            if parts.len() >= 3 {
+                file_id = parts[2].parse().ok();
+            }
+        }
+    }
+    let domain = domain?;
+    if !domain
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    Some((domain, mod_id?, file_id))
+}
+
+struct NexusLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    field: (f32, f32, f32, f32),
+    list_top: f32,
+    row_height: f32,
+    max_rows: usize,
+    fetch: (f32, f32, f32, f32),
+    download: (f32, f32, f32, f32),
+    cancel: (f32, f32, f32, f32),
+}
+
+fn nexus_layout(state_width: f32, state_height: f32) -> NexusLayout {
+    let width = (state_width - 70.0)
+        .clamp(420.0, 860.0)
+        .min((state_width - 12.0).max(300.0));
+    let height = (state_height - 60.0)
+        .clamp(360.0, 680.0)
+        .min((state_height - 12.0).max(260.0));
+    let x = ((state_width - width) * 0.5).max(0.0);
+    let y = ((state_height - height) * 0.5).max(0.0);
+    let field = (x + 16.0, y + 66.0, width - 32.0, 24.0);
+    let list_top = y + 106.0;
+    let row_height = 20.0;
+    let max_rows = (((y + height - 84.0 - list_top) / row_height)
+        .floor()
+        .max(1.0)) as usize;
+    let button_y = y + height - 40.0;
+    let gap = 8.0;
+    let button_width = ((width - 32.0 - 2.0 * gap) / 3.0).max(60.0);
+    let fetch = (x + 16.0, button_y, button_width, 24.0);
+    let download = (
+        x + 16.0 + button_width + gap,
+        button_y,
+        button_width,
+        24.0,
+    );
+    let cancel = (
+        x + 16.0 + 2.0 * (button_width + gap),
+        button_y,
+        button_width,
+        24.0,
+    );
+    NexusLayout {
+        x,
+        y,
+        width,
+        height,
+        field,
+        list_top,
+        row_height,
+        max_rows,
+        fetch,
+        download,
         cancel,
     }
 }
@@ -2090,6 +2224,9 @@ struct App {
     fomod_dialog: Option<FomodDialog>,
     import_dialog: Option<ImportDialog>,
     preset_dialog: Option<PresetDialog>,
+    nexus_dialog: Option<NexusDownloadDialog>,
+    nexus_busy: bool,
+    nexus_result: std::sync::Arc<Mutex<Option<Result<NexusUiResult, String>>>>,
 }
 
 impl App {
@@ -2469,11 +2606,12 @@ impl App {
             "    click the [x] checkbox to enable/disable; drag an enabled mod row up/down within its category to".to_owned(),
             "    reorder load order (green drop line, Esc cancels); right-click a mod for actions; hovering the".to_owned(),
             "    mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
-            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections;".to_owned(),
+            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus;".to_owned(),
             "    View: Cat/Order toggles category grouping vs load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
             "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional;".to_owned(),
             "      Check (dry-run) inspects collection without downloading; click a download to select,".to_owned(),
             "      Import selected / Delete selected (confirm), Refresh, wheel scrolls, Esc closes.".to_owned(),
+            "    Nexus...: paste nxm:// link or Nexus mod URL; Enter/Fetch lists files, Download installs/enables in profile;".to_owned(),
             "    Right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
             "  Sidebar pin: click 'P' in the top-right corner of the sidebar to pin/unpin it;".to_owned(),
@@ -3078,6 +3216,307 @@ impl App {
                 Ok(message) => message,
                 Err(error) => format!("Play failed: {error}"),
             };
+        }
+    }
+
+    fn open_nexus_dialog(&mut self) {
+        self.workspace = Workspace::Mods;
+        self.menu_open = false;
+        let message = if self.nexus_key_set {
+            "paste an nxm:// link or a Nexus mod page URL and press Enter/Fetch".to_owned()
+        } else {
+            "Nexus API key not set (File > Settings > Nexus API key); nxm/download will fail until set"
+                .to_owned()
+        };
+        self.nexus_dialog = Some(NexusDownloadDialog {
+            input: String::new(),
+            files: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            message,
+        });
+        self.mods_status =
+            "Nexus download: nxm:// link or mod page URL; Fetch lists files; Enter downloads"
+                .to_owned();
+    }
+
+    fn poll_nexus_result(&mut self) {
+        let result = self
+            .nexus_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(result) = result else {
+            return;
+        };
+        self.nexus_busy = false;
+        match result {
+            Ok(NexusUiResult::Files(files)) => {
+                let count = files.len();
+                let message = if count == 0 {
+                    "Nexus returned no files for this mod".to_owned()
+                } else {
+                    format!("{count} file(s) fetched; select a file and press Download")
+                };
+                if let Some(dialog) = self.nexus_dialog.as_mut() {
+                    dialog.files = files;
+                    dialog.selected = 0;
+                    dialog.scroll = 0;
+                    dialog.message = message.clone();
+                }
+                self.mods_status = message;
+            }
+            Ok(NexusUiResult::Installed(message)) => {
+                self.refresh_mods();
+                self.nexus_dialog = None;
+                self.mods_status = message;
+            }
+            Err(error) => {
+                let message = format!("Nexus action failed: {error}");
+                if let Some(dialog) = self.nexus_dialog.as_mut() {
+                    dialog.message = message.clone();
+                }
+                self.mods_status = message;
+            }
+        }
+    }
+
+    fn start_nexus_fetch(&mut self) {
+        if self.nexus_busy {
+            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                dialog.message = "Nexus request already running...".to_owned();
+            }
+            return;
+        }
+        let Some(raw) = self
+            .nexus_dialog
+            .as_ref()
+            .map(|dialog| dialog.input.trim().to_owned())
+        else {
+            return;
+        };
+        if raw.starts_with("nxm://") {
+            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                dialog.message =
+                    "this is an nxm:// link; press Download (or Enter) to download it directly"
+                        .to_owned();
+            }
+            return;
+        }
+        let Some((domain, mod_id, _file_hint)) = parse_nexus_mod_input(&raw) else {
+            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                dialog.message =
+                    "enter a Nexus mod URL (https://www.nexusmods.com/fallout4/mods/123) or domain:mod_id"
+                        .to_owned();
+            }
+            return;
+        };
+        self.nexus_busy = true;
+        let message = format!("fetching Nexus file list for {domain} mod {mod_id}...");
+        if let Some(dialog) = self.nexus_dialog.as_mut() {
+            dialog.message = message.clone();
+        }
+        self.mods_status = message;
+        let slot = self.nexus_result.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Vec<NexusFileCandidate>, String> {
+                let client = NexusClient::from_config().map_err(|error| error.to_string())?;
+                let files = client
+                    .mod_files(&domain, mod_id)
+                    .map_err(|error| error.to_string())?;
+                Ok(files
+                    .into_iter()
+                    .map(|file| {
+                        let name = if !file.name.trim().is_empty() {
+                            file.name.trim().to_owned()
+                        } else if !file.file_name.trim().is_empty() {
+                            file.file_name.trim().to_owned()
+                        } else {
+                            format!("file {}", file.file_id)
+                        };
+                        let size = file
+                            .size_kb
+                            .map(|kb| {
+                                if kb >= 1024 {
+                                    format!("{:.1} MB", kb as f32 / 1024.0)
+                                } else {
+                                    format!("{kb} KB")
+                                }
+                            })
+                            .or_else(|| {
+                                file.size.map(|bytes| {
+                                    format!("{:.1} MB", bytes as f32 / (1024.0 * 1024.0))
+                                })
+                            })
+                            .unwrap_or_else(|| "?".to_owned());
+                        NexusFileCandidate {
+                            file_id: file.file_id,
+                            label: format!(
+                                "{}  {}  [{}] {}",
+                                file.file_id,
+                                name,
+                                file.category_name.as_deref().unwrap_or("?"),
+                                size
+                            ),
+                        }
+                    })
+                    .collect())
+            })();
+            let wrapped = result.map(NexusUiResult::Files);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(wrapped);
+            }
+        });
+    }
+
+    fn start_nexus_download(&mut self) {
+        if self.nexus_busy {
+            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                dialog.message = "Nexus request already running...".to_owned();
+            }
+            return;
+        }
+        let Some(profile_name) = self.mods_profile_name() else {
+            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                dialog.message = "no profile selected".to_owned();
+            }
+            return;
+        };
+        let Some(dialog) = self.nexus_dialog.as_ref() else {
+            return;
+        };
+        let raw = dialog.input.trim().to_owned();
+        let url = if raw.starts_with("nxm://") {
+            raw
+        } else if let Some((domain, mod_id, _)) = parse_nexus_mod_input(&raw) {
+            let Some(file) = dialog.files.get(dialog.selected) else {
+                if let Some(dialog) = self.nexus_dialog.as_mut() {
+                    dialog.message =
+                        "no file selected; press Fetch first (or paste an nxm:// link)".to_owned();
+                }
+                return;
+            };
+            format!("nxm://{domain}/mods/{mod_id}/files/{}", file.file_id)
+        } else {
+            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                dialog.message =
+                    "paste an nxm:// link or Nexus mod URL with a selected file".to_owned();
+            }
+            return;
+        };
+        self.nexus_busy = true;
+        let message = format!("downloading via Nexus for profile '{profile_name}'...");
+        if let Some(dialog) = self.nexus_dialog.as_mut() {
+            dialog.message = message.clone();
+        }
+        self.mods_status = message;
+        let slot = self.nexus_result.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                let value = nxm::handle_nxm(&store, &url, Some(&profile_name))
+                    .map_err(|error| error.to_string())?;
+                if let Some(collection) = value.get("collection") {
+                    let name = collection["name"].as_str().unwrap_or("collection");
+                    let revision = collection["revision"].as_u64().unwrap_or(0);
+                    let installed = collection["mods_installed"].as_u64().unwrap_or(0);
+                    let errors = collection["errors"]
+                        .as_array()
+                        .map(|errors| errors.len())
+                        .unwrap_or(0);
+                    Ok(format!(
+                        "Nexus collection '{}' r{} installed into '{}': {} mod(s) installed, {} error(s)",
+                        name, revision, profile_name, installed, errors
+                    ))
+                } else if let Some(record) = value.get("mod") {
+                    let name = record["name"].as_str().unwrap_or("mod");
+                    let id = record["id"].as_str().unwrap_or("?");
+                    let created = value["created"].as_bool().unwrap_or(false);
+                    let file_name = value["download"]["file_name"]
+                        .as_str()
+                        .unwrap_or("download");
+                    let bytes = value["download"]["bytes"].as_u64().unwrap_or(0);
+                    let mut message = format!(
+                        "Nexus {} mod '{}' ({}) from {} ({}), enabled in '{}'",
+                        if created { "installed" } else { "existing" },
+                        name,
+                        id,
+                        file_name,
+                        format_bytes(bytes),
+                        profile_name
+                    );
+                    if value["fomod_hint"].as_str().is_some() {
+                        message.push_str(
+                            "; FOMOD default options used -- right-click > Configure FOMOD... to change",
+                        );
+                    }
+                    Ok(message)
+                } else {
+                    Ok(format!("Nexus link handled for '{profile_name}'"))
+                }
+            })();
+            let wrapped = result.map(NexusUiResult::Installed);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(wrapped);
+            }
+        });
+    }
+
+    fn move_nexus_selection(&mut self, state: &WindowState, down: bool) {
+        let layout = nexus_layout(state.width, state.height);
+        let Some(dialog) = self.nexus_dialog.as_mut() else {
+            return;
+        };
+        if dialog.files.is_empty() {
+            return;
+        }
+        if down {
+            dialog.selected = (dialog.selected + 1).min(dialog.files.len() - 1);
+        } else {
+            dialog.selected = dialog.selected.saturating_sub(1);
+        }
+        let visible = layout.max_rows.max(1);
+        if dialog.selected < dialog.scroll {
+            dialog.scroll = dialog.selected;
+        } else if dialog.selected >= dialog.scroll + visible {
+            dialog.scroll = dialog.selected + 1 - visible;
+        }
+        let max_scroll = dialog.files.len().saturating_sub(visible);
+        dialog.scroll = dialog.scroll.min(max_scroll);
+    }
+
+    fn handle_nexus_click(&mut self, x: f32, y: f32, state: &WindowState) {
+        let layout = nexus_layout(state.width, state.height);
+        if hit_rect(x, y, layout.fetch) {
+            self.start_nexus_fetch();
+            return;
+        }
+        if hit_rect(x, y, layout.download) {
+            self.start_nexus_download();
+            return;
+        }
+        if hit_rect(x, y, layout.cancel) {
+            self.nexus_dialog = None;
+            self.mods_status = "Nexus download cancelled".to_owned();
+            return;
+        }
+        if x < layout.x
+            || x > layout.x + layout.width
+            || y < layout.list_top
+            || y > layout.list_top + layout.max_rows as f32 * layout.row_height
+        {
+            return;
+        }
+        let Some(dialog) = self.nexus_dialog.as_mut() else {
+            return;
+        };
+        let max_scroll = dialog.files.len().saturating_sub(layout.max_rows);
+        let start = dialog.scroll.min(max_scroll);
+        let row = ((y - layout.list_top) / layout.row_height).floor() as usize;
+        let index = start + row;
+        if row < layout.max_rows && index < dialog.files.len() {
+            dialog.selected = index;
+            dialog.message.clear();
         }
     }
 
@@ -5425,10 +5864,10 @@ impl App {
         let available = (state_width - main_x - 16.0).max(80.0);
         let gap = 6.0f32;
         let min_width = 86.0f32;
-        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 8);
+        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 9);
         let button_width = ((available - gap * (cols - 1) as f32) / cols as f32).min(118.0);
         let mut rects = Vec::new();
-        for index in 0..8 {
+        for index in 0..9 {
             let row = index / cols;
             let col = index % cols;
             let x = main_x + 16.0 + col as f32 * (button_width + gap);
@@ -5443,8 +5882,8 @@ impl App {
         let available = (state_width - main_x - 16.0).max(80.0);
         let gap = 6.0f32;
         let min_width = 86.0f32;
-        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 8);
-        8usize.div_ceil(cols)
+        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 9);
+        9usize.div_ceil(cols)
     }
 
     fn mods_list_top(&self, state_width: f32) -> f32 {
@@ -6042,6 +6481,7 @@ impl App {
             "New Profile...",
             if self.settings.mods_group_by_category { "View: Cat" } else { "View: Order" },
             "Collections...",
+            "Nexus...",
         ];
         for (index, x, y, width, height) in self.mods_button_rects(state.width) {
             ui.rect(x, y, width, height, [0.14, 0.19, 0.25], screen);
@@ -6052,6 +6492,7 @@ impl App {
                 5 if width < 100.0 => "New Prof",
                 6 if width < 96.0 => if self.settings.mods_group_by_category { "Cat" } else { "Order" },
                 7 if width < 110.0 => "Collections",
+                8 if width < 100.0 => "Nexus",
                 _ => raw,
             };
             let max_chars = (((width - 10.0) / 6.5).floor() as usize).max(3);
@@ -6821,6 +7262,118 @@ impl App {
             let (cx, cy, cw, ch) = layout.cancel;
             ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
             ui.text("Cancel", cx + 16.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
+        }
+        if let Some(dialog) = &self.nexus_dialog {
+            let layout = nexus_layout(state.width, state.height);
+            let x = layout.x;
+            let y = layout.y;
+            let width = layout.width;
+            let height = layout.height;
+            let text_chars = |pixel_width: f32, scale: f32| -> usize {
+                ((pixel_width / (scale * 6.3)).floor() as usize).max(4)
+            };
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            let title: String = "Nexus Download"
+                .chars()
+                .take(text_chars(width - 84.0, 1.4))
+                .collect();
+            ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
+            ui.logo(x + width - 42.0, y + 6.0, 28.0, 28.0, screen);
+            let profile = self
+                .profiles
+                .get(self.selected_profile)
+                .map(|profile| format!("{} ({})", profile.name, profile.game))
+                .unwrap_or_else(|| "(no profile)".to_owned());
+            let target: String = format!(
+                "Target profile: {profile} -- nxm:// link or Nexus mod page URL; Fetch lists files, Enter downloads"
+            )
+            .chars()
+            .take(text_chars(width - 32.0, 0.92))
+            .collect();
+            ui.text(&target, x + 16.0, y + 34.0, 0.92, [0.65, 0.72, 0.80], screen);
+            let (fx, fy, fw, fh) = layout.field;
+            ui.rect(fx, fy, fw, fh, [0.055, 0.07, 0.09], screen);
+            let field_chars = text_chars((fw - 10.0).max(20.0), 1.0);
+            if dialog.input.is_empty() {
+                let placeholder: String =
+                    "(nxm:// link or https://www.nexusmods.com/<game>/mods/<id>)"
+                        .chars()
+                        .take(field_chars)
+                        .collect();
+                ui.text(&placeholder, fx + 5.0, fy + 5.0, 1.0, [0.42, 0.48, 0.55], screen);
+            } else {
+                let mut shown: String = dialog
+                    .input
+                    .chars()
+                    .take(field_chars.saturating_sub(1))
+                    .collect();
+                shown.push('_');
+                ui.text(&shown, fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
+            }
+            let max_scroll = dialog.files.len().saturating_sub(layout.max_rows);
+            let start = dialog.scroll.min(max_scroll);
+            if !dialog.files.is_empty() {
+                for row in 0..layout.max_rows {
+                    let position = start + row;
+                    let Some(file) = dialog.files.get(position) else {
+                        break;
+                    };
+                    let row_y = layout.list_top + row as f32 * layout.row_height;
+                    let selected = position == dialog.selected;
+                    if selected {
+                        ui.rect(
+                            x + 12.0,
+                            row_y - 1.0,
+                            width - 24.0,
+                            layout.row_height - 2.0,
+                            [0.20, 0.26, 0.34],
+                            screen,
+                        );
+                    }
+                    let label: String = file
+                        .label
+                        .chars()
+                        .take(text_chars(width - 44.0, 0.96))
+                        .collect();
+                    ui.text(
+                        &label,
+                        x + 16.0,
+                        row_y + 2.0,
+                        0.96,
+                        if selected {
+                            [1.0, 0.94, 0.74]
+                        } else {
+                            [0.80, 0.86, 0.90]
+                        },
+                        screen,
+                    );
+                }
+            }
+            let info = if dialog.message.is_empty() {
+                "paste link/URL; nxm link downloads directly; mod URL fetches files".to_owned()
+            } else {
+                dialog.message.clone()
+            };
+            let info: String = info.chars().take(text_chars(width - 32.0, 0.95)).collect();
+            let info_color = if dialog.message.starts_with("Nexus action failed")
+                || dialog.message.contains("not set")
+            {
+                [1.0, 0.68, 0.52]
+            } else {
+                [0.66, 0.78, 0.86]
+            };
+            ui.text(&info, x + 16.0, y + height - 64.0, 0.95, info_color, screen);
+            let (bx, by, bw, bh) = layout.fetch;
+            ui.rect(bx, by, bw, bh, [0.14, 0.24, 0.30], screen);
+            ui.text("Fetch", bx + 16.0, by + 6.0, 1.0, [0.80, 0.93, 0.98], screen);
+            let (dx, dy, dw, dh) = layout.download;
+            ui.rect(dx, dy, dw, dh, [0.14, 0.30, 0.22], screen);
+            ui.text("Download", dx + 16.0, dy + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
+            let (cx, cy, cw, ch) = layout.cancel;
+            ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
+            ui.text("Cancel", cx + 14.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
         }
         if self.confirm_quit_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
@@ -7968,6 +8521,10 @@ impl ApplicationHandler for App {
             self.args.open_preset = false;
             self.open_preset_dialog();
         }
+        if self.args.open_nexus {
+            self.args.open_nexus = false;
+            self.open_nexus_dialog();
+        }
         self.state = Some(state);
     }
 
@@ -7982,6 +8539,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_play_result();
         self.poll_collections_result();
+        self.poll_nexus_result();
         let now = Instant::now();
         let over_mod_list = if let Some(state) = &self.state {
             self.workspace == Workspace::Mods
@@ -7991,6 +8549,7 @@ impl ApplicationHandler for App {
                 && self.preset_dialog.is_none()
                 && self.fomod_dialog.is_none()
                 && self.mod_drag.is_none()
+                && self.nexus_dialog.is_none()
                 && self.mod_context.is_none()
                 && self.profile_context.is_none()
                 && self.mods_confirm.is_none()
@@ -8132,6 +8691,12 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
+                    if self.nexus_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_nexus_click(x, y, state);
+                        }
+                        return;
+                    }
                     if self.preset_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_preset_click(x, y, state);
@@ -8328,6 +8893,7 @@ impl App {
                                         };
                                     }
                                     7 => self.open_collections_dialog(),
+                                    8 => self.open_nexus_dialog(),
                                     _ => {}
                                 }
                             } else if y >= self.mods_list_top(state.width) {
@@ -8536,6 +9102,18 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.nexus_dialog.is_some() {
+                    let layout = nexus_layout(state.width, state.height);
+                    if let Some(dialog) = self.nexus_dialog.as_mut() {
+                        let max_scroll = dialog.files.len().saturating_sub(layout.max_rows);
+                        if dy < 0.0 {
+                            dialog.scroll = (dialog.scroll + 3).min(max_scroll);
+                        } else if dy > 0.0 {
+                            dialog.scroll = dialog.scroll.saturating_sub(3);
+                        }
+                    }
+                    return;
+                }
                 if self.preset_dialog.is_some() {
                     let layout = preset_layout(state.width, state.height);
                     if let Some(dialog) = self.preset_dialog.as_mut() {
@@ -8646,6 +9224,56 @@ impl App {
                         self.status = "quit cancelled".to_owned();
                     } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
                         event_loop.exit();
+                    }
+                    return;
+                }
+                if self.nexus_dialog.is_some() {
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.nexus_dialog = None;
+                            self.mods_status = "Nexus download cancelled".to_owned();
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            let (is_link, has_files) = self
+                                .nexus_dialog
+                                .as_ref()
+                                .map(|dialog| {
+                                    (
+                                        dialog.input.trim().starts_with("nxm://"),
+                                        !dialog.files.is_empty(),
+                                    )
+                                })
+                                .unwrap_or((false, false));
+                            if is_link || has_files {
+                                self.start_nexus_download();
+                            } else {
+                                self.start_nexus_fetch();
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowUp) => self.move_nexus_selection(state, false),
+                        Key::Named(NamedKey::ArrowDown) => self.move_nexus_selection(state, true),
+                        Key::Named(NamedKey::Tab) => self.start_nexus_fetch(),
+                        Key::Named(NamedKey::Backspace) => {
+                            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                                dialog.input.pop();
+                                dialog.files.clear();
+                                dialog.selected = 0;
+                                dialog.scroll = 0;
+                                dialog.message.clear();
+                            }
+                        }
+                        Key::Character(text)
+                            if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                        {
+                            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                                dialog.input.push_str(text);
+                                dialog.files.clear();
+                                dialog.selected = 0;
+                                dialog.scroll = 0;
+                                dialog.message.clear();
+                            }
+                        }
+                        _ => {}
                     }
                     return;
                 }
@@ -9922,6 +10550,9 @@ fn main() {
         fomod_dialog: None,
         import_dialog: None,
         preset_dialog: None,
+        nexus_dialog: None,
+        nexus_busy: false,
+        nexus_result: std::sync::Arc::new(Mutex::new(None)),
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
@@ -10189,6 +10820,35 @@ mod tests {
         merge_presets(&mut target, &extra);
         assert_eq!(target.len(), 2);
         assert_eq!(target[0].values[0].1, 36.0);
+    }
+
+    #[test]
+    fn nexus_mod_input_parsing_and_layout() {
+        assert_eq!(
+            parse_nexus_mod_input("https://www.nexusmods.com/fallout4/mods/12345?tab=files&file_id=678"),
+            Some(("fallout4".to_owned(), 12345, Some(678)))
+        );
+        assert_eq!(
+            parse_nexus_mod_input("fallout4:12345:678"),
+            Some(("fallout4".to_owned(), 12345, Some(678)))
+        );
+        assert_eq!(
+            parse_nexus_mod_input("cyberpunk2077 12345"),
+            Some(("cyberpunk2077".to_owned(), 12345, None))
+        );
+        assert_eq!(parse_nexus_mod_input("nxm://fallout4/mods/1/files/2"), None);
+        assert_eq!(parse_nexus_mod_input("not a url"), None);
+        let layout = nexus_layout(1280.0, 800.0);
+        assert!(layout.x >= 0.0 && layout.y >= 0.0);
+        assert!(layout.x + layout.width <= 1280.0);
+        assert!(layout.y + layout.height <= 800.0);
+        assert!(hit_rect(layout.fetch.0 + 1.0, layout.fetch.1 + 1.0, layout.fetch));
+        assert!(hit_rect(layout.download.0 + 1.0, layout.download.1 + 1.0, layout.download));
+        assert!(layout.fetch.0 + layout.fetch.2 <= layout.download.0);
+        assert!(layout.download.0 + layout.download.2 <= layout.cancel.0);
+        let small = nexus_layout(400.0, 300.0);
+        assert!(small.x + small.width <= 400.0);
+        assert!(small.y + small.height <= 300.0);
     }
 
     #[test]
