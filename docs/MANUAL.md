@@ -450,6 +450,84 @@ modsmith --json mods add /pad/naar/variants.zip
 - `--data-root` accepteert een relatieve map binnen het archief (met `/` of `\`); paden met `..` of absoluut worden geweigerd. Een onbekende map geeft een duidelijke fout.
 - Zonder `--data-root` kiest ModSmith de beste kandidaat als er geen directe data-indicatoren op de archief-root staan; bij twijfel is de GUI-dialoog de veilige route.
 
+## 7p. Converteren naar CBBE Physics / 3BBB (Convert to Body)
+
+Met **Convert to Body** zet je een body-preset of sliderstand over naar een andere CBBE-afgeleide body-set — bijvoorbeeld van `CBBE Body` met preset `Ess` naar `CBBE Body Physics`, of naar **3BBB/TWB** — en kun je een outfit aan die doelbody conformen. De flow is beschikbaar in de GUI (`File → Convert to Body...`, `Ctrl+Shift+C`) en volledig headless via `studio convert`.
+
+**Wat het doet**
+- **Slider-mapping**: elke bron-slider wordt op naam gemapt naar de doel-set:
+  1. expliciete aliassen (`--map "Bron=Doel"`),
+  2. exacte naam (hoofdletterongevoelig),
+  3. conservatieve genormaliseerde naam (hoofdletters/leestekens genegeerd, alleen als die naam aan beide kanten uniek is).
+- **Invert**: als bron- en doelslider een verschillende `invert`-vlag hebben, wordt de waarde omgezet met `100 - waarde`. GenWeights `big` én `small` gaan mee; heeft de doel-set geen GenWeights, dan worden small-waarden genegeerd; heeft de bron geen GenWeights en de doel-set wel, dan houdt de doel-set de default small-waarden.
+- **Waarschuwingen** in plaats van stil data verliezen:
+  - bron-sliders zonder doelequivalent die een **niet-default** waarde hadden worden met naam gemeld (overgeslagen);
+  - doel-sliders die niet in de bron voorkomen houden hun default en worden met naam gemeld (bijv. extra 3BBB/TWB-sliders);
+  - ongeldige/ dubbele alias-mappings, lage overlap, ontbrekende GenWeights, en sets die op Fusion Girl/Atomic Girl lijken geven duidelijke warnings.
+- **CBBE Body → CBBE Body Physics** heeft dezelfde 84 sliders: 84/84 exact gemapt, 0 warnings (lokaal live geverifieerd met preset Ess). **3BBB/TWB** is CBBE-afgeleid; gelijke sliders lopen automatisch mee, extra sliders houden defaults of krijgen via `--map` een alias. **Fusion Girl / Atomic Girl** hebben een andere topologie en worden **niet** ondersteund; de tool waarschuwt en belooft geen correcte conversie.
+- Het resultaat is een echt gemorpht doelbody-NIF (+ `.tri`, en `_0`-sibling bij GenWeights). Bij installatie als mod gebruikt het de `OutputPath`/`OutputFile` van de doel-set, categorie `OUTFITS & APPEARANCE`, en optioneel gebundelde textures (standaard via dezelfde texture-dir/BA2-resolver als Studio).
+
+**GUI: Convert to Body**
+Start met `File → Convert to Body...` (`Ctrl+Shift+C`) of direct met `studio-gui ... --open-convert`. De bron is de huidige sliderstand (of de mannequin-body als het project geen sliders heeft). De dialoog toont vóór het uitvoeren een live samenvatting: bron → doel, `X/Y slider(s) mapped`, aantal target-defaults, aantal overgeslagen bron-sliders en de eerste warnings.
+
+Velden (met `↑`/`↓`, typen, `←`/`→` en `Enter`):
+1. **Target BodySlide dir** — leeg = huidige projectmap + mannequin-map; voor een 3BBB-installatie in een andere mod vul je hier bijvoorbeeld `<3BBB-mod>/Tools/BodySlide` in en druk je `Enter` (of `F5`) om de sets opnieuw in te lezen.
+2. **Target body set** — `←`/`→` fietst door de gevonden sets; physics/3BBB-sets en `CBBE Body Physics` staan bovenaan. De standaardkeuze is de eerst passende set.
+3. **Action** — `Build target body` of `Conform current outfit`.
+4. **Mod name** — standaard `<target> Converted`; bij body-mode wordt dit als store-mod geïnstalleerd (asset-only, geen plugin). Leeg maken schakelt over op alleen een NIF exporteren.
+5. **Output NIF path** — gebruikt in body-mode wanneer Mod name leeg is (standaard `converted_<target>.nif` in de projectmap).
+6. **Profile to enable** — optioneel; enablet de geïnstalleerde mod in dat profiel.
+7. **Bundle textures** — `[x]` aan/uit; bundelt gerefereerde textures uit `--texture-dir`/`--texture-ba2` en de project-/doelmapbomen.
+8. **CONVERT** — voert de actie uit; **CANCEL**/`Esc` sluit af.
+
+- **Build target body**: mapt de huidige waarden en schrijft het geconverteerde doelbody-NIF/TRI; installeert optioneel de mod en toont daarna het resultaat op de statusregel. Het wijzigt de huidige Studio-preview/het bronproject niet.
+- **Conform current outfit**: gebruikt de huidige outfit-set en de gekozen doelbody-set als referentie; ontbrekende sliderdata wordt als `<outfit>_conform.osd` toegevoegd en de OSP bijgewerkt (project wordt daarna opnieuw geladen). Daarna bouw je de outfit zoals gewoonlijk met **Build Mod.../Batch Build...**. Dit is dezelfde techniek als `File → Conform to Mannequin Body` en `studio conform`, nu met vrije doelbody-keuze.
+- De dialoog is modaal (`↑`/`↓`, `←`/`→`, typen, `Enter`, `F5`, `Esc`); muiskliks eronder worden geblokkeerd.
+
+**CLI (headless/agents)**
+```sh
+CBBE="$HOME/Games/.../Caliente's Beautiful Bodies Enhancer -CBBE-/Tools/BodySlide"
+ESS="$HOME/Games/.../CBBE EXPORT/Tools/BodySlide/SliderPresets/Ess.xml"
+
+# 1. Alleen het mappingsplan bekijken (niets schrijven)
+modsmith --json studio convert --dir "$CBBE" --set "CBBE Body" \
+    --preset Ess --preset-file "$ESS" \
+    --target-set "CBBE Body Physics" --dry-run
+
+# 2. Converteer en schrijf losse NIF/TRI
+modsmith --json studio convert --dir "$CBBE" --set "CBBE Body" \
+    --preset Ess --preset-file "$ESS" \
+    --target-set "CBBE Body Physics" --out /tmp/FemaleBody_1.nif
+
+# 3. Converteer en installeer als mod (met texture-bundeling) in een profiel
+modsmith --json studio convert --dir "$CBBE" --set "CBBE Body" \
+    --preset Ess --preset-file "$ESS" \
+    --target-set "CBBE Body Physics" \
+    --install-mod "CBBE Physics Converted" --profile fallout4 \
+    --asset-dir "$(dirname "$(dirname "$CBBE")")" \
+    --asset-ba2 "$HOME/.local/share/Steam/steamapps/common/Fallout 4/Data/Fallout4 - Textures1.ba2"
+
+# 4. 3BBB/TWB in een andere mod-map, met handmatige aliassen
+modsmith --json studio convert --dir "$CBBE" --set "CBBE Body" --preset Ess --preset-file "$ESS" \
+    --target-dir "$HOME/Games/.../3BBB Physics (CBBE - TWB)/Tools/BodySlide" \
+    --target-set "3BBB" --map "Breasts=Breasts" --map "Nipples=Nipples3BBB" \
+    --out /tmp/3bbb_body.nif --dry-run
+
+# 5. Outfit conformen naar de doelbody (kopie; of --in-place)
+modsmith --json studio convert --mode outfit --dir <outfit-BodySlide-map> --set "JO_Milk_Apron" \
+    --target-dir "$CBBE" --target-set "CBBE Body Physics" --out-dir <nieuwe-projectmap> [--dry-run]
+```
+- `--dry-run` toont het plan/de conform-berekening zonder bestanden of mods te schrijven.
+- Body-mode: `--out <bestand.nif>` en/of `--install-mod <naam>` (met `--profile`, `--asset-dir`, `--asset-ba2`); zonder `--dry-run` is minstens één uitvoer vereist. `--install-mod` schrijft `Data/<OutputPath>/<OutputFile>` via de doel-set (met `.tri`).
+- `--map Source=Target` is herhaalbaar; onbekende of dubbele mappings verschijnen als warnings in `plan.warnings`.
+- Outfit-mode: `--out-dir <map>` maakt een kopie en conformeert die; `--in-place` wijzigt het bronproject; `--max-results`, `--smooth` sturen de conforming. `--out`/`--install-mod`/`--profile` zijn in outfit-mode niet toegestaan (gebruik daarna `studio build`/`studio batch`).
+- JSON bevat in body-mode `plan` (`mapped`, `mapped_count`, `unmapped_source`, `target_defaults`, `warnings`, per slider `source`/`target`/`matched_by`/`invert_adjusted`/`source_value`/`target_value`/`target_small`), `output_report` en/of `installed_mod`; in outfit-mode `report`, `project_dir`, `osd_path`.
+
+**Beperkingen (eerlijk)**
+- Alleen body-sets met dezelfde CBBE-afgeleide topologie (CBBE, CBBE Physics, 3BBB/TWB en vergelijkbare sets) zijn bedoeld; Fusion Girl/Atomic Girl vallen buiten scope. Bij een onbekende set geeft de tool een waarschuwing, maar vervangt geen topologie.
+- Conversie kopieert sliderwaarden en bouwt een nieuw lichaam; het aanpassen van bestaande outfits aan 3BBB/TWB gebeurt via **Conform current outfit** / `--mode outfit` gevolgd door Build/Batch. Fysica-bones/extra bones in 3BBB worden bepaald door de doel-set/NIF zelf.
+- Lokaal is CBBE Body Physics live getest; 3BBB was niet geïnstalleerd, dus 3BBB/TWB-gedrag is met generieke mapping, aliases en unittests afgedekt en niet in-game geverifieerd.
+
 ## 8. Commando-overzicht
 
 ```sh
@@ -474,6 +552,11 @@ modsmith --json collections inspect <slug> [--domain <domein>] [--revision N]
 modsmith --json collections install <slug> --profile <profiel> [--include-optional] [--revision N] [--dry-run]
 modsmith --json collections rules --profile <profiel> [--dry-run]
 modsmith --json nxm handle "<nxm-url>" [--profile <profiel>]
+modsmith --json studio convert --dir <BodySlide-map> --set <bron-set> [--preset N] [--preset-file <xml>] \
+    --target-set <doel-set> [--target-dir <map>] [--map Bron=Doel ...] [--dry-run] \
+    [--out <bestand.nif>] [--install-mod <naam>] [--profile <profiel>] [--asset-dir <map> ...]
+modsmith --json studio convert --mode outfit --dir <outfit-map> --set <outfit-set> \
+    --target-dir <body-map> --target-set <body-set> [--out-dir <map> | --in-place] [--dry-run]
 modsmith --json studio materials scan [--root <map> ...] [--filter <tekst>]
 modsmith --json studio materials inspect --nif <bestand.nif>
 modsmith --json studio materials apply --nif <bron.nif> --replace "*=<materiaal>" \

@@ -293,6 +293,66 @@ enum StudioCommand {
         #[arg(long, default_value_t = 0)]
         smooth: usize,
     },
+    /// Convert a body preset/sliders to another body set (CBBE Physics, 3BBB, ...)
+    Convert {
+        /// Source BodySlide project directory
+        #[arg(long)]
+        dir: PathBuf,
+        /// Source slider set (e.g. "CBBE Body")
+        #[arg(long)]
+        set: String,
+        /// Source preset name (blank = source slider defaults)
+        #[arg(long)]
+        preset: Option<String>,
+        /// Additional source preset XML file (repeatable)
+        #[arg(long = "preset-file")]
+        preset_files: Vec<PathBuf>,
+        /// Override source slider value Name=Percent (repeatable)
+        #[arg(long = "value")]
+        values: Vec<String>,
+        /// Target BodySlide project directory (default: --dir)
+        #[arg(long)]
+        target_dir: Option<PathBuf>,
+        /// Target body slider set (e.g. "CBBE Body Physics" or "3BBB")
+        #[arg(long)]
+        target_set: String,
+        /// Explicit slider mapping Source=Target (repeatable)
+        #[arg(long = "map")]
+        maps: Vec<String>,
+        /// body = build converted target body; outfit = conform source outfit to target body
+        #[arg(long, default_value = "body")]
+        mode: String,
+        /// Body mode: output converted NIF path
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Body mode: install converted body as a store mod under the target set OutputPath
+        #[arg(long)]
+        install_mod: Option<String>,
+        /// Enable the installed mod in this profile (implies --install-mod)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Search directory for textures referenced by the installed mod (repeatable)
+        #[arg(long = "asset-dir")]
+        asset_dirs: Vec<PathBuf>,
+        /// FO4 BA2 archive to search for textures (repeatable)
+        #[arg(long = "asset-ba2")]
+        asset_ba2s: Vec<PathBuf>,
+        /// Outfit mode: copy the conformed project to this directory
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Outfit mode: modify the source project in place
+        #[arg(long)]
+        in_place: bool,
+        /// Outfit mode: nearest reference-body vertices to average
+        #[arg(long, default_value_t = 10)]
+        max_results: usize,
+        /// Outfit mode: smoothing iterations on generated offsets
+        #[arg(long, default_value_t = 0)]
+        smooth: usize,
+        /// Show the slider mapping/plan only; do not build or write files
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Create or append a static Studio project from a clothing NIF (e.g. from another mod)
     ImportClothing {
         /// Output project directory (SliderSets/, ShapeData/, SliderPresets/)
@@ -888,6 +948,95 @@ fn collect_studio_values(
         big.insert(name.trim().to_owned(), value);
     }
     Ok((big, small, preset_used, warnings))
+}
+
+struct ConformOutcome {
+    report: modsmith_studio::morph::ConformReport,
+    project_dir: PathBuf,
+    osd_path: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_conform_project(
+    dir: &std::path::Path,
+    set: &str,
+    body_dir: &std::path::Path,
+    body_set: &str,
+    out_dir: Option<&std::path::Path>,
+    max_results: usize,
+    smooth: usize,
+    dry_run: bool,
+) -> Result<ConformOutcome, AppError> {
+    let sets = slider::load_slider_sets(dir).map_err(|e| CoreError::Other(e.to_string()))?;
+    let found = sets
+        .values()
+        .find(|s| s.name.eq_ignore_ascii_case(set))
+        .ok_or_else(|| CoreError::NotFound(format!("slider set '{set}' not found")))?;
+    let body_sets = slider::load_slider_sets(body_dir)
+        .map_err(|e| CoreError::Other(e.to_string()))?;
+    let body_found = body_sets
+        .values()
+        .find(|s| s.name.eq_ignore_ascii_case(body_set))
+        .ok_or_else(|| CoreError::NotFound(format!("body set '{body_set}' not found")))?;
+    let (new_set, report, osd) = morph::conform_set(
+        dir,
+        found,
+        body_dir,
+        body_found,
+        max_results,
+        smooth,
+    )
+    .map_err(|e| CoreError::Other(e.to_string()))?;
+    let target_root = match out_dir {
+        Some(dest) => {
+            if !dry_run {
+                copy_project_tree(dir, dest)?;
+            }
+            dest.to_path_buf()
+        }
+        None => dir.to_path_buf(),
+    };
+    if dry_run {
+        return Ok(ConformOutcome {
+            report,
+            project_dir: target_root,
+            osd_path: None,
+        });
+    }
+    let mut osd_path_str = None;
+    if !osd.data.is_empty() {
+        let shape_dir = target_root.join("ShapeData").join(
+            if new_set.data_folder.is_empty() {
+                "."
+            } else {
+                new_set.data_folder.as_str()
+            },
+        );
+        let osd_path = shape_dir.join(&report.osd_file);
+        osd.write(&osd_path)
+            .map_err(|e| CoreError::Other(e.to_string()))?;
+        osd_path_str = Some(osd_path.display().to_string());
+        let rel_osp = slider::find_slider_set_file(dir, &found.name)
+            .and_then(|p| p.strip_prefix(dir).ok().map(|r| r.to_path_buf()))
+            .ok_or_else(|| CoreError::Other("cannot locate source OSP file".to_owned()))?;
+        let target_osp = target_root.join(&rel_osp);
+        let text = modsmith_studio::read_text_lossy(&target_osp)
+            .map_err(|e| CoreError::Other(e.to_string()))?;
+        let mut all_sets =
+            slider::parse_slider_sets(&text).map_err(|e| CoreError::Other(e.to_string()))?;
+        for candidate in &mut all_sets {
+            if candidate.name.eq_ignore_ascii_case(&found.name) {
+                *candidate = new_set.clone();
+            }
+        }
+        slider::write_slider_set_file(&target_osp, &all_sets)
+            .map_err(|e| CoreError::Other(e.to_string()))?;
+    }
+    Ok(ConformOutcome {
+        report,
+        project_dir: target_root,
+        osd_path: osd_path_str,
+    })
 }
 
 fn small_sibling_path(big: &std::path::Path) -> PathBuf {
@@ -2199,83 +2348,305 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     )
                     .into());
                 }
+                let body_dir = body_dir.clone().unwrap_or_else(|| dir.clone());
+                let outcome = run_conform_project(
+                    dir,
+                    set,
+                    &body_dir,
+                    body_set,
+                    out_dir.as_deref(),
+                    *max_results,
+                    *smooth,
+                    false,
+                )?;
+                let human = format!(
+                    "conformed '{}' to body '{}': {} slider data record(s), {} new OSD file(s){}",
+                    outcome.report.set,
+                    outcome.report.body_set,
+                    outcome.report.osd_data_records,
+                    usize::from(outcome.osd_path.is_some()),
+                    outcome
+                        .osd_path
+                        .as_ref()
+                        .map(|p| format!(" ({p})"))
+                        .unwrap_or_default()
+                );
+                let mut out = json_output(&serde_json::json!({
+                    "report": outcome.report,
+                    "project_dir": outcome.project_dir.display().to_string(),
+                    "osd_path": outcome.osd_path,
+                }))?;
+                out.human = human;
+                Ok(out)
+            }
+            StudioCommand::Convert {
+                dir,
+                set,
+                preset,
+                preset_files,
+                values,
+                target_dir,
+                target_set,
+                maps,
+                mode,
+                out,
+                install_mod,
+                profile,
+                asset_dirs,
+                asset_ba2s,
+                out_dir,
+                in_place,
+                max_results,
+                smooth,
+                dry_run,
+            } => {
+                let mode_lower = mode.to_ascii_lowercase();
+                if !matches!(mode_lower.as_str(), "body" | "outfit") {
+                    return Err(CoreError::Invalid(format!(
+                        "invalid --mode '{mode}' (use body or outfit)"
+                    ))
+                    .into());
+                }
+                if mode_lower == "outfit" {
+                    if out.is_some() || install_mod.is_some() || profile.is_some() {
+                        return Err(CoreError::Invalid(
+                            "outfit mode uses --out-dir <dir> or --in-place; use --mode body for --out/--install-mod".to_owned(),
+                        )
+                        .into());
+                    }
+                    if !dry_run && out_dir.is_none() && !*in_place {
+                        return Err(CoreError::Invalid(
+                            "pass --out-dir <dir> (copy) or --in-place for outfit conversion".to_owned(),
+                        )
+                        .into());
+                    }
+                    let body_dir = target_dir.clone().unwrap_or_else(|| dir.clone());
+                    let outcome = run_conform_project(
+                        dir,
+                        set,
+                        &body_dir,
+                        target_set,
+                        out_dir.as_deref(),
+                        *max_results,
+                        *smooth,
+                        *dry_run,
+                    )?;
+                    let human = format!(
+                        "{}conformed outfit '{}' to target body '{}': {} slider data record(s){}",
+                        if *dry_run { "(dry-run) " } else { "" },
+                        outcome.report.set,
+                        outcome.report.body_set,
+                        outcome.report.osd_data_records,
+                        outcome
+                            .osd_path
+                            .as_ref()
+                            .map(|p| format!(" ({p})"))
+                            .unwrap_or_default()
+                    );
+                    let mut output = json_output(&serde_json::json!({
+                        "mode": "outfit",
+                        "dry_run": dry_run,
+                        "report": outcome.report,
+                        "project_dir": outcome.project_dir.display().to_string(),
+                        "osd_path": outcome.osd_path,
+                    }))?;
+                    output.human = human;
+                    return Ok(output);
+                }
                 let sets = slider::load_slider_sets(dir)
                     .map_err(|e| CoreError::Other(e.to_string()))?;
                 let found = sets
                     .values()
                     .find(|s| s.name.eq_ignore_ascii_case(set))
                     .ok_or_else(|| CoreError::NotFound(format!("slider set '{set}' not found")))?;
-                let body_dir = body_dir.clone().unwrap_or_else(|| dir.clone());
-                let body_sets = slider::load_slider_sets(&body_dir)
+                let (source_big, source_small, preset_used, preset_warnings) =
+                    collect_studio_values(dir, found, preset.as_deref(), preset_files, values)?;
+                let target_root = target_dir.clone().unwrap_or_else(|| dir.clone());
+                let target_sets = slider::load_slider_sets(&target_root)
                     .map_err(|e| CoreError::Other(e.to_string()))?;
-                let body_found = body_sets
+                let target_found = target_sets
                     .values()
-                    .find(|s| s.name.eq_ignore_ascii_case(body_set))
+                    .find(|s| s.name.eq_ignore_ascii_case(target_set))
                     .ok_or_else(|| {
-                        CoreError::NotFound(format!("body set '{body_set}' not found"))
+                        CoreError::NotFound(format!(
+                            "target slider set '{target_set}' not found in {}",
+                            target_root.display()
+                        ))
                     })?;
-                let (new_set, report, osd) = morph::conform_set(
-                    dir,
+                let aliases = modsmith_studio::convert::parse_aliases(maps)
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let mut plan = modsmith_studio::convert::plan_conversion(
                     found,
-                    &body_dir,
-                    body_found,
-                    *max_results,
-                    *smooth,
+                    &source_big,
+                    &source_small,
+                    target_found,
+                    &aliases,
                 )
                 .map_err(|e| CoreError::Other(e.to_string()))?;
-                let target_root = match out_dir {
-                    Some(dest) => {
-                        copy_project_tree(dir, dest)?;
-                        dest.clone()
+                plan.warnings.extend(preset_warnings);
+                let mod_name = install_mod
+                    .clone()
+                    .or_else(|| profile.as_ref().map(|_| "Studio Converted Body".to_owned()));
+                if *dry_run {
+                    let mut human = plan.describe();
+                    for warning in &plan.warnings {
+                        human.push_str(&format!("\n  warning: {warning}"));
                     }
-                    None => dir.clone(),
-                };
-                let mut osd_path_str = None;
-                if !osd.data.is_empty() {
-                    let shape_dir = target_root
-                        .join("ShapeData")
-                        .join(if new_set.data_folder.is_empty() {
-                            "."
-                        } else {
-                            new_set.data_folder.as_str()
-                        });
-                    let osd_path = shape_dir.join(&report.osd_file);
-                    osd.write(&osd_path)
-                        .map_err(|e| CoreError::Other(e.to_string()))?;
-                    osd_path_str = Some(osd_path.display().to_string());
-                    let rel_osp = slider::find_slider_set_file(dir, &found.name)
-                        .and_then(|p| p.strip_prefix(dir).ok().map(|r| r.to_path_buf()))
-                        .ok_or_else(|| CoreError::Other("cannot locate source OSP file".to_owned()))?;
-                    let target_osp = target_root.join(&rel_osp);
-                    let text = modsmith_studio::read_text_lossy(&target_osp).map_err(|e| CoreError::Other(e.to_string()))?;
-                    let mut all_sets =
-                        slider::parse_slider_sets(&text).map_err(|e| CoreError::Other(e.to_string()))?;
-                    for candidate in &mut all_sets {
-                        if candidate.name.eq_ignore_ascii_case(&found.name) {
-                            *candidate = new_set.clone();
+                    human.push_str("\n(dry-run; nothing written)");
+                    let mut output = json_output(&serde_json::json!({
+                        "mode": "body",
+                        "dry_run": true,
+                        "plan": plan,
+                        "preset": preset_used,
+                        "target_dir": target_root.display().to_string(),
+                    }))?;
+                    output.human = human;
+                    return Ok(output);
+                }
+                if out.is_none() && mod_name.is_none() {
+                    return Err(CoreError::Invalid(
+                        "provide --out <file.nif> and/or --install-mod <name> (or --dry-run to show the mapping plan)".to_owned(),
+                    )
+                    .into());
+                }
+                let mut output_report = serde_json::Value::Null;
+                let mut installed_json = serde_json::Value::Null;
+                let mut extra_warnings: Vec<String> = Vec::new();
+                let mut human_extra = String::new();
+                if let Some(out_path) = out {
+                    let report = modsmith_studio::convert::write_converted_nif(
+                        &target_root,
+                        target_found,
+                        &plan,
+                        out_path,
+                    )
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                    for warning in &report.warnings {
+                        if !plan.warnings.contains(warning) {
+                            extra_warnings.push(warning.clone());
                         }
                     }
-                    slider::write_slider_set_file(&target_osp, &all_sets)
-                        .map_err(|e| CoreError::Other(e.to_string()))?;
+                    human_extra.push_str(&format!(
+                        ", wrote {} file(s) to {}",
+                        report.written_files.len(),
+                        out_path.display()
+                    ));
+                    output_report = serde_json::to_value(&report).map_err(CoreError::from)?;
                 }
-                let human = format!(
-                    "conformed '{}' to body '{}': {} slider data record(s), {} new OSD file(s){}",
-                    report.set,
-                    report.body_set,
-                    report.osd_data_records,
-                    if osd.data.is_empty() { 0 } else { 1 },
-                    osd_path_str
-                        .as_ref()
-                        .map(|p| format!(" ({p})"))
-                        .unwrap_or_default()
-                );
-                let mut out = json_output(&serde_json::json!({
-                    "report": report,
-                    "project_dir": target_root.display().to_string(),
-                    "osd_path": osd_path_str,
+                if let Some(name) = mod_name {
+                    let temp_dir = std::env::temp_dir().join(format!(
+                        "modsmith-studio-convert-{}-{}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0)
+                    ));
+                    let staged_root = temp_dir.join("staged");
+                    let mod_result = (|| -> Result<(serde_json::Value, String), AppError> {
+                        std::fs::create_dir_all(&staged_root).map_err(CoreError::from)?;
+                        let report = modsmith_studio::convert::write_converted_data_files(
+                            &target_root,
+                            target_found,
+                            &plan,
+                            &staged_root,
+                        )
+                        .map_err(|e| CoreError::Other(e.to_string()))?;
+                        for warning in &report.warnings {
+                            if !plan.warnings.contains(warning) {
+                                extra_warnings.push(warning.clone());
+                            }
+                        }
+                        let mut assets_json = serde_json::Value::Null;
+                        if !asset_dirs.is_empty() || !asset_ba2s.is_empty() {
+                            let big_path = PathBuf::from(&report.big_nif);
+                            let bundle = assets::bundle_nif_textures(
+                                &big_path,
+                                &staged_root,
+                                asset_dirs,
+                                asset_ba2s,
+                            )
+                            .map_err(|e| CoreError::Other(e.to_string()))?;
+                            assets_json = serde_json::to_value(&bundle).map_err(CoreError::from)?;
+                        }
+                        let mut files = Vec::new();
+                        collect_files_recursive(&staged_root, &staged_root, &mut files);
+                        files.sort();
+                        let zip_path = temp_dir.join("converted.zip");
+                        let file = std::fs::File::create(&zip_path).map_err(CoreError::from)?;
+                        let mut writer = zip::ZipWriter::new(file);
+                        let options = zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Deflated);
+                        for rel in &files {
+                            writer
+                                .start_file(format!("Data/{rel}"), options)
+                                .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
+                            let mut source = std::fs::File::open(staged_root.join(rel))
+                                .map_err(CoreError::from)?;
+                            std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
+                        }
+                        writer
+                            .finish()
+                            .map_err(|e| CoreError::Other(format!("finish zip: {e}")))?;
+                        let store = Store::open_default()?;
+                        let outcome = store.add_archive(&zip_path, Some(&name))?;
+                        let record = store
+                            .set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))?;
+                        let mut enabled_in = None;
+                        if let Some(profile_name) = profile {
+                            let prof = store.load_profile(profile_name)?;
+                            if !matches!(prof.game.as_str(), "fo4" | "cp2077") {
+                                return Err(CoreError::Invalid(format!(
+                                    "profile '{profile_name}' has an unsupported game"
+                                ))
+                                .into());
+                            }
+                            store.enable_mod(profile_name, &record.id)?;
+                            enabled_in = Some(profile_name.clone());
+                        }
+                        let json = serde_json::json!({
+                            "id": record.id,
+                            "name": record.name,
+                            "category": record.category,
+                            "created": outcome.created,
+                            "enabled_in": enabled_in,
+                            "files": record.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+                            "data_files": report.data_files,
+                            "shapes": report.shapes,
+                            "assets": assets_json,
+                        });
+                        let note = format!(
+                            ", installed mod {} '{}'{}",
+                            record.id,
+                            record.name,
+                            enabled_in
+                                .as_ref()
+                                .map(|p| format!(" and enabled in profile '{p}'"))
+                                .unwrap_or_default()
+                        );
+                        Ok((json, note))
+                    })();
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    let (json, note) = mod_result?;
+                    installed_json = json;
+                    human_extra.push_str(&note);
+                }
+                let mut human = plan.describe();
+                for warning in plan.warnings.iter().chain(extra_warnings.iter()) {
+                    human.push_str(&format!("\n  warning: {warning}"));
+                }
+                human.push_str(&human_extra);
+                let mut output = json_output(&serde_json::json!({
+                    "mode": "body",
+                    "dry_run": false,
+                    "plan": plan,
+                    "preset": preset_used,
+                    "target_dir": target_root.display().to_string(),
+                    "output_report": output_report,
+                    "installed_mod": installed_json,
                 }))?;
-                out.human = human;
-                Ok(out)
+                output.human = human;
+                Ok(output)
             }
             StudioCommand::ImportClothing {
                 out_dir,

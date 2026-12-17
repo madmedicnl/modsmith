@@ -448,6 +448,9 @@ struct Args {
     /// Start with the archive Data-folder chooser open for this archive (Mods workspace)
     #[arg(long)]
     open_archive: Option<PathBuf>,
+    /// Start with the Convert to Body dialog open (Studio workspace)
+    #[arg(long)]
+    open_convert: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -459,6 +462,7 @@ enum MenuAction {
     SaveProjectAs,
     BuildMod,
     BatchBuild,
+    ConvertToBody,
     MaterialSwap,
     ExportNif,
     LoadPreset,
@@ -471,7 +475,7 @@ enum MenuAction {
 }
 
 impl MenuAction {
-    const ALL: [MenuAction; 16] = [
+    const ALL: [MenuAction; 17] = [
         MenuAction::New,
         MenuAction::Open,
         MenuAction::ImportClothing,
@@ -479,6 +483,7 @@ impl MenuAction {
         MenuAction::SaveProjectAs,
         MenuAction::BuildMod,
         MenuAction::BatchBuild,
+        MenuAction::ConvertToBody,
         MenuAction::MaterialSwap,
         MenuAction::ExportNif,
         MenuAction::LoadPreset,
@@ -499,6 +504,7 @@ impl MenuAction {
             MenuAction::SaveProjectAs => "Save Project As...  (Ctrl+Shift+S)",
             MenuAction::BuildMod => "Build Mod...  (Ctrl+B)",
             MenuAction::BatchBuild => "Batch Build...  (Ctrl+Shift+B)",
+            MenuAction::ConvertToBody => "Convert to Body...  (Ctrl+Shift+C)",
             MenuAction::MaterialSwap => "Material Swap...  (Ctrl+M)",
             MenuAction::ExportNif => "Export NIF...  (Ctrl+E)",
             MenuAction::LoadPreset => "Load Preset...  (Ctrl+L)",
@@ -543,6 +549,49 @@ struct BuildDialog {
     profile: String,
     bundle_textures: bool,
     message: String,
+}
+
+#[derive(Clone)]
+struct ConvertDialog {
+    selected: usize,
+    target_dir: String,
+    target_set: String,
+    target_sets: Vec<String>,
+    source_label: String,
+    mode: usize,
+    mod_name: String,
+    out_nif: String,
+    profile: String,
+    bundle_textures: bool,
+    plan: Option<modsmith_studio::convert::ConversionPlan>,
+    preview_error: Option<String>,
+    message: String,
+}
+
+type ConvertSourceData = (
+    slider::SliderSet,
+    BTreeMap<String, f32>,
+    BTreeMap<String, f32>,
+    String,
+);
+
+const CONVERT_FIELD_COUNT: usize = 9;
+const CONVERT_MODE_LABELS: [&str; 2] = ["Build target body", "Conform current outfit"];
+
+impl ConvertDialog {
+    fn field_label(index: usize) -> &'static str {
+        match index {
+            0 => "Target BodySlide dir (blank = current + mannequin dirs; Enter refreshes)",
+            1 => "Target body set (Left/Right cycles; e.g. CBBE Body Physics / 3BBB)",
+            2 => "Action (Left/Right cycles)",
+            3 => "Mod name (body mode; store; blank = NIF only)",
+            4 => "Output NIF path (body mode; used when mod name blank)",
+            5 => "Profile to enable (body mode; Left/Right picks)",
+            6 => "Bundle textures from texture-dir/BA2 (body mode; Enter toggles)",
+            7 => "CONVERT",
+            _ => "CANCEL",
+        }
+    }
 }
 
 const BUILD_FIELD_COUNT: usize = 7;
@@ -2802,6 +2851,21 @@ fn point_in_polygon(x: f32, y: f32, polygon: &[(f32, f32)]) -> bool {
     inside
 }
 
+fn convert_target_set_rank(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("fusion girl") || lower.contains("atomic") {
+        9
+    } else if lower.contains("3bbb") {
+        0
+    } else if lower.contains("physics") {
+        1
+    } else if lower.contains("body") {
+        3
+    } else {
+        5
+    }
+}
+
 fn cycle_dialog_profile(current: &str, profile_names: &[String], direction: i32) -> String {
     let mut options: Vec<String> = Vec::with_capacity(profile_names.len() + 1);
     options.push(String::new());
@@ -2958,6 +3022,7 @@ struct App {
     controls_scroll: usize,
     build_dialog: Option<BuildDialog>,
     batch_dialog: Option<BatchDialog>,
+    convert_dialog: Option<ConvertDialog>,
     material_dialog: Option<MaterialSwapDialog>,
     material_preview_revision: u64,
     layout_dialog: Option<ArchiveLayoutDialog>,
@@ -3403,6 +3468,8 @@ impl App {
             "    preset, on an outfit project it sets the outfit sliders (Up/Down, Enter Load, Esc cancel);".to_owned(),
             "    Browse... opens a path prompt to import a preset .xml into <project>/SliderPresets (no overwrite).".to_owned(),
             "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+Shift+B Batch Build, Ctrl+M Material Swap, Ctrl+E Export NIF".to_owned(),
+            "  Ctrl+Shift+C Convert to Body: 84 CBBE sliders -> CBBE Body Physics/3BBB (exact + normalized + --map aliases),".to_owned(),
+            "    warnings for skipped/unmapped sliders, or Conform current outfit to target body; Fusion Girl/Atomic Girl not supported.".to_owned(),
             "  Materials tab: pick a slot (1), filter/pick a .bgsm/.bgem material (2); click = assign + live 3D preview,".to_owned(),
             "    Enter on APPLY & INSTALL packages swapped NIF + material + textures as a new mod; Esc/CLEAR clears assignments.".to_owned(),
             "    Open it from Studio File > Material Swap... (Ctrl+M), or select a mod in Mods and click Materials...;".to_owned(),
@@ -3500,72 +3567,69 @@ impl App {
             self.status = "no mannequin body loaded (start with --mannequin-set)".to_owned();
             return;
         };
-        let outfit_dir = self.project_dir.clone();
-        let outfit_set = self.session.set().clone();
         let body_dir = mannequin.session.base_dir().to_path_buf();
         let body_set = mannequin.session.set().clone();
-        let (new_set, report, osd) = match modsmith_studio::morph::conform_set(
+        match self.apply_conform_to_body(state, &body_dir, &body_set) {
+            Ok(message) => self.status = message,
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn apply_conform_to_body(
+        &mut self,
+        state: &mut WindowState,
+        body_dir: &Path,
+        body_set: &slider::SliderSet,
+    ) -> Result<String, String> {
+        if self.session.set().shapes.is_empty() || !self.session.source_nif().is_file() {
+            return Err(
+                "nothing to conform yet: File > New + Import Clothing... first".to_owned(),
+            );
+        }
+        let outfit_dir = self.project_dir.clone();
+        let outfit_set = self.session.set().clone();
+        let (new_set, report, osd) = modsmith_studio::morph::conform_set(
             &outfit_dir,
             &outfit_set,
-            &body_dir,
-            &body_set,
+            body_dir,
+            body_set,
             10,
             0,
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                self.status = format!("conform failed: {error}");
-                return;
-            }
-        };
+        )
+        .map_err(|error| format!("conform failed: {error}"))?;
         if osd.data.is_empty() {
-            self.status = "already conformed; no new slider data needed".to_owned();
-            return;
+            return Ok("already conformed; no new slider data needed".to_owned());
         }
         let shape_dir = outfit_dir.join("ShapeData").join(if new_set.data_folder.is_empty() {
             "."
         } else {
             new_set.data_folder.as_str()
         });
-        if let Err(error) = osd.write(&shape_dir.join(&report.osd_file)) {
-            self.status = format!("conform OSD write failed: {error}");
-            return;
-        }
+        osd.write(&shape_dir.join(&report.osd_file))
+            .map_err(|error| format!("conform OSD write failed: {error}"))?;
         let Some(osp_path) = slider::find_slider_set_file(&outfit_dir, &outfit_set.name) else {
-            self.status = "conform failed: source OSP not found".to_owned();
-            return;
+            return Err("conform failed: source OSP not found".to_owned());
         };
-        let text = match modsmith_studio::read_text_lossy(&osp_path) {
-            Ok(text) => text,
-            Err(error) => {
-                self.status = format!("conform OSP read failed: {error}");
-                return;
-            }
-        };
-        let mut all_sets = match slider::parse_slider_sets(&text) {
-            Ok(sets) => sets,
-            Err(error) => {
-                self.status = format!("conform OSP parse failed: {error}");
-                return;
-            }
-        };
+        let text = modsmith_studio::read_text_lossy(&osp_path)
+            .map_err(|error| format!("conform OSP read failed: {error}"))?;
+        let mut all_sets = slider::parse_slider_sets(&text)
+            .map_err(|error| format!("conform OSP parse failed: {error}"))?;
         for candidate in &mut all_sets {
             if candidate.name.eq_ignore_ascii_case(&outfit_set.name) {
                 *candidate = new_set.clone();
             }
         }
-        if let Err(error) = slider::write_slider_set_file(&osp_path, &all_sets) {
-            self.status = format!("conform OSP write failed: {error}");
-            return;
-        }
+        slider::write_slider_set_file(&osp_path, &all_sets)
+            .map_err(|error| format!("conform OSP write failed: {error}"))?;
         let set_name = outfit_set.name.clone();
         self.open_project(state, outfit_dir, Some(&set_name));
-        if !self.status.starts_with("open failed") {
-            self.status = format!(
-                "conformed '{}' to '{}': {} slider data record(s) added ({})",
-                report.set, report.body_set, report.osd_data_records, report.osd_file
-            );
+        if self.status.starts_with("open failed") {
+            return Err(self.status.clone());
         }
+        Ok(format!(
+            "conformed '{}' to '{}': {} slider data record(s) added ({})",
+            report.set, report.body_set, report.osd_data_records, report.osd_file
+        ))
     }
 
     fn do_build_mod(&self) -> Result<String, String> {
@@ -6861,6 +6925,452 @@ impl App {
         };
     }
 
+    fn convert_source_data(&self) -> Result<ConvertSourceData, String> {
+        let (session, preset_name) = if self.session.slider_count() > 0 {
+            let name = self
+                .preset_index
+                .and_then(|index| self.presets.get(index))
+                .map(|preset| preset.name.clone());
+            (&self.session, name)
+        } else if let Some(mannequin) = &self.mannequin
+            && mannequin.session.slider_count() > 0
+        {
+            (&mannequin.session, mannequin.preset_name.clone())
+        } else {
+            return Err(
+                "no source slider values: open a body/outfit project with sliders or load a mannequin body"
+                    .to_owned(),
+            );
+        };
+        let set = session.set().clone();
+        let (big_values, small_values) = session.values_snapshot();
+        let mut big = BTreeMap::new();
+        let mut small = BTreeMap::new();
+        for (index, slider) in set.sliders.iter().enumerate() {
+            if let Some(value) = big_values.get(index) {
+                big.insert(slider.name.clone(), *value);
+            }
+            if set.gen_weights
+                && let Some(value) = small_values.get(index)
+            {
+                small.insert(slider.name.clone(), *value);
+            }
+        }
+        let label = format!(
+            "'{}' ({} slider value(s), {})",
+            set.name,
+            set.sliders.len(),
+            preset_name
+                .as_ref()
+                .map(|name| format!("preset '{name}'"))
+                .unwrap_or_else(|| "current sliders".to_owned())
+        );
+        Ok((set, big, small, label))
+    }
+
+    fn convert_target_dirs(&self, target_dir_text: &str) -> Vec<PathBuf> {
+        let trimmed = target_dir_text.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            return vec![expand_path(trimmed)];
+        }
+        let mut dirs = vec![self.project_dir.clone()];
+        if let Some(mannequin) = &self.mannequin {
+            dirs.push(mannequin.session.base_dir().to_path_buf());
+        }
+        if let Some(dir) = &self.args.mannequin_dir {
+            dirs.push(dir.clone());
+        }
+        let mut seen = std::collections::HashSet::new();
+        dirs.retain(|dir| seen.insert(dir.to_string_lossy().to_ascii_lowercase()));
+        dirs
+    }
+
+    fn discover_convert_target_sets(&self, target_dir_text: &str) -> Vec<(PathBuf, String)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<(PathBuf, String)> = Vec::new();
+        for dir in self.convert_target_dirs(target_dir_text) {
+            let Ok(sets) = slider::load_slider_sets(&dir) else {
+                continue;
+            };
+            for set in sets.values() {
+                if seen.insert(set.name.to_ascii_lowercase()) {
+                    out.push((dir.clone(), set.name.clone()));
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            convert_target_set_rank(&a.1)
+                .cmp(&convert_target_set_rank(&b.1))
+                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+        });
+        out
+    }
+
+    fn find_convert_target_set(
+        &self,
+        target_dir_text: &str,
+        target_name: &str,
+    ) -> Option<(PathBuf, slider::SliderSet)> {
+        for dir in self.convert_target_dirs(target_dir_text) {
+            let Ok(sets) = slider::load_slider_sets(&dir) else {
+                continue;
+            };
+            if let Some(set) = sets
+                .into_values()
+                .find(|set| set.name.eq_ignore_ascii_case(target_name))
+            {
+                return Some((dir, set));
+            }
+        }
+        None
+    }
+
+    fn refresh_convert_dialog_preview(&mut self) {
+        let Some(dialog) = self.convert_dialog.clone() else {
+            return;
+        };
+        let source = self.convert_source_data();
+        let candidates = self.discover_convert_target_sets(&dialog.target_dir);
+        let names: Vec<String> = candidates
+            .iter()
+            .map(|(_, name)| name.clone())
+            .collect();
+        let chosen = candidates
+            .iter()
+            .find(|(_, name)| name.eq_ignore_ascii_case(&dialog.target_set))
+            .cloned()
+            .or_else(|| candidates.first().cloned());
+        let mut plan = None;
+        let mut preview_error = None;
+        if let Ok((source_set, big, small, _)) = &source {
+            if let Some((dir, target_name)) = &chosen {
+                match slider::load_slider_sets(dir)
+                    .ok()
+                    .and_then(|sets| {
+                        sets.into_values()
+                            .find(|set| set.name.eq_ignore_ascii_case(target_name))
+                    }) {
+                    Some(target_set) => match modsmith_studio::convert::plan_conversion(
+                        source_set,
+                        big,
+                        small,
+                        &target_set,
+                        &[],
+                    ) {
+                        Ok(value) => plan = Some(value),
+                        Err(error) => preview_error = Some(error.to_string()),
+                    },
+                    None => {
+                        preview_error = Some(format!("target set '{target_name}' not found"));
+                    }
+                }
+            } else if candidates.is_empty() {
+                preview_error = Some(
+                    "no target body sets found: type a BodySlide project dir in field 0 and press Enter/F5"
+                        .to_owned(),
+                );
+            }
+        } else if let Err(error) = &source {
+            preview_error = Some(error.clone());
+        }
+        if let Some(dialog) = self.convert_dialog.as_mut() {
+            dialog.target_sets = names;
+            if let Some((_, target_name)) = &chosen {
+                dialog.target_set = target_name.clone();
+            } else {
+                dialog.target_set.clear();
+            }
+            if let Ok((_, _, _, label)) = &source {
+                dialog.source_label = label.clone();
+            }
+            dialog.plan = plan;
+            dialog.preview_error = preview_error;
+        }
+    }
+
+    fn open_convert_dialog(&mut self) {
+        self.workspace = Workspace::Studio;
+        self.menu_open = false;
+        self.settings_open = false;
+        self.ensure_profiles_loaded();
+        let source = match self.convert_source_data() {
+            Ok(source) => source,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let candidates = self.discover_convert_target_sets("");
+        let target = candidates
+            .first()
+            .map(|(_, name)| name.clone())
+            .unwrap_or_default();
+        let safe_target: String = target
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+            .collect();
+        let default_mod = if target.is_empty() {
+            "Converted Body".to_owned()
+        } else {
+            format!("{target} Converted")
+        };
+        let out_nif = self
+            .project_dir
+            .join(format!(
+                "converted_{}.nif",
+                if safe_target.is_empty() {
+                    "body"
+                } else {
+                    safe_target.as_str()
+                }
+            ))
+            .display()
+            .to_string();
+        let has_target = !target.is_empty();
+        self.convert_dialog = Some(ConvertDialog {
+            selected: 0,
+            target_dir: String::new(),
+            target_set: target,
+            target_sets: candidates
+                .iter()
+                .map(|(_, name)| name.clone())
+                .collect(),
+            source_label: source.3,
+            mode: 0,
+            mod_name: default_mod,
+            out_nif,
+            profile: String::new(),
+            bundle_textures: true,
+            plan: None,
+            preview_error: None,
+            message: if has_target {
+                String::new()
+            } else {
+                "no target body sets found: type a BodySlide project dir in field 0 and press Enter/F5"
+                    .to_owned()
+            },
+        });
+        self.refresh_convert_dialog_preview();
+        self.status = if has_target {
+            "convert to body: pick target set/action; Enter on field 0 refreshes sets; Esc cancels"
+                .to_owned()
+        } else {
+            "convert to body: no target sets found; set a target BodySlide dir".to_owned()
+        };
+    }
+
+    fn execute_convert_dialog(&mut self, state: &mut WindowState) {
+        let Some(dialog) = self.convert_dialog.clone() else {
+            return;
+        };
+        let target_name = dialog.target_set.trim().to_owned();
+        if target_name.is_empty() {
+            if let Some(dialog) = self.convert_dialog.as_mut() {
+                dialog.message = "no target body set selected".to_owned();
+            }
+            return;
+        }
+        let Some((target_dir, target_set)) =
+            self.find_convert_target_set(&dialog.target_dir, &target_name)
+        else {
+            if let Some(dialog) = self.convert_dialog.as_mut() {
+                dialog.message = format!(
+                    "target set '{target_name}' not found in the target dir/current project/mannequin dir"
+                );
+            }
+            return;
+        };
+        if dialog.mode.min(1) == 1 {
+            match self.apply_conform_to_body(state, &target_dir, &target_set) {
+                Ok(message) => {
+                    self.convert_dialog = None;
+                    self.status = message;
+                }
+                Err(error) => {
+                    if let Some(dialog) = self.convert_dialog.as_mut() {
+                        dialog.message = error.clone();
+                    }
+                    self.status = error;
+                }
+            }
+            return;
+        }
+        let source = match self.convert_source_data() {
+            Ok(source) => source,
+            Err(error) => {
+                if let Some(dialog) = self.convert_dialog.as_mut() {
+                    dialog.message = error;
+                }
+                return;
+            }
+        };
+        let (source_set, source_big, source_small, _) = source;
+        let plan = match modsmith_studio::convert::plan_conversion(
+            &source_set,
+            &source_big,
+            &source_small,
+            &target_set,
+            &[],
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                if let Some(dialog) = self.convert_dialog.as_mut() {
+                    dialog.message = error.to_string();
+                }
+                return;
+            }
+        };
+        let mod_name = dialog.mod_name.trim().to_owned();
+        let out_raw = dialog.out_nif.trim().to_owned();
+        let profile_name = dialog.profile.trim().to_owned();
+        if mod_name.is_empty() && out_raw.is_empty() {
+            if let Some(dialog) = self.convert_dialog.as_mut() {
+                dialog.message = "provide a mod name and/or an output NIF path".to_owned();
+            }
+            return;
+        }
+        if !profile_name.is_empty() && mod_name.is_empty() {
+            if let Some(dialog) = self.convert_dialog.as_mut() {
+                dialog.message =
+                    "enabling a profile requires a mod name (packaged store mod)".to_owned();
+            }
+            return;
+        }
+        let bundle_textures = dialog.bundle_textures;
+        let temp_dir = std::env::temp_dir().join(format!(
+            "modsmith-gui-convert-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let result = (|| -> Result<(String, bool), String> {
+            let mut notes = Vec::new();
+            let mut installed_mod = false;
+            if mod_name.is_empty() {
+                let mut out_path = expand_path(&out_raw);
+                if out_path.extension().is_none() {
+                    out_path = out_path.with_extension("nif");
+                }
+                let report = modsmith_studio::convert::write_converted_nif(
+                    &target_dir,
+                    &target_set,
+                    &plan,
+                    &out_path,
+                )
+                .map_err(|error| error.to_string())?;
+                notes.push(format!(
+                    "wrote {} file(s) to {}",
+                    report.written_files.len(),
+                    out_path.display()
+                ));
+            } else {
+                let staged_root = temp_dir.join("staged");
+                std::fs::create_dir_all(&staged_root).map_err(|error| error.to_string())?;
+                let report = modsmith_studio::convert::write_converted_data_files(
+                    &target_dir,
+                    &target_set,
+                    &plan,
+                    &staged_root,
+                )
+                .map_err(|error| error.to_string())?;
+                if bundle_textures {
+                    let mut search_dirs = self.args.texture_dirs.clone();
+                    for base in [self.project_dir.clone(), target_dir.clone()] {
+                        let mut ancestor = base;
+                        for _ in 0..4 {
+                            search_dirs.push(ancestor.clone());
+                            let Some(parent) = ancestor.parent() else {
+                                break;
+                            };
+                            ancestor = parent.to_path_buf();
+                        }
+                    }
+                    let big_path = PathBuf::from(&report.big_nif);
+                    modsmith_studio::assets::bundle_nif_textures(
+                        &big_path,
+                        &staged_root,
+                        &search_dirs,
+                        &self.args.texture_ba2s,
+                    )
+                    .map_err(|error| format!("texture bundling failed: {error}"))?;
+                }
+                let mut files = Vec::new();
+                collect_files_recursive(&staged_root, &staged_root, &mut files);
+                files.sort();
+                if files.is_empty() {
+                    return Err("nothing was built".to_owned());
+                }
+                let zip_path = temp_dir.join("converted.zip");
+                let file = std::fs::File::create(&zip_path).map_err(|error| error.to_string())?;
+                let mut writer = zip::ZipWriter::new(file);
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                for rel in &files {
+                    writer
+                        .start_file(format!("Data/{rel}"), options)
+                        .map_err(|error| error.to_string())?;
+                    let mut source =
+                        std::fs::File::open(staged_root.join(rel)).map_err(|error| error.to_string())?;
+                    std::io::copy(&mut source, &mut writer).map_err(|error| error.to_string())?;
+                }
+                writer.finish().map_err(|error| error.to_string())?;
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                let outcome = store
+                    .add_archive(&zip_path, Some(&mod_name))
+                    .map_err(|error| error.to_string())?;
+                let record = store
+                    .set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))
+                    .map_err(|error| error.to_string())?;
+                let mut enabled_note = String::new();
+                if !profile_name.is_empty() {
+                    let profile = store
+                        .load_profile(&profile_name)
+                        .map_err(|error| error.to_string())?;
+                    if !matches!(profile.game.as_str(), "fo4" | "cp2077") {
+                        return Err(format!(
+                            "profile '{}' has unsupported game '{}' for converted body install",
+                            profile_name, profile.game
+                        ));
+                    }
+                    store
+                        .enable_mod(&profile_name, &record.id)
+                        .map_err(|error| error.to_string())?;
+                    enabled_note = format!(", enabled in profile '{profile_name}'");
+                }
+                installed_mod = true;
+                notes.push(format!(
+                    "installed mod {} '{}' ({} file(s)){}",
+                    record.id,
+                    record.name,
+                    record.files.len(),
+                    enabled_note
+                ));
+            }
+            Ok((
+                format!("{}; {}", plan.describe(), notes.join(", ")),
+                installed_mod,
+            ))
+        })();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        match result {
+            Ok((message, installed_mod)) => {
+                self.convert_dialog = None;
+                if installed_mod {
+                    self.refresh_mods();
+                }
+                self.status = message;
+            }
+            Err(error) => {
+                if let Some(dialog) = self.convert_dialog.as_mut() {
+                    dialog.message = error.clone();
+                }
+                self.status = error;
+            }
+        }
+    }
+
     fn open_build_dialog(&mut self) {
         self.workspace = Workspace::Studio;
         self.ensure_profiles_loaded();
@@ -7512,6 +8022,7 @@ impl App {
             }
             MenuAction::BuildMod => self.open_build_dialog(),
             MenuAction::BatchBuild => self.open_batch_dialog(),
+            MenuAction::ConvertToBody => self.open_convert_dialog(),
             MenuAction::MaterialSwap => {
                 self.open_material_swap_dialog();
             }
@@ -11105,6 +11616,7 @@ impl App {
             && !self.controls_open
             && self.batch_dialog.is_none()
             && self.build_dialog.is_none()
+            && self.convert_dialog.is_none()
             && self.import_dialog.is_none()
             && self.preset_dialog.is_none()
             && !self.confirm_quit_open
@@ -11575,6 +12087,244 @@ impl App {
                     [1.0, 0.62, 0.48],
                     screen,
                 );
+            }
+        }
+        if let Some(dialog) = &self.convert_dialog {
+            let width = (state.width - 70.0)
+                .clamp(480.0, 880.0)
+                .min((state.width - 12.0).max(300.0));
+            let height = (state.height - 40.0)
+                .clamp(400.0, 430.0)
+                .min((state.height - 12.0).max(300.0));
+            let x = ((state.width - width) * 0.5).max(0.0);
+            let y = ((state.height - height) * 0.5).max(0.0);
+            let text_chars = |pixel_width: f32, scale: f32| -> usize {
+                ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
+            };
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            let title: String = "Convert to Body (CBBE Physics / 3BBB compatible sets)"
+                .chars()
+                .take(text_chars(width - 32.0, 1.4))
+                .collect();
+            ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
+            let hint: String = "UP/DOWN field  |  TYPE edit  |  LEFT/RIGHT cycles set/mode/profile  |  ENTER refresh/next/convert  |  F5 refresh sets  |  ESC cancel"
+                .chars()
+                .take(text_chars(width - 32.0, 0.90))
+                .collect();
+            ui.text(&hint, x + 16.0, y + 32.0, 0.90, [0.65, 0.72, 0.80], screen);
+            let source_line: String = format!(
+                "Source: {}  ->  Target: {}  ({} candidate(s))",
+                dialog.source_label,
+                if dialog.target_set.is_empty() {
+                    "(none)"
+                } else {
+                    dialog.target_set.as_str()
+                },
+                dialog.target_sets.len()
+            )
+            .chars()
+            .take(text_chars(width - 32.0, 0.90))
+            .collect();
+            ui.text(&source_line, x + 16.0, y + 50.0, 0.90, [0.86, 0.78, 0.56], screen);
+            let body_mode = dialog.mode.min(1) == 0;
+            let preview_line = if body_mode {
+                if let Some(plan) = &dialog.plan {
+                    plan.describe()
+                } else {
+                    dialog
+                        .preview_error
+                        .clone()
+                        .unwrap_or_else(|| "no target body set selected".to_owned())
+                }
+            } else {
+                "Conform mode: derives target body slider data for the current outfit; rebuild afterward with Build Mod or Batch Build."
+                    .to_owned()
+            };
+            let preview_line: String = preview_line
+                .chars()
+                .take(text_chars(width - 32.0, 0.88))
+                .collect();
+            let preview_color = if body_mode && dialog.plan.is_none() {
+                [1.0, 0.62, 0.48]
+            } else {
+                [0.68, 0.86, 0.78]
+            };
+            ui.text(&preview_line, x + 16.0, y + 66.0, 0.88, preview_color, screen);
+            if let Some(plan) = &dialog.plan
+                && !plan.warnings.is_empty()
+            {
+                let warning_line: String = format!(
+                    "! {} warning(s): {}",
+                    plan.warnings.len(),
+                    plan.warnings
+                        .iter()
+                        .take(2)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                )
+                .chars()
+                .take(text_chars(width - 32.0, 0.84))
+                .collect();
+                ui.text(&warning_line, x + 16.0, y + 82.0, 0.84, [1.0, 0.76, 0.42], screen);
+                let extra_warning: String = if plan.warnings.len() > 2 {
+                    format!("! +{} more warning(s); see CONVERT result/CLI studio convert --dry-run", plan.warnings.len() - 2)
+                } else {
+                    String::new()
+                }
+                .chars()
+                .take(text_chars(width - 32.0, 0.84))
+                .collect();
+                ui.text(&extra_warning, x + 16.0, y + 96.0, 0.84, [0.92, 0.72, 0.44], screen);
+            }
+            let row_start = y + 114.0;
+            let row_height = ((height - 148.0) / CONVERT_FIELD_COUNT as f32).clamp(22.0, 28.0);
+            for index in 0..CONVERT_FIELD_COUNT {
+                let row_y = row_start + index as f32 * row_height;
+                let selected = dialog.selected == index;
+                if selected {
+                    ui.rect(
+                        x + 10.0,
+                        row_y - 2.0,
+                        width - 20.0,
+                        row_height - 2.0,
+                        [0.20, 0.26, 0.34],
+                        screen,
+                    );
+                }
+                let label: String = ConvertDialog::field_label(index)
+                    .chars()
+                    .take(text_chars(width - 36.0, 0.96))
+                    .collect();
+                let dimmed = !body_mode && (3..=6).contains(&index);
+                let label_color = if selected {
+                    [1.0, 0.92, 0.72]
+                } else if dimmed {
+                    [0.48, 0.54, 0.60]
+                } else if index == 7 {
+                    [0.72, 0.94, 0.80]
+                } else if index == 8 {
+                    [0.92, 0.72, 0.68]
+                } else {
+                    [0.75, 0.82, 0.88]
+                };
+                ui.text(&label, x + 18.0, row_y, 0.96, label_color, screen);
+                if (0..=6).contains(&index) {
+                    let value = match index {
+                        0 => {
+                            if dialog.target_dir.is_empty() {
+                                "(current project + mannequin dirs)".to_owned()
+                            } else {
+                                dialog.target_dir.clone()
+                            }
+                        }
+                        1 => {
+                            if dialog.target_set.is_empty() {
+                                "(none - set target dir and refresh)".to_owned()
+                            } else {
+                                dialog.target_set.clone()
+                            }
+                        }
+                        2 => CONVERT_MODE_LABELS[dialog.mode.min(1)].to_owned(),
+                        3 => dialog.mod_name.clone(),
+                        4 => dialog.out_nif.clone(),
+                        5 => {
+                            if dialog.profile.is_empty() {
+                                "(none)".to_owned()
+                            } else {
+                                dialog.profile.clone()
+                            }
+                        }
+                        _ => {
+                            if dialog.bundle_textures {
+                                "on".to_owned()
+                            } else {
+                                "off".to_owned()
+                            }
+                        }
+                    };
+                    let value_chars = text_chars((width - 44.0).max(20.0), 0.90);
+                    if index == 6 {
+                        let box_text = format!(
+                            "[{}] {}",
+                            if dialog.bundle_textures { "x" } else { " " },
+                            value
+                        );
+                        ui.text(
+                            &box_text,
+                            x + width - 96.0,
+                            row_y,
+                            0.95,
+                            if dimmed {
+                                [0.48, 0.54, 0.60]
+                            } else {
+                                [0.85, 0.92, 0.96]
+                            },
+                            screen,
+                        );
+                        continue;
+                    }
+                    let cycle = matches!(index, 1 | 2 | 5)
+                        || (index == 0 && dialog.target_dir.is_empty());
+                    let shown_value = if dimmed {
+                        "(body mode only)".to_owned()
+                    } else if cycle {
+                        format!("< {value} >")
+                    } else {
+                        value
+                    };
+                    let mut shown: String = if index == 3 && body_mode && dialog.mod_name.trim().is_empty() {
+                        "(NIF only)".to_owned()
+                    } else if index == 4
+                        && body_mode
+                        && dialog.out_nif.trim().is_empty()
+                        && !dialog.mod_name.trim().is_empty()
+                    {
+                        "(mod only)".to_owned()
+                    } else {
+                        shown_value
+                    }
+                    .chars()
+                    .take(value_chars)
+                    .collect();
+                    if selected && !matches!(index, 1 | 2 | 5) && !(index == 0 && dialog.target_dir.is_empty()) {
+                        shown.push('_');
+                    }
+                    ui.rect(
+                        x + 18.0,
+                        row_y + 11.0,
+                        width - 36.0,
+                        16.0,
+                        if dimmed {
+                            [0.085, 0.10, 0.125]
+                        } else {
+                            [0.055, 0.07, 0.09]
+                        },
+                        screen,
+                    );
+                    ui.text(
+                        &shown,
+                        x + 22.0,
+                        row_y + 12.0,
+                        0.90,
+                        if dimmed {
+                            [0.46, 0.52, 0.58]
+                        } else {
+                            [1.0, 0.94, 0.78]
+                        },
+                        screen,
+                    );
+                }
+            }
+            if !dialog.message.is_empty() {
+                let error: String = dialog
+                    .message
+                    .chars()
+                    .take(text_chars(width - 32.0, 0.92))
+                    .collect();
+                ui.text(&error, x + 16.0, y + height - 22.0, 0.92, [1.0, 0.60, 0.46], screen);
             }
         }
         if let Some(dialog) = &self.build_dialog {
@@ -12293,6 +13043,10 @@ impl ApplicationHandler for App {
             self.args.open_batch = false;
             self.open_batch_dialog();
         }
+        if self.args.open_convert {
+            self.args.open_convert = false;
+            self.open_convert_dialog();
+        }
         if self.args.open_materials {
             self.args.open_materials = false;
             self.open_material_swap_dialog();
@@ -12336,6 +13090,7 @@ impl ApplicationHandler for App {
                 && !self.confirm_quit_open
                 && !self.controls_open
                 && self.build_dialog.is_none()
+                && self.convert_dialog.is_none()
                 && self.cursor.x as f32 > self.mods_sidebar_width()
                 && self.cursor.x as f32 <= state.width
                 && (self.cursor.y as f32) >= self.mods_list_top(state.width)
@@ -12518,7 +13273,7 @@ impl App {
                         }
                         return;
                     }
-                    if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() || self.batch_dialog.is_some() {
+                    if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() || self.batch_dialog.is_some() || self.convert_dialog.is_some() {
                         return;
                     }
                     if button == MouseButton::Left {
@@ -13073,7 +13828,7 @@ impl App {
                     }
                     return;
                 }
-                if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.build_dialog.is_some() || self.batch_dialog.is_some() {
+                if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.build_dialog.is_some() || self.batch_dialog.is_some() || self.convert_dialog.is_some() {
                     return;
                 }
                 if self.workspace == Workspace::Mods {
@@ -13353,6 +14108,134 @@ impl App {
                             self.collections_slug.push_str(text);
                         }
                         _ => {}
+                    }
+                    return;
+                }
+                if self.convert_dialog.is_some() {
+                    let mut run_convert = false;
+                    let mut cancel_convert = false;
+                    let mut refresh_convert = false;
+                    let profile_names: Vec<String> =
+                        self.profiles.iter().map(|profile| profile.name.clone()).collect();
+                    let candidates: Vec<String> = self
+                        .convert_dialog
+                        .as_ref()
+                        .map(|dialog| {
+                            self.discover_convert_target_sets(&dialog.target_dir)
+                                .into_iter()
+                                .map(|(_, name)| name)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Some(dialog) = self.convert_dialog.as_mut() {
+                        match &key {
+                            Key::Named(NamedKey::Escape) => cancel_convert = true,
+                            Key::Named(NamedKey::ArrowUp) => {
+                                dialog.selected = dialog.selected.saturating_sub(1);
+                            }
+                            Key::Named(NamedKey::ArrowDown) => {
+                                let previous = dialog.selected;
+                                dialog.selected =
+                                    (dialog.selected + 1).min(CONVERT_FIELD_COUNT - 1);
+                                if previous == 0 {
+                                    refresh_convert = true;
+                                }
+                            }
+                            Key::Named(NamedKey::F5) => refresh_convert = true,
+                            Key::Named(NamedKey::Enter) => match dialog.selected {
+                                0 => {
+                                    refresh_convert = true;
+                                    dialog.selected = 1;
+                                }
+                                1 => refresh_convert = true,
+                                2 => dialog.mode = (dialog.mode + 1) % 2,
+                                3..=5 => dialog.selected += 1,
+                                6 => dialog.bundle_textures = !dialog.bundle_textures,
+                                7 => run_convert = true,
+                                8 => cancel_convert = true,
+                                _ => {}
+                            },
+                            Key::Named(NamedKey::ArrowLeft)
+                            | Key::Named(NamedKey::ArrowRight) => {
+                                let left = matches!(&key, Key::Named(NamedKey::ArrowLeft));
+                                match dialog.selected {
+                                    1 => {
+                                        if candidates.is_empty() {
+                                            refresh_convert = true;
+                                        } else {
+                                            let delta = if left { -1i32 } else { 1 };
+                                            let current = candidates.iter().position(|name| {
+                                                name.eq_ignore_ascii_case(&dialog.target_set)
+                                            });
+                                            let next = match current {
+                                                Some(index) => ((index as i32 + delta)
+                                                    .rem_euclid(candidates.len() as i32))
+                                                    as usize,
+                                                None => {
+                                                    if left {
+                                                        candidates.len() - 1
+                                                    } else {
+                                                        0
+                                                    }
+                                                }
+                                            };
+                                            dialog.target_set = candidates[next].clone();
+                                            refresh_convert = true;
+                                        }
+                                    }
+                                    2 => dialog.mode = (dialog.mode + 1) % 2,
+                                    5 => {
+                                        dialog.profile = cycle_dialog_profile(
+                                            &dialog.profile,
+                                            &profile_names,
+                                            if left { -1 } else { 1 },
+                                        );
+                                    }
+                                    6 => dialog.bundle_textures = !dialog.bundle_textures,
+                                    _ => {}
+                                }
+                            }
+                            Key::Named(NamedKey::Backspace) => match dialog.selected {
+                                0 => {
+                                    dialog.target_dir.pop();
+                                }
+                                3 => {
+                                    dialog.mod_name.pop();
+                                }
+                                4 => {
+                                    dialog.out_nif.pop();
+                                }
+                                5 => {
+                                    dialog.profile.pop();
+                                }
+                                _ => {}
+                            },
+                            Key::Character(text)
+                                if !self.modifiers.control_key()
+                                    && !self.modifiers.alt_key() =>
+                            {
+                                match dialog.selected {
+                                    0 => dialog.target_dir.push_str(text),
+                                    3 => dialog.mod_name.push_str(text),
+                                    4 => dialog.out_nif.push_str(text),
+                                    5 => dialog.profile.push_str(text),
+                                    6 if text == " " => {
+                                        dialog.bundle_textures = !dialog.bundle_textures;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if refresh_convert {
+                        self.refresh_convert_dialog_preview();
+                    }
+                    if cancel_convert {
+                        self.convert_dialog = None;
+                        self.status = "convert cancelled".to_owned();
+                    } else if run_convert {
+                        self.execute_convert_dialog(state);
                     }
                     return;
                 }
@@ -13728,6 +14611,10 @@ impl App {
                             } else {
                                 self.open_build_dialog();
                             }
+                            return;
+                        }
+                        "c" if self.modifiers.shift_key() => {
+                            self.open_convert_dialog();
                             return;
                         }
                         "+" | "=" if self.workspace == Workspace::Mods => {
@@ -14710,6 +15597,7 @@ fn main() {
         controls_scroll: 0,
         build_dialog: None,
         batch_dialog: None,
+        convert_dialog: None,
         material_dialog: None,
         material_preview_revision: 0,
         layout_dialog: None,
