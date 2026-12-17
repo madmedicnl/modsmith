@@ -7,6 +7,7 @@ use clap::Parser;
 use glam::{Mat4, Vec3, Vec4};
 use modsmith_core::loadorder;
 use modsmith_core::store::{ModRecord, Profile, Store};
+use modsmith_core::nexus::{self, NexusClient, NexusUsage};
 use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::AssetResolver;
 use modsmith_studio::dds;
@@ -224,7 +225,7 @@ impl Settings {
     }
 
     fn row_count() -> usize {
-        ACTION_COUNT + 6
+        ACTION_COUNT + 7
     }
 
     fn row_label(index: usize) -> String {
@@ -237,7 +238,8 @@ impl Settings {
                 2 => "Smooth strength".to_owned(),
                 3 => "Inflate/deflate drag scale".to_owned(),
                 4 => "Mods/profiles font size (px)".to_owned(),
-                _ => "Confirm before quitting".to_owned(),
+                5 => "Confirm before quitting".to_owned(),
+                _ => "Nexus API key".to_owned(),
             }
         }
     }
@@ -252,15 +254,19 @@ impl Settings {
                 2 => format!("{:.2}", self.smooth_strength),
                 3 => format!("{:.2}", self.inflate_drag_scale),
                 4 => format!("{:.0} px", self.mods_font_px),
-                _ => if self.confirm_on_quit { "on" } else { "off" }.to_owned(),
+                5 => if self.confirm_on_quit { "on" } else { "off" }.to_owned(),
+                _ => String::new(),
             }
         }
     }
 
     fn adjust_numeric(&mut self, index: usize, direction: f32) {
         let offset = index.saturating_sub(ACTION_COUNT);
-        if offset >= 5 {
+        if offset == 5 {
             self.confirm_on_quit = !self.confirm_on_quit;
+            return;
+        }
+        if offset >= 6 {
             return;
         }
         if offset == 4 {
@@ -426,6 +432,7 @@ enum PromptAction {
     SavePresetAs,
     InstallMod,
     NewProfile,
+    SetNexusKey,
 }
 
 struct Prompt {
@@ -433,6 +440,7 @@ struct Prompt {
     hint: String,
     value: String,
     action: PromptAction,
+    secret: bool,
 }
 
 struct BuildDialog {
@@ -1301,6 +1309,9 @@ struct App {
     mods_sidebar_peek: bool,
     studio_sidebar_pinned: bool,
     studio_sidebar_peek: bool,
+    nexus_key_set: bool,
+    nexus_usage: Option<NexusUsage>,
+    nexus_user: Option<String>,
 }
 
 impl App {
@@ -1692,7 +1703,8 @@ impl App {
             String::new(),
             "FILE / TEXT INPUT".to_owned(),
             "  Type path/name, Backspace deletes, Enter accepts, Esc cancels".to_owned(),
-            "  Settings (File > Settings...): rebind keys with Enter, adjust values with Left/Right".to_owned(),
+            "  Settings (File > Settings...): rebind keys with Enter, adjust values with Left/Right;".to_owned(),
+            "    Nexus API key row opens a masked input and validates/saves it; usage (hourly/daily) is in the bottom bar".to_owned(),
             "  F1 toggles this Controls / Help popup; Up/Down/PgUp/PgDn/wheel scroll it".to_owned(),
         ]
     }
@@ -2088,6 +2100,8 @@ impl App {
     }
 
     fn refresh_mods(&mut self) {
+        self.nexus_key_set = nexus::read_api_key().is_ok();
+        self.nexus_usage = nexus::load_nexus_usage().or_else(nexus::cached_nexus_usage);
         match Store::open_default() {
             Ok(store) => {
                 self.profiles = store.list_profiles().unwrap_or_default();
@@ -2277,6 +2291,7 @@ impl App {
                 hint: "Enter a BodySlide directory (optionally dir::set name)".to_owned(),
                 value: self.project_dir.display().to_string(),
                 action: PromptAction::OpenProject,
+                secret: false,
             }),
             MenuAction::SaveProjectAs => {
                 let default_dest = self
@@ -2293,6 +2308,7 @@ impl App {
                     hint: "Existing destination must be empty; edits are saved into the copy".to_owned(),
                     value: default_dest.display().to_string(),
                     action: PromptAction::SaveProjectAs,
+                    secret: false,
                 })
             }
             MenuAction::ExportNif => {
@@ -2308,6 +2324,7 @@ impl App {
                     hint: "Writes the current morphed/edited NIF (preview mannequin is never exported)".to_owned(),
                     value: self.project_dir.join(format!("export_{stem}.nif")).display().to_string(),
                     action: PromptAction::ExportNif,
+                    secret: false,
                 })
             }
             MenuAction::SavePresetAs => Some(Prompt {
@@ -2315,6 +2332,7 @@ impl App {
                 hint: "Stored in <project>/SliderPresets/<name>.xml".to_owned(),
                 value: self.args.preset_save_name.clone(),
                 action: PromptAction::SavePresetAs,
+                secret: false,
             }),
             _ => None,
         };
@@ -2435,7 +2453,7 @@ impl App {
             return;
         };
         let value = prompt.value.trim().to_owned();
-        if value.is_empty() {
+        if value.is_empty() && prompt.action != PromptAction::SetNexusKey {
             self.status = "empty input".to_owned();
             return;
         }
@@ -2456,6 +2474,52 @@ impl App {
             PromptAction::SavePresetAs => self.save_preset(Some(&value)),
             PromptAction::InstallMod => self.install_mod_archive(&value),
             PromptAction::NewProfile => self.create_profile_from_prompt(&value),
+            PromptAction::SetNexusKey => {
+                if value.is_empty() {
+                    match nexus::clear_api_key() {
+                        Ok(existed) => {
+                            self.nexus_key_set = false;
+                            self.nexus_user = None;
+                            self.status = if existed {
+                                "Nexus API key removed".to_owned()
+                            } else {
+                                "no Nexus API key was stored".to_owned()
+                            };
+                        }
+                        Err(error) => self.status = format!("remove API key failed: {error}"),
+                    }
+                } else {
+                    match nexus::write_api_key(&value) {
+                        Ok(path) => {
+                            self.nexus_key_set = true;
+                            let mut message =
+                                format!("Nexus API key saved to {}", path.display());
+                            match NexusClient::with_api_key(value.clone())
+                                .and_then(|client| client.validate_user())
+                            {
+                                Ok(user) => {
+                                    let name = user
+                                        .name
+                                        .clone()
+                                        .unwrap_or_else(|| format!("user {}", user.user_id));
+                                    self.nexus_user = Some(name.clone());
+                                    message.push_str(&format!(
+                                        "; validated as {name}{}",
+                                        if user.is_premium { " (Premium)" } else { "" }
+                                    ));
+                                }
+                                Err(error) => {
+                                    message.push_str(&format!("; validation failed: {error}"));
+                                }
+                            }
+                            self.nexus_usage = nexus::load_nexus_usage()
+                                .or_else(nexus::cached_nexus_usage);
+                            self.status = message;
+                        }
+                        Err(error) => self.status = format!("save API key failed: {error}"),
+                    }
+                }
+            }
         }
     }
 
@@ -2816,6 +2880,28 @@ impl App {
             && x >= panel_width - 30.0
             && x <= panel_width - 6.0
             && (TITLE_Y - 4.0..=TITLE_Y + 20.0).contains(&y)
+    }
+
+    fn nexus_usage_text(&self) -> String {
+        if !self.nexus_key_set {
+            return "Nexus API: not connected (Settings > Nexus API key)".to_owned();
+        }
+        match &self.nexus_usage {
+            Some(usage) => {
+                let fmt = |remaining: Option<u32>, limit: Option<u32>| match (remaining, limit) {
+                    (Some(r), Some(l)) => format!("{r}/{l}"),
+                    (Some(r), None) => format!("{r}/?"),
+                    (None, Some(l)) => format!("?/{l}"),
+                    (None, None) => "?".to_owned(),
+                };
+                format!(
+                    "Nexus API: hourly {}  daily {}",
+                    fmt(usage.hourly_remaining, usage.hourly_limit),
+                    fmt(usage.daily_remaining, usage.daily_limit)
+                )
+            }
+            None => "Nexus API: key set (no usage yet)".to_owned(),
+        }
     }
 
     fn mod_row_height(&self) -> f32 {
@@ -3355,9 +3441,15 @@ impl App {
             ui.text("no mods loaded from store", mods_panel + 16.0, MODS_LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
         }
         let status = if self.mods_status.is_empty() { "F5: refresh   Tab: Studio   Ctrl+B: Build Mod   F1: controls" } else { self.mods_status.as_str() };
-        let max_chars = ((state.width - 20.0) / 8.0).max(16.0) as usize;
+        let usage = self.nexus_usage_text();
+        let usage_short: String = usage.chars().take(58).collect();
+        let reserved = if state.width > 920.0 { 390.0 } else { 0.0 };
+        let max_chars = ((state.width - 20.0 - reserved) / 8.0).max(16.0) as usize;
         let status: String = status.chars().take(max_chars).collect();
         ui.text(&status, 10.0, state.height - 22.0, 1.15, [0.65, 0.74, 0.80], screen);
+        if reserved > 0.0 {
+            ui.text(&usage_short, state.width - 380.0, state.height - 22.0, 1.05, [0.58, 0.68, 0.75], screen);
+        }
         self.draw_menu_popup(ui, state, screen);
         if let Some(confirm) = self.mods_confirm {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
@@ -3590,9 +3682,15 @@ impl App {
         } else {
             "F1: CONTROLS / HELP     TAB: MODE     ESC: QUIT".to_owned()
         };
-        let max_footer_chars = ((state.width - 20.0) / 8.0).max(16.0) as usize;
+        let usage = self.nexus_usage_text();
+        let usage_short: String = usage.chars().take(58).collect();
+        let reserved = if state.width > 920.0 { 390.0 } else { 0.0 };
+        let max_footer_chars = ((state.width - 20.0 - reserved) / 8.0).max(16.0) as usize;
         let footer: String = footer.chars().take(max_footer_chars).collect();
         ui.text(&footer, 10.0, state.height - 22.0, 1.15, [0.55, 0.62, 0.68], screen);
+        if reserved > 0.0 {
+            ui.text(&usage_short, state.width - 380.0, state.height - 22.0, 1.05, [0.58, 0.68, 0.75], screen);
+        }
         if self.mode == Mode::Edit
             && !self.edit_selection.is_empty()
             && let Some(mesh) = self.current_edit_mesh()
@@ -3734,7 +3832,11 @@ impl App {
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
             ui.text(&prompt.title, x + 16.0, y + 12.0, 1.4, [0.96, 0.96, 0.96], screen);
             ui.rect(x + 16.0, y + 40.0, width - 32.0, 30.0, [0.05, 0.06, 0.08], screen);
-            let mut text_value = prompt.value.clone();
+            let mut text_value = if prompt.secret {
+                "*".repeat(prompt.value.chars().count())
+            } else {
+                prompt.value.clone()
+            };
             if text_value.chars().count() > 78 {
                 text_value = text_value
                     .chars()
@@ -3809,6 +3911,15 @@ impl App {
                 let label = Settings::row_label(index);
                 let value = if Some(index) == self.capturing_binding {
                     "press a key... (Esc cancel)".to_owned()
+                } else if index == ACTION_COUNT + 6 {
+                    if self.nexus_key_set {
+                        match &self.nexus_user {
+                            Some(user) => format!("set ({user}) — Enter to change"),
+                            None => "set — Enter to change".to_owned(),
+                        }
+                    } else {
+                        "not set — Enter to set".to_owned()
+                    }
                 } else {
                     self.settings.row_value(index)
                 };
@@ -4360,6 +4471,7 @@ impl App {
                                                 hint: "Path to .zip / .7z / .rar (FOMOD defaults are applied automatically)".to_owned(),
                                                 value: default,
                                                 action: PromptAction::InstallMod,
+                                                secret: false,
                                             });
                                             self.menu_open = false;
                                         }
@@ -4369,6 +4481,7 @@ impl App {
                                                 hint: "Format: <name> [game]  (game defaults to fo4; e.g. 'mymods fo4')".to_owned(),
                                                 value: "newprofile fo4".to_owned(),
                                                 action: PromptAction::NewProfile,
+                                                secret: false,
                                             });
                                             self.menu_open = false;
                                         }
@@ -4744,9 +4857,18 @@ impl App {
                         Key::Named(NamedKey::Enter) => {
                             if self.settings_selected < ACTION_COUNT {
                                 self.capturing_binding = Some(self.settings_selected);
-                            } else if self.settings_selected >= ACTION_COUNT + 5 {
+                            } else if self.settings_selected == ACTION_COUNT + 5 {
                                 self.settings.confirm_on_quit = !self.settings.confirm_on_quit;
                                 self.save_settings();
+                            } else if self.settings_selected == ACTION_COUNT + 6 {
+                                self.settings_open = false;
+                                self.prompt = Some(Prompt {
+                                    title: "Nexus API key".to_owned(),
+                                    hint: "Type/paste key: Enter saves & validates; empty Enter removes key; Esc cancels".to_owned(),
+                                    value: String::new(),
+                                    action: PromptAction::SetNexusKey,
+                                    secret: true,
+                                });
                             }
                         }
                         Key::Named(NamedKey::ArrowLeft) => {
@@ -5442,6 +5564,8 @@ fn main() {
         .clone()
         .unwrap_or_else(default_settings_path);
     let settings = Settings::load(&settings_path);
+    let nexus_key_set = nexus::read_api_key().is_ok();
+    let nexus_usage = nexus::cached_nexus_usage();
     let dir_for_app = dir.clone();
     let event_loop = EventLoop::new().expect("create event loop");
     let mut app = App {
@@ -5520,6 +5644,9 @@ fn main() {
         mods_sidebar_peek: false,
         studio_sidebar_pinned: true,
         studio_sidebar_peek: false,
+        nexus_key_set,
+        nexus_usage,
+        nexus_user: None,
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();

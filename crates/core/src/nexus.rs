@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config;
@@ -141,6 +143,137 @@ pub fn read_api_key_from(path: &Path) -> Result<String, NexusError> {
     Ok(key)
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NexusUsage {
+    pub hourly_limit: Option<u32>,
+    pub hourly_remaining: Option<u32>,
+    pub hourly_reset: Option<u64>,
+    pub daily_limit: Option<u32>,
+    pub daily_remaining: Option<u32>,
+    pub daily_reset: Option<u64>,
+    pub updated_at: Option<u64>,
+}
+
+static NEXUS_USAGE: OnceLock<Mutex<Option<NexusUsage>>> = OnceLock::new();
+
+fn usage_path() -> Option<PathBuf> {
+    config::config_dir().map(|dir| dir.join("nexus_usage.json"))
+}
+
+pub fn load_nexus_usage() -> Option<NexusUsage> {
+    let path = usage_path()?;
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn cached_nexus_usage() -> Option<NexusUsage> {
+    let lock = NEXUS_USAGE.get_or_init(|| Mutex::new(load_nexus_usage()));
+    lock.lock().ok().and_then(|guard| guard.clone())
+}
+
+fn store_nexus_usage(usage: &NexusUsage) {
+    let lock = NEXUS_USAGE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(usage.clone());
+    }
+    if let Some(path) = usage_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(usage) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+}
+
+fn header_u32(headers: &HeaderMap, name: &str) -> Option<u32> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+}
+
+fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+}
+
+fn apply_usage_headers(headers: &HeaderMap, usage: &mut NexusUsage) -> bool {
+    let mut changed = false;
+    macro_rules! apply {
+        ($field:ident, $name:literal, $parser:ident) => {
+            if let Some(value) = $parser(headers, $name) {
+                if usage.$field != Some(value) {
+                    usage.$field = Some(value);
+                    changed = true;
+                }
+            }
+        };
+    }
+    apply!(hourly_limit, "x-rl-hourly-limit", header_u32);
+    apply!(hourly_remaining, "x-rl-hourly-remaining", header_u32);
+    apply!(hourly_reset, "x-rl-hourly-reset", header_u64);
+    apply!(daily_limit, "x-rl-daily-limit", header_u32);
+    apply!(daily_remaining, "x-rl-daily-remaining", header_u32);
+    apply!(daily_reset, "x-rl-daily-reset", header_u64);
+    changed
+}
+
+fn record_usage_headers(headers: &HeaderMap) {
+    let mut usage = cached_nexus_usage().unwrap_or_default();
+    if apply_usage_headers(headers, &mut usage) {
+        usage.updated_at = Some(config::now_unix());
+        store_nexus_usage(&usage);
+    }
+}
+
+/// Save a Nexus API key (trimmed) to `<config>/nexus_api_key` with mode 0600.
+pub fn write_api_key(api_key: &str) -> Result<PathBuf, NexusError> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(NexusError::Api("Nexus API key is empty".to_owned()));
+    }
+    if key.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(NexusError::Api("Nexus API key contains whitespace or control characters".to_owned()));
+    }
+    let path = config::nexus_api_key_path()
+        .ok_or_else(|| NexusError::MissingKey("(config dir unknown)".to_owned()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = options.open(&path)?;
+        file.write_all(key.as_bytes())?;
+        file.write_all(b"\n")?;
+        let permissions = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&path, permissions)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, format!("{key}\n"))?;
+    }
+    Ok(path)
+}
+
+/// Remove the stored Nexus API key file; returns whether a file existed.
+pub fn clear_api_key() -> Result<bool, NexusError> {
+    let Some(path) = config::nexus_api_key_path() else {
+        return Ok(false);
+    };
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(NexusError::Io(error)),
+    }
+}
+
 pub struct NexusClient {
     http: reqwest::blocking::Client,
     api_key: String,
@@ -150,6 +283,7 @@ impl NexusClient {
     pub fn with_api_key(api_key: String) -> Result<Self, NexusError> {
         let http = reqwest::blocking::Client::builder()
             .user_agent(format!("{APPLICATION_NAME}/{APPLICATION_VERSION}"))
+            .timeout(Duration::from_secs(15))
             .build()?;
         Ok(Self { http, api_key })
     }
@@ -174,6 +308,7 @@ impl NexusClient {
             }
             match request.send() {
                 Ok(response) => {
+                    record_usage_headers(response.headers());
                     let status = response.status();
                     if status.is_success() {
                         return Ok(response);
@@ -268,6 +403,7 @@ impl NexusClient {
                 .json(&payload);
             match request.send() {
                 Ok(response) => {
+                    record_usage_headers(response.headers());
                     let status = response.status();
                     let text = response.text().unwrap_or_default();
                     if !status.is_success() {
@@ -388,5 +524,31 @@ impl NexusClient {
         drop(file);
         std::fs::rename(&part, dest)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use reqwest::header::HeaderValue;
+
+    #[test]
+    fn parses_rate_limit_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-rl-hourly-limit", HeaderValue::from_static("100"));
+        headers.insert("x-rl-hourly-remaining", HeaderValue::from_static("87"));
+        headers.insert("x-rl-hourly-reset", HeaderValue::from_static("1700000000"));
+        headers.insert("x-rl-daily-limit", HeaderValue::from_static("2500"));
+        headers.insert("x-rl-daily-remaining", HeaderValue::from_static("1234"));
+        headers.insert("x-rl-daily-reset", HeaderValue::from_static("1700086400"));
+        let mut usage = NexusUsage::default();
+        assert!(apply_usage_headers(&headers, &mut usage));
+        assert_eq!(usage.hourly_limit, Some(100));
+        assert_eq!(usage.hourly_remaining, Some(87));
+        assert_eq!(usage.hourly_reset, Some(1_700_000_000));
+        assert_eq!(usage.daily_limit, Some(2500));
+        assert_eq!(usage.daily_remaining, Some(1234));
+        assert_eq!(usage.daily_reset, Some(1_700_086_400));
+        assert!(!apply_usage_headers(&headers, &mut usage));
     }
 }

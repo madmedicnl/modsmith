@@ -415,6 +415,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Mods-toolbar uitgebreid met `Add Mod...` en `New Profile...` (6 knoppen). `Add Mod...` opent een padprompt en roept `Store::add_archive` aan (bestaande mod hergebruikt; FOMOD-defaults worden gemeld); daarna `refresh_mods`. `New Profile...` parset `<naam> [game]` (default fo4), roept `Store::create_profile` aan en selecteert het nieuwe profiel.
 - PromptAction/Prompt-modal uitgebreid met InstallMod/NewProfile; foutmeldingen in `mods_status`. Nog niet: mods verwijderen, collecties/downloads en volgorde/categorie in GUI.
 
+### Fase 4 — resultaten (deel 46: Nexus API-key in Settings + hourly/daily usage-counter)
+- Core (`nexus.rs`): `NexusUsage` + persistent `nexus_usage.json` in configdir; `record_usage_headers` leest `X-RL-Hourly/Daily-Limit/Remaining/Reset` bij elke v1- en GraphQL-respons en werkt cache+busy bij; `write_api_key` schrijft naar `<config>/nexus_api_key` met mode 0600 (weigert lege/whitespace/control keys), `clear_api_key` verwijdert; `NexusClient` timeout 15s. Unittest voor header-parsing. Live `nexus status` gevuld: hourly 2000/2000, daily 20000/20000.
+- GUI: Settings-rij `Nexus API key` opent gemaskeerde prompt (`secret`); Enter slaat op, valideert via `validate_user` en meldt naam/Premium; lege Enter verwijdert sleutel; API-key-status (`set (naam)`/`not set`) in Settings. Nexus usage-counter rechtsonder in zowel Mods als Studio (`hourly r/l  daily r/l`, `not connected`, of `key set (no usage yet)`); Mods `F5` herlaadt uit bestand. Controls/help en docs bijgewerkt.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
