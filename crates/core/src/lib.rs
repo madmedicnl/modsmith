@@ -12,4 +12,5 @@ pub mod loadorder;
 pub mod nexus;
 pub mod nxm;
 pub mod plugins;
+pub mod portability;
 pub mod store;

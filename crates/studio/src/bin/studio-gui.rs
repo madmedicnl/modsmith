@@ -14,6 +14,7 @@ use modsmith_core::download;
 use modsmith_core::fomod::FomodStep;
 use modsmith_core::nexus::{self, NexusClient, NexusUsage};
 use modsmith_core::nxm;
+use modsmith_core::portability::{self, ImportProfileOptions};
 use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::AssetResolver;
 use modsmith_studio::dds;
@@ -451,6 +452,12 @@ struct Args {
     /// Start with the Convert to Body dialog open (Studio workspace)
     #[arg(long)]
     open_convert: bool,
+    /// Start with the Export Profile path prompt open (Mods workspace)
+    #[arg(long)]
+    open_profile_export: bool,
+    /// Start with the Import Profile path prompt open (Mods workspace)
+    #[arg(long)]
+    open_profile_import: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -527,6 +534,8 @@ enum PromptAction {
     ImportPreset,
     InstallMod,
     NewProfile,
+    ExportProfile,
+    ImportProfile,
     SetNexusKey,
     SetFo4GamePath,
     SetFo4PrefixPath,
@@ -1169,6 +1178,8 @@ enum ModsConfirm {
     Purge,
     RemoveMod(String),
     DeleteProfile(String),
+    ExportProfileOverwrite(PathBuf),
+    ImportProfileOverwrite(PathBuf),
 }
 
 enum ModsRow {
@@ -3514,7 +3525,7 @@ impl App {
             "    click the [x] checkbox to enable/disable; drag an enabled mod row up/down within its category to".to_owned(),
             "    reorder load order (green drop line, Esc cancels); right-click a mod for actions; hovering the".to_owned(),
             "    mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
-            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus / Materials; (Materials opens the separate Materials tab)".to_owned(),
+            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus / Materials / Export / Import; (Export/Import = self-contained profile archive for Steam Deck)".to_owned(),
             "    Add Mod on an ambiguous archive opens Select Data folder (multiple candidate roots; Up/Down, Enter installs, Esc cancels);".to_owned(),
             "    CLI: mods roots <archive> lists candidates, mods add <archive> --data-root \"<path>\" picks one.".to_owned(),
             "    View: Load Order/Category toggles category grouping vs flat load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
@@ -6920,6 +6931,152 @@ impl App {
         };
     }
 
+    fn open_export_profile_prompt(&mut self) {
+        let profile = self
+            .mods_profile_name()
+            .unwrap_or_else(|| "profile".to_owned());
+        let default = std::env::var("HOME")
+            .map(|home| format!("{home}/{profile}-modsmith.zip"))
+            .unwrap_or_else(|_| format!("{profile}-modsmith.zip"));
+        self.prompt = Some(Prompt {
+            title: "Export profile for Steam Deck".to_owned(),
+            hint: "Writes a self-contained ModSmith archive with mods, profile order and collection state".to_owned(),
+            value: default,
+            action: PromptAction::ExportProfile,
+            secret: false,
+        });
+        self.menu_open = false;
+    }
+
+    fn open_import_profile_prompt(&mut self) {
+        let default = if let Ok(home) = std::env::var("HOME") {
+            format!("{home}/Downloads/")
+        } else {
+            String::new()
+        };
+        self.prompt = Some(Prompt {
+            title: "Import ModSmith profile archive".to_owned(),
+            hint: "Path to a profile archive (.zip) exported by ModSmith; existing profile/mods need confirmation".to_owned(),
+            value: default,
+            action: PromptAction::ImportProfile,
+            secret: false,
+        });
+        self.menu_open = false;
+    }
+
+    fn export_profile_to(&mut self, path: &Path, overwrite: bool) {
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.mods_status = "no profile selected".to_owned();
+            return;
+        };
+        let result = (|| -> Result<Option<String>, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            match portability::export_profile(&store, &profile_name, path, overwrite) {
+                Ok(report) => Ok(Some(format!(
+                    "exported profile '{}' to {}: {} mod(s), {} file(s), {:.1} MB{}",
+                    report.profile,
+                    report.archive,
+                    report.mods,
+                    report.files,
+                    report.bytes as f64 / (1024.0 * 1024.0),
+                    if report.collection {
+                        format!(
+                            ", collection '{}' ({})",
+                            report.collection_name.as_deref().unwrap_or("?"),
+                            report.collection_slug.as_deref().unwrap_or("?")
+                        )
+                    } else {
+                        String::new()
+                    }
+                ))),
+                Err(modsmith_core::error::Error::Conflict(message)) if !overwrite => {
+                    self.mods_confirm = Some(ModsConfirm::ExportProfileOverwrite(
+                        path.to_path_buf(),
+                    ));
+                    self.mods_status = format!("{message}; press Y/Enter to overwrite");
+                    Ok(None)
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        })();
+        if let Ok(Some(message)) = result {
+            self.mods_status = message;
+        } else if let Err(error) = result {
+            self.mods_status = format!("export failed: {error}");
+        }
+    }
+
+    fn import_profile_from(&mut self, path: &Path, overwrite: bool) {
+        let result = (|| -> Result<Option<String>, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            match portability::import_profile(
+                &store,
+                path,
+                &ImportProfileOptions {
+                    name: None,
+                    overwrite,
+                    dry_run: false,
+                    apply_ini_tweaks: true,
+                    prefix_path: None,
+                },
+            ) {
+                Ok(report) => {
+                    let mut message = format!(
+                        "imported profile '{}' ({}): {} mod(s) ({} new, {} reused, {} overwritten){}",
+                        report.profile,
+                        report.game,
+                        report.mods_total,
+                        report.mods_imported,
+                        report.mods_reused,
+                        report.mods_overwritten,
+                        if report.collection_restored { ", collection state restored" } else { "" }
+                    );
+                    if !report.ini_tweaks_applied.is_empty() {
+                        message.push_str(&format!(
+                            ", {} INI tweak file(s) applied",
+                            report.ini_tweaks_applied.len()
+                        ));
+                    }
+                    if !report.warnings.is_empty() {
+                        message.push_str(&format!("; warning: {}", report.warnings.join(" | ")));
+                    }
+                    message.push_str(" -- run Deploy (and Sync Plugins for FO4)");
+                    Ok(Some(message))
+                }
+                Err(modsmith_core::error::Error::Conflict(message)) if !overwrite => {
+                    self.mods_confirm = Some(ModsConfirm::ImportProfileOverwrite(
+                        path.to_path_buf(),
+                    ));
+                    self.mods_status = format!("{message}; press Y/Enter to overwrite");
+                    Ok(None)
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        })();
+        self.refresh_mods();
+        self.refresh_collections_data();
+        if let Ok(Some(message)) = &result {
+            let imported_name = message
+                .strip_prefix("imported profile '")
+                .and_then(|rest| rest.split('\'').next())
+                .unwrap_or("")
+                .to_owned();
+            if let Some(index) = self
+                .profiles
+                .iter()
+                .position(|profile| profile.name == imported_name)
+            {
+                self.selected_profile = index;
+                self.selected_mod = None;
+                self.mod_scroll = 0;
+                self.remember_selected_profile();
+            }
+            self.mods_status = message.clone();
+        } else if let Err(error) = result {
+            self.mods_status = format!("import failed: {error}");
+        }
+    }
+
     fn deploy_profile(&mut self) {
         let Some(profile_name) = self.mods_profile_name() else {
             self.mods_status = "no profile selected".to_owned();
@@ -8436,6 +8593,14 @@ impl App {
             }
             PromptAction::InstallMod => self.begin_install_mod_archive(&expand_path(&value)),
             PromptAction::NewProfile => self.create_profile_from_prompt(&value),
+            PromptAction::ExportProfile => {
+                let path = expand_path(&value);
+                self.export_profile_to(&path, false);
+            }
+            PromptAction::ImportProfile => {
+                let path = expand_path(&value);
+                self.import_profile_from(&path, false);
+            }
             PromptAction::SetFo4GamePath => {
                 if value.is_empty() {
                     self.game_paths.fo4_game_path = None;
@@ -8928,7 +9093,7 @@ impl App {
         let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 10);
         let button_width = ((available - gap * (cols - 1) as f32) / cols as f32).min(118.0);
         let mut rects = Vec::new();
-        for index in 0..10 {
+        for index in 0..12 {
             let row = index / cols;
             let col = index % cols;
             let x = main_x + 16.0 + col as f32 * (button_width + gap);
@@ -8944,7 +9109,7 @@ impl App {
         let gap = 6.0f32;
         let min_width = 86.0f32;
         let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 10);
-        10usize.div_ceil(cols)
+        12usize.div_ceil(cols)
     }
 
     fn mods_list_top(&self, state_width: f32) -> f32 {
@@ -9829,10 +9994,12 @@ impl App {
             "Collections...",
             "Nexus...",
             "Materials...",
+            "Export...",
+            "Import...",
         ];
         let collection_warning_count = self.collection_warning_lines().len();
         for (index, x, y, width, height) in self.mods_button_rects(state.width) {
-            let warning_button = index == 7 && collection_warning_count > 0;
+            let warning_button = index == 9 && collection_warning_count > 0;
             ui.rect(
                 x,
                 y,
@@ -9851,10 +10018,10 @@ impl App {
                 4 if width < 100.0 => "Add Mod",
                 5 if width < 100.0 => "New Prof",
                 6 if width < 110.0 => if self.settings.mods_group_by_category { "Load Order" } else { "Category" },
-                7 if warning_button && width < 110.0 => "Coll [!]",
-                7 if width < 110.0 => "Collections",
-                8 if width < 100.0 => "Nexus",
-                9 if width < 110.0 => "Materials",
+                9 if warning_button && width < 110.0 => "Coll [!]",
+                9 if width < 110.0 => "Collections",
+                10 if width < 100.0 => "Nexus",
+                11 if width < 110.0 => "Materials",
                 _ => raw,
             };
             let max_chars = (((width - 10.0) / 6.5).floor() as usize).max(3);
@@ -10187,6 +10354,16 @@ impl App {
                     "Delete profile?".to_owned(),
                     format!("Deletes profile '{name}'; purge it first if it is deployed."),
                     "ENTER / Y = DELETE       ESC / N = CANCEL",
+                ),
+                ModsConfirm::ExportProfileOverwrite(path) => (
+                    "Overwrite profile archive?".to_owned(),
+                    format!("Existing file will be replaced: {}", path.display()),
+                    "ENTER / Y = OVERWRITE    ESC / N = CANCEL",
+                ),
+                ModsConfirm::ImportProfileOverwrite(path) => (
+                    "Replace existing profile/mods?".to_owned(),
+                    format!("Import will overwrite conflicting items from: {}", path.display()),
+                    "ENTER / Y = IMPORT       ESC / N = CANCEL",
                 ),
             };
             let title_chars = (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor()
@@ -13262,6 +13439,16 @@ impl ApplicationHandler for App {
             self.args.open_materials = false;
             self.open_material_swap_dialog();
         }
+        if self.args.open_profile_export {
+            self.args.open_profile_export = false;
+            self.workspace = Workspace::Mods;
+            self.open_export_profile_prompt();
+        }
+        if self.args.open_profile_import {
+            self.args.open_profile_import = false;
+            self.workspace = Workspace::Mods;
+            self.open_import_profile_prompt();
+        }
         if let Some(path) = self.args.open_archive.take() {
             self.workspace = Workspace::Mods;
             self.refresh_mods();
@@ -13686,6 +13873,8 @@ impl App {
                                     9 => {
                                         self.open_material_swap_dialog();
                                     }
+                                    10 => self.open_export_profile_prompt(),
+                                    11 => self.open_import_profile_prompt(),
                                     _ => {}
                                 }
                             } else if y >= self.mods_list_top(state.width) {
@@ -14950,6 +15139,12 @@ impl App {
                                 ModsConfirm::Purge => self.purge_profile(),
                                 ModsConfirm::RemoveMod(mod_id) => self.remove_mod_confirmed(&mod_id),
                                 ModsConfirm::DeleteProfile(name) => self.delete_profile_confirmed(&name),
+                                ModsConfirm::ExportProfileOverwrite(path) => {
+                                    self.export_profile_to(&path, true);
+                                }
+                                ModsConfirm::ImportProfileOverwrite(path) => {
+                                    self.import_profile_from(&path, true);
+                                }
                             }
                         }
                         return;

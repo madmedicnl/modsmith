@@ -547,6 +547,45 @@ modsmith --json studio convert --mode outfit --dir <outfit-BodySlide-map> --set 
 - Conversie kopieert sliderwaarden en bouwt een nieuw lichaam; het aanpassen van bestaande outfits aan 3BBB/TWB gebeurt via **Conform current outfit** / `--mode outfit` gevolgd door Build/Batch. Fysica-bones/extra bones in 3BBB worden bepaald door de doel-set/NIF zelf.
 - Lokaal is CBBE Body Physics live getest; 3BBB was niet geïnstalleerd, dus 3BBB/TWB-gedrag is met generieke mapping, aliases en unittests afgedekt en niet in-game geverifieerd.
 
+## 7q. Zelfstandig ModSmith-profielarchief (export/import voor Steam Deck)
+
+Met **Export** maak je één zelfstandig `.zip`-archief van een compleet profiel, bedoeld om op een andere machine (bijvoorbeeld een Steam Deck) met **Import** terug te zetten. Het archief bevat:
+
+- `modsmith-profile.json` met schema/kind, exporttijd, het profiel (naam, game, exacte modvolgorde), de volledige `ModRecord`-metadata van alle ingeschakelde mods (namen, categorieën, Nexus-referenties, FOMOD-keuzes, deploy-roots, bestandshashes) en de collectiestate indien aanwezig (collectie-manifest, `modRules`/`pluginRules`, `load_order`/`fbLoadOrders`, warnings, tools, INI-tweaks).
+- `mods/<mod-id>/root/...` met de werkelijke bestandsinhoud van elke ingeschakelde mod, inclusief mixed-layout `source_path`-bestanden (bijv. F4SE `Data/` + game-root-bestanden). Alleen de gedeployde/geconfigureerde `root`-inhoud wordt meegenomen; `raw/` (FOMOD-bron) en downloads niet.
+
+**CLI**
+
+```sh
+# Export (bestaand archief alleen overschrijven met --yes)
+modsmith --json profiles export fallout4 --out ~/fallout4-modsmith.zip [--yes]
+
+# Import (dry-run toont alleen het plan; bestaande profiel/mods overschrijven vereist --yes)
+modsmith --json profiles import ~/fallout4-modsmith.zip [--name steamdeck] [--dry-run] [--yes] \
+    [--prefix-path <Proton-prefix>] [--skip-ini-tweaks]
+```
+
+- `profiles export` schrijft atomisch (`.part`-bestand + rename), weigert een bestaand uitvoerpad zonder `--yes`, en meldt onvolledige of gewijzigde profielen (ontbrekende mod/bestand of bestandsinhoud die niet meer overeenkomt met de vastgelegde SHA-256) als fout. Het JSON-rapport bevat `profile`, `game`, `archive`, `mods`, `files`, `bytes`, `collection`, `collection_slug`/`collection_name` en `warnings`.
+- `profiles import` valideert eerst het hele archief (schema/kind, veilige paden zonder traversal/symlinks, verwachte bestanden aanwezig, groottes en SHA-256-checksums tegen de metadata) in een tijdelijke map onder de store, vóórdat bestaande data wordt aangeraakt. Mods met exact dezelfde metadata + bestanden worden hergebruikt; afwijkende bestaande mods of een bestaand profiel geven een `conflict` (exitcode 4) tenzij `--yes`. Met `--name` importeer je onder een andere profielnaam (collectiestate verhuist mee). Het JSON-rapport bevat `profile`, `game`, `profile_replaced`, `mods_imported`, `mods_reused`, `mods_overwritten`, `mods_total`, `files`, `bytes`, `collection_restored`, `ini_tweaks_applied`, `warnings`.
+- Collection INI-tweaks (FO4) worden na import opnieuw toegepast op de Proton-prefix van de doelmachine (`--prefix-path`, of automatisch via Settings/`game_paths.json`/Steam); zonder gevonden prefix blijven ze in de collectiestate staan met een warning. `--skip-ini-tweaks` slaat toepassen over.
+- **Wat import niet doet**: deployen of `Plugins.txt` synchroniseren en gamepaden/prefixpaden overschrijven. Draai daarna op de Deck `modsmith deploy --profile <naam>` en voor Fallout 4 `modsmith plugins sync --profile <naam>` (of gebruik de knoppen **Deploy** en **Sync Plugins** in de GUI).
+
+**GUI**
+
+De Mods-werkbalk heeft nu **Export...** en **Import...** (12 responsieve knoppen). **Export...** opent een padprompt met standaard `~/<profiel>-modsmith.zip`; bestaat het bestand al, dan volgt een bevestigingsdialoog (`Y/Enter` = overschrijven). **Import...** vraagt een archiefpad; bij conflicten met bestaande profielen/mods volgt een bevestigingsdialoog (`Y/Enter` = importeren). Na import worden de profielen/mods/collectiestatus ververst en wordt het geïmporteerde profiel geselecteerd; de statusregel toont aantallen, herstelde collectie, toegepaste INI-tweaks en warnings. Voor agents/screenshots: `--open-profile-export` en `--open-profile-import` openen de bijbehorende prompt direct.
+
+**Steam Deck-workflow**
+
+1. Exporteer op de PC: `modsmith profiles export fallout4 --out /mnt/Deck/fallout4-modsmith.zip` (of GUI **Export...**).
+2. Zet op de Deck ModSmith aan en importeer: `modsmith profiles import /pad/fallout4-modsmith.zip --name fallout4` (of GUI **Import...**).
+3. Controleer de game-locatie in **Settings** (Steam Deck gebruikt doorgaans dezelfde Steam-bibliotheekstructuur; GOG/custom via `config set`).
+4. Draai **Deploy** en voor Fallout 4 **Sync Plugins**; daarna kan de Deck het profiel direct gebruiken.
+
+**Beperkingen (eerlijk)**
+- Het archief is een ModSmith-formaat (geen MO2/Vortex-archief); MO2- en Vortex-profielimport volgen als aparte functie.
+- Gamepaden, Proton-prefixpaden, downloads en FOMOD-`raw/`-mappen zitten niet in het archief. Een latere FOMOD-herconfiguratie op de Deck vereist het bronarchief opnieuw; de gekozen/geïnstalleerde inhoud en FOMOD-metadata staan wel in het archief.
+- Animaties/scripts zijn niet uitgevoerd op een fysieke Deck; export/import is lokaal getest met geïsoleerde stores, inclusief mixed-layout mods, collectiestate, INI-tweaks, dry-run, conflicten en rename.
+
 ## 8. Commando-overzicht
 
 ```sh
@@ -564,6 +603,8 @@ modsmith --json mods categorize <mod-id> "<categorie>" | --clear
 modsmith --json profiles create <naam> --game <fo4|cp2077|starfield>
 modsmith --json profiles enable|disable <profiel> <mod-id>
 modsmith --json profiles order <profiel>
+modsmith --json profiles export <profiel> --out <archief.zip> [--yes]
+modsmith --json profiles import <archief.zip> [--name <nieuw>] [--dry-run] [--yes] [--prefix-path <prefix>] [--skip-ini-tweaks]
 modsmith --json deploy --profile <profiel> [--dry-run] [--force --yes]
 modsmith --json purge --profile <profiel> [--dry-run] [--yes]
 modsmith --json plugins sync --profile <profiel> [--dry-run]

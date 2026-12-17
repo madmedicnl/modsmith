@@ -779,6 +779,35 @@ enum ProfilesCommand {
     Disable { profile: String, mod_id: String },
     /// Show the effective deploy order of a profile's mods
     Order { profile: String },
+    /// Export a complete profile (mods + profile + collection state) as a self-contained archive
+    Export {
+        profile: String,
+        /// Destination archive path (e.g. /mnt/Deck/fallout4-modsmith.zip)
+        #[arg(long)]
+        out: PathBuf,
+        /// Overwrite an existing output archive
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Import a self-contained ModSmith profile archive (e.g. exported on a PC, restored on a Steam Deck)
+    Import {
+        archive: PathBuf,
+        /// Import under a different profile name (default: name stored in the archive)
+        #[arg(long)]
+        name: Option<String>,
+        /// Replace an existing profile and/or overwrite differing existing mods
+        #[arg(long)]
+        yes: bool,
+        /// Show what would be imported without writing to the store
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not re-apply the collection's Fallout 4 INI tweaks on this machine
+        #[arg(long)]
+        skip_ini_tweaks: bool,
+        /// Override the Proton/Wine prefix directory for INI tweaks (FO4)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+    },
 }
 
 enum AppError {
@@ -1693,6 +1722,122 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         }),
                         human,
                     })
+                }
+                ProfilesCommand::Export {
+                    profile,
+                    out,
+                    yes,
+                } => {
+                    let report = modsmith_core::portability::export_profile(
+                        &store, profile, out, *yes,
+                    )?;
+                    let mut human = format!(
+                        "exported profile '{}' ({}) to {}: {} mod(s), {} file(s), {:.1} MB{}",
+                        report.profile,
+                        report.game,
+                        report.archive,
+                        report.mods,
+                        report.files,
+                        report.bytes as f64 / (1024.0 * 1024.0),
+                        if report.collection {
+                            format!(
+                                ", collection '{}' ({})",
+                                report.collection_name.as_deref().unwrap_or("?"),
+                                report.collection_slug.as_deref().unwrap_or("?")
+                            )
+                        } else {
+                            String::new()
+                        }
+                    );
+                    for warning in &report.warnings {
+                        human.push_str(&format!("\n  warning: {warning}"));
+                    }
+                    let mut output = json_output(&report)?;
+                    output.human = human;
+                    Ok(output)
+                }
+                ProfilesCommand::Import {
+                    archive,
+                    name,
+                    yes,
+                    dry_run,
+                    skip_ini_tweaks,
+                    prefix_path,
+                } => {
+                    let report = modsmith_core::portability::import_profile(
+                        &store,
+                        archive,
+                        &modsmith_core::portability::ImportProfileOptions {
+                            name: name.as_deref(),
+                            overwrite: *yes,
+                            dry_run: *dry_run,
+                            apply_ini_tweaks: !*skip_ini_tweaks,
+                            prefix_path: prefix_path.as_deref(),
+                        },
+                    )?;
+                    let verb = if report.dry_run {
+                        if *yes {
+                            "would import"
+                        } else {
+                            "would import (without --yes; conflicts will block)"
+                        }
+                    } else {
+                        "imported"
+                    };
+                    let mut human = format!(
+                        "{} profile '{}' ({}) from {}: {} mod(s) total ({} new, {} reused, {} overwritten), {} file(s), {:.1} MB{}",
+                        verb,
+                        report.profile,
+                        report.game,
+                        report.archive,
+                        report.mods_total,
+                        report.mods_imported,
+                        report.mods_reused,
+                        report.mods_overwritten,
+                        report.files,
+                        report.bytes as f64 / (1024.0 * 1024.0),
+                        if report.profile_replaced {
+                            " [profile replaced]"
+                        } else {
+                            ""
+                        }
+                    );
+                    if report.collection_restored {
+                        human.push_str(&format!(
+                            "; collection '{}' ({}) restored",
+                            report.collection_name.as_deref().unwrap_or("?"),
+                            report.collection_slug.as_deref().unwrap_or("?")
+                        ));
+                    }
+                    if !report.ini_tweaks_applied.is_empty() {
+                        let targets: Vec<String> = report
+                            .ini_tweaks_applied
+                            .iter()
+                            .map(|applied| {
+                                format!(
+                                    "{} ({} key(s))",
+                                    applied.target_file, applied.keys_set
+                                )
+                            })
+                            .collect();
+                        human.push_str(&format!(
+                            "; {} collection INI tweak file(s) applied: {}",
+                            report.ini_tweaks_applied.len(),
+                            targets.join(", ")
+                        ));
+                    }
+                    for warning in &report.warnings {
+                        human.push_str(&format!("\n  warning: {warning}"));
+                    }
+                    if !report.dry_run {
+                        human.push_str(&format!(
+                            "\nnext: modsmith deploy --profile {} (and plugins sync for Fallout 4)",
+                            report.profile
+                        ));
+                    }
+                    let mut output = json_output(&report)?;
+                    output.human = human;
+                    Ok(output)
                 }
             }
         }
