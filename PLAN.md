@@ -391,6 +391,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Buildflow in de GUI hergebruikt de core: schrijft bewerkte basis-NIF (inclusief vertex-deletes) naar temp, bouwt NIF/TRI (+`_1`/`_0` bij GenWeights), first-person NIF, textures via `bundle_nif_textures` (incl. first-person), plugin via `write_clothing_plugin`, zipt alles als `Data/...` en voegt toe aan de store via `Store::open_default()` in categorie `OUTFITS & APPEARANCE`, met optionele `enable_mod`. Studio crate heeft daarvoor `modsmith-core` en `zip` als dependency.
 - Nog niet: batch-build dialoog in de GUI (blijft CLI `studio batch`) en profielkeuze als dropdown (nu tekstveld).
 
+### Fase 4 — resultaten (deel 40: Mods & Profiles-workspace in de GUI)
+- Nieuwe werkbladen bovenin: **Studio** en **Mods** (topbar-tabs; `--start-workspace studio|mods`). Mods-workspace gebruikt `modsmith_core::store/loadorder/deploy/plugins`: profielenlijst links, modlijst rechts (enabled mods in effectieve laadvolgorde via `sort_mod_ids`, daarna disabled alfabetisch) met `[x]`-status; klik togglet enable/disable (disable + `deactivate_mod_dlls`), knoppen Refresh/Deploy/Purge/Sync Plugins, purge-bevestigingsmodal, F5 refresh, wielscroll, statusregel.
+- `do_build_mod` en overige modals schakelen waar nodig naar Studio; quit-bevestiging en purge-confirm worden in beide werkbladen getekend. Mods-smoke tegen de live store (alleen lezen): exit 0.
+- Nog niet: mods installeren/verwijderen, collecties, downloads en drag-and-drop load-order in de GUI (CLI blijft volledig).
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

@@ -296,6 +296,18 @@ De padprompt werkt met typen, `Backspace`, `Enter` (OK) en `Esc` (annuleren).
 - **Controls / Help (F1)**: de lange sneltoetsregel onderaan is vervangen door een korte hint (`F1: CONTROLS / HELP  TAB: MODE  ESC: QUIT`). **F1** of `File → Controls / Help... (F1)` opent een schaalbare popup met alle bediening per modus (Sliders/Edit/Weights), de actuele (eventueel aangepaste) toetsen uit Settings en muisgedrag; `Esc`/`F1` sluit, `↑`/`↓`/`PgUp`/`PgDn` of het wiel scrollt bij kleine vensters. De footer toont verder alleen tijdelijke statusmeldingen, afgekapt op de vensterbreedte.
 - **Settings**: `File → Settings...` opent een instellingenpaneel (↑/↓ rij kiezen, Enter = toetsenbordbinding opnemen of boolean togglen, ←/→ = waarde aanpassen, Esc = sluiten/opslaan). Alle actietoetsen zijn om te binden (paspop, camera-reset, variant, undo/redo, preset save/next/reset, select/move/inflate/deflate/smooth, select-all/clear, nudge +/-) plus gevoeligheden: wiel-nudge pixels per klik, camerarotatiesnelheid, smooth-sterkte, inflate/deflate drag-schaal en **Confirm before quitting** (standaard `on`). Staat die aan, dan vragen `Esc`, `Q`, `Ctrl+Q`, File → Quit en het sluiten van het venster eerst om bevestiging (`Enter`/`Y` = stoppen, `Esc`/`N` = annuleren; bij onopgeslagen mesh-edits staat een duidelijke waarschuwing). Zet je hem in Settings op `off`, dan sluit alles direct zoals voorheen. Instellingen worden bewaard in `$XDG_CONFIG_HOME/modsmith/studio-gui.json` (of `~/.config/modsmith/studio-gui.json`), met `--settings <bestand>` te overschrijven; de modusvolgorde met Tab blijft vast (Sliders → Edit → Weights).
 
+## 7j. Mods & Profiles-workspace in de GUI
+
+Bovenin de GUI staan nu twee werkbladen: **Studio** en **Mods** (klik op de tab; `Tab` schakelt vanuit Mods terug naar Studio, `--start-workspace mods` start direct in Mods).
+- **Links**: de profielen uit de store (`profiles`-lijst, met game en aantal mods). Klik een profiel om het te selecteren.
+- **Rechtsboven**: knoppen `Refresh`, `Deploy`, `Purge`, `Sync Plugins`.
+  - `Deploy` draait `deploy::deploy` zonder force (conflicten melden zich als fout in de statusregel; er wordt niets overschreven).
+  - `Purge` vraagt eerst om bevestiging (`Enter`/`Y` = purgen, `Esc`/`N` = annuleren) en draait daarna `deploy::purge`.
+  - `Sync Plugins` draait `plugins::sync_plugins` voor Fallout 4-profielen.
+- **Modlijst**: ingeschakelde mods staan bovenaan in effectieve laadvolgorde (categorie + enable-volgorde), daaronder de uitgeschakelde mods alfabetisch. Klik op een modregel om die mod in het geselecteerde profiel te enablen/disablen; disablen parkeert direct actieve DLL's via `deactivate_mod_dlls` (zelfde veiligheid als de CLI).
+- `F5` ververst de lijsten, het muiswiel scrollt de modlijst, de statusregel onderaan toont resultaten/fouten. `Ctrl+B` (Build Mod), `File → Open/...` en `File → Settings...` schakelen automatisch naar Studio waar hun dialogen wonen.
+- Nog niet in dit werkblad: mods installeren/verwijderen, collecties en downloadbeheer (blijven CLI), en drag-and-drop volgorde/categorie wijzigen.
+
 ## 8. Commando-overzicht
 
 ```sh

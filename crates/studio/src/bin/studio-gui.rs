@@ -5,7 +5,9 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use clap::Parser;
 use glam::{Mat4, Vec3, Vec4};
-use modsmith_core::store::Store;
+use modsmith_core::loadorder;
+use modsmith_core::store::{ModRecord, Profile, Store};
+use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::AssetResolver;
 use modsmith_studio::dds;
 use modsmith_studio::morph::MorphSession;
@@ -27,6 +29,19 @@ const PANEL_WIDTH: f32 = 340.0;
 const ROW_HEIGHT: f32 = 30.0;
 const MENU_HEIGHT: f32 = 26.0;
 const FILE_BUTTON_WIDTH: f32 = 70.0;
+const STUDIO_TAB_X: f32 = 76.0;
+const STUDIO_TAB_W: f32 = 64.0;
+const MODS_TAB_X: f32 = 144.0;
+const MODS_TAB_W: f32 = 54.0;
+const WORKSPACE_TITLE_X: f32 = 208.0;
+const MODS_PANEL_WIDTH: f32 = 300.0;
+const MODS_TOOLBAR_Y: f32 = 78.0;
+const MODS_BUTTON_H: f32 = 24.0;
+const MODS_BUTTON_W: f32 = 118.0;
+const MODS_BUTTON_GAP: f32 = 8.0;
+const MODS_LIST_TOP: f32 = 112.0;
+const MOD_ROW_HEIGHT: f32 = 26.0;
+const PROFILE_ROW_HEIGHT: f32 = 30.0;
 const MENU_WIDTH: f32 = 240.0;
 const MENU_ITEM_HEIGHT: f32 = 24.0;
 const LAYERS_WIDTH: f32 = 210.0;
@@ -326,6 +341,9 @@ struct Args {
     /// Settings JSON path (default: $XDG_CONFIG_HOME/modsmith/studio-gui.json)
     #[arg(long)]
     settings: Option<PathBuf>,
+    /// Start workspace: studio (default) or mods
+    #[arg(long, default_value = "studio")]
+    start_workspace: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -471,6 +489,17 @@ fn tri_data_relative_path(output_path: &str, output_file: &str) -> String {
         format!("{rel_dir}/{base}.tri")
     };
     rel.replace('/', "\\")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    Studio,
+    Mods,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModsConfirm {
+    Purge,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1233,6 +1262,14 @@ struct App {
     controls_open: bool,
     controls_scroll: usize,
     build_dialog: Option<BuildDialog>,
+    workspace: Workspace,
+    profiles: Vec<Profile>,
+    mods: Vec<ModRecord>,
+    selected_profile: usize,
+    mod_scroll: usize,
+    mods_status: String,
+    mods_loaded: bool,
+    mods_confirm: Option<ModsConfirm>,
 }
 
 impl App {
@@ -2014,6 +2051,161 @@ impl App {
         }
     }
 
+    fn refresh_mods(&mut self) {
+        match Store::open_default() {
+            Ok(store) => {
+                self.profiles = store.list_profiles().unwrap_or_default();
+                self.mods = store.list_mods().unwrap_or_default();
+                if self.selected_profile >= self.profiles.len() {
+                    self.selected_profile = 0;
+                }
+                self.mods_loaded = true;
+                self.mods_status = format!(
+                    "{} profile(s), {} mod(s) loaded",
+                    self.profiles.len(),
+                    self.mods.len()
+                );
+            }
+            Err(error) => {
+                self.mods_loaded = true;
+                self.mods_status = format!("store unavailable: {error}");
+            }
+        }
+    }
+
+    fn mods_display_list(&self) -> Vec<(ModRecord, bool)> {
+        let enabled_ids: Vec<String> = self
+            .profiles
+            .get(self.selected_profile)
+            .map(|profile| profile.mods.clone())
+            .unwrap_or_default();
+        let mut records: BTreeMap<String, ModRecord> = self
+            .mods
+            .iter()
+            .map(|record| (record.id.clone(), record.clone()))
+            .collect();
+        let ordered = loadorder::sort_mod_ids(&enabled_ids, |id| {
+            records.get(id).and_then(|record| record.category.clone())
+        });
+        let mut out = Vec::with_capacity(records.len());
+        for id in ordered {
+            if let Some(record) = records.remove(&id) {
+                out.push((record, true));
+            }
+        }
+        let mut rest: Vec<ModRecord> = records.into_values().collect();
+        rest.sort_by_key(|record| record.name.to_ascii_lowercase());
+        out.extend(rest.into_iter().map(|record| (record, false)));
+        out
+    }
+
+    fn mods_profile_name(&self) -> Option<String> {
+        self.profiles
+            .get(self.selected_profile)
+            .map(|profile| profile.name.clone())
+    }
+
+    fn toggle_mod(&mut self, mod_id: &str) {
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.mods_status = "no profile selected".to_owned();
+            return;
+        };
+        let enabled = self
+            .profiles
+            .get(self.selected_profile)
+            .is_some_and(|profile| profile.mods.iter().any(|id| id == mod_id));
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            if enabled {
+                store
+                    .disable_mod(&profile_name, mod_id)
+                    .map_err(|e| e.to_string())?;
+                let parked = deploy::deactivate_mod_dlls(&store, &profile_name, mod_id)
+                    .map_err(|e| e.to_string())?;
+                Ok(format!(
+                    "disabled {mod_id} in '{profile_name}' ({} DLL(s) parked)",
+                    parked.len()
+                ))
+            } else {
+                store
+                    .enable_mod(&profile_name, mod_id)
+                    .map_err(|e| e.to_string())?;
+                Ok(format!("enabled {mod_id} in '{profile_name}'"))
+            }
+        })();
+        self.refresh_mods();
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("toggle failed: {error}"),
+        };
+    }
+
+    fn deploy_profile(&mut self) {
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.mods_status = "no profile selected".to_owned();
+            return;
+        };
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            deploy::deploy(
+                &store,
+                &profile_name,
+                deploy::DeployOptions {
+                    game_path: None,
+                    dry_run: false,
+                    force: false,
+                    yes: false,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(format!("deploy finished for '{profile_name}'"))
+        })();
+        self.refresh_mods();
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("deploy failed: {error}"),
+        };
+    }
+
+    fn purge_profile(&mut self) {
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.mods_status = "no profile selected".to_owned();
+            return;
+        };
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            deploy::purge(&store, &profile_name, false, true).map_err(|e| e.to_string())?;
+            Ok(format!("purged deployed files for '{profile_name}'"))
+        })();
+        self.refresh_mods();
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("purge failed: {error}"),
+        };
+    }
+
+    fn sync_plugins_profile(&mut self) {
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.mods_status = "no profile selected".to_owned();
+            return;
+        };
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            let report = core_plugins::sync_plugins(&store, &profile_name, None, None, false)
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "plugins synced for '{profile_name}': {} managed plugin(s) -> {}",
+                report.managed.len(),
+                report.plugins_txt
+            ))
+        })();
+        self.refresh_mods();
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("plugins sync failed: {error}"),
+        };
+    }
+
     fn texture_resolver(&self, project_dir: &Path) -> Option<AssetResolver> {
         let mut dirs = self.args.texture_dirs.clone();
         let mut ancestor = project_dir.to_path_buf();
@@ -2040,6 +2232,7 @@ impl App {
     }
 
     fn open_prompt(&mut self, action: MenuAction) {
+        self.workspace = Workspace::Studio;
         self.menu_open = false;
         self.settings_open = false;
         self.prompt = match action {
@@ -2092,6 +2285,7 @@ impl App {
     }
 
     fn open_build_dialog(&mut self) {
+        self.workspace = Workspace::Studio;
         let set_name = self.session.set().name.clone();
         self.build_dialog = Some(BuildDialog {
             selected: 0,
@@ -2113,12 +2307,17 @@ impl App {
             MenuAction::BuildMod => self.open_build_dialog(),
             MenuAction::SaveProject => self.save_project(),
             MenuAction::SavePreset => self.save_preset(None),
-            MenuAction::Conform => self.conform_to_mannequin(state),
+            MenuAction::Conform => {
+                self.workspace = Workspace::Studio;
+                self.conform_to_mannequin(state);
+            }
             MenuAction::Controls => {
+                self.workspace = Workspace::Studio;
                 self.controls_open = true;
                 self.controls_scroll = 0;
             }
             MenuAction::Settings => {
+                self.workspace = Workspace::Studio;
                 self.settings_open = true;
                 self.settings_selected = 0;
                 self.capturing_binding = None;
@@ -2823,9 +3022,226 @@ impl App {
         }
     }
 
+    fn draw_topbar(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+        right_hint_active: &str,
+        right_hint_inactive: &str,
+    ) {
+        ui.rect(0.0, 0.0, state.width, MENU_HEIGHT, [0.075, 0.085, 0.11], screen);
+        ui.rect(0.0, MENU_HEIGHT - 1.0, state.width, 1.0, [0.22, 0.26, 0.32], screen);
+        if self.menu_open {
+            ui.rect(0.0, 0.0, FILE_BUTTON_WIDTH, MENU_HEIGHT, [0.20, 0.24, 0.30], screen);
+        }
+        ui.text("File", 12.0, 6.0, 1.5, [0.95, 0.95, 0.95], screen);
+        for (label, x, width, active) in [
+            ("Studio", STUDIO_TAB_X, STUDIO_TAB_W, self.workspace == Workspace::Studio),
+            ("Mods", MODS_TAB_X, MODS_TAB_W, self.workspace == Workspace::Mods),
+        ] {
+            ui.rect(
+                x,
+                3.0,
+                width,
+                MENU_HEIGHT - 6.0,
+                if active { [0.22, 0.30, 0.38] } else { [0.10, 0.12, 0.16] },
+                screen,
+            );
+            ui.text(label, x + 8.0, 6.0, 1.25, if active { [1.0, 0.94, 0.72] } else { [0.70, 0.76, 0.82] }, screen);
+        }
+        if self.workspace == Workspace::Mods {
+            ui.text(
+                right_hint_active,
+                state.width - 150.0,
+                6.0,
+                1.1,
+                [0.58, 0.68, 0.74],
+                screen,
+            );
+        } else {
+            ui.text(
+                if self.layers_open { right_hint_active } else { right_hint_inactive },
+                state.width - 132.0,
+                6.0,
+                1.15,
+                [0.58, 0.68, 0.74],
+                screen,
+            );
+        }
+    }
+
+    fn draw_menu_popup(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
+        if !self.menu_open {
+            return;
+        }
+        let popup_height = MenuAction::ALL.len() as f32 * MENU_ITEM_HEIGHT;
+        ui.rect(0.0, MENU_HEIGHT, MENU_WIDTH, popup_height, [0.10, 0.12, 0.16], screen);
+        ui.rect(0.0, MENU_HEIGHT, MENU_WIDTH, 1.0, [0.30, 0.35, 0.42], screen);
+        ui.rect(MENU_WIDTH - 1.0, MENU_HEIGHT, 1.0, popup_height, [0.30, 0.35, 0.42], screen);
+        let _ = state;
+        for (index, action) in MenuAction::ALL.iter().enumerate() {
+            let y = MENU_HEIGHT + index as f32 * MENU_ITEM_HEIGHT;
+            let hovered = (self.cursor.x as f32) <= MENU_WIDTH
+                && (self.cursor.y as f32) >= y
+                && (self.cursor.y as f32) < y + MENU_ITEM_HEIGHT;
+            if hovered {
+                ui.rect(0.0, y, MENU_WIDTH, MENU_ITEM_HEIGHT, [0.20, 0.25, 0.32], screen);
+            }
+            ui.text(action.label(), 10.0, y + 5.0, 1.15, [0.92, 0.94, 0.96], screen);
+        }
+    }
+
+    fn build_mods_ui(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
+        ui.rect(0.0, 0.0, state.width, state.height, [0.04, 0.05, 0.07], screen);
+        self.draw_topbar(ui, state, screen, "F5: refresh   Tab: Studio", "");
+        ui.text(
+            "Mods & Profiles",
+            WORKSPACE_TITLE_X,
+            6.0,
+            1.25,
+            [0.85, 0.90, 0.94],
+            screen,
+        );
+        // Left profile panel
+        ui.rect(0.0, MENU_HEIGHT, MODS_PANEL_WIDTH, state.height - MENU_HEIGHT, [0.07, 0.085, 0.11], screen);
+        ui.rect(MODS_PANEL_WIDTH - 2.0, MENU_HEIGHT, 2.0, state.height - MENU_HEIGHT, [0.22, 0.26, 0.32], screen);
+        ui.text("PROFILES", 10.0, TITLE_Y, 1.45, [0.95, 0.95, 0.95], screen);
+        ui.text("Click a profile to inspect/toggle mods", 10.0, SUBTITLE_Y, 1.0, [0.65, 0.72, 0.80], screen);
+        for (index, profile) in self.profiles.iter().enumerate() {
+            let y = LIST_TOP - 8.0 + index as f32 * PROFILE_ROW_HEIGHT;
+            if y + PROFILE_ROW_HEIGHT > state.height - 32.0 {
+                break;
+            }
+            let selected = index == self.selected_profile;
+            if selected {
+                ui.rect(4.0, y, MODS_PANEL_WIDTH - 12.0, PROFILE_ROW_HEIGHT - 3.0, [0.20, 0.26, 0.34], screen);
+            }
+            let label: String = profile.name.chars().take(26).collect();
+            ui.text(&label, 10.0, y + 3.0, 1.2, if selected { [1.0, 0.94, 0.74] } else { [0.82, 0.87, 0.92] }, screen);
+            let detail = format!("{}  ({} mod(s))", profile.game, profile.mods.len());
+            ui.text(&detail, 10.0, y + 15.0, 0.85, [0.58, 0.66, 0.74], screen);
+        }
+        if self.profiles.is_empty() {
+            ui.text("no profiles in store", 10.0, LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
+        }
+        // Main toolbar + mods list
+        let list = self.mods_display_list();
+        let profile_name = self.mods_profile_name().unwrap_or_else(|| "(no profile)".to_owned());
+        ui.text(
+            &format!("MODS — profile '{}' ({} mod(s))", profile_name, list.len()),
+            MODS_PANEL_WIDTH + 16.0,
+            TITLE_Y,
+            1.45,
+            [0.95, 0.95, 0.95],
+            screen,
+        );
+        ui.text(
+            "Click a mod row to enable/disable it; deploy after changes",
+            MODS_PANEL_WIDTH + 16.0,
+            SUBTITLE_Y,
+            1.0,
+            [0.65, 0.72, 0.80],
+            screen,
+        );
+        let buttons = ["Refresh", "Deploy", "Purge", "Sync Plugins"];
+        for (index, label) in buttons.iter().enumerate() {
+            let x = MODS_PANEL_WIDTH + 16.0 + index as f32 * (MODS_BUTTON_W + MODS_BUTTON_GAP);
+            ui.rect(x, MODS_TOOLBAR_Y, MODS_BUTTON_W, MODS_BUTTON_H, [0.14, 0.19, 0.25], screen);
+            ui.text(label, x + 10.0, MODS_TOOLBAR_Y + 5.0, 1.05, [0.90, 0.94, 0.97], screen);
+        }
+        let visible = ((state.height - MODS_LIST_TOP - 34.0) / MOD_ROW_HEIGHT).floor().max(1.0) as usize;
+        for row in 0..visible {
+            let index = self.mod_scroll + row;
+            let Some((record, enabled)) = list.get(index) else {
+                break;
+            };
+            let y = MODS_LIST_TOP + row as f32 * MOD_ROW_HEIGHT;
+            if index == self.mod_scroll && self.mod_scroll > 0 {
+                // keep marker
+            }
+            if (row % 2) == 0 {
+                ui.rect(MODS_PANEL_WIDTH + 8.0, y - 1.0, state.width - MODS_PANEL_WIDTH - 16.0, MOD_ROW_HEIGHT - 2.0, [0.065, 0.08, 0.105], screen);
+            }
+            ui.text(
+                &format!("[{}]", if *enabled { "x" } else { " " }),
+                MODS_PANEL_WIDTH + 14.0,
+                y + 4.0,
+                1.1,
+                if *enabled { [0.60, 0.92, 0.65] } else { [0.48, 0.53, 0.58] },
+                screen,
+            );
+            let name: String = record.name.chars().take(48).collect();
+            ui.text(
+                &name,
+                MODS_PANEL_WIDTH + 48.0,
+                y + 4.0,
+                1.05,
+                if *enabled { [0.92, 0.95, 0.97] } else { [0.62, 0.67, 0.72] },
+                screen,
+            );
+            let meta = format!("{}  [{}]", record.id, record.category.as_deref().unwrap_or("-"));
+            ui.text(&meta, state.width - 250.0, y + 4.0, 0.9, [0.55, 0.63, 0.70], screen);
+        }
+        if list.is_empty() {
+            ui.text("no mods loaded from store", MODS_PANEL_WIDTH + 16.0, MODS_LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
+        }
+        let status = if self.mods_status.is_empty() { "F5: refresh   Tab: Studio   Ctrl+B: Build Mod   F1: controls" } else { self.mods_status.as_str() };
+        let max_chars = ((state.width - 20.0) / 8.0).max(16.0) as usize;
+        let status: String = status.chars().take(max_chars).collect();
+        ui.text(&status, 10.0, state.height - 22.0, 1.15, [0.65, 0.74, 0.80], screen);
+        self.draw_menu_popup(ui, state, screen);
+        if let Some(confirm) = self.mods_confirm {
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            let width = (state.width - 100.0).clamp(380.0, 560.0);
+            let height = 140.0;
+            let x = (state.width - width) * 0.5;
+            let y = (state.height - height) * 0.5;
+            ui.rect(x, y, width, height, [0.12, 0.14, 0.18], screen);
+            ui.text(
+                match confirm { ModsConfirm::Purge => "Purge deployed files?" },
+                x + 16.0,
+                y + 14.0,
+                1.4,
+                [0.96, 0.96, 0.96],
+                screen,
+            );
+            ui.text(
+                "Deployed files for this profile are removed and backups restored.",
+                x + 16.0,
+                y + 46.0,
+                1.0,
+                [1.0, 0.72, 0.50],
+                screen,
+            );
+            ui.text(
+                "ENTER / Y = PURGE        ESC / N = CANCEL",
+                x + 16.0,
+                y + 92.0,
+                1.1,
+                [0.85, 0.90, 0.95],
+                screen,
+            );
+        }
+        if self.confirm_quit_open {
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            let width = (state.width - 100.0).clamp(380.0, 560.0);
+            let height = 140.0;
+            let x = (state.width - width) * 0.5;
+            let y = (state.height - height) * 0.5;
+            ui.rect(x, y, width, height, [0.12, 0.14, 0.18], screen);
+            ui.text("Quit ModSmith Studio?", x + 16.0, y + 14.0, 1.4, [0.96, 0.96, 0.96], screen);
+            ui.text("ENTER / Y = QUIT        ESC / N = CANCEL", x + 16.0, y + 82.0, 1.1, [0.85, 0.90, 0.95], screen);
+        }
+    }
+
     fn build_ui(&self, state: &WindowState) -> Vec<UiVertex> {
         let mut ui = UiBuilder::new(&self.font);
         let screen = (state.width, state.height);
+        if self.workspace == Workspace::Mods {
+            self.build_mods_ui(&mut ui, state, screen);
+            return ui.vertices;
+        }
         let count = self.session.slider_count();
         let list_top = if self.mode == Mode::Edit { EDIT_LIST_TOP } else { LIST_TOP };
         let visible = ((state.height - list_top - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
@@ -2833,37 +3249,21 @@ impl App {
         ui.rect(PANEL_WIDTH - 2.0, 0.0, 2.0, state.height, [0.22, 0.26, 0.32], screen);
         ui.rect(0.0, 0.0, state.width, MENU_HEIGHT, [0.075, 0.085, 0.11], screen);
         ui.rect(0.0, MENU_HEIGHT - 1.0, state.width, 1.0, [0.22, 0.26, 0.32], screen);
-        ui.rect(
-            0.0,
-            0.0,
-            FILE_BUTTON_WIDTH,
-            MENU_HEIGHT,
-            if self.menu_open { [0.20, 0.24, 0.30] } else { [0.075, 0.085, 0.11] },
-            screen,
-        );
-        ui.text("File", 12.0, 6.0, 1.5, [0.95, 0.95, 0.95], screen);
+        self.draw_topbar(&mut ui, state, screen, "RMB: hide layers", "RMB: layers");
         let dirty_mark = if self.edit_dirty { " *" } else { "" };
         let project_title = format!(
-            "ModSmith Studio  |  {}{}  |  {}",
+            "{}{}  |  {}",
             self.session.set().name,
             dirty_mark,
             self.project_dir.display()
         );
-        let shown_title: String = project_title.chars().take(82).collect();
+        let shown_title: String = project_title.chars().take(62).collect();
         ui.text(
             &shown_title,
-            FILE_BUTTON_WIDTH + 12.0,
+            WORKSPACE_TITLE_X,
             6.0,
-            1.25,
+            1.2,
             [0.72, 0.78, 0.84],
-            screen,
-        );
-        ui.text(
-            if self.layers_open { "RMB: hide layers" } else { "RMB: layers" },
-            state.width - 132.0,
-            6.0,
-            1.15,
-            [0.58, 0.68, 0.74],
             screen,
         );
         if self.mode == Mode::Edit {
@@ -3680,6 +4080,15 @@ impl App {
                         if y < MENU_HEIGHT {
                             if x <= FILE_BUTTON_WIDTH {
                                 self.menu_open = !self.menu_open;
+                            } else if (STUDIO_TAB_X..STUDIO_TAB_X + STUDIO_TAB_W).contains(&x) {
+                                self.workspace = Workspace::Studio;
+                                self.menu_open = false;
+                            } else if (MODS_TAB_X..MODS_TAB_X + MODS_TAB_W).contains(&x) {
+                                self.workspace = Workspace::Mods;
+                                if !self.mods_loaded {
+                                    self.refresh_mods();
+                                }
+                                self.menu_open = false;
                             } else {
                                 self.menu_open = false;
                             }
@@ -3698,6 +4107,48 @@ impl App {
                         }
                     } else if self.menu_open {
                         self.menu_open = false;
+                    }
+                    if self.workspace == Workspace::Mods {
+                        if self.mods_confirm.is_some() {
+                            return;
+                        }
+                        if button == MouseButton::Left {
+                            if x <= MODS_PANEL_WIDTH {
+                                let row = ((y - (LIST_TOP - 8.0)) / PROFILE_ROW_HEIGHT).floor();
+                                if y >= LIST_TOP - 8.0 && row >= 0.0 {
+                                    let index = row as usize;
+                                    if index < self.profiles.len() {
+                                        self.selected_profile = index;
+                                        self.mod_scroll = 0;
+                                    }
+                                }
+                            } else if (MODS_TOOLBAR_Y..MODS_TOOLBAR_Y + MODS_BUTTON_H).contains(&y) {
+                                let start = MODS_PANEL_WIDTH + 16.0;
+                                let offset = x - start;
+                                if offset >= 0.0 {
+                                    let index = (offset / (MODS_BUTTON_W + MODS_BUTTON_GAP)).floor() as usize;
+                                    match index {
+                                        0 => self.refresh_mods(),
+                                        1 => self.deploy_profile(),
+                                        2 => self.mods_confirm = Some(ModsConfirm::Purge),
+                                        3 => self.sync_plugins_profile(),
+                                        _ => {}
+                                    }
+                                }
+                            } else if y >= MODS_LIST_TOP {
+                                let row = ((y - MODS_LIST_TOP) / MOD_ROW_HEIGHT).floor() as usize;
+                                let index = self.mod_scroll + row;
+                                let list = self.mods_display_list();
+                                if let Some((record, _)) = list.get(index) {
+                                    let mod_id = record.id.clone();
+                                    self.toggle_mod(&mod_id);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if self.mods_confirm.is_some() {
+                        return;
                     }
                     if button == MouseButton::Left
                         && self.layers_open
@@ -3863,6 +4314,20 @@ impl App {
                     return;
                 }
                 if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.build_dialog.is_some() {
+                    return;
+                }
+                if self.workspace == Workspace::Mods {
+                    if self.mods_confirm.is_some() {
+                        return;
+                    }
+                    let list_len = self.mods_display_list().len();
+                    let visible = ((state.height - MODS_LIST_TOP - 34.0) / MOD_ROW_HEIGHT).floor().max(1.0) as usize;
+                    let max_scroll = list_len.saturating_sub(visible);
+                    if dy < 0.0 {
+                        self.mod_scroll = (self.mod_scroll + 3).min(max_scroll);
+                    } else if dy > 0.0 {
+                        self.mod_scroll = self.mod_scroll.saturating_sub(3);
+                    }
                     return;
                 }
                 if self.cursor.x as f32 > PANEL_WIDTH {
@@ -4058,6 +4523,35 @@ impl App {
                                 self.save_settings();
                             }
                         }
+                        _ => {}
+                    }
+                    return;
+                }
+                if self.workspace == Workspace::Mods {
+                    if let Some(confirm) = self.mods_confirm {
+                        if matches!(&key, Key::Named(NamedKey::Escape)) || key_is(&key, "n") {
+                            self.mods_confirm = None;
+                            self.mods_status = "purge cancelled".to_owned();
+                        } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
+                            self.mods_confirm = None;
+                            match confirm {
+                                ModsConfirm::Purge => self.purge_profile(),
+                            }
+                        }
+                        return;
+                    }
+                    match &key {
+                        Key::Named(NamedKey::Escape) => self.request_quit(),
+                        Key::Named(NamedKey::F5) => self.refresh_mods(),
+                        Key::Named(NamedKey::F1) => {
+                            self.workspace = Workspace::Studio;
+                            self.controls_open = true;
+                            self.controls_scroll = 0;
+                        }
+                        Key::Named(NamedKey::Tab) => {
+                            self.workspace = Workspace::Studio;
+                        }
+                        Key::Character(ch) if ch.eq_ignore_ascii_case("q") => self.request_quit(),
                         _ => {}
                     }
                     return;
@@ -4558,6 +5052,14 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let start_workspace = match args.start_workspace.to_ascii_lowercase().as_str() {
+        "studio" => Workspace::Studio,
+        "mods" => Workspace::Mods,
+        other => {
+            eprintln!("invalid --start-workspace '{other}' (use studio or mods)");
+            std::process::exit(2);
+        }
+    };
     let start_tool = match args.start_tool.to_ascii_lowercase().as_str() {
         "select" => EditTool::Select,
         "move" => EditTool::Move,
@@ -4744,7 +5246,18 @@ fn main() {
         controls_open: false,
         controls_scroll: 0,
         build_dialog: None,
+        workspace: start_workspace,
+        profiles: Vec::new(),
+        mods: Vec::new(),
+        selected_profile: 0,
+        mod_scroll: 0,
+        mods_status: String::new(),
+        mods_loaded: false,
+        mods_confirm: None,
     };
+    if app.workspace == Workspace::Mods {
+        app.refresh_mods();
+    }
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");
         std::process::exit(1);
