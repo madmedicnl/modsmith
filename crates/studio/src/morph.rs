@@ -238,6 +238,59 @@ impl MorphSession {
         &self.base_meshes
     }
 
+    /// Add offsets to base (unmorphed) vertices of one shape. Used by sculpt /
+    /// region editing: slider morphs keep working on top of the edited base.
+    pub fn add_base_offsets(&mut self, shape_name: &str, offsets: &[(u16, Vec3)]) -> Result<(), StudioError> {
+        let Some(shape) = self
+            .shapes
+            .iter()
+            .find(|shape| shape.shape.name.eq_ignore_ascii_case(shape_name))
+        else {
+            return Err(StudioError::Invalid(format!(
+                "shape '{shape_name}' not found in slider set"
+            )));
+        };
+        let mesh = &mut self.base_meshes[shape.mesh_index];
+        for &(index, delta) in offsets {
+            if let Some(position) = mesh.positions.get_mut(index as usize) {
+                position[0] += delta.x;
+                position[1] += delta.y;
+                position[2] += delta.z;
+            }
+        }
+        mesh.recompute_normals();
+        Ok(())
+    }
+
+    /// Write the current base meshes into a copy of the source NIF (positions,
+    /// normals and UVs only; skinning/shader/material blocks are preserved).
+    pub fn write_base_nif(&self, output: &Path) -> Result<(), StudioError> {
+        let nif = NifFile::open(&self.source_nif)?;
+        for index in 0..nif.shape_count() {
+            let Ok(original) = nif.shape_mesh(index) else {
+                continue;
+            };
+            let Some(edited) = self.base_meshes.iter().find(|mesh| {
+                mesh.name.eq_ignore_ascii_case(&original.name)
+                    && mesh.positions.len() == original.positions.len()
+            }) else {
+                continue;
+            };
+            let mut mesh = edited.clone();
+            mesh.recompute_normals();
+            nif.set_shape_positions(index, &mesh.positions)?;
+            nif.set_shape_normals(index, &mesh.normals)?;
+            if mesh.uvs.len() == mesh.positions.len() {
+                nif.set_shape_uvs(index, &mesh.uvs)?;
+            }
+        }
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        nif.save_to(output)?;
+        Ok(())
+    }
+
     pub fn source_nif(&self) -> &Path {
         &self.source_nif
     }
@@ -710,7 +763,19 @@ pub fn write_morphed_nif(
     zaps: &BTreeMap<String, Vec<u16>>,
 ) -> Result<(), StudioError> {
     let source_path = source_nif_path(base_dir, set);
-    let nif = NifFile::open(&source_path)?;
+    write_morphed_nif_from_source(&source_path, meshes, output, tri_path, zaps)
+}
+
+/// Like [`write_morphed_nif`], but takes an explicit source NIF path (e.g. a
+/// temporary copy carrying unsaved base/region edits from the GUI).
+pub fn write_morphed_nif_from_source(
+    source_path: &Path,
+    meshes: &[Mesh],
+    output: &Path,
+    tri_path: Option<&str>,
+    zaps: &BTreeMap<String, Vec<u16>>,
+) -> Result<(), StudioError> {
+    let nif = NifFile::open(source_path)?;
     for index in 0..nif.shape_count() {
         let Ok(original) = nif.shape_mesh(index) else {
             continue;

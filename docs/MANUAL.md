@@ -273,6 +273,24 @@ modsmith --json studio build --dir <BodySlide-map> --set "CBBE Body" \
 - **Presets van mods / afwijkende sliders**: presets matchen op slidernaam (case-insensitief); waarden zijn 0..100 met `size="big"`/`"small"`. Een preset met een andere `set`-naam wordt toegepast op de matchende sliders met een waarschuwing; slidernamen die in de set ontbreken worden genegeerd en in `warnings` opgesomd (niets stil). Extra presetbestanden laad je direct met `--preset-file <xml>` (herhaalbaar) of importeer je in de BodySlide-map met `studio preset-import --dir <map> --file <xml> [--yes]`; bestaande `SliderPresets/*.xml` worden altijd geladen.
 - **Preset opslaan**: `studio preset-save --dir <map> --name "Essie" [--set "CBBE Body"] [--base-preset "CBBE Curvy"] [--defaults] [--value Breasts=80 ...] [--small-value ...] [--yes]` schrijft `SliderPresets/Essie.xml`. In `studio-gui` slaat **S** in Sliders-modus de huidige big/small-waarden op onder `--preset-save-name <naam>` (default `SavedPreset`). Een oud presets-bestand (zoals `Essie` uit een vorige install) importeer je met `preset-import`.
 
+## 7i. Studio-GUI: File-menu, projecten en Outfit-Edit-modus
+
+De GUI heeft nu een bovenbalk met **File** (klik of sneltoets):
+- `Open... (Ctrl+O)` — padprompt voor een BodySlide-map, optioneel `map::setnaam`; sets worden geladen en de huidige sliderwaarden worden waar mogelijk overgenomen.
+- `Save Project (Ctrl+S)` — schrijft de bewerkte basis-NIF terug naar het project (`<naam>.nif`, met `.nif.modsmith.bak`-backup) en wist de dirty-markering (`*` in de titel).
+- `Save Project As... (Ctrl+Shift+S)` — kopieert de projectmap naar een lege/nieuwe map, schrijft de bewerkingen daarin en schakelt over naar de kopie.
+- `Export NIF... (Ctrl+E)` — exporteert de huidige gemorpte/bewerkte outfit als NIF (zonder paspop); handig voor losse preview of eigen build.
+- `Save Preset` / `Save Preset As...` — slaat de huidige sliderwaarden op in `SliderPresets/<naam>.xml`; `S` in Sliders-modus blijft de snelle preset-save.
+- `Quit` — afsluiten (ook `Esc`/`Q`).
+De padprompt werkt met typen, `Backspace`, `Enter` (OK) en `Esc` (annuleren).
+
+**Modi** (Tab wisselt: Sliders → Weights → Edit):
+- **Edit** is de Outfit-Studio-achtige werkmodus. De linkerpaneellijst toont de shapes van de set; klik of `↑`/`↓` kiest de actieve shape.
+- Tools: `1` **Select** (links slepen = rechthoek-selectie van vertices; geselecteerde vertices lichten rood/oranje op), `2` **Move** (links slepen verplaatst de selectie in het schermvlak), `3` **Inflate** (links omhoog/omlaag duwt de selectie langs de normals), `4` **Smooth** (klik past één Laplacian-smooth-pass toe op de selectie), `A` = alles selecteren, `C` = selectie wissen.
+- `Z`/`Y` zijn undo/redo van bewerkingen; rechts slepen roteert de camera, middelste muisknop pant, wiel zoomt, `F` reset naar frontview, `B` toggelt de paspop.
+- Bewerkingen worden als basis-offsets op de shapes opgeslagen, zodat sliders/presets en conforming blijven werken; in Edit-modus staan zaps tijdelijk uit zodat vertexindices stabiel blijven. Opslaan gebeurt via File → Save Project (of Ctrl+S); exporteren via Export NIF.
+- Startopties voor agents/smoke-tests: `--start-mode sliders|weights|edit` en `--start-tool select|move|inflate|smooth`.
+
 ## 8. Commando-overzicht
 
 ```sh

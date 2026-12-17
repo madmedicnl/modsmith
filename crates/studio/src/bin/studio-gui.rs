@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,7 +23,13 @@ use winit::window::{Window, WindowId};
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const PANEL_WIDTH: f32 = 340.0;
 const ROW_HEIGHT: f32 = 30.0;
-const LIST_TOP: f32 = 64.0;
+const MENU_HEIGHT: f32 = 26.0;
+const FILE_BUTTON_WIDTH: f32 = 70.0;
+const MENU_WIDTH: f32 = 240.0;
+const MENU_ITEM_HEIGHT: f32 = 24.0;
+const LIST_TOP: f32 = 92.0;
+const TITLE_Y: f32 = 34.0;
+const SUBTITLE_Y: f32 = 58.0;
 const TRACK_LEFT: f32 = 205.0;
 const TRACK_RIGHT: f32 = 325.0;
 const WINDOW_BG: [f32; 4] = [0.04, 0.05, 0.07, 1.0];
@@ -72,12 +78,93 @@ struct Args {
     /// Start with the preview mannequin hidden (toggle with B)
     #[arg(long)]
     mannequin_hidden: bool,
+    /// Start mode: sliders (default), weights or edit
+    #[arg(long, default_value = "sliders")]
+    start_mode: String,
+    /// Start edit tool: select (default), move, inflate or smooth
+    #[arg(long, default_value = "select")]
+    start_tool: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    Open,
+    SaveProject,
+    SaveProjectAs,
+    ExportNif,
+    SavePreset,
+    SavePresetAs,
+    Quit,
+}
+
+impl MenuAction {
+    const ALL: [MenuAction; 7] = [
+        MenuAction::Open,
+        MenuAction::SaveProject,
+        MenuAction::SaveProjectAs,
+        MenuAction::ExportNif,
+        MenuAction::SavePreset,
+        MenuAction::SavePresetAs,
+        MenuAction::Quit,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            MenuAction::Open => "Open...  (Ctrl+O)",
+            MenuAction::SaveProject => "Save Project  (Ctrl+S)",
+            MenuAction::SaveProjectAs => "Save Project As...  (Ctrl+Shift+S)",
+            MenuAction::ExportNif => "Export NIF...  (Ctrl+E)",
+            MenuAction::SavePreset => "Save Preset",
+            MenuAction::SavePresetAs => "Save Preset As...",
+            MenuAction::Quit => "Quit",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptAction {
+    OpenProject,
+    SaveProjectAs,
+    ExportNif,
+    SavePresetAs,
+}
+
+struct Prompt {
+    title: String,
+    hint: String,
+    value: String,
+    action: PromptAction,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Sliders,
     Weights,
+    Edit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditTool {
+    Select,
+    Move,
+    Inflate,
+    Smooth,
+}
+
+impl EditTool {
+    fn label(self) -> &'static str {
+        match self {
+            EditTool::Select => "SELECT",
+            EditTool::Move => "MOVE",
+            EditTool::Inflate => "INFLATE",
+            EditTool::Smooth => "SMOOTH",
+        }
+    }
+}
+
+struct EditAction {
+    shape: String,
+    offsets: Vec<(u16, glam::Vec3)>,
 }
 
 #[repr(C)]
@@ -668,6 +755,36 @@ fn create_gpu(
     }
 }
 
+fn expand_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    if trimmed == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn copy_dir_recursive(source: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = dest.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 struct WindowState {
     surface: wgpu::Surface<'static>,
     window: Arc<Window>,
@@ -719,6 +836,21 @@ struct App {
     shape_textures: HashMap<String, usize>,
     mannequin: Option<Mannequin>,
     mannequin_textures: HashMap<String, usize>,
+    edit_shape: String,
+    edit_tool: EditTool,
+    edit_selection: BTreeSet<u16>,
+    edit_undo: Vec<EditAction>,
+    edit_redo: Vec<EditAction>,
+    dragging_select: bool,
+    dragging_edit: bool,
+    selection_box: Option<((f32, f32), (f32, f32))>,
+    edit_drag_offsets: BTreeMap<u16, glam::Vec3>,
+    edit_dirty: bool,
+    project_dir: PathBuf,
+    menu_open: bool,
+    prompt: Option<Prompt>,
+    modifiers: winit::keyboard::ModifiersState,
+    quit_requested: bool,
 }
 
 impl App {
@@ -835,7 +967,12 @@ impl App {
             let use_texture = texture.is_some() && has_uv;
             let first_index = indices.len() as u32;
             for (index, (p, n)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
-                let weight = if paint_this {
+                let edit_selected = self.mode == Mode::Edit
+                    && mesh.name.eq_ignore_ascii_case(&self.edit_shape)
+                    && self.edit_selection.contains(&(index as u16));
+                let weight = if edit_selected {
+                    0.85
+                } else if paint_this {
                     self.editor
                         .as_ref()
                         .map(|e| e.bone_weight(self.paint_bone as u8, index))
@@ -910,7 +1047,7 @@ impl App {
         state.draw_ranges = ranges;
     }
 
-    fn compute_model(&self) -> Mat4 {
+    fn scene_geometry(&self) -> (Vec3, f32) {
         let mut meshes = self.current_meshes();
         // Include the body reference in the framing even when hidden, so
         // toggling the mannequin does not change the zoom/center.
@@ -926,12 +1063,21 @@ impl App {
         }
         let center = (min + max) * 0.5;
         let radius = ((max - min).length() * 0.5).max(1e-3);
+        (center, radius)
+    }
+
+    fn rotation_matrix(&self) -> Mat4 {
+        Mat4::from_rotation_y(self.yaw)
+            * Mat4::from_rotation_x(self.pitch)
+            * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+    }
+
+    fn compute_model(&self) -> Mat4 {
+        let (center, radius) = self.scene_geometry();
         // Convert NIF Z-up to view Y-up first, then apply user orbit rotations
         // around the world axes (yaw = vertical turntable, pitch = tilt).
         Mat4::from_scale(Vec3::splat(1.0 / radius))
-            * Mat4::from_rotation_y(self.yaw)
-            * Mat4::from_rotation_x(self.pitch)
-            * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+            * self.rotation_matrix()
             * Mat4::from_translation(-center)
     }
 
@@ -998,6 +1144,662 @@ impl App {
         }
     }
 
+    fn texture_resolver(&self, project_dir: &Path) -> Option<AssetResolver> {
+        let mut dirs = self.args.texture_dirs.clone();
+        let mut ancestor = project_dir.to_path_buf();
+        for _ in 0..4 {
+            dirs.push(ancestor.clone());
+            let Some(parent) = ancestor.parent() else {
+                break;
+            };
+            ancestor = parent.to_path_buf();
+        }
+        match AssetResolver::new(&dirs, &self.args.texture_ba2s) {
+            Ok(resolver) => Some(resolver),
+            Err(error) => {
+                eprintln!("texture resolver: {error}");
+                None
+            }
+        }
+    }
+
+    fn open_prompt(&mut self, action: MenuAction) {
+        self.menu_open = false;
+        self.prompt = match action {
+            MenuAction::Open => Some(Prompt {
+                title: "Open project directory".to_owned(),
+                hint: "Enter a BodySlide directory (optionally dir::set name)".to_owned(),
+                value: self.project_dir.display().to_string(),
+                action: PromptAction::OpenProject,
+            }),
+            MenuAction::SaveProjectAs => {
+                let default_dest = self
+                    .project_dir
+                    .with_file_name(format!(
+                        "{}_copy",
+                        self.project_dir
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("project")
+                    ));
+                Some(Prompt {
+                    title: "Save project as directory".to_owned(),
+                    hint: "Existing destination must be empty; edits are saved into the copy".to_owned(),
+                    value: default_dest.display().to_string(),
+                    action: PromptAction::SaveProjectAs,
+                })
+            }
+            MenuAction::ExportNif => {
+                let stem = self
+                    .session
+                    .set()
+                    .name
+                    .chars()
+                    .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                    .collect::<String>();
+                Some(Prompt {
+                    title: "Export current outfit NIF to file".to_owned(),
+                    hint: "Writes the current morphed/edited NIF (preview mannequin is never exported)".to_owned(),
+                    value: self.project_dir.join(format!("export_{stem}.nif")).display().to_string(),
+                    action: PromptAction::ExportNif,
+                })
+            }
+            MenuAction::SavePresetAs => Some(Prompt {
+                title: "Save preset as name".to_owned(),
+                hint: "Stored in <project>/SliderPresets/<name>.xml".to_owned(),
+                value: self.args.preset_save_name.clone(),
+                action: PromptAction::SavePresetAs,
+            }),
+            _ => None,
+        };
+    }
+
+    fn trigger_menu_action(&mut self, action: MenuAction, state: &mut WindowState) {
+        match action {
+            MenuAction::Open | MenuAction::SaveProjectAs | MenuAction::ExportNif | MenuAction::SavePresetAs => {
+                self.open_prompt(action);
+            }
+            MenuAction::SaveProject => self.save_project(),
+            MenuAction::SavePreset => self.save_preset(None),
+            MenuAction::Quit => self.quit_requested = true,
+        }
+        let _ = state;
+    }
+
+    fn execute_prompt(&mut self, state: &mut WindowState) {
+        let Some(prompt) = self.prompt.take() else {
+            return;
+        };
+        let value = prompt.value.trim().to_owned();
+        if value.is_empty() {
+            self.status = "empty input".to_owned();
+            return;
+        }
+        match prompt.action {
+            PromptAction::OpenProject => {
+                let (dir_raw, set_name) = match value.split_once("::") {
+                    Some((dir, set)) => (dir.trim(), Some(set.trim().to_owned()).filter(|s| !s.is_empty())),
+                    None => (value.as_str(), None),
+                };
+                let dir = expand_path(dir_raw);
+                self.open_project(state, dir, set_name.as_deref());
+            }
+            PromptAction::SaveProjectAs => {
+                let dest = expand_path(&value);
+                self.save_project_as(state, dest);
+            }
+            PromptAction::ExportNif => self.export_nif(&value),
+            PromptAction::SavePresetAs => self.save_preset(Some(&value)),
+        }
+    }
+
+    fn save_preset(&mut self, name_override: Option<&str>) {
+        let name = name_override
+            .unwrap_or(&self.args.preset_save_name)
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            self.status = "preset name is empty".to_owned();
+            return;
+        }
+        let (big_values, small_values) = self.session.values_snapshot();
+        let set = self.session.set();
+        let mut values = Vec::new();
+        for (index, slider) in set.sliders.iter().enumerate() {
+            if let Some(value) = big_values.get(index) {
+                values.push((slider.name.clone(), *value, "big".to_owned()));
+            }
+            if set.gen_weights
+                && let Some(value) = small_values.get(index)
+            {
+                values.push((slider.name.clone(), *value, "small".to_owned()));
+            }
+        }
+        let preset = slider::Preset {
+            name: name.clone(),
+            set: set.name.clone(),
+            values,
+        };
+        let path = slider::preset_save_path(&self.project_dir, &name);
+        match slider::write_presets_file(&path, std::slice::from_ref(&preset)) {
+            Ok(()) => {
+                self.presets = slider::load_presets(&self.project_dir);
+                self.status = format!(
+                    "saved preset '{}' ({} values) to {}",
+                    preset.name,
+                    preset.values.len(),
+                    path.display()
+                );
+            }
+            Err(error) => self.status = format!("preset save failed: {error}"),
+        }
+    }
+
+    fn save_project(&mut self) {
+        if !self.edit_dirty {
+            self.status = "no unsaved mesh edits".to_owned();
+            return;
+        }
+        let target = self.session.source_nif().to_path_buf();
+        let backup = target.with_extension("nif.modsmith.bak");
+        if target.is_file()
+            && let Err(error) = std::fs::copy(&target, &backup)
+        {
+            self.status = format!("backup failed: {error}");
+            return;
+        }
+        let temp = target.with_extension("nif.modsmith.tmp");
+        if let Err(error) = self.session.write_base_nif(&temp) {
+            self.status = format!("save failed: {error}");
+            let _ = std::fs::remove_file(&temp);
+            return;
+        }
+        if let Err(error) = std::fs::rename(&temp, &target) {
+            self.status = format!("save failed: {error}");
+            let _ = std::fs::remove_file(&temp);
+            return;
+        }
+        self.edit_dirty = false;
+        self.status = format!(
+            "saved project edits to {} (backup {})",
+            target.display(),
+            backup.display()
+        );
+    }
+
+    fn save_project_as(&mut self, state: &mut WindowState, dest: PathBuf) {
+        if dest.exists() {
+            if !dest.is_dir() {
+                self.status = format!("{} exists and is not a directory", dest.display());
+                return;
+            }
+            if dest.read_dir().map(|mut entries| entries.next().is_some()).unwrap_or(false) {
+                self.status = format!("{} exists and is not empty", dest.display());
+                return;
+            }
+        }
+        if let Err(error) = copy_dir_recursive(&self.project_dir, &dest) {
+            self.status = format!("copy project failed: {error}");
+            return;
+        }
+        let source_rel = self
+            .session
+            .source_nif()
+            .strip_prefix(&self.project_dir)
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                PathBuf::from(
+                    self.session
+                        .source_nif()
+                        .file_name()
+                        .unwrap_or_else(|| std::ffi::OsStr::new("edited.nif")),
+                )
+            });
+        let dest_source = dest.join(&source_rel);
+        if let Err(error) = self.session.write_base_nif(&dest_source) {
+            self.status = format!("save project as failed: {error}");
+            return;
+        }
+        let set_name = self.session.set().name.clone();
+        self.open_project(state, dest.clone(), Some(&set_name));
+        if self.status.starts_with("opened ") {
+            self.status = format!("saved project as {}", dest.display());
+        }
+    }
+
+    fn export_nif(&mut self, raw: &str) {
+        let mut path = expand_path(raw);
+        if path.extension().is_none() {
+            path = path.with_extension("nif");
+        }
+        let temp = std::env::temp_dir().join(format!(
+            "modsmith-export-{}-{}.nif",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        if let Err(error) = self.session.write_base_nif(&temp) {
+            self.status = format!("export staging failed: {error}");
+            let _ = std::fs::remove_file(&temp);
+            return;
+        }
+        let small = self.small_mode && self.session.set().gen_weights;
+        let meshes = if small {
+            self.session.morphed_meshes_small()
+        } else {
+            self.session.morphed_meshes()
+        };
+        let zaps = if self.mode == Mode::Edit {
+            BTreeMap::new()
+        } else if small {
+            self.session.zapped_indices(true)
+        } else {
+            self.session.zapped_indices(false)
+        };
+        let result = modsmith_studio::morph::write_morphed_nif_from_source(
+            &temp, &meshes, &path, None, &zaps,
+        );
+        let _ = std::fs::remove_file(&temp);
+        match result {
+            Ok(()) => self.status = format!("exported NIF to {}", path.display()),
+            Err(error) => self.status = format!("export failed: {error}"),
+        }
+    }
+
+    fn open_project(&mut self, state: &mut WindowState, dir: PathBuf, set_name: Option<&str>) {
+        let sets = match slider::load_slider_sets(&dir) {
+            Ok(sets) => sets,
+            Err(error) => {
+                self.status = format!("open failed: {error}");
+                return;
+            }
+        };
+        if sets.is_empty() {
+            self.status = format!("no slider sets found in {}", dir.display());
+            return;
+        }
+        let current_set = self.session.set().name.clone();
+        let target_name = set_name
+            .map(str::to_owned)
+            .filter(|wanted| sets.values().any(|set| set.name.eq_ignore_ascii_case(wanted)))
+            .or_else(|| {
+                sets.values()
+                    .find(|set| set.name.eq_ignore_ascii_case(&current_set))
+                    .map(|set| set.name.clone())
+            })
+            .unwrap_or_else(|| sets.keys().next().cloned().unwrap_or_default());
+        let Some(set) = sets
+            .values()
+            .find(|set| set.name.eq_ignore_ascii_case(&target_name))
+            .cloned()
+        else {
+            self.status = format!("slider set '{}' not found", target_name);
+            return;
+        };
+        let old_values: Vec<(String, f32, f32)> = self
+            .session
+            .set()
+            .sliders
+            .iter()
+            .enumerate()
+            .map(|(index, slider)| {
+                (
+                    slider.name.clone(),
+                    self.session.value(index),
+                    self.session.small_value(index),
+                )
+            })
+            .collect();
+        let mut new_session = match MorphSession::load(&dir, &set) {
+            Ok(session) => session,
+            Err(error) => {
+                self.status = format!("open failed: {error}");
+                return;
+            }
+        };
+        for (name, big, small) in old_values {
+            new_session.set_value_by_name(&name, big);
+            if set.gen_weights {
+                new_session.set_small_value_by_name(&name, small);
+            }
+        }
+        new_session.set_zap_removal(self.mode != Mode::Edit);
+        let mut new_presets = slider::load_presets(&dir);
+        if let Some(mannequin_dir) = self.args.mannequin_dir.as_deref()
+            && mannequin_dir != dir
+        {
+            new_presets.extend(slider::load_presets(mannequin_dir));
+        }
+        let resolver = self.texture_resolver(&dir);
+        let mut new_textures = Vec::new();
+        let mut new_shape_textures = HashMap::new();
+        let mut new_mannequin_textures = HashMap::new();
+        if let Some(resolver) = &resolver {
+            load_textures_from_nif(
+                new_session.source_nif(),
+                resolver,
+                &mut new_textures,
+                &mut new_shape_textures,
+            );
+            if let Some(mannequin) = &self.mannequin {
+                load_textures_from_nif(
+                    mannequin.session.source_nif(),
+                    resolver,
+                    &mut new_textures,
+                    &mut new_mannequin_textures,
+                );
+            }
+        }
+        let paint_shape = self
+            .args
+            .paint_shape
+            .clone()
+            .filter(|name| set.shapes.iter().any(|shape| shape.name.eq_ignore_ascii_case(name)))
+            .or_else(|| set.shapes.first().map(|shape| shape.name.clone()))
+            .unwrap_or_default();
+        let editor = match WeightEditor::open(new_session.source_nif(), &paint_shape) {
+            Ok(editor) => Some(editor),
+            Err(error) => {
+                eprintln!("weight painting unavailable: {error}");
+                None
+            }
+        };
+        self.session = new_session;
+        self.project_dir = dir.clone();
+        self.args.dir = dir;
+        self.presets = new_presets;
+        self.textures = new_textures;
+        self.shape_textures = new_shape_textures;
+        self.mannequin_textures = new_mannequin_textures;
+        self.editor = editor;
+        self.paint_bone = 0;
+        self.selected = 0;
+        self.scroll = 0;
+        self.edit_shape = paint_shape;
+        self.edit_tool = EditTool::Select;
+        self.edit_selection.clear();
+        self.edit_undo.clear();
+        self.edit_redo.clear();
+        self.selection_box = None;
+        self.dragging_select = false;
+        self.dragging_edit = false;
+        self.edit_dirty = false;
+        self.edit_drag_offsets.clear();
+        self.paint_mode = "add".to_owned();
+        self.status = format!("opened {} / {}", self.project_dir.display(), set.name);
+
+        // Rebuild GPU buffers/textures for the newly opened project.
+        self.sync_mannequin();
+        let (vertices, indices, ranges) = self.mesh_data();
+        let (mut max_vertices, mut max_indices) = self.session.max_mesh_counts();
+        if let Some(mannequin) = &self.mannequin {
+            let (extra_vertices, extra_indices) = mannequin.session.max_mesh_counts();
+            max_vertices += extra_vertices;
+            max_indices += extra_indices;
+        }
+        let device = state.gpu.device.clone();
+        let queue = state.gpu.queue.clone();
+        let gpu = create_gpu(
+            device,
+            queue,
+            state.config.format,
+            &vertices,
+            &indices,
+            max_vertices.max(65535),
+            max_indices.max(262144),
+            &self.font,
+            &self.textures,
+        );
+        state.gpu = gpu;
+        state.draw_ranges = ranges;
+        self.apply_values_from_session(state);
+    }
+
+    fn switch_mode(&mut self, mode: Mode) {
+        if self.mode == Mode::Edit && mode != Mode::Edit {
+            self.session.set_zap_removal(true);
+        }
+        if mode == Mode::Edit && self.mode != Mode::Edit {
+            // Editing needs stable base vertex indices; zaps remove vertices.
+            self.session.set_zap_removal(false);
+        }
+        self.mode = mode;
+        self.scroll = 0;
+        self.dragging_slider = false;
+        self.dragging_paint = false;
+        self.dragging_select = false;
+        self.dragging_edit = false;
+        self.selection_box = None;
+        self.status.clear();
+    }
+
+    fn selected_shape_index(&self) -> Option<usize> {
+        self.session
+            .set()
+            .shapes
+            .iter()
+            .position(|shape| shape.name.eq_ignore_ascii_case(&self.edit_shape))
+    }
+
+    fn set_edit_shape(&mut self, shape: &str) {
+        if !self.edit_shape.eq_ignore_ascii_case(shape) {
+            self.edit_shape = shape.to_owned();
+            self.edit_selection.clear();
+            self.selection_box = None;
+            self.edit_drag_offsets.clear();
+        }
+    }
+
+    fn current_edit_mesh(&self) -> Option<Mesh> {
+        self.current_meshes()
+            .into_iter()
+            .find(|mesh| mesh.name.eq_ignore_ascii_case(&self.edit_shape))
+    }
+
+    fn apply_edit_offsets(&mut self, offsets: &[(u16, glam::Vec3)], record: bool) -> bool {
+        if offsets.is_empty() {
+            return false;
+        }
+        let shape = self.edit_shape.clone();
+        match self.session.add_base_offsets(&shape, offsets) {
+            Ok(()) => {
+                if record {
+                    self.edit_undo.push(EditAction {
+                        shape,
+                        offsets: offsets.to_vec(),
+                    });
+                    self.edit_redo.clear();
+                }
+                self.edit_dirty = true;
+                true
+            }
+            Err(error) => {
+                self.status = format!("edit failed: {error}");
+                false
+            }
+        }
+    }
+
+    fn edit_undo_action(&mut self, state: &mut WindowState) {
+        let Some(action) = self.edit_undo.pop() else {
+            self.status = "nothing to undo".to_owned();
+            return;
+        };
+        let inverse: Vec<(u16, glam::Vec3)> = action
+            .offsets
+            .iter()
+            .map(|(index, delta)| (*index, -*delta))
+            .collect();
+        if let Err(error) = self.session.add_base_offsets(&action.shape, &inverse) {
+            self.status = format!("undo failed: {error}");
+            return;
+        }
+        self.edit_dirty = true;
+        self.status = format!("undo edit ({})", action.shape);
+        self.edit_redo.push(action);
+        self.apply_values_from_session(state);
+    }
+
+    fn edit_redo_action(&mut self, state: &mut WindowState) {
+        let Some(action) = self.edit_redo.pop() else {
+            self.status = "nothing to redo".to_owned();
+            return;
+        };
+        if let Err(error) = self.session.add_base_offsets(&action.shape, &action.offsets) {
+            self.status = format!("redo failed: {error}");
+            return;
+        }
+        self.edit_dirty = true;
+        self.status = format!("redo edit ({})", action.shape);
+        self.edit_undo.push(action);
+        self.apply_values_from_session(state);
+    }
+
+    fn apply_edit_drag(&mut self, state: &mut WindowState, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        let Some(mesh) = self.current_edit_mesh() else {
+            return;
+        };
+        let (_, radius) = self.scene_geometry();
+        let world_per_pixel = 2.0
+            * (2.6 / self.zoom.max(0.01))
+            * 22.5f32.to_radians().tan()
+            / state.height.max(1.0)
+            * radius;
+        let offsets: Vec<(u16, glam::Vec3)> = match self.edit_tool {
+            EditTool::Select | EditTool::Smooth => Vec::new(),
+            EditTool::Move => {
+                let world_delta =
+                    glam::Vec3::new(dx * world_per_pixel, -dy * world_per_pixel, 0.0);
+                let delta = self
+                    .rotation_matrix()
+                    .inverse()
+                    .transform_vector3(world_delta);
+                self.edit_selection
+                    .iter()
+                    .filter(|index| (**index as usize) < mesh.positions.len())
+                    .map(|index| (*index, delta))
+                    .collect()
+            }
+            EditTool::Inflate => {
+                let amount = -dy * world_per_pixel * 0.8;
+                self.edit_selection
+                    .iter()
+                    .filter_map(|index| {
+                        let normal = mesh.normals.get(*index as usize)?;
+                        Some((*index, glam::Vec3::from(*normal) * amount))
+                    })
+                    .collect()
+            }
+        };
+        if offsets.is_empty() {
+            return;
+        }
+        if self.apply_edit_offsets(&offsets, false) {
+            for (index, delta) in offsets {
+                *self.edit_drag_offsets.entry(index).or_insert(glam::Vec3::ZERO) += delta;
+            }
+            self.apply_values_from_session(state);
+        }
+    }
+
+    fn apply_smooth_tool(&mut self, state: &mut WindowState) {
+        if self.edit_selection.is_empty() {
+            self.status = "select vertices first (tool 1: drag a box)".to_owned();
+            return;
+        }
+        let Some(mesh) = self.current_edit_mesh() else {
+            return;
+        };
+        let vertex_count = mesh.positions.len();
+        let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); vertex_count];
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                let (a, b) = (a as usize, b as usize);
+                if a < vertex_count && b < vertex_count {
+                    adjacency[a].push(b as u32);
+                    adjacency[b].push(a as u32);
+                }
+            }
+        }
+        let mut offsets: Vec<(u16, glam::Vec3)> = Vec::new();
+        for &index in &self.edit_selection {
+            let i = index as usize;
+            if i >= vertex_count || adjacency[i].is_empty() {
+                continue;
+            }
+            let mut sum = glam::Vec3::ZERO;
+            let mut count = 0usize;
+            for &neighbor in &adjacency[i] {
+                let j = neighbor as usize;
+                if j < vertex_count {
+                    sum += glam::Vec3::from(mesh.positions[j]);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            let average = sum / count as f32;
+            let current = glam::Vec3::from(mesh.positions[i]);
+            let delta = (average - current) * 0.5;
+            if delta.length_squared() > 1e-10 {
+                offsets.push((index, delta));
+            }
+        }
+        if self.apply_edit_offsets(&offsets, true) {
+            self.status = format!(
+                "smoothed {} vertex/vertices on {}",
+                offsets.len(),
+                self.edit_shape
+            );
+            self.apply_values_from_session(state);
+        } else {
+            self.status = "nothing to smooth in selection".to_owned();
+        }
+    }
+
+    fn finish_selection_box(&mut self, state: &mut WindowState) {
+        self.dragging_select = false;
+        let Some((start, end)) = self.selection_box.take() else {
+            return;
+        };
+        let min_x = start.0.min(end.0);
+        let max_x = start.0.max(end.0);
+        let min_y = start.1.min(end.1);
+        let max_y = start.1.max(end.1);
+        let Some(mesh) = self.current_edit_mesh() else {
+            return;
+        };
+        let mvp = self.compute_mvp(state);
+        let mut selection = BTreeSet::new();
+        for (index, position) in mesh.positions.iter().enumerate() {
+            let clip = mvp * glam::Vec4::new(position[0], position[1], position[2], 1.0);
+            if clip.w <= 1e-5 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            let sx = (ndc.x * 0.5 + 0.5) * state.width;
+            let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * state.height;
+            if sx >= PANEL_WIDTH
+                && sx >= min_x
+                && sx <= max_x
+                && sy >= min_y
+                && sy <= max_y
+            {
+                selection.insert(index as u16);
+            }
+        }
+        let count = selection.len();
+        self.edit_selection = selection;
+        self.status = format!("selected {count} vertex/vertices on {}", self.edit_shape);
+        self.apply_values_from_session(state);
+    }
+
     fn apply_values_from_session(&mut self, state: &mut WindowState) {
         self.sync_mannequin();
         let (vertices, indices, ranges) = self.mesh_data();
@@ -1036,6 +1838,12 @@ impl App {
                     .unwrap_or("-");
                 format!("ModSmith Studio — weights — {} ({})", bone, self.paint_mode)
             }
+            Mode::Edit => format!(
+                "ModSmith Studio — edit — {} — {} — {} selected",
+                self.edit_shape,
+                self.edit_tool.label(),
+                self.edit_selection.len()
+            ),
         };
         state.window.set_title(&title);
     }
@@ -1045,6 +1853,7 @@ impl App {
         let selected = match self.mode {
             Mode::Sliders => self.selected,
             Mode::Weights => self.paint_bone,
+            Mode::Edit => self.selected_shape_index().unwrap_or(0),
         };
         if selected < self.scroll {
             self.scroll = selected;
@@ -1054,6 +1863,7 @@ impl App {
         let count = match self.mode {
             Mode::Sliders => self.session.slider_count(),
             Mode::Weights => self.editor.as_ref().map(|e| e.bones().len()).unwrap_or(0),
+            Mode::Edit => self.session.set().shapes.len(),
         };
         let max_scroll = count.saturating_sub(visible);
         if self.scroll > max_scroll {
@@ -1068,16 +1878,78 @@ impl App {
         let visible = ((state.height - LIST_TOP - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
         ui.rect(0.0, 0.0, PANEL_WIDTH, state.height, [0.07, 0.08, 0.10], screen);
         ui.rect(PANEL_WIDTH - 2.0, 0.0, 2.0, state.height, [0.22, 0.26, 0.32], screen);
-        if self.mode == Mode::Weights {
+        ui.rect(0.0, 0.0, state.width, MENU_HEIGHT, [0.075, 0.085, 0.11], screen);
+        ui.rect(0.0, MENU_HEIGHT - 1.0, state.width, 1.0, [0.22, 0.26, 0.32], screen);
+        ui.rect(
+            0.0,
+            0.0,
+            FILE_BUTTON_WIDTH,
+            MENU_HEIGHT,
+            if self.menu_open { [0.20, 0.24, 0.30] } else { [0.075, 0.085, 0.11] },
+            screen,
+        );
+        ui.text("File", 12.0, 6.0, 1.5, [0.95, 0.95, 0.95], screen);
+        let dirty_mark = if self.edit_dirty { " *" } else { "" };
+        let project_title = format!(
+            "ModSmith Studio  |  {}{}  |  {}",
+            self.session.set().name,
+            dirty_mark,
+            self.project_dir.display()
+        );
+        let shown_title: String = project_title.chars().take(82).collect();
+        ui.text(
+            &shown_title,
+            FILE_BUTTON_WIDTH + 12.0,
+            6.0,
+            1.25,
+            [0.72, 0.78, 0.84],
+            screen,
+        );
+        if self.mode == Mode::Edit {
+            let shapes = &self.session.set().shapes;
+            let title = format!(
+                "EDIT {}  {}  {}/{}",
+                self.edit_tool.label(),
+                self.edit_shape,
+                self.selected_shape_index().map(|i| i + 1).unwrap_or(0),
+                shapes.len()
+            );
+            ui.text(&title, 10.0, TITLE_Y, 1.5, [0.95, 0.95, 0.95], screen);
+            let sub = format!(
+                "SEL {} verts  [1]SELECT [2]MOVE [3]INFLATE [4]SMOOTH  A ALL  C CLEAR",
+                self.edit_selection.len()
+            );
+            ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.95, 0.72, 0.58], screen);
+            for row in 0..visible {
+                let index = self.scroll + row;
+                if index >= shapes.len() {
+                    break;
+                }
+                let y = LIST_TOP + row as f32 * ROW_HEIGHT;
+                let selected = shapes[index].name.eq_ignore_ascii_case(&self.edit_shape);
+                if selected {
+                    ui.rect(4.0, y - 2.0, PANEL_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.20, 0.17, 0.12], screen);
+                }
+                let label: String = shapes[index].name.chars().take(30).collect();
+                ui.text(
+                    &label,
+                    10.0,
+                    y + 5.0,
+                    1.4,
+                    if selected { [1.0, 0.9, 0.8] } else { [0.8, 0.8, 0.82] },
+                    screen,
+                );
+            }
+        } else if self.mode == Mode::Weights {
             let bone_count = self.editor.as_ref().map(|e| e.bones().len()).unwrap_or(0);
             let shape = self.editor.as_ref().map(|e| e.shape_name()).unwrap_or("-");
             let title = format!("WEIGHTS {}  {}/{}", shape, self.paint_bone + 1, bone_count);
-            ui.text(&title, 10.0, 10.0, 1.5, [0.95, 0.95, 0.95], screen);
+            ui.text(&title, 10.0, TITLE_Y, 1.5, [0.95, 0.95, 0.95], screen);
             let sub = format!(
                 "MODE {}  STR {:.2}  RAD {:.0}  ARROWS/[] ADJ  M MODE  S SAVE  TAB",
                 self.paint_mode, self.brush_strength, self.brush_radius
             );
-            ui.text(&sub, 10.0, 34.0, 1.1, [0.95, 0.72, 0.58], screen);
+            ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.95, 0.72, 0.58], screen);
             let bones = self.editor.as_ref().map(|e| e.bones().to_vec()).unwrap_or_default();
             for row in 0..visible {
                 let index = self.scroll + row;
@@ -1100,7 +1972,7 @@ impl App {
             }
         } else {
             let title = format!("{}  {}/{}", self.session.set().name, self.selected + 1, count);
-            ui.text(&title, 10.0, 10.0, 1.6, [0.95, 0.95, 0.95], screen);
+            ui.text(&title, 10.0, TITLE_Y, 1.6, [0.95, 0.95, 0.95], screen);
             let variant = if self.session.set().gen_weights {
                 if self.small_mode { " SMALL" } else { " BIG" }
             } else {
@@ -1110,7 +1982,7 @@ impl App {
                 "VALUE {:.0}%{}  UP/DN SEL  LT/RT ADJ  R RESET  P PRESET  Z/Y UNDO/REDO  V VARIANT  TAB WEIGHTS",
                 self.current_value(self.selected), variant
             );
-            ui.text(&sub, 10.0, 34.0, 1.2, [0.65, 0.72, 0.78], screen);
+            ui.text(&sub, 10.0, SUBTITLE_Y, 1.2, [0.65, 0.72, 0.78], screen);
             for row in 0..visible {
                 let index = self.scroll + row;
                 if index >= count {
@@ -1139,23 +2011,82 @@ impl App {
                 ui.rect(TRACK_LEFT + fill - 2.0, track_y - 3.0, 4.0, 12.0, [1.0, 0.85, 0.35], screen);
             }
         }
-        let footer = if self.mode == Mode::Weights {
-            if self.status.is_empty() {
-                "LEFT PAINT  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  F RESET  B BODY  ESC QUIT".to_owned()
-            } else {
-                self.status.clone()
-            }
-        } else if !self.status.is_empty() {
+        let footer = if !self.status.is_empty() {
             self.status.clone()
+        } else if self.mode == Mode::Weights {
+            "LEFT PAINT  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  F RESET  B BODY  TAB MODE  ESC QUIT".to_owned()
+        } else if self.mode == Mode::Edit {
+            "LEFT TOOL  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  1-4 TOOLS  A ALL  C CLEAR  Z/Y UNDO  B BODY  TAB MODE".to_owned()
         } else {
             format!(
-                "SHOWING {}-{} OF {}  |  LEFT ROTATE  RIGHT PAN  WHEEL ZOOM  F RESET  S SAVE PRESET  B BODY  ESC QUIT",
+                "SHOWING {}-{} OF {}  |  LEFT ROTATE  RIGHT PAN  WHEEL ZOOM  F RESET  S SAVE PRESET  B BODY  TAB MODE  ESC QUIT",
                 self.scroll + 1,
                 (self.scroll + visible).min(count),
                 count
             )
         };
         ui.text(&footer, 10.0, state.height - 22.0, 1.2, [0.55, 0.62, 0.68], screen);
+        if let Some(((x0, y0), (x1, y1))) = self.selection_box {
+            let min_x = x0.min(x1);
+            let max_x = x0.max(x1);
+            let min_y = y0.min(y1);
+            let max_y = y0.max(y1);
+            let color = [1.0, 0.85, 0.30];
+            let thickness = 2.0;
+            ui.rect(min_x, min_y, max_x - min_x, thickness, color, screen);
+            ui.rect(min_x, max_y - thickness, max_x - min_x, thickness, color, screen);
+            ui.rect(min_x, min_y, thickness, max_y - min_y, color, screen);
+            ui.rect(max_x - thickness, min_y, thickness, max_y - min_y, color, screen);
+        }
+        if self.menu_open {
+            let popup_height = MenuAction::ALL.len() as f32 * MENU_ITEM_HEIGHT;
+            ui.rect(0.0, MENU_HEIGHT, MENU_WIDTH, popup_height, [0.10, 0.12, 0.16], screen);
+            ui.rect(0.0, MENU_HEIGHT, MENU_WIDTH, 1.0, [0.30, 0.35, 0.42], screen);
+            ui.rect(MENU_WIDTH - 1.0, MENU_HEIGHT, 1.0, popup_height, [0.30, 0.35, 0.42], screen);
+            for (index, action) in MenuAction::ALL.iter().enumerate() {
+                let y = MENU_HEIGHT + index as f32 * MENU_ITEM_HEIGHT;
+                let hovered = (self.cursor.x as f32) <= MENU_WIDTH
+                    && (self.cursor.y as f32) >= y
+                    && (self.cursor.y as f32) < y + MENU_ITEM_HEIGHT;
+                if hovered {
+                    ui.rect(0.0, y, MENU_WIDTH, MENU_ITEM_HEIGHT, [0.20, 0.25, 0.32], screen);
+                }
+                ui.text(action.label(), 10.0, y + 5.0, 1.15, [0.92, 0.94, 0.96], screen);
+            }
+        }
+        if let Some(prompt) = &self.prompt {
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            let width = (state.width - 80.0).clamp(360.0, 720.0);
+            let x = (state.width - width) * 0.5;
+            let y = (state.height * 0.30).max(MENU_HEIGHT + 40.0);
+            ui.rect(x, y, width, 128.0, [0.12, 0.14, 0.18], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            ui.text(&prompt.title, x + 16.0, y + 12.0, 1.4, [0.96, 0.96, 0.96], screen);
+            ui.rect(x + 16.0, y + 40.0, width - 32.0, 30.0, [0.05, 0.06, 0.08], screen);
+            let mut text_value = prompt.value.clone();
+            if text_value.chars().count() > 78 {
+                text_value = text_value
+                    .chars()
+                    .rev()
+                    .take(76)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                text_value = format!("...{text_value}");
+            }
+            text_value.push('_');
+            ui.text(&text_value, x + 22.0, y + 48.0, 1.3, [1.0, 0.92, 0.68], screen);
+            ui.text(&prompt.hint, x + 16.0, y + 82.0, 1.0, [0.68, 0.74, 0.80], screen);
+            ui.text(
+                "ENTER OK   ESC CANCEL   BACKSPACE",
+                x + 16.0,
+                y + 102.0,
+                1.0,
+                [0.55, 0.62, 0.68],
+                screen,
+            );
+        }
         ui.vertices
     }
 
@@ -1319,7 +2250,11 @@ impl ApplicationHandler for App {
         self.state = Some(state);
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.quit_requested {
+            event_loop.exit();
+            return;
+        }
         if let Some(state) = &self.state {
             state.window.request_redraw();
         }
@@ -1343,10 +2278,21 @@ impl App {
                 state.surface.configure(&state.gpu.device, &state.config);
                 state.depth = depth_texture(&state.gpu.device, size.width, size.height);
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let previous = self.cursor;
                 self.cursor = position;
-                if self.dragging_paint && self.mode == Mode::Weights {
+                if self.dragging_select {
+                    if let Some((start, _)) = self.selection_box {
+                        self.selection_box = Some((start, (position.x as f32, position.y as f32)));
+                    }
+                } else if self.dragging_edit {
+                    let dx = (position.x - previous.x) as f32;
+                    let dy = (position.y - previous.y) as f32;
+                    self.apply_edit_drag(state, dx, dy);
+                } else if self.dragging_paint && self.mode == Mode::Weights {
                     self.paint_at_cursor(state);
                 } else if self.dragging_slider {
                     let x = position.x as f32;
@@ -1373,7 +2319,66 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
-                    if self.mode == Mode::Weights {
+                    if self.prompt.is_some() {
+                        return;
+                    }
+                    if button == MouseButton::Left {
+                        if y < MENU_HEIGHT {
+                            if x <= FILE_BUTTON_WIDTH {
+                                self.menu_open = !self.menu_open;
+                            } else {
+                                self.menu_open = false;
+                            }
+                            return;
+                        }
+                        if self.menu_open {
+                            let item = ((y - MENU_HEIGHT) / MENU_ITEM_HEIGHT).floor() as usize;
+                            if x <= MENU_WIDTH && item < MenuAction::ALL.len() {
+                                let action = MenuAction::ALL[item];
+                                self.menu_open = false;
+                                self.trigger_menu_action(action, state);
+                            } else {
+                                self.menu_open = false;
+                            }
+                            return;
+                        }
+                    } else if self.menu_open {
+                        self.menu_open = false;
+                    }
+                    if self.mode == Mode::Edit {
+                        if button == MouseButton::Left {
+                            if x <= PANEL_WIDTH && y >= LIST_TOP {
+                                let row = ((y - LIST_TOP) / ROW_HEIGHT).floor() as usize;
+                                let shape_index = self.scroll + row;
+                                if let Some(shape) = self.session.set().shapes.get(shape_index) {
+                                    let name = shape.name.clone();
+                                    self.set_edit_shape(&name);
+                                    let st = &mut *state;
+                                    self.apply_values_from_session(st);
+                                }
+                            } else if x > PANEL_WIDTH {
+                                match self.edit_tool {
+                                    EditTool::Select => {
+                                        self.dragging_select = true;
+                                        self.selection_box = Some(((x, y), (x, y)));
+                                    }
+                                    EditTool::Move | EditTool::Inflate => {
+                                        if self.edit_selection.is_empty() {
+                                            self.status = "select vertices first (tool 1: drag a box)".to_owned();
+                                        } else {
+                                            self.dragging_edit = true;
+                                            self.edit_drag_offsets.clear();
+                                        }
+                                    }
+                                    EditTool::Smooth => self.apply_smooth_tool(state),
+                                }
+                            }
+                        } else if button == MouseButton::Right && x > PANEL_WIDTH {
+                            self.dragging_mesh = true;
+                        } else if button == MouseButton::Middle && x > PANEL_WIDTH {
+                            self.dragging_pan = true;
+                        }
+                    } else if self.mode == Mode::Weights {
                         if button == MouseButton::Left {
                             if x <= PANEL_WIDTH && y >= LIST_TOP {
                                 let row = ((y - LIST_TOP) / ROW_HEIGHT).floor() as usize;
@@ -1419,10 +2424,31 @@ impl App {
                         self.dragging_mesh = true;
                     }
                 } else {
+                    if self.dragging_select {
+                        self.finish_selection_box(state);
+                    }
+                    if self.dragging_edit {
+                        let offsets: Vec<(u16, glam::Vec3)> = self
+                            .edit_drag_offsets
+                            .iter()
+                            .map(|(index, delta)| (*index, *delta))
+                            .collect();
+                        self.edit_drag_offsets.clear();
+                        if !offsets.is_empty() {
+                            self.edit_undo.push(EditAction {
+                                shape: self.edit_shape.clone(),
+                                offsets,
+                            });
+                            self.edit_redo.clear();
+                            self.status = format!("edited {}", self.edit_shape);
+                        }
+                    }
                     self.dragging_slider = false;
                     self.dragging_paint = false;
                     self.dragging_mesh = false;
                     self.dragging_pan = false;
+                    self.dragging_select = false;
+                    self.dragging_edit = false;
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -1449,9 +2475,63 @@ impl App {
                     return;
                 }
                 let key = event.logical_key.clone();
+                if self.prompt.is_some() {
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.prompt = None;
+                            self.status = "cancelled".to_owned();
+                        }
+                        Key::Named(NamedKey::Enter) => self.execute_prompt(state),
+                        Key::Named(NamedKey::Backspace) => {
+                            if let Some(prompt) = &mut self.prompt {
+                                prompt.value.pop();
+                            }
+                        }
+                        Key::Character(text) if !self.modifiers.control_key() => {
+                            if let Some(prompt) = &mut self.prompt {
+                                prompt.value.push_str(text);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if self.modifiers.control_key() {
+                    let lower = match &key {
+                        Key::Character(text) => text.to_ascii_lowercase(),
+                        _ => String::new(),
+                    };
+                    match lower.as_str() {
+                        "o" => {
+                            self.open_prompt(MenuAction::Open);
+                            return;
+                        }
+                        "s" => {
+                            if self.modifiers.shift_key() {
+                                self.open_prompt(MenuAction::SaveProjectAs);
+                            } else {
+                                self.save_project();
+                            }
+                            return;
+                        }
+                        "e" => {
+                            self.open_prompt(MenuAction::ExportNif);
+                            return;
+                        }
+                        "q" => {
+                            event_loop.exit();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 match &key {
                     Key::Named(NamedKey::Escape) => {
-                        event_loop.exit();
+                        if self.menu_open {
+                            self.menu_open = false;
+                        } else {
+                            event_loop.exit();
+                        }
                         return;
                     }
                     Key::Character(ch) if ch.eq_ignore_ascii_case("q") => {
@@ -1499,6 +2579,10 @@ impl App {
                         return;
                     }
                     Key::Character(ch) if ch.eq_ignore_ascii_case("z") => {
+                        if self.mode == Mode::Edit {
+                            self.edit_undo_action(state);
+                            return;
+                        }
                         if let Some(previous) = self.history.pop() {
                             let current = self.session.values_snapshot();
                             self.redo.push(current);
@@ -1510,6 +2594,10 @@ impl App {
                         return;
                     }
                     Key::Character(ch) if ch.eq_ignore_ascii_case("y") => {
+                        if self.mode == Mode::Edit {
+                            self.edit_redo_action(state);
+                            return;
+                        }
                         if let Some(next) = self.redo.pop() {
                             let current = self.session.values_snapshot();
                             self.history.push(current);
@@ -1521,15 +2609,12 @@ impl App {
                         return;
                     }
                     Key::Named(NamedKey::Tab) => {
-                        self.mode = if self.mode == Mode::Sliders {
-                            Mode::Weights
-                        } else {
-                            Mode::Sliders
+                        let next = match self.mode {
+                            Mode::Sliders => Mode::Weights,
+                            Mode::Weights => Mode::Edit,
+                            Mode::Edit => Mode::Sliders,
                         };
-                        self.scroll = 0;
-                        self.dragging_slider = false;
-                        self.dragging_paint = false;
-                        self.status.clear();
+                        self.switch_mode(next);
                         let st = &*state;
                         self.update_scroll(st);
                         let st = &mut *state;
@@ -1594,6 +2679,58 @@ impl App {
                                     Err(error) => self.status = format!("save failed: {error}"),
                                 }
                             }
+                        }
+                        _ => {}
+                    }
+                } else if self.mode == Mode::Edit {
+                    let shapes: Vec<String> = self
+                        .session
+                        .set()
+                        .shapes
+                        .iter()
+                        .map(|shape| shape.name.clone())
+                        .collect();
+                    let current_index = shapes
+                        .iter()
+                        .position(|name| name.eq_ignore_ascii_case(&self.edit_shape))
+                        .unwrap_or(0);
+                    match key {
+                        Key::Named(NamedKey::ArrowUp) => {
+                            if current_index > 0 {
+                                let name = shapes[current_index - 1].clone();
+                                self.set_edit_shape(&name);
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            if current_index + 1 < shapes.len() {
+                                let name = shapes[current_index + 1].clone();
+                                self.set_edit_shape(&name);
+                            }
+                        }
+                        Key::Character(ref ch) if ch == "1" => {
+                            self.edit_tool = EditTool::Select;
+                            self.status = "tool SELECT (drag a box)".to_owned();
+                        }
+                        Key::Character(ref ch) if ch == "2" => {
+                            self.edit_tool = EditTool::Move;
+                            self.status = "tool MOVE (drag selected vertices)".to_owned();
+                        }
+                        Key::Character(ref ch) if ch == "3" => {
+                            self.edit_tool = EditTool::Inflate;
+                            self.status = "tool INFLATE (drag up/down on selected vertices)".to_owned();
+                        }
+                        Key::Character(ref ch) if ch == "4" => {
+                            self.edit_tool = EditTool::Smooth;
+                            self.status = "tool SMOOTH (click selected region)".to_owned();
+                        }
+                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("a") => {
+                            let count = self.current_edit_mesh().map(|mesh| mesh.positions.len()).unwrap_or(0);
+                            self.edit_selection = (0..count as u16).collect();
+                            self.status = format!("selected all {count} vertices on {}", self.edit_shape);
+                        }
+                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("c") => {
+                            self.edit_selection.clear();
+                            self.status = "selection cleared".to_owned();
                         }
                         _ => {}
                     }
@@ -1829,8 +2966,30 @@ fn main() {
         });
         values.push((name.trim().to_owned(), value));
     }
+    let start_mode = match args.start_mode.to_ascii_lowercase().as_str() {
+        "sliders" => Mode::Sliders,
+        "weights" => Mode::Weights,
+        "edit" => Mode::Edit,
+        other => {
+            eprintln!("invalid --start-mode '{other}' (use sliders, weights or edit)");
+            std::process::exit(2);
+        }
+    };
+    let start_tool = match args.start_tool.to_ascii_lowercase().as_str() {
+        "select" => EditTool::Select,
+        "move" => EditTool::Move,
+        "inflate" => EditTool::Inflate,
+        "smooth" => EditTool::Smooth,
+        other => {
+            eprintln!("invalid --start-tool '{other}' (use select, move, inflate or smooth)");
+            std::process::exit(2);
+        }
+    };
     let mut session = MorphSession::load(&dir, &set).expect("load source NIF/OSD");
     apply_setup(&mut session, &presets, args.preset.as_deref(), &values);
+    if start_mode == Mode::Edit {
+        session.set_zap_removal(false);
+    }
 
     let mannequin = if let Some(mannequin_name) = args.mannequin_set.as_deref() {
         let mannequin_dir = args.mannequin_dir.clone().unwrap_or_else(|| dir.clone());
@@ -1930,6 +3089,7 @@ fn main() {
         .weights_out
         .clone()
         .unwrap_or_else(|| PathBuf::from("studio_painted.nif"));
+    let dir_for_app = dir.clone();
     let event_loop = EventLoop::new().expect("create event loop");
     let mut app = App {
         args,
@@ -1949,7 +3109,7 @@ fn main() {
         dragging_mesh: false,
         dragging_pan: false,
         state: None,
-        mode: Mode::Sliders,
+        mode: start_mode,
         editor,
         paint_bone: 0,
         brush_radius: 40.0,
@@ -1965,6 +3125,21 @@ fn main() {
         shape_textures,
         mannequin,
         mannequin_textures,
+        edit_shape: paint_shape.clone(),
+        edit_tool: start_tool,
+        edit_selection: BTreeSet::new(),
+        edit_undo: Vec::new(),
+        edit_redo: Vec::new(),
+        dragging_select: false,
+        dragging_edit: false,
+        selection_box: None,
+        edit_drag_offsets: BTreeMap::new(),
+        edit_dirty: false,
+        project_dir: dir_for_app,
+        menu_open: false,
+        prompt: None,
+        modifiers: winit::keyboard::ModifiersState::empty(),
+        quit_requested: false,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");

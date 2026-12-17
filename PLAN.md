@@ -335,6 +335,16 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - `studio mashup` sluit bodysets (`FemaleBody`/`MaleBody`/1st-person bodies) uit van export: shapes worden overgeslagen en gerapporteerd in `excluded_body_shapes` + warnings; `first_set` (OutputPath/OutputFile) komt pas van de eerste echte outfitshape. Live GUI-smoke met gesplitste demo (Mechanist-only outfit + CBBE-only paspop): 2 textures geladen, 20 frames exit 0; met `--mannequin-hidden` ook exit 0.
 - Nog niet: mannequin-body sliders los in de GUI bedienen (nu preset/gedeelde sliders), en de in-game hip-clipping-testmod vervangen door een outfit-only build.
 
+### Fase 4 — resultaten (deel 26: Studio-GUI File-menu + project open/save/export)
+- GUI-shell: bovenbalk met klikbaar `File`-menu en sneltoetsen: Open (Ctrl+O), Save Project (Ctrl+S), Save Project As (Ctrl+Shift+S), Export NIF (Ctrl+E), Save Preset, Save Preset As, Quit; pad/naam-prompt met typen/Backspace/Enter/Esc; titel toont projectpad + dirty-markering `*`.
+- Projectacties: `open_project` laadt een andere BodySlide-map/set, neemt passende sliderwaarden over, herlaadt textures/mannequin/editor en herbouwt GPU-buffers (met Device/Queue-clone); Save Project schrijft de bewerkte basis-NIF atomair terug met `.nif.modsmith.bak`; Save Project As kopieert de projectmap, schrijft de edits in de kopie en schakelt daarheen; Export NIF schrijft de huidige gemorpte/bewerkte NIF via `write_morphed_nif_from_source` (met tijdelijke bewerkte bron-NIF, nooit de paspop). `MorphSession::write_base_nif` schrijft posities/normals/UVs terug in een NIF-kopie met behoud van skinning/shader-blokken.
+- `--start-mode sliders|weights|edit` en `--start-tool select|move|inflate|smooth` voor smoke-tests; alle drie de modi renderen in de demo (exit 0).
+
+### Fase 4 — resultaten (deel 27: Outfit-Studio Edit-modus in de GUI)
+- Nieuwe modus `Edit` (Tab-cyclus Sliders → Weights → Edit): shape-selectie in het linkerpaneel (klik of pijltjes), tools Select/Move/Inflate/Smooth (`1`-`4`), select-all/clear (`A`/`C`), undo/redo (`Z`/`Y`) met `EditAction`-offsetstack.
+- Selectie: links slepen trekt een rechthoek in de viewport; vertices worden via dezelfde MVP geprojecteerd en geselecteerd (rode/oranje highlight via het weight-vertexattribuut), selectiebox wordt als overlay getekend. Move/Inflate werken met gesleepte muis-deltas omgezet via de inverse modelrotatie en scene-radius; Smooth doet één Laplacian-pass over de geselecteerde vertices; alle wijzigingen gaan als basis-offsets naar `MorphSession::add_base_offsets`, zodat sliders/presets er bovenop blijven werken. In Edit-modus staan zaps uit (stabiele indices).
+- Nog niet: vertex/face-delete als GUI-tool, lasso/brush-selectie, conform-knop in de GUI, texture-alpha cutout, en het direct in de GUI bouwen van een mod/plugin (daarvoor blijft `studio build`/`batch` of de CLI).
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
