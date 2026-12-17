@@ -378,6 +378,10 @@ struct Args {
     /// BodySlide directory for --mannequin-set (defaults to --dir)
     #[arg(long)]
     mannequin_dir: Option<PathBuf>,
+    /// Preset for the preview mannequin/body (default: auto from the mannequin's
+    /// BodySlide/game presets; use 'none' for raw body defaults)
+    #[arg(long)]
+    mannequin_preset: Option<String>,
     /// Start with the preview mannequin hidden (toggle with B)
     #[arg(long)]
     mannequin_hidden: bool,
@@ -1818,6 +1822,9 @@ struct WindowState {
 struct Mannequin {
     session: MorphSession,
     visible: bool,
+    preset_name: Option<String>,
+    preset_big: Vec<f32>,
+    preset_small: Vec<f32>,
 }
 
 struct App {
@@ -2281,6 +2288,7 @@ impl App {
             format!("  Undo [{}]  Redo [{}]  Toggle mannequin body [{}]  Front view/camera reset [{}]", st.undo, st.redo, st.toggle_body, st.camera_reset),
             format!("  Toggle big/small weights [{}];  Tab cycles modes: Sliders -> Edit -> Weights", st.toggle_variant),
             "  File > New = empty mannequin (Ctrl+N); Import Clothing... from installed mods or a .nif path (Ctrl+I)".to_owned(),
+            "  Empty mannequin starts with the game/body preview preset (auto; override with --mannequin-preset NAME or none)".to_owned(),
             "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+E Export NIF".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
@@ -3956,11 +3964,20 @@ impl App {
         self.edit_drag_offsets.clear();
         self.paint_mode = "add".to_owned();
         self.mode = Mode::Sliders;
+        if let Some(mannequin) = &mut self.mannequin {
+            mannequin
+                .session
+                .restore_values(&mannequin.preset_big, &mannequin.preset_small);
+        }
         self.rebuild_gpu(state);
-        let mannequin_note = if self.mannequin.is_some() {
-            "mannequin preview visible"
+        let mannequin_note = if let Some(mannequin) = &self.mannequin {
+            match &mannequin.preset_name {
+                Some(name) => format!("mannequin preview visible (game preset: {name})"),
+                None => "mannequin preview visible (body defaults; no matching game preset)"
+                    .to_owned(),
+            }
         } else {
-            "no mannequin loaded (launch with --mannequin-set to preview a body)"
+            "no mannequin loaded (launch with --mannequin-set to preview a body)".to_owned()
         };
         self.menu_open = false;
         self.status = format!(
@@ -8358,6 +8375,102 @@ impl App {
 
 }
 
+fn preset_slider_overlap(preset: &slider::Preset, set: &slider::SliderSet) -> usize {
+    let names: BTreeSet<String> = set
+        .sliders
+        .iter()
+        .map(|slider| slider.name.to_ascii_lowercase())
+        .collect();
+    let mut seen = BTreeSet::new();
+    preset
+        .values
+        .iter()
+        .filter(|(name, _, size)| {
+            !size.eq_ignore_ascii_case("small") && seen.insert(name.to_ascii_lowercase())
+        })
+        .filter(|(name, _, _)| names.contains(&name.to_ascii_lowercase()))
+        .count()
+}
+
+fn mannequin_preset_score(
+    preset: &slider::Preset,
+    set: &slider::SliderSet,
+    overlap: usize,
+) -> i32 {
+    let mut score = overlap as i32 * 2;
+    if preset.set.eq_ignore_ascii_case(&set.name) {
+        score += 100;
+    }
+    let name = preset.name.to_ascii_lowercase();
+    if name.contains("outfit") {
+        score -= 100;
+    }
+    if name.contains("zeroed") {
+        score -= 50;
+    }
+    if name.contains("vanilla") {
+        score -= 30;
+    }
+    if name == "custompreset" {
+        score += 80;
+    }
+    if name.contains("curvy") {
+        score += 60;
+    }
+    if name.contains("chubby") || name.contains("slim") {
+        score += 20;
+    }
+    if name.contains("default") {
+        score += 10;
+    }
+    score
+}
+
+/// Pick the body/game preset used by the preview mannequin.
+///
+/// Order: explicit `--mannequin-preset` (`none`/empty = raw defaults), then an
+/// outfit `--preset` that actually fits the body (its set matches the mannequin
+/// set, or enough slider names overlap), then the best matching preset from the
+/// body/game BodySlide presets (e.g. `CBBE Curvy`), else raw defaults. This
+/// prevents a small/outfit-only test preset from warping the mannequin.
+fn choose_mannequin_preset(
+    mannequin_set: &slider::SliderSet,
+    presets: &[slider::Preset],
+    outfit_preset: Option<&str>,
+    explicit: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = explicit {
+        let name = raw.trim();
+        if name.is_empty()
+            || name.eq_ignore_ascii_case("none")
+            || name.eq_ignore_ascii_case("defaults")
+        {
+            return None;
+        }
+        return presets
+            .iter()
+            .find(|preset| preset.name.eq_ignore_ascii_case(name))
+            .map(|preset| preset.name.clone());
+    }
+    let compatible = |preset: &slider::Preset| -> bool {
+        let overlap = preset_slider_overlap(preset, mannequin_set);
+        overlap >= 5 || (preset.set.eq_ignore_ascii_case(&mannequin_set.name) && overlap > 0)
+    };
+    if let Some(outfit_name) = outfit_preset
+        && let Some(preset) = presets
+            .iter()
+            .find(|preset| preset.name.eq_ignore_ascii_case(outfit_name))
+        && compatible(preset)
+    {
+        return Some(preset.name.clone());
+    }
+    presets
+        .iter()
+        .filter(|preset| compatible(preset))
+        .max_by_key(|preset| mannequin_preset_score(preset, mannequin_set, preset_slider_overlap(preset, mannequin_set)))
+        .map(|preset| preset.name.clone())
+}
+
 fn apply_setup(
     session: &mut MorphSession,
     presets: &[slider::Preset],
@@ -8519,17 +8632,44 @@ fn main() {
                 std::process::exit(3);
             })
             .clone();
+        if let Some(explicit) = args.mannequin_preset.as_deref() {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("none")
+                && !trimmed.eq_ignore_ascii_case("defaults")
+                && !presets
+                    .iter()
+                    .any(|preset| preset.name.eq_ignore_ascii_case(trimmed))
+            {
+                eprintln!("mannequin preset '{trimmed}' not found");
+                std::process::exit(3);
+            }
+        }
+        let mannequin_preset = choose_mannequin_preset(
+            &mannequin_set,
+            &presets,
+            args.preset.as_deref(),
+            args.mannequin_preset.as_deref(),
+        );
         let mut mannequin_session =
             MorphSession::load(&mannequin_dir, &mannequin_set).expect("load mannequin NIF/OSD");
         apply_setup(
             &mut mannequin_session,
             &presets,
-            args.preset.as_deref(),
+            mannequin_preset.as_deref(),
             &values,
+        );
+        let (preset_big, preset_small) = mannequin_session.values_snapshot();
+        eprintln!(
+            "mannequin preset: {}",
+            mannequin_preset.as_deref().unwrap_or("(body defaults)")
         );
         Some(Mannequin {
             session: mannequin_session,
             visible: !args.mannequin_hidden,
+            preset_name: mannequin_preset,
+            preset_big,
+            preset_small,
         })
     } else {
         None
@@ -8845,6 +8985,89 @@ mod tests {
         assert!(small.y + small.height <= 300.0);
         assert!(small.import.0 >= small.x);
         assert!(small.cancel.0 + small.cancel.2 <= small.x + small.width);
+    }
+
+    #[test]
+    fn mannequin_preset_auto_avoids_small_test_preset() {
+        use modsmith_studio::slider::{Preset, ShapeAttribute, Slider, SliderDataRef, SliderSet};
+        let slider = |name: &str| Slider {
+            name: name.to_owned(),
+            invert: false,
+            hidden: false,
+            zap: false,
+            clamp: false,
+            uv: false,
+            default_value: 0.0,
+            data: Vec::<SliderDataRef>::new(),
+            big_value: None,
+            small_value: None,
+            zaptoggles: Vec::new(),
+        };
+        let body = SliderSet {
+            name: "CBBE Body".to_owned(),
+            data_folder: "CBBE".to_owned(),
+            source_file: "CBBEBody.nif".to_owned(),
+            output_path: "Meshes".to_owned(),
+            output_file: "FemaleBody".to_owned(),
+            gen_weights: false,
+            prevent_morph_file: false,
+            shapes: vec![ShapeAttribute { name: "CBBE".to_owned(), target: "CBBE".to_owned(), data_folder: None }],
+            sliders: ["Breasts", "Waist", "Hips", "Butt", "Thighs", "Arms"]
+                .into_iter()
+                .map(slider)
+                .collect(),
+        };
+        let preset = |name: &str, set: &str, pairs: &[(&str, f32)]| Preset {
+            name: name.to_owned(),
+            set: set.to_owned(),
+            values: pairs
+                .iter()
+                .map(|(slider, value)| ((*slider).to_owned(), *value, "big".to_owned()))
+                .collect(),
+        };
+        let presets = vec![
+            preset("Demo Preset", "Demo Armor", &[("Breasts", 40.0), ("Arms", 20.0)]),
+            preset(
+                "CBBE Curvy",
+                "CBBE Body",
+                &[("Breasts", 30.0), ("Waist", 75.0), ("Hips", 20.0), ("Butt", 60.0), ("Thighs", 25.0)],
+            ),
+            preset("Ess", "CBBE Pussy", &[("Breasts", 36.0), ("Waist", 50.0), ("Hips", 15.0), ("Butt", 100.0), ("Thighs", 25.0), ("Arms", 25.0)]),
+        ];
+        // A small outfit test preset must not warp the body; game/body preset wins.
+        assert_eq!(
+            choose_mannequin_preset(&body, &presets, Some("Demo Preset"), None).as_deref(),
+            Some("CBBE Curvy")
+        );
+        // A full outfit preset (Ess) still wins when explicitly selected for the outfit.
+        assert_eq!(
+            choose_mannequin_preset(&body, &presets, Some("Ess"), None).as_deref(),
+            Some("Ess")
+        );
+        // Explicit mannequin preset and opt-out.
+        assert_eq!(
+            choose_mannequin_preset(&body, &presets, Some("Demo Preset"), Some("Ess")).as_deref(),
+            Some("Ess")
+        );
+        assert_eq!(choose_mannequin_preset(&body, &presets, Some("CBBE Curvy"), Some("none")), None);
+        // A tiny demo mannequin with only two synthetic sliders gets no wrong preset.
+        let demo = SliderSet {
+            name: "Demo Mannequin".to_owned(),
+            data_folder: "DemoMannequin".to_owned(),
+            source_file: "BodyOnly.nif".to_owned(),
+            output_path: "Meshes".to_owned(),
+            output_file: "BodyOnly".to_owned(),
+            gen_weights: false,
+            prevent_morph_file: false,
+            shapes: Vec::new(),
+            sliders: vec![slider("Demo Width"), slider("Demo Body Depth")],
+        };
+        let demo_presets = vec![preset(
+            "Demo Preset",
+            "Demo Armor",
+            &[("Demo Width", 40.0), ("Demo Lift", 30.0), ("Demo Body Depth", 25.0)],
+        )];
+        assert_eq!(choose_mannequin_preset(&demo, &demo_presets, Some("Demo Preset"), None), None);
     }
 
     #[test]
