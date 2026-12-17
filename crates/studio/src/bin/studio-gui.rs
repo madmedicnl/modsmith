@@ -90,6 +90,7 @@ struct Settings {
     rotate_speed: f32,
     smooth_strength: f32,
     inflate_drag_scale: f32,
+    confirm_on_quit: bool,
 }
 
 impl Default for Settings {
@@ -116,6 +117,7 @@ impl Default for Settings {
             rotate_speed: 0.008,
             smooth_strength: 0.25,
             inflate_drag_scale: 1.0,
+            confirm_on_quit: true,
         }
     }
 }
@@ -187,7 +189,7 @@ impl Settings {
     }
 
     fn row_count() -> usize {
-        ACTION_COUNT + 4
+        ACTION_COUNT + 5
     }
 
     fn row_label(index: usize) -> String {
@@ -198,7 +200,8 @@ impl Settings {
                 0 => "Wheel nudge pixels per notch".to_owned(),
                 1 => "Camera rotate speed (rad/px)".to_owned(),
                 2 => "Smooth strength".to_owned(),
-                _ => "Inflate/deflate drag scale".to_owned(),
+                3 => "Inflate/deflate drag scale".to_owned(),
+                _ => "Confirm before quitting".to_owned(),
             }
         }
     }
@@ -211,13 +214,19 @@ impl Settings {
                 0 => format!("{:.2}", self.nudge_pixels_per_wheel_notch),
                 1 => format!("{:.4}", self.rotate_speed),
                 2 => format!("{:.2}", self.smooth_strength),
-                _ => format!("{:.2}", self.inflate_drag_scale),
+                3 => format!("{:.2}", self.inflate_drag_scale),
+                _ => if self.confirm_on_quit { "on" } else { "off" }.to_owned(),
             }
         }
     }
 
     fn adjust_numeric(&mut self, index: usize, direction: f32) {
-        match index.saturating_sub(ACTION_COUNT) {
+        let offset = index.saturating_sub(ACTION_COUNT);
+        if offset >= 4 {
+            self.confirm_on_quit = !self.confirm_on_quit;
+            return;
+        }
+        match offset {
             0 => {
                 self.nudge_pixels_per_wheel_notch =
                     (self.nudge_pixels_per_wheel_notch + direction * 0.25).clamp(0.05, 10.0);
@@ -326,18 +335,20 @@ enum MenuAction {
     ExportNif,
     SavePreset,
     SavePresetAs,
+    Conform,
     Settings,
     Quit,
 }
 
 impl MenuAction {
-    const ALL: [MenuAction; 8] = [
+    const ALL: [MenuAction; 9] = [
         MenuAction::Open,
         MenuAction::SaveProject,
         MenuAction::SaveProjectAs,
         MenuAction::ExportNif,
         MenuAction::SavePreset,
         MenuAction::SavePresetAs,
+        MenuAction::Conform,
         MenuAction::Settings,
         MenuAction::Quit,
     ];
@@ -350,6 +361,7 @@ impl MenuAction {
             MenuAction::ExportNif => "Export NIF...  (Ctrl+E)",
             MenuAction::SavePreset => "Save Preset",
             MenuAction::SavePresetAs => "Save Preset As...",
+            MenuAction::Conform => "Conform to Mannequin Body",
             MenuAction::Settings => "Settings...",
             MenuAction::Quit => "Quit",
         }
@@ -1127,6 +1139,7 @@ struct App {
     right_pressed: bool,
     right_press_origin: (f64, f64),
     right_dragged: bool,
+    confirm_quit_open: bool,
 }
 
 impl App {
@@ -1481,6 +1494,112 @@ impl App {
         true
     }
 
+    fn request_quit(&mut self) {
+        self.menu_open = false;
+        if self.settings.confirm_on_quit {
+            self.confirm_quit_open = true;
+        } else {
+            self.quit_requested = true;
+        }
+    }
+
+    fn delete_selected_vertices(&mut self, state: &mut WindowState) {
+        if self.edit_selection.is_empty() {
+            self.status = "select vertices first to delete".to_owned();
+            return;
+        }
+        let indices: Vec<u16> = self.edit_selection.iter().copied().collect();
+        match self.session.delete_vertices(&self.edit_shape, &indices) {
+            Ok(removed) => {
+                self.edit_selection.clear();
+                self.edit_undo.clear();
+                self.edit_redo.clear();
+                self.edit_drag_offsets.clear();
+                self.edit_dirty = true;
+                self.editor = None;
+                self.status = format!(
+                    "deleted {removed} vertices from {} (not undoable; save project to persist; weights reopen after reopen)",
+                    self.edit_shape
+                );
+                self.apply_values_from_session(state);
+            }
+            Err(error) => self.status = format!("delete failed: {error}"),
+        }
+    }
+
+    fn conform_to_mannequin(&mut self, state: &mut WindowState) {
+        let Some(mannequin) = &self.mannequin else {
+            self.status = "no mannequin body loaded (start with --mannequin-set)".to_owned();
+            return;
+        };
+        let outfit_dir = self.project_dir.clone();
+        let outfit_set = self.session.set().clone();
+        let body_dir = mannequin.session.base_dir().to_path_buf();
+        let body_set = mannequin.session.set().clone();
+        let (new_set, report, osd) = match modsmith_studio::morph::conform_set(
+            &outfit_dir,
+            &outfit_set,
+            &body_dir,
+            &body_set,
+            10,
+            0,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                self.status = format!("conform failed: {error}");
+                return;
+            }
+        };
+        if osd.data.is_empty() {
+            self.status = "already conformed; no new slider data needed".to_owned();
+            return;
+        }
+        let shape_dir = outfit_dir.join("ShapeData").join(if new_set.data_folder.is_empty() {
+            "."
+        } else {
+            new_set.data_folder.as_str()
+        });
+        if let Err(error) = osd.write(&shape_dir.join(&report.osd_file)) {
+            self.status = format!("conform OSD write failed: {error}");
+            return;
+        }
+        let Some(osp_path) = slider::find_slider_set_file(&outfit_dir, &outfit_set.name) else {
+            self.status = "conform failed: source OSP not found".to_owned();
+            return;
+        };
+        let text = match modsmith_studio::read_text_lossy(&osp_path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.status = format!("conform OSP read failed: {error}");
+                return;
+            }
+        };
+        let mut all_sets = match slider::parse_slider_sets(&text) {
+            Ok(sets) => sets,
+            Err(error) => {
+                self.status = format!("conform OSP parse failed: {error}");
+                return;
+            }
+        };
+        for candidate in &mut all_sets {
+            if candidate.name.eq_ignore_ascii_case(&outfit_set.name) {
+                *candidate = new_set.clone();
+            }
+        }
+        if let Err(error) = slider::write_slider_set_file(&osp_path, &all_sets) {
+            self.status = format!("conform OSP write failed: {error}");
+            return;
+        }
+        let set_name = outfit_set.name.clone();
+        self.open_project(state, outfit_dir, Some(&set_name));
+        if !self.status.starts_with("open failed") {
+            self.status = format!(
+                "conformed '{}' to '{}': {} slider data record(s) added ({})",
+                report.set, report.body_set, report.osd_data_records, report.osd_file
+            );
+        }
+    }
+
     fn texture_resolver(&self, project_dir: &Path) -> Option<AssetResolver> {
         let mut dirs = self.args.texture_dirs.clone();
         let mut ancestor = project_dir.to_path_buf();
@@ -1565,14 +1684,14 @@ impl App {
             }
             MenuAction::SaveProject => self.save_project(),
             MenuAction::SavePreset => self.save_preset(None),
+            MenuAction::Conform => self.conform_to_mannequin(state),
             MenuAction::Settings => {
                 self.settings_open = true;
                 self.settings_selected = 0;
                 self.capturing_binding = None;
             }
-            MenuAction::Quit => self.quit_requested = true,
+            MenuAction::Quit => self.request_quit(),
         }
-        let _ = state;
     }
 
     fn execute_prompt(&mut self, state: &mut WindowState) {
@@ -1669,6 +1788,7 @@ impl App {
             return;
         }
         self.edit_dirty = false;
+        self.session.reset_original_indices();
         self.status = format!(
             "saved project edits to {} (backup {})",
             target.display(),
@@ -2329,18 +2449,20 @@ impl App {
             );
             ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.95, 0.72, 0.58], screen);
             let tools = [
-                (EditTool::Select, "SEL"),
-                (EditTool::Move, "MOV"),
-                (EditTool::Inflate, "INF"),
-                (EditTool::Deflate, "DEF"),
-                (EditTool::Smooth, "SMO"),
+                (Some(EditTool::Select), "SEL"),
+                (Some(EditTool::Move), "MOV"),
+                (Some(EditTool::Inflate), "INF"),
+                (Some(EditTool::Deflate), "DEF"),
+                (Some(EditTool::Smooth), "SMO"),
+                (None, "DEL"),
+                (None, "CONF"),
             ];
-            let pad = 6.0f32;
-            let gap = 4.0f32;
-            let button_width = (PANEL_WIDTH - pad * 2.0 - gap * 4.0) / 5.0;
+            let pad = 4.0f32;
+            let gap = 3.0f32;
+            let button_width = (PANEL_WIDTH - pad * 2.0 - gap * 6.0) / 7.0;
             for (index, (tool, label)) in tools.iter().enumerate() {
                 let x = pad + index as f32 * (button_width + gap);
-                let active = self.edit_tool == *tool;
+                let active = tool.is_some_and(|tool| self.edit_tool == tool);
                 ui.rect(
                     x,
                     EDIT_TOOLS_Y,
@@ -2351,9 +2473,9 @@ impl App {
                 );
                 ui.text(
                     label,
-                    x + 7.0,
-                    EDIT_TOOLS_Y + 4.0,
-                    1.05,
+                    x + 4.0,
+                    EDIT_TOOLS_Y + 5.0,
+                    0.92,
                     if active { [1.0, 0.95, 0.75] } else { [0.75, 0.80, 0.85] },
                     screen,
                 );
@@ -2710,6 +2832,51 @@ impl App {
                 screen,
             );
         }
+        if self.confirm_quit_open {
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            let width = (state.width - 100.0).clamp(380.0, 560.0);
+            let height = 150.0;
+            let x = (state.width - width) * 0.5;
+            let y = (state.height - height) * 0.5;
+            ui.rect(x, y, width, height, [0.12, 0.14, 0.18], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            ui.text("Quit ModSmith Studio?", x + 16.0, y + 14.0, 1.45, [0.96, 0.96, 0.96], screen);
+            if self.edit_dirty {
+                ui.text(
+                    "There are unsaved mesh edits. They will be lost if you quit now.",
+                    x + 16.0,
+                    y + 44.0,
+                    1.05,
+                    [1.0, 0.72, 0.50],
+                    screen,
+                );
+            } else {
+                ui.text(
+                    "No unsaved mesh edits (sliders/presets are saved separately).",
+                    x + 16.0,
+                    y + 44.0,
+                    1.05,
+                    [0.72, 0.78, 0.84],
+                    screen,
+                );
+            }
+            ui.text(
+                "ENTER / Y = QUIT        ESC / N = CANCEL",
+                x + 16.0,
+                y + 92.0,
+                1.15,
+                [0.85, 0.90, 0.95],
+                screen,
+            );
+            ui.text(
+                "(you can turn this confirmation off in File -> Settings)",
+                x + 16.0,
+                y + 118.0,
+                0.95,
+                [0.55, 0.62, 0.68],
+                screen,
+            );
+        }
         ui.vertices
     }
 
@@ -2891,7 +3058,7 @@ impl ApplicationHandler for App {
 impl App {
     fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, state: &mut WindowState, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.request_quit(),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 let state = &mut *state;
                 state.config.width = size.width;
@@ -2950,7 +3117,7 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
-                    if self.prompt.is_some() || self.settings_open {
+                    if self.prompt.is_some() || self.settings_open || self.confirm_quit_open {
                         return;
                     }
                     if button == MouseButton::Left {
@@ -2997,16 +3164,22 @@ impl App {
                                 EditTool::Deflate,
                                 EditTool::Smooth,
                             ];
-                            let pad = 6.0f32;
-                            let gap = 4.0f32;
-                            let button_width = (PANEL_WIDTH - pad * 2.0 - gap * 4.0) / 5.0;
+                            let pad = 4.0f32;
+                            let gap = 3.0f32;
+                            let button_width = (PANEL_WIDTH - pad * 2.0 - gap * 6.0) / 7.0;
                             if x <= PANEL_WIDTH
                                 && (EDIT_TOOLS_Y..EDIT_TOOLS_Y + EDIT_TOOL_HEIGHT).contains(&y)
                             {
                                 let index = (((x - pad) / (button_width + gap)).floor() as usize)
-                                    .min(tools.len() - 1);
-                                self.edit_tool = tools[index];
-                                self.status = format!("tool {}", self.edit_tool.label());
+                                    .min(6);
+                                if index < tools.len() {
+                                    self.edit_tool = tools[index];
+                                    self.status = format!("tool {}", self.edit_tool.label());
+                                } else if index == 5 {
+                                    self.delete_selected_vertices(state);
+                                } else {
+                                    self.conform_to_mannequin(state);
+                                }
                             } else if x <= PANEL_WIDTH && y >= EDIT_LIST_TOP {
                                 let row = ((y - EDIT_LIST_TOP) / ROW_HEIGHT).floor() as usize;
                                 let shape_index = self.scroll + row;
@@ -3121,7 +3294,7 @@ impl App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.prompt.is_some() || self.settings_open {
+                if self.prompt.is_some() || self.settings_open || self.confirm_quit_open {
                     return;
                 }
                 let dy = match delta {
@@ -3155,6 +3328,17 @@ impl App {
                     return;
                 }
                 let key = event.logical_key.clone();
+                if self.confirm_quit_open {
+                    if matches!(&key, Key::Named(NamedKey::Escape))
+                        || key_is(&key, "n")
+                    {
+                        self.confirm_quit_open = false;
+                        self.status = "quit cancelled".to_owned();
+                    } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
+                        event_loop.exit();
+                    }
+                    return;
+                }
                 if self.prompt.is_some() {
                     match &key {
                         Key::Named(NamedKey::Escape) => {
@@ -3211,6 +3395,9 @@ impl App {
                         Key::Named(NamedKey::Enter) => {
                             if self.settings_selected < ACTION_COUNT {
                                 self.capturing_binding = Some(self.settings_selected);
+                            } else if self.settings_selected >= ACTION_COUNT + 4 {
+                                self.settings.confirm_on_quit = !self.settings.confirm_on_quit;
+                                self.save_settings();
                             }
                         }
                         Key::Named(NamedKey::ArrowLeft) => {
@@ -3255,7 +3442,7 @@ impl App {
                             return;
                         }
                         "q" => {
-                            event_loop.exit();
+                            self.request_quit();
                             return;
                         }
                         _ => {}
@@ -3266,12 +3453,12 @@ impl App {
                         if self.menu_open {
                             self.menu_open = false;
                         } else {
-                            event_loop.exit();
+                            self.request_quit();
                         }
                         return;
                     }
                     Key::Character(_) if plain_keys && ch_is_quit(&key) => {
-                        event_loop.exit();
+                        self.request_quit();
                         return;
                     }
                     Key::Character(_) if plain_keys && key_is(&key, &self.settings.camera_reset) => {
@@ -3468,6 +3655,9 @@ impl App {
                         Key::Character(_) if plain_keys && key_is(&key, &self.settings.clear_selection) => {
                             self.edit_selection.clear();
                             self.status = "selection cleared".to_owned();
+                        }
+                        Key::Named(NamedKey::Delete) | Key::Named(NamedKey::Backspace) => {
+                            self.delete_selected_vertices(state);
                         }
                         _ => {}
                     }
@@ -3896,6 +4086,7 @@ fn main() {
         right_pressed: false,
         right_press_origin: (0.0, 0.0),
         right_dragged: false,
+        confirm_quit_open: false,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");

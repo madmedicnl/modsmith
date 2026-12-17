@@ -97,6 +97,8 @@ pub struct MorphSession {
     base_dir: PathBuf,
     set: SliderSet,
     base_meshes: Vec<Mesh>,
+    /// For each base mesh: current vertex index -> original NIF vertex index.
+    original_indices: Vec<Vec<u16>>,
     shapes: Vec<ShapeEffects>,
     values: Vec<f32>,
     small_values: Vec<f32>,
@@ -116,6 +118,10 @@ impl MorphSession {
         }
         let nif = NifFile::open(&source_path)?;
         let base_meshes = nif.meshes()?;
+        let original_indices: Vec<Vec<u16>> = base_meshes
+            .iter()
+            .map(|mesh| (0..mesh.positions.len() as u16).collect())
+            .collect();
         let mut osd_cache: HashMap<PathBuf, OsdFile> = HashMap::new();
         let mut warnings = Vec::new();
         let mut shapes = Vec::new();
@@ -216,6 +222,7 @@ impl MorphSession {
             base_dir: base_dir.to_path_buf(),
             set: set.clone(),
             base_meshes,
+            original_indices,
             shapes,
             values,
             small_values,
@@ -262,20 +269,162 @@ impl MorphSession {
         Ok(())
     }
 
-    /// Write the current base meshes into a copy of the source NIF (positions,
-    /// normals and UVs only; skinning/shader/material blocks are preserved).
+    /// Delete vertices by current base vertex index from one shape. Triangles
+    /// referencing deleted vertices are dropped, OSD slider diffs are remapped
+    /// to the surviving vertices and original NIF indices are tracked so
+    /// [`Self::write_base_nif`] can apply the deletion via nifly (preserving
+    /// weights/skin partitions).
+    pub fn delete_vertices(&mut self, shape_name: &str, indices: &[u16]) -> Result<usize, StudioError> {
+        let Some(shape) = self
+            .shapes
+            .iter()
+            .find(|shape| shape.shape.name.eq_ignore_ascii_case(shape_name))
+        else {
+            return Err(StudioError::Invalid(format!(
+                "shape '{shape_name}' not found in slider set"
+            )));
+        };
+        let mesh_index = shape.mesh_index;
+        let vertex_count = self.base_meshes[mesh_index].positions.len();
+        let mut remove = vec![false; vertex_count];
+        let mut removed_count = 0usize;
+        for &index in indices {
+            let current = index as usize;
+            if current < vertex_count && !remove[current] {
+                remove[current] = true;
+                removed_count += 1;
+            }
+        }
+        if removed_count == 0 {
+            return Ok(0);
+        }
+        if removed_count >= vertex_count {
+            return Err(StudioError::Invalid(
+                "cannot delete every vertex of a shape".to_owned(),
+            ));
+        }
+        let mut remap: Vec<i32> = vec![-1; vertex_count];
+        let mut next_index = 0i32;
+        for (old_index, deleted) in remove.iter().enumerate() {
+            if !deleted {
+                remap[old_index] = next_index;
+                next_index += 1;
+            }
+        }
+        let old_indices = self.base_meshes[mesh_index].indices.clone();
+        let mut new_indices = Vec::with_capacity(old_indices.len());
+        for tri in old_indices.as_chunks::<3>().0 {
+            let a = remap[tri[0] as usize];
+            let b = remap[tri[1] as usize];
+            let c = remap[tri[2] as usize];
+            if a >= 0 && b >= 0 && c >= 0 && a != b && b != c && a != c {
+                new_indices.extend_from_slice(&[a as u32, b as u32, c as u32]);
+            }
+        }
+        {
+            let mesh = &mut self.base_meshes[mesh_index];
+            let old_positions = std::mem::take(&mut mesh.positions);
+            mesh.positions = old_positions
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| !remove[*index])
+                .map(|(_, position)| position)
+                .collect();
+            if mesh.normals.len() == vertex_count {
+                let old_normals = std::mem::take(&mut mesh.normals);
+                mesh.normals = old_normals
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(index, _)| !remove[*index])
+                    .map(|(_, normal)| normal)
+                    .collect();
+            }
+            if mesh.uvs.len() == vertex_count {
+                let old_uvs = std::mem::take(&mut mesh.uvs);
+                mesh.uvs = old_uvs
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(index, _)| !remove[*index])
+                    .map(|(_, uv)| uv)
+                    .collect();
+            }
+            mesh.indices = new_indices;
+            mesh.recompute_normals();
+        }
+        if self.original_indices.get(mesh_index).map(Vec::len) == Some(vertex_count) {
+            let old_original = std::mem::take(&mut self.original_indices[mesh_index]);
+            self.original_indices[mesh_index] = old_original
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| !remove[*index])
+                .map(|(_, original)| original)
+                .collect();
+        }
+        let new_triangles = self.base_meshes[mesh_index].indices.len() / 3;
+        let new_vertex_count = next_index as usize;
+        for shape in &mut self.shapes {
+            if shape.mesh_index != mesh_index {
+                continue;
+            }
+            shape.vertex_count = new_vertex_count;
+            shape.triangles = new_triangles;
+            for slider_effects in &mut shape.effects {
+                let mut kept = Vec::with_capacity(slider_effects.len());
+                for &(index, offset) in slider_effects.iter() {
+                    let old = index as usize;
+                    if old < vertex_count {
+                        let mapped = remap[old];
+                        if mapped >= 0 {
+                            kept.push((mapped as u16, offset));
+                        }
+                    }
+                }
+                *slider_effects = kept;
+            }
+        }
+        Ok(removed_count)
+    }
+
+    /// After saving the base NIF in place, the source NIF now has the current
+    /// vertex counts; reset the current->original index mapping to identity.
+    pub fn reset_original_indices(&mut self) {
+        self.original_indices = self
+            .base_meshes
+            .iter()
+            .map(|mesh| (0..mesh.positions.len() as u16).collect())
+            .collect();
+    }
+
+    /// Write the current base meshes into a copy of the source NIF (topology
+    /// deletions + positions, normals and UVs; skinning/shader/material blocks
+    /// are preserved).
     pub fn write_base_nif(&self, output: &Path) -> Result<(), StudioError> {
         let nif = NifFile::open(&self.source_nif)?;
         for index in 0..nif.shape_count() {
             let Ok(original) = nif.shape_mesh(index) else {
                 continue;
             };
-            let Some(edited) = self.base_meshes.iter().find(|mesh| {
-                mesh.name.eq_ignore_ascii_case(&original.name)
-                    && mesh.positions.len() == original.positions.len()
-            }) else {
+            let Some(mesh_index) = self
+                .base_meshes
+                .iter()
+                .position(|mesh| mesh.name.eq_ignore_ascii_case(&original.name))
+            else {
                 continue;
             };
+            let edited = &self.base_meshes[mesh_index];
+            if edited.positions.len() < original.positions.len()
+                && let Some(surviving) = self.original_indices.get(mesh_index)
+            {
+                let deleted: Vec<u16> = (0..original.positions.len() as u16)
+                    .filter(|original_index| !surviving.contains(original_index))
+                    .collect();
+                if !deleted.is_empty() {
+                    nif.delete_verts(index, &deleted)?;
+                }
+            }
+            if edited.positions.len() > original.positions.len() {
+                continue;
+            }
             let mut mesh = edited.clone();
             mesh.recompute_normals();
             nif.set_shape_positions(index, &mesh.positions)?;
