@@ -129,6 +129,106 @@ fn decode_bc2(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
+fn bc4_block_values(block: &[u8]) -> [u8; 16] {
+    let a0 = block[0] as u16;
+    let a1 = block[1] as u16;
+    let mut palette = [0u8; 8];
+    palette[0] = a0 as u8;
+    palette[1] = a1 as u8;
+    if a0 > a1 {
+        for i in 1..7 {
+            palette[i + 1] = (((7 - i as u16) * a0 + i as u16 * a1) / 7) as u8;
+        }
+    } else {
+        for i in 1..5 {
+            palette[i + 1] = (((5 - i as u16) * a0 + i as u16 * a1) / 5) as u8;
+        }
+        palette[6] = 0;
+        palette[7] = 255;
+    }
+    let mut bits = 0u64;
+    for (i, b) in block[2..8].iter().enumerate() {
+        bits |= (*b as u64) << (8 * i);
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        let idx = ((bits >> (3 * i)) & 7) as usize;
+        out[i] = palette[idx];
+    }
+    out
+}
+
+fn decode_bc4(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
+    let blocks_x = width.div_ceil(4);
+    let blocks_y = height.div_ceil(4);
+    let need = blocks_x * blocks_y * 8;
+    if data.len() < need {
+        return Err("truncated BC4 data".to_owned());
+    }
+    let mut out = vec![0u8; width * height * 4];
+    for by in 0..blocks_y {
+        for bx in 0..blocks_x {
+            let block = &data[(by * blocks_x + bx) * 8..][..8];
+            let values = bc4_block_values(block);
+            for py in 0..4 {
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    let y = by * 4 + py;
+                    if x >= width || y >= height {
+                        continue;
+                    }
+                    let v = values[py * 4 + px];
+                    put_pixel(&mut out, width, x, y, [v, v, v, 255]);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_bc5(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
+    let blocks_x = width.div_ceil(4);
+    let blocks_y = height.div_ceil(4);
+    let need = blocks_x * blocks_y * 16;
+    if data.len() < need {
+        return Err("truncated BC5 data".to_owned());
+    }
+    let mut out = vec![0u8; width * height * 4];
+    for by in 0..blocks_y {
+        for bx in 0..blocks_x {
+            let block = &data[(by * blocks_x + bx) * 16..][..16];
+            let red = bc4_block_values(&block[0..8]);
+            let green = bc4_block_values(&block[8..16]);
+            for py in 0..4 {
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    let y = by * 4 + py;
+                    if x >= width || y >= height {
+                        continue;
+                    }
+                    let index = py * 4 + px;
+                    let nx = red[index] as f32 / 255.0 * 2.0 - 1.0;
+                    let ny = green[index] as f32 / 255.0 * 2.0 - 1.0;
+                    let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+                    put_pixel(
+                        &mut out,
+                        width,
+                        x,
+                        y,
+                        [
+                            ((nx * 0.5 + 0.5) * 255.0).round() as u8,
+                            ((ny * 0.5 + 0.5) * 255.0).round() as u8,
+                            ((nz * 0.5 + 0.5) * 255.0).round() as u8,
+                            255,
+                        ],
+                    );
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn decode_bc3(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
     let blocks_x = width.div_ceil(4);
     let blocks_y = height.div_ceil(4);
@@ -249,6 +349,8 @@ pub fn decode_dds(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
             71 | 72 => b"BC1 ",
             77 | 78 => b"BC3 ",
             74 | 75 => b"BC2 ",
+            80 | 81 => b"BC4 ",
+            83 | 84 => b"BC5 ",
             _ => return Err(format!("unsupported DX10 DDS format {dxgi}")),
         };
         (mapped, 148usize)
@@ -263,6 +365,8 @@ pub fn decode_dds(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         b"BC1 " => decode_bc1(data, width, height, true)?,
         b"BC2 " => decode_bc2(data, width, height)?,
         b"BC3 " => decode_bc3(data, width, height)?,
+        b"BC4 " | b"ATI1" => decode_bc4(data, width, height)?,
+        b"BC5 " | b"BC5U" | b"ATI2" => decode_bc5(data, width, height)?,
         _ => {
             if pf_flags & 0x4 != 0 {
                 return Err(format!(
@@ -327,6 +431,28 @@ mod tests {
         assert_eq!((w, h), (2, 1));
         assert_eq!(&rgba[0..4], &[0x11, 0x22, 0x33, 255]);
         assert_eq!(&rgba[4..8], &[0xCC, 0xBB, 0xAA, 255]);
+    }
+
+    #[test]
+    fn decodes_bc5_normal_block() {
+        let mut bytes = dds_header(4, 4, b"BC5 ", 0, 0, 0, 0);
+        // Two BC4 blocks: R=255 (X=+1) constant, G=128 (Y~0); blocks have
+        // endpoints 255/255 and 128/128 with all indices 0.
+        bytes.extend_from_slice(&[255, 255, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[128, 128, 0, 0, 0, 0, 0, 0]);
+        let (w, h, rgba) = decode_dds(&bytes).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(rgba[0], 255);
+        assert!((rgba[1] as i32 - 128).abs() <= 1);
+        assert_eq!(rgba[3], 255);
+    }
+
+    #[test]
+    fn decodes_bc4_grayscale_block() {
+        let mut bytes = dds_header(4, 4, b"ATI1", 0, 0, 0, 0);
+        bytes.extend_from_slice(&[64, 64, 0, 0, 0, 0, 0, 0]);
+        let (_, _, rgba) = decode_dds(&bytes).unwrap();
+        assert_eq!(&rgba[0..4], &[64, 64, 64, 255]);
     }
 
     #[test]

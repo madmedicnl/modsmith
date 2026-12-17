@@ -544,6 +544,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 77: alpha-cutout preview voor texturen)
 - `LoadedTexture.has_alpha` (pixels met alpha < 128) + mesh-shader ondersteunt cutout: `MeshVertex.textured` wordt 2.0 voor cutout-texturen; fragment-shader discardt samples met `sampled.a < 0.5` wanneer `textured > 1.5`. `App.alpha_cutout` (default uit) schakelt dit in de LAYERS-popup (`[ ] Alpha cutout` na Textures; `layer_count`/`layer_click`/tekenen bijgewerkt) of via `--alpha-cutout`; alleen preview, NIF/textures blijven onaangeroerd. Unit-test voor alpha-detectie; shader-smoke met `--alpha-cutout` exit 0. Docs/help bijgewerkt; normal/specular/BC7 staan nog op de lijst.
 
+### Fase 4 — resultaten (deel 78: normal/specular texturen + BC4/BC5-decoder)
+- DDS-decoder uitgebreid met BC4 (`ATI1`/`BC4 `/DX10 80/81) en BC5 (`ATI2`/`BC5U`/`BC5 `/DX10 83/84): BC4 grayscale, BC5 twee-kanalen met gereconstrueerde Z als tangent-space normaal; unittests voor BC4/BC5-blokken.
+- Textuurpipeline: `LoadedTexture` heeft optionele `normal`/`specular` (`TexturePixels`); `load_textures_from_nif` laadt `_n.dds` en `_s.dds` uit het NIF via dezelfde resolver. Mesh-bindgroep uitgebreid naar diffuse+normaal+specular texturen + gedeelde sampler (bindings 0..4); mesh-shader berekent een tangent/bitangent-basis uit `dpdx/dpdy` van wereldpositie en UV, samplet de normal map en past die toe op de belichting; specular map voegt een hooglicht toe. Fallbacks: neutrale 1×1 normaal / zwarte specular; alpha-cutout blijft werken. Shader-smoke met texturen/`--alpha-cutout` exit 0. Docs/PLAY bijgewerkt; BC7 blijft nog open.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

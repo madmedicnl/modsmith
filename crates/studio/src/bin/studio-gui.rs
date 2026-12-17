@@ -1397,11 +1397,19 @@ struct MeshVertex {
     textured: f32,
 }
 
+struct TexturePixels {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
 struct LoadedTexture {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
     has_alpha: bool,
+    normal: Option<TexturePixels>,
+    specular: Option<TexturePixels>,
 }
 
 fn texture_has_cutout_alpha(rgba: &[u8]) -> bool {
@@ -1608,13 +1616,16 @@ const MESH_SHADER: &str = r#"
 struct Uniforms { mvp: mat4x4<f32>, model: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var diffuse_tex: texture_2d<f32>;
-@group(0) @binding(2) var diffuse_sampler: sampler;
+@group(0) @binding(2) var normal_tex: texture_2d<f32>;
+@group(0) @binding(3) var spec_tex: texture_2d<f32>;
+@group(0) @binding(4) var diffuse_sampler: sampler;
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) weight: f32,
     @location(2) uv: vec2<f32>,
     @location(3) textured: f32,
+    @location(4) world_pos: vec3<f32>,
 };
 @vertex fn vs_main(
     @location(0) position: vec3<f32>,
@@ -1629,20 +1640,41 @@ struct VsOut {
     out.weight = weight;
     out.uv = uv;
     out.textured = textured;
+    out.world_pos = (u.model * vec4<f32>(position, 1.0)).xyz;
     return out;
 }
 @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let n = normalize(in.normal);
-    let light = normalize(vec3<f32>(0.35, 0.65, 1.0));
-    let diffuse = max(dot(n, light), 0.0);
-    let rim = pow(1.0 - abs(n.z), 2.0);
     let sampled_rgba = textureSample(diffuse_tex, diffuse_sampler, in.uv);
+    let normal_sample = textureSample(normal_tex, diffuse_sampler, in.uv).rgb * 2.0 - vec3<f32>(1.0);
+    let specular_sample = textureSample(spec_tex, diffuse_sampler, in.uv).rgb;
     if in.textured > 1.5 && sampled_rgba.a < 0.5 {
         discard;
     }
+    let n_geom = normalize(in.normal);
+    let dp1 = dpdx(in.world_pos);
+    let dp2 = dpdy(in.world_pos);
+    let uv1 = dpdx(in.uv);
+    let uv2 = dpdy(in.uv);
+    let dp2perp = cross(dp2, n_geom);
+    let dp1perp = cross(n_geom, dp1);
+    let t = dp2perp * uv1.x + dp1perp * uv2.x;
+    let b = dp2perp * uv1.y + dp1perp * uv2.y;
+    let invmax = inverseSqrt(max(max(dot(t, t), dot(b, b)), 1e-8));
+    let tangent = t * invmax;
+    let bitangent = b * invmax;
+    let n = normalize(tangent * normal_sample.x + bitangent * normal_sample.y + n_geom * normal_sample.z);
+    let light = normalize(vec3<f32>(0.35, 0.65, 1.0));
+    let diffuse = max(dot(n, light), 0.0);
+    let rim = pow(1.0 - abs(n.z), 2.0);
     let sampled = sampled_rgba.rgb;
     let base = mix(vec3<f32>(0.32, 0.60, 0.70), sampled, step(0.5, in.textured));
-    let shaded = base * (0.30 + 0.70 * diffuse) + vec3<f32>(0.95, 0.48, 0.18) * rim * 0.12;
+    let view_dir = vec3<f32>(0.0, 0.0, 1.0);
+    let half_vec = normalize(light + view_dir);
+    let spec_power = pow(max(dot(n, half_vec), 0.0), 32.0);
+    let spec_intensity = max(specular_sample.r, max(specular_sample.g, specular_sample.b));
+    let shaded = base * (0.30 + 0.70 * diffuse)
+        + vec3<f32>(0.95, 0.48, 0.18) * rim * 0.12
+        + vec3<f32>(1.0, 0.96, 0.88) * spec_power * spec_intensity * 0.35;
     let w = clamp(in.weight, 0.0, 1.0);
     let color = mix(shaded, vec3<f32>(0.95, 0.22, 0.10), w * 0.85);
     return vec4<f32>(color, 1.0);
@@ -1726,20 +1758,17 @@ fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textur
         .create_view(&Default::default())
 }
 
-fn create_texture_bind_group(
+fn create_rgba_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    layout: &wgpu::BindGroupLayout,
-    uniform_buffer: &wgpu::Buffer,
-    sampler: &wgpu::Sampler,
-    loaded: Option<&LoadedTexture>,
-) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
-    let (width, height, pixels): (u32, u32, Vec<u8>) = match loaded {
-        Some(tex) => (tex.width, tex.height, tex.rgba.clone()),
-        None => (1, 1, vec![255, 255, 255, 255]),
-    };
+    label: &str,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    srgb: bool,
+) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("studio preview texture"),
+        label: Some(label),
         size: wgpu::Extent3d {
             width,
             height,
@@ -1748,7 +1777,7 @@ fn create_texture_bind_group(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: if loaded.is_some() {
+        format: if srgb {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {
             wgpu::TextureFormat::Rgba8Unorm
@@ -1763,7 +1792,7 @@ fn create_texture_bind_group(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &pixels,
+        pixels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(width * 4),
@@ -1776,6 +1805,61 @@ fn create_texture_bind_group(
         },
     );
     let view = texture.create_view(&Default::default());
+    (texture, view)
+}
+
+fn create_texture_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buffer: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    loaded: Option<&LoadedTexture>,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const NEUTRAL_NORMAL: [u8; 4] = [128, 128, 255, 255];
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    let (diff_w, diff_h, diff_pixels, diff_srgb): (u32, u32, &[u8], bool) = match loaded {
+        Some(tex) => (tex.width, tex.height, &tex.rgba, true),
+        None => (1, 1, &WHITE, false),
+    };
+    let (norm_w, norm_h, norm_pixels): (u32, u32, &[u8]) =
+        match loaded.and_then(|tex| tex.normal.as_ref()) {
+            Some(tex) => (tex.width, tex.height, &tex.rgba),
+            None => (1, 1, &NEUTRAL_NORMAL),
+        };
+    let (spec_w, spec_h, spec_pixels): (u32, u32, &[u8]) =
+        match loaded.and_then(|tex| tex.specular.as_ref()) {
+            Some(tex) => (tex.width, tex.height, &tex.rgba),
+            None => (1, 1, &BLACK),
+        };
+    let (texture, diffuse_view) = create_rgba_texture(
+        device,
+        queue,
+        "studio preview texture",
+        diff_w,
+        diff_h,
+        diff_pixels,
+        diff_srgb,
+    );
+    let (_normal_texture, normal_view) = create_rgba_texture(
+        device,
+        queue,
+        "studio normal texture",
+        norm_w,
+        norm_h,
+        norm_pixels,
+        false,
+    );
+    let (_specular_texture, specular_view) = create_rgba_texture(
+        device,
+        queue,
+        "studio specular texture",
+        spec_w,
+        spec_h,
+        spec_pixels,
+        false,
+    );
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("studio mesh bind group"),
         layout,
@@ -1786,15 +1870,23 @@ fn create_texture_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&view),
+                resource: wgpu::BindingResource::TextureView(&diffuse_view),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
+                resource: wgpu::BindingResource::TextureView(&normal_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&specular_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
     });
-    (texture, view, bind_group)
+    (texture, diffuse_view, bind_group)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1840,6 +1932,26 @@ fn create_gpu(
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
@@ -11400,6 +11512,23 @@ fn apply_setup(
     }
 }
 
+fn load_aux_texture(resolver: &AssetResolver, relative: &str) -> Option<TexturePixels> {
+    match resolver.read(relative) {
+        Ok(Some(bytes)) => match dds::decode_dds(&bytes) {
+            Ok((width, height, rgba)) => Some(TexturePixels { width, height, rgba }),
+            Err(error) => {
+                eprintln!("texture '{relative}': {error}");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            eprintln!("texture '{relative}': {error}");
+            None
+        }
+    }
+}
+
 fn load_textures_from_nif(
     nif_path: &Path,
     resolver: &AssetResolver,
@@ -11430,12 +11559,22 @@ fn load_textures_from_nif(
             Ok(Some(bytes)) => match dds::decode_dds(&bytes) {
                 Ok((width, height, rgba)) => {
                     let has_alpha = texture_has_cutout_alpha(&rgba);
+                    let normal = paths
+                        .iter()
+                        .find(|path| path.to_ascii_lowercase().ends_with("_n.dds"))
+                        .and_then(|path| load_aux_texture(resolver, path));
+                    let specular = paths
+                        .iter()
+                        .find(|path| path.to_ascii_lowercase().ends_with("_s.dds"))
+                        .and_then(|path| load_aux_texture(resolver, path));
                     let texture_index = textures.len();
                     textures.push(LoadedTexture {
                         width,
                         height,
                         rgba,
                         has_alpha,
+                        normal,
+                        specular,
                     });
                     map.insert(shape_name.to_ascii_lowercase(), texture_index);
                 }
