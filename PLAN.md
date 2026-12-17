@@ -324,6 +324,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Oorzaak clipping (testopzet, geen recordfout): de mashup bevat zowel de naakte CBBE-body-shape (`CBBE`) als de Mechanist-armor-shape (`MechanistBody:0`) in één outfit-NIF; de body onder de armor beweegt met een andere preset/weights en steekt bij de heupen door de armor. Voor echte outfits: alleen buitenste kleding/outershapes selecteren of verborgen body weg-zappen; het record/deploypad is hiermee in-game bevestigd.
 - De testmod staat nog gedeployed in `fallout4`; uitzetten/opruimen via `profiles disable fallout4 9cf0895dad6f398a` + `deploy` + `plugins sync`.
 
+### Fase 4 — resultaten (deel 24: GUI-rotatie gefixt + texturen in preview)
+- Rotatievolgorde in `studio-gui` gecorrigeerd: de NIF Z-up→Y-up basisrotatie (`Rx(-90°)`) wordt eerst toegepast, daarna pas `Ry(yaw)` (turntable om verticale as) en `Rx(pitch)` (tilt). Voorheen zaten yaw/pitch vóór de basisconversie, waardoor horizontaal slepen om de kijkas rolde; nu gedraagt links-slepen zich als een normale turntable.
+- Texturen in de GUI-preview: nieuwe DDS-decoder (`dds.rs`, DXT1/DXT3/DXT5/BC1/BC2/BC3 + uncompressed 24/32-bit), `AssetResolver` in `assets.rs` (losse mappen case-insensitief + BA2 zonder extract naar schijf), en per-shape diffuse `_d.dds` loading uit het bron-NIF. `studio-gui` krijgt `--texture-dir` en `--texture-ba2` (herhaalbaar; ancestor-mappen van `--dir` worden automatisch meegenomen). Mesh-shader heeft UV + texture-bindings per draw-range; shapes zonder texture vallen terug op de oude teal-shading; weight-heatmap blijft werken. Live smoke: demo-set met 2 shapes, 2 textures geladen uit gedeployde `Data`, 20 frames exit 0 (<1 s).
+- Nog niet: BC7/BC5-diffuse (BC5 is normals; niet nodig voor diffuse), normale/specular maps, alpha-cutout discard, en de fantoom/paspopin-body in de GUI.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

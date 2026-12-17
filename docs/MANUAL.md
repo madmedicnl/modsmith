@@ -197,6 +197,12 @@ Start de GUI zoals gewoonlijk en druk op **Tab** om naar de Weights-modus te gaa
 - `S` slaat de gewichten op naar `--weights-out <pad>` (standaard `studio_painted.nif`); Tab wisselt terug naar Sliders.
 - In Sliders-modus: `V` wisselt bij GenWeights-sets tussen big (`_1`) en small (`_0`), `Z`/`Y` zijn undo/redo, `P` cyclust presets (big + small waarden), `F` reset de camera.
 - De mesh kleurt rood/oranje op basis van de gewichten van de gekozen bone; zaps werken live in de preview (indexbuffers worden dynamisch herbouwd).
+- **Camera/rotatie**: links slepen in de 3D-view is een turntable (yaw rond de verticale as) met tilt (pitch); rechts/middel slepen pant, het wiel zoomt, `F` reset. De volgorde is zo vastgelegd dat horizontaal slepen niet meer rolt en verticaal slepen natuurlijk kantelt.
+- **Texturen in de preview**: per shape wordt de diffuse `_d.dds` uit het NIF geladen en op de mesh gesampled. Zoekpaden: `--texture-dir <map>` (herhaalbaar; losse `Data`/mod-root, automatisch ook de bovenliggende mappen van `--dir`) en `--texture-ba2 <archief.ba2>` (herhaalbaar). Ondersteunde DDS: DXT1/DXT3/DXT5 (BC1/BC2/BC3) en ongecomprimeerde 24/32-bit; ontbrekende of niet-ondersteunde textures (bijv. BC7) geven een melding op stderr en vallen terug op effen kleur. Voorbeeld:
+  ```sh
+  ./target/debug/studio-gui --dir "/pad/BodySlide" --set "CBBE Body" --preset "CBBE Curvy" \
+      --texture-dir "$HOME/.local/share/Steam/steamapps/common/Fallout 4/Data"
+  ```
 - De interface gebruikt de ingebedde monospace-font **Courier Prime** (SIL OFL) voor slider-/bone-labels en statusregels.
 - `--paint-shape <naam>` kiest de shape (standaard de eerste shape van de set).
 

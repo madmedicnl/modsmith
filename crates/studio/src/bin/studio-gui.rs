@@ -1,10 +1,14 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use clap::Parser;
 use glam::{Mat4, Vec3, Vec4};
+use modsmith_studio::assets::AssetResolver;
+use modsmith_studio::dds;
 use modsmith_studio::morph::MorphSession;
+use modsmith_studio::nif::NifFile;
 use modsmith_studio::slider;
 use modsmith_studio::font::{FontAtlas, BASE_PX};
 use modsmith_studio::nif::Mesh;
@@ -49,6 +53,12 @@ struct Args {
     /// Preset name used when saving the current slider values (key S in sliders mode)
     #[arg(long, default_value = "SavedPreset")]
     preset_save_name: String,
+    /// Loose Data/texture directory for preview textures (repeatable)
+    #[arg(long = "texture-dir")]
+    texture_dirs: Vec<PathBuf>,
+    /// FO4 BA2 archive used to resolve preview textures (repeatable)
+    #[arg(long = "texture-ba2")]
+    texture_ba2s: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +73,21 @@ struct MeshVertex {
     position: [f32; 3],
     normal: [f32; 3],
     weight: f32,
+    uv: [f32; 2],
+    textured: f32,
+}
+
+struct LoadedTexture {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MeshDrawRange {
+    first_index: u32,
+    index_count: u32,
+    texture: Option<usize>,
 }
 
 #[repr(C)]
@@ -170,6 +195,9 @@ struct GpuMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    texture_bind_groups: Vec<wgpu::BindGroup>,
+    _texture_objects: Vec<wgpu::Texture>,
+    _texture_views: Vec<wgpu::TextureView>,
 }
 
 struct GpuUi {
@@ -188,16 +216,28 @@ struct Gpu {
 const MESH_SHADER: &str = r#"
 struct Uniforms { mvp: mat4x4<f32>, model: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var diffuse_tex: texture_2d<f32>;
+@group(0) @binding(2) var diffuse_sampler: sampler;
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) weight: f32,
+    @location(2) uv: vec2<f32>,
+    @location(3) textured: f32,
 };
-@vertex fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) weight: f32) -> VsOut {
+@vertex fn vs_main(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) weight: f32,
+    @location(3) uv: vec2<f32>,
+    @location(4) textured: f32,
+) -> VsOut {
     var out: VsOut;
     out.clip = u.mvp * vec4<f32>(position, 1.0);
     out.normal = (u.model * vec4<f32>(normal, 0.0)).xyz;
     out.weight = weight;
+    out.uv = uv;
+    out.textured = textured;
     return out;
 }
 @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
@@ -205,8 +245,9 @@ struct VsOut {
     let light = normalize(vec3<f32>(0.35, 0.65, 1.0));
     let diffuse = max(dot(n, light), 0.0);
     let rim = pow(1.0 - abs(n.z), 2.0);
-    let base = vec3<f32>(0.32, 0.60, 0.70);
-    let shaded = base * (0.16 + 0.84 * diffuse) + vec3<f32>(0.95, 0.48, 0.18) * rim * 0.3;
+    let sampled = textureSample(diffuse_tex, diffuse_sampler, in.uv).rgb;
+    let base = mix(vec3<f32>(0.32, 0.60, 0.70), sampled, step(0.5, in.textured));
+    let shaded = base * (0.30 + 0.70 * diffuse) + vec3<f32>(0.95, 0.48, 0.18) * rim * 0.12;
     let w = clamp(in.weight, 0.0, 1.0);
     let color = mix(shaded, vec3<f32>(0.95, 0.22, 0.10), w * 0.85);
     return vec4<f32>(color, 1.0);
@@ -254,6 +295,77 @@ fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textur
         .create_view(&Default::default())
 }
 
+fn create_texture_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buffer: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    loaded: Option<&LoadedTexture>,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
+    let (width, height, pixels): (u32, u32, Vec<u8>) = match loaded {
+        Some(tex) => (tex.width, tex.height, tex.rgba.clone()),
+        None => (1, 1, vec![255, 255, 255, 255]),
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("studio preview texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: if loaded.is_some() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        },
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&Default::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("studio mesh bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (texture, view, bind_group)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_gpu(
     device: wgpu::Device,
@@ -264,6 +376,7 @@ fn create_gpu(
     max_vertices: usize,
     max_indices: usize,
     font: &FontAtlas,
+    textures: &[LoadedTexture],
 ) -> Gpu {
     let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("studio uniforms"),
@@ -273,22 +386,68 @@ fn create_gpu(
     });
     let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("studio layout"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
             },
-            count: None,
-        }],
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
     });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("studio bind group"),
-        layout: &bind_group_layout,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() }],
+    let preview_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("studio preview sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
     });
+    let (fallback_texture, fallback_view, bind_group) = create_texture_bind_group(
+        &device,
+        &queue,
+        &bind_group_layout,
+        &uniform_buffer,
+        &preview_sampler,
+        None,
+    );
+    let mut texture_objects = vec![fallback_texture];
+    let mut texture_views = vec![fallback_view];
+    let mut texture_bind_groups = Vec::with_capacity(textures.len());
+    for loaded in textures {
+        let (texture, view, group) = create_texture_bind_group(
+            &device,
+            &queue,
+            &bind_group_layout,
+            &uniform_buffer,
+            &preview_sampler,
+            Some(loaded),
+        );
+        texture_objects.push(texture);
+        texture_views.push(view);
+        texture_bind_groups.push(group);
+    }
     let mesh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("studio mesh shader"),
         source: wgpu::ShaderSource::Wgsl(MESH_SHADER.into()),
@@ -308,7 +467,7 @@ fn create_gpu(
             buffers: &[wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<MeshVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32],
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Float32x2, 4 => Float32],
             }],
         },
         fragment: Some(wgpu::FragmentState {
@@ -484,6 +643,9 @@ fn create_gpu(
             vertex_buffer,
             index_buffer,
             index_count: initial_indices.len() as u32,
+            texture_bind_groups,
+            _texture_objects: texture_objects,
+            _texture_views: texture_views,
         },
         ui: GpuUi {
             pipeline: ui_pipeline,
@@ -502,6 +664,7 @@ struct WindowState {
     width: f32,
     height: f32,
     rendered_frames: u32,
+    draw_ranges: Vec<MeshDrawRange>,
 }
 
 struct App {
@@ -534,6 +697,8 @@ struct App {
     small_mode: bool,
     history: Vec<(Vec<f32>, Vec<f32>)>,
     redo: Vec<(Vec<f32>, Vec<f32>)>,
+    textures: Vec<LoadedTexture>,
+    shape_textures: HashMap<String, usize>,
 }
 
 impl App {
@@ -572,10 +737,11 @@ impl App {
         }
     }
 
-    fn mesh_data(&self) -> (Vec<MeshVertex>, Vec<u32>) {
+    fn mesh_data(&self) -> (Vec<MeshVertex>, Vec<u32>, Vec<MeshDrawRange>) {
         let meshes = self.current_meshes();
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
+        let mut ranges = Vec::new();
         for mesh in &meshes {
             let base = vertices.len() as u32;
             let paint_this = self.mode == Mode::Weights
@@ -585,6 +751,13 @@ impl App {
                     .is_some_and(|e| e.shape_name().eq_ignore_ascii_case(&mesh.name))
                 && mesh.positions.len()
                     == self.editor.as_ref().map(|e| e.vertex_count()).unwrap_or(0);
+            let texture = self
+                .shape_textures
+                .get(&mesh.name.to_ascii_lowercase())
+                .copied();
+            let has_uv = mesh.uvs.len() == mesh.positions.len();
+            let use_texture = texture.is_some() && has_uv;
+            let first_index = indices.len() as u32;
             for (index, (p, n)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
                 let weight = if paint_this {
                     self.editor
@@ -594,19 +767,29 @@ impl App {
                 } else {
                     0.0
                 };
+                let uv = if has_uv { mesh.uvs[index] } else { [0.0, 0.0] };
                 vertices.push(MeshVertex {
                     position: *p,
                     normal: *n,
                     weight,
+                    uv,
+                    textured: if use_texture { 1.0 } else { 0.0 },
                 });
             }
             indices.extend(mesh.indices.iter().map(|index| index + base));
+            if !mesh.indices.is_empty() {
+                ranges.push(MeshDrawRange {
+                    first_index,
+                    index_count: mesh.indices.len() as u32,
+                    texture: if use_texture { texture } else { None },
+                });
+            }
         }
-        (vertices, indices)
+        (vertices, indices, ranges)
     }
 
     fn refresh_meshes(&self, state: &mut WindowState) {
-        let (vertices, indices) = self.mesh_data();
+        let (vertices, indices, ranges) = self.mesh_data();
         state
             .gpu
             .queue
@@ -616,6 +799,7 @@ impl App {
             .queue
             .write_buffer(&state.gpu.mesh.index_buffer, 0, bytemuck::cast_slice(&indices));
         state.gpu.mesh.index_count = indices.len() as u32;
+        state.draw_ranges = ranges;
     }
 
     fn compute_model(&self) -> Mat4 {
@@ -631,10 +815,12 @@ impl App {
         }
         let center = (min + max) * 0.5;
         let radius = ((max - min).length() * 0.5).max(1e-3);
+        // Convert NIF Z-up to view Y-up first, then apply user orbit rotations
+        // around the world axes (yaw = vertical turntable, pitch = tilt).
         Mat4::from_scale(Vec3::splat(1.0 / radius))
-            * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
             * Mat4::from_rotation_y(self.yaw)
             * Mat4::from_rotation_x(self.pitch)
+            * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
             * Mat4::from_translation(-center)
     }
 
@@ -702,7 +888,7 @@ impl App {
     }
 
     fn apply_values_from_session(&mut self, state: &mut WindowState) {
-        let (vertices, indices) = self.mesh_data();
+        let (vertices, indices, ranges) = self.mesh_data();
         state
             .gpu
             .queue
@@ -712,6 +898,7 @@ impl App {
             .queue
             .write_buffer(&state.gpu.mesh.index_buffer, 0, bytemuck::cast_slice(&indices));
         state.gpu.mesh.index_count = indices.len() as u32;
+        state.draw_ranges = ranges;
         let title = match self.mode {
             Mode::Sliders => {
                 let s = &self.session.set().sliders[self.selected];
@@ -904,10 +1091,25 @@ impl App {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&state.gpu.mesh.pipeline);
-            pass.set_bind_group(0, &state.gpu.mesh.bind_group, &[]);
             pass.set_vertex_buffer(0, state.gpu.mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(state.gpu.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..state.gpu.mesh.index_count, 0, 0..1);
+            if state.draw_ranges.is_empty() {
+                pass.set_bind_group(0, &state.gpu.mesh.bind_group, &[]);
+                pass.draw_indexed(0..state.gpu.mesh.index_count, 0, 0..1);
+            } else {
+                for range in &state.draw_ranges {
+                    let bind_group = range
+                        .texture
+                        .and_then(|index| state.gpu.mesh.texture_bind_groups.get(index))
+                        .unwrap_or(&state.gpu.mesh.bind_group);
+                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.draw_indexed(
+                        range.first_index..range.first_index + range.index_count,
+                        0,
+                        0..1,
+                    );
+                }
+            }
             pass.set_pipeline(&state.gpu.ui.pipeline);
             pass.set_bind_group(0, &state.gpu.ui.bind_group, &[]);
             pass.set_vertex_buffer(0, state.gpu.ui.buffer.slice(..));
@@ -960,7 +1162,7 @@ impl ApplicationHandler for App {
             view_formats: vec![],
         };
         surface.configure(&device, &config);
-        let (initial_vertices, initial_indices) = self.mesh_data();
+        let (initial_vertices, initial_indices, initial_ranges) = self.mesh_data();
         let (max_vertices, max_indices) = self.session.max_mesh_counts();
         let gpu = create_gpu(
             device,
@@ -971,6 +1173,7 @@ impl ApplicationHandler for App {
             max_vertices,
             max_indices,
             &self.font,
+            &self.textures,
         );
         let depth = depth_texture(&gpu.device, config.width, config.height);
         let width = config.width as f32;
@@ -984,6 +1187,7 @@ impl ApplicationHandler for App {
             width,
             height,
             rendered_frames: 0,
+            draw_ranges: initial_ranges,
         };
         self.apply_values_from_session(&mut state);
         self.state = Some(state);
@@ -1418,6 +1622,78 @@ fn main() {
         });
         session.set_value_by_name(name.trim(), value);
     }
+    // Preview textures: search explicit dirs/BA2s plus ancestors of the
+    // BodySlide dir (a mod's Textures/ folder often sits above Tools/BodySlide).
+    let mut texture_search_dirs = args.texture_dirs.clone();
+    let mut ancestor = dir.clone();
+    for _ in 0..4 {
+        texture_search_dirs.push(ancestor.clone());
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        ancestor = parent.to_path_buf();
+    }
+    let resolver = match AssetResolver::new(&texture_search_dirs, &args.texture_ba2s) {
+        Ok(resolver) => Some(resolver),
+        Err(error) => {
+            eprintln!("texture resolver: {error}");
+            None
+        }
+    };
+    let mut textures: Vec<LoadedTexture> = Vec::new();
+    let mut shape_textures: HashMap<String, usize> = HashMap::new();
+    if let Some(resolver) = &resolver
+        && let Ok(nif) = NifFile::open(session.source_nif())
+    {
+        let names = nif.shape_names().unwrap_or_default();
+        for (index, shape_name) in names.iter().enumerate() {
+            let paths = nif.shape_texture_paths(index as u32).unwrap_or_default();
+            let lower = |path: &&String| path.to_ascii_lowercase();
+            let diffuse = paths
+                .iter()
+                .find(|path| lower(path).ends_with("_d.dds"))
+                .or_else(|| {
+                    paths.iter().find(|path| {
+                        let low = lower(path);
+                        !low.ends_with("_n.dds") && !low.ends_with("_s.dds")
+                    })
+                })
+                .or_else(|| paths.first());
+            let Some(relative) = diffuse else {
+                continue;
+            };
+            match resolver.read(relative) {
+                Ok(Some(bytes)) => match dds::decode_dds(&bytes) {
+                    Ok((width, height, rgba)) => {
+                        let texture_index = textures.len();
+                        textures.push(LoadedTexture {
+                            width,
+                            height,
+                            rgba,
+                        });
+                        shape_textures.insert(shape_name.to_ascii_lowercase(), texture_index);
+                    }
+                    Err(error) => eprintln!("texture '{relative}': {error}"),
+                },
+                Ok(None) => eprintln!(
+                    "texture not found: '{relative}' (use --texture-dir <Data-map> or --texture-ba2 <archive.ba2>)"
+                ),
+                Err(error) => eprintln!("texture '{relative}': {error}"),
+            }
+        }
+    }
+    if textures.is_empty() {
+        eprintln!(
+            "preview textures: none loaded (use --texture-dir <Data-map> or --texture-ba2 <archive.ba2>)"
+        );
+    } else {
+        eprintln!(
+            "preview textures: {} loaded for {} shape(s)",
+            textures.len(),
+            shape_textures.len()
+        );
+    }
+
     let paint_shape = args
         .paint_shape
         .clone()
@@ -1465,6 +1741,8 @@ fn main() {
         small_mode: false,
         history: Vec::new(),
         redo: Vec::new(),
+        textures,
+        shape_textures,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");

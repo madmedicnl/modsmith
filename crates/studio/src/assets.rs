@@ -43,22 +43,77 @@ impl Ba2Source {
     }
 
     fn extract(&self, rel: &str, dest: &Path) -> Result<bool, StudioError> {
-        let lower = rel.to_ascii_lowercase();
-        let key = if let Some(key) = self.keys.get(&lower) {
-            key.clone()
-        } else {
-            ArchiveKey::from(rel.as_bytes())
-        };
-        let Some(file) = self.archive.get(&key) else {
+        let Some(bytes) = self.read_bytes(rel)? else {
             return Ok(false);
         };
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut out = std::fs::File::create(dest)?;
-        file.write(&mut out, &self.options)
-            .map_err(|e| StudioError::Io(format!("writing {} from BA2: {e}", dest.display())))?;
+        std::fs::write(dest, bytes)?;
         Ok(true)
+    }
+
+    fn read_bytes(&self, rel: &str) -> Result<Option<Vec<u8>>, StudioError> {
+        let normalized = rel.replace('\\', "/");
+        let lower = normalized.to_ascii_lowercase();
+        let key = if let Some(key) = self.keys.get(&lower) {
+            key.clone()
+        } else {
+            ArchiveKey::from(normalized.as_bytes())
+        };
+        let Some(file) = self.archive.get(&key) else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        file.write(&mut out, &self.options)
+            .map_err(|e| StudioError::Io(format!("reading {rel} from BA2: {e}")))?;
+        Ok(Some(out))
+    }
+}
+
+/// Search loose directories and FO4 BA2 archives for a Data-relative asset
+/// (case-insensitive) and return its bytes.
+pub struct AssetResolver {
+    dirs: Vec<PathBuf>,
+    ba2: Vec<Ba2Source>,
+}
+
+impl AssetResolver {
+    pub fn new(dirs: &[PathBuf], ba2_paths: &[PathBuf]) -> Result<Self, StudioError> {
+        let mut ba2 = Vec::new();
+        for path in ba2_paths {
+            ba2.push(Ba2Source::open(path)?);
+        }
+        Ok(Self {
+            dirs: dirs.to_vec(),
+            ba2,
+        })
+    }
+
+    pub fn read(&self, rel: &str) -> Result<Option<Vec<u8>>, StudioError> {
+        let normalized = rel.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches('/');
+        let rel = if trimmed
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("data/"))
+        {
+            &trimmed[5..]
+        } else {
+            trimmed
+        };
+        if rel.is_empty() {
+            return Ok(None);
+        }
+        if let Some(path) = self.dirs.iter().find_map(|dir| resolve_ci(dir, rel)) {
+            // Files may be hardlinked or read while the game is running; read directly.
+            return Ok(Some(std::fs::read(path)?));
+        }
+        for source in &self.ba2 {
+            if let Some(bytes) = source.read_bytes(rel)? {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -186,6 +241,21 @@ mod tests {
         let found = resolve_ci(&tmp, "textures/actors/body.dds").unwrap();
         assert!(found.is_file());
         assert!(resolve_ci(&tmp, "textures/missing.dds").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolver_reads_loose_texture() {
+        let tmp = std::env::temp_dir().join(format!("modsmith-resolver-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("Textures/Actors")).unwrap();
+        std::fs::write(tmp.join("Textures/Actors/Body.DDS"), b"dds-bytes").unwrap();
+        let resolver = AssetResolver::new(std::slice::from_ref(&tmp), &[]).unwrap();
+        assert_eq!(
+            resolver.read("textures\\actors\\body.dds").unwrap().as_deref(),
+            Some(b"dds-bytes".as_slice())
+        );
+        assert!(resolver.read("textures/missing.dds").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
