@@ -10,6 +10,7 @@ use modsmith_core::loadorder;
 use modsmith_core::store::{ModRecord, Profile, Store};
 use modsmith_core::collections;
 use modsmith_core::download;
+use modsmith_core::fomod::FomodStep;
 use modsmith_core::nexus::{self, NexusClient, NexusUsage};
 use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::AssetResolver;
@@ -394,6 +395,9 @@ struct Args {
     /// Start with the Mods Collections & Downloads dialog open (screenshot/agent testing)
     #[arg(long)]
     open_collections: bool,
+    /// Start with the FOMOD Configure dialog open for this mod id (Mods workspace)
+    #[arg(long)]
+    open_fomod: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -690,6 +694,167 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.0} KB", value / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+struct FomodDialog {
+    mod_id: String,
+    mod_name: String,
+    module_name: String,
+    steps: Vec<FomodStep>,
+    /// `selected[step][group][option]`
+    selected: Vec<Vec<Vec<bool>>>,
+    cursor: usize,
+    scroll: usize,
+    message: String,
+}
+
+enum FomodRow {
+    Step(String),
+    Group(String),
+    Option {
+        flat: usize,
+        label: String,
+        selected: bool,
+        toggleable: bool,
+    },
+}
+
+fn fomod_dialog_options(dialog: &FomodDialog) -> usize {
+    dialog.steps.iter().map(|step| {
+        step.groups
+            .iter()
+            .map(|group| group.options.len())
+            .sum::<usize>()
+    }).sum()
+}
+
+fn fomod_rows(dialog: &FomodDialog) -> Vec<FomodRow> {
+    let mut rows = Vec::new();
+    let mut flat = 0usize;
+    for (step_index, step) in dialog.steps.iter().enumerate() {
+        if step.groups.is_empty() {
+            continue;
+        }
+        rows.push(FomodRow::Step(format!("STEP: {}", step.name)));
+        for (group_index, group) in step.groups.iter().enumerate() {
+            rows.push(FomodRow::Group(format!(
+                "{}  [{}]",
+                group.name, group.kind
+            )));
+            let select_all = group.kind.eq_ignore_ascii_case("selectall");
+            for (option_index, option) in group.options.iter().enumerate() {
+                let selected = dialog
+                    .selected
+                    .get(step_index)
+                    .and_then(|groups| groups.get(group_index))
+                    .and_then(|options| options.get(option_index))
+                    .copied()
+                    .unwrap_or(false);
+                let description = option
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| format!(" - {text}"))
+                    .unwrap_or_default();
+                rows.push(FomodRow::Option {
+                    flat,
+                    label: format!("[{}] {}{}", if selected { "x" } else { " " }, option.name, description),
+                    selected,
+                    toggleable: !select_all,
+                });
+                flat += 1;
+            }
+        }
+    }
+    rows
+}
+
+fn fomod_toggle_selected(dialog: &mut FomodDialog, flat: usize) {
+    let mut remaining = flat;
+    for (step_index, step) in dialog.steps.iter().enumerate() {
+        for (group_index, group) in step.groups.iter().enumerate() {
+            let count = group.options.len();
+            if remaining >= count {
+                remaining -= count;
+                continue;
+            }
+            let option_index = remaining;
+            let kind = group.kind.to_ascii_lowercase();
+            if kind == "selectall" {
+                return;
+            }
+            let Some(options) = dialog
+                .selected
+                .get_mut(step_index)
+                .and_then(|groups| groups.get_mut(group_index))
+            else {
+                return;
+            };
+            if kind == "selectexactlyone" {
+                for (index, value) in options.iter_mut().enumerate() {
+                    *value = index == option_index;
+                }
+            } else {
+                let selected_count = options.iter().filter(|selected| **selected).count();
+                let Some(value) = options.get_mut(option_index) else {
+                    return;
+                };
+                if *value && kind == "selectatleastone" && selected_count <= 1 {
+                    return;
+                }
+                *value = !*value;
+            }
+            return;
+        }
+    }
+}
+
+struct FomodLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    list_top: f32,
+    row_height: f32,
+    max_rows: usize,
+    apply: (f32, f32, f32, f32),
+    cancel: (f32, f32, f32, f32),
+}
+
+fn fomod_layout(state_width: f32, state_height: f32) -> FomodLayout {
+    let width = (state_width - 70.0)
+        .clamp(420.0, 860.0)
+        .min((state_width - 12.0).max(300.0));
+    let height = (state_height - 60.0)
+        .clamp(360.0, 680.0)
+        .min((state_height - 12.0).max(260.0));
+    let x = ((state_width - width) * 0.5).max(0.0);
+    let y = ((state_height - height) * 0.5).max(0.0);
+    let list_top = y + 86.0;
+    let row_height = 20.0;
+    let max_rows = (((y + height - 100.0 - list_top) / row_height)
+        .floor()
+        .max(1.0)) as usize;
+    let button_y = y + height - 40.0;
+    let cancel = (x + width - 16.0 - 78.0, button_y, 78.0, 24.0);
+    let apply = (
+        cancel.0 - 8.0 - 92.0,
+        button_y,
+        92.0,
+        24.0,
+    );
+    FomodLayout {
+        x,
+        y,
+        width,
+        height,
+        list_top,
+        row_height,
+        max_rows,
+        apply,
+        cancel,
     }
 }
 
@@ -1619,6 +1784,7 @@ struct App {
     collections_message: String,
     collections_delete_confirm: Option<String>,
     collections_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
+    fomod_dialog: Option<FomodDialog>,
 }
 
 impl App {
@@ -1988,6 +2154,7 @@ impl App {
             "    View: Cat/Order toggles category grouping vs load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
             "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional;".to_owned(),
             "      click a download to select, Import selected / Delete selected (confirm), wheel scrolls, Esc closes.".to_owned(),
+            "    Right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
             "  Sidebar pin: click 'P' in the top-right corner of the sidebar to pin/unpin it;".to_owned(),
             "    unpinned collapses to a thin left bar — hover the left edge to peek (default pinned).".to_owned(),
@@ -2469,7 +2636,7 @@ impl App {
     fn mod_context_main_origin(&self, state_width: f32, state_height: f32) -> Option<(f32, f32)> {
         let context = self.mod_context.as_ref()?;
         let x = context.x.clamp(4.0, (state_width - MOD_CONTEXT_W - 4.0).max(4.0));
-        let height = 6.0 * MOD_CONTEXT_ITEM_H + 8.0;
+        let height = 7.0 * MOD_CONTEXT_ITEM_H + 8.0;
         let y = context.y.clamp(4.0, (state_height - height - 4.0).max(4.0));
         Some((x, y))
     }
@@ -2509,7 +2676,7 @@ impl App {
         let mod_id = context.mod_id.clone();
         let submenu = context.category_submenu;
         if let Some((mx, my)) = self.mod_context_main_origin(state_width, state_height) {
-            let height = 6.0 * MOD_CONTEXT_ITEM_H + 8.0;
+            let height = 7.0 * MOD_CONTEXT_ITEM_H + 8.0;
             if x >= mx && x <= mx + MOD_CONTEXT_W && y >= my && y <= my + height {
                 let row = ((y - my - 4.0) / MOD_CONTEXT_ITEM_H).floor() as isize;
                 match row {
@@ -2531,6 +2698,10 @@ impl App {
                         self.move_mod_in_display_order(&mod_id, 1);
                     }
                     5 => {
+                        self.mod_context = None;
+                        self.open_fomod_dialog(&mod_id);
+                    }
+                    6 => {
                         self.mod_context = None;
                         self.mods_confirm = Some(ModsConfirm::RemoveMod(mod_id));
                     }
@@ -2802,6 +2973,231 @@ impl App {
             let index = start + row;
             if row < layout.max_rows && index < self.collections_downloads.len() {
                 self.collections_selected_download = Some(index);
+            }
+        }
+    }
+
+    fn open_fomod_dialog(&mut self, mod_id: &str) {
+        self.workspace = Workspace::Mods;
+        let record = match Store::open_default().and_then(|store| store.load_mod(mod_id)) {
+            Ok(record) => record,
+            Err(error) => {
+                self.mods_status = format!("could not load mod {mod_id}: {error}");
+                return;
+            }
+        };
+        let Some(fomod) = record.fomod.as_ref() else {
+            self.mods_status = format!("mod '{}' has no FOMOD installer", record.name);
+            return;
+        };
+        let Some(config) = fomod.config.as_ref() else {
+            self.mods_status = format!(
+                "mod '{}' has no parsed FOMOD config (re-import the archive to configure it)",
+                record.name
+            );
+            return;
+        };
+        let steps = config.steps.clone();
+        let mut selected = Vec::with_capacity(steps.len());
+        for step in &steps {
+            let mut step_groups = Vec::with_capacity(step.groups.len());
+            for group in &step.groups {
+                let mut options = vec![false; group.options.len()];
+                for (option_index, option) in group.options.iter().enumerate() {
+                    options[option_index] = fomod.selected.iter().any(|choice| {
+                        choice.step.eq_ignore_ascii_case(&step.name)
+                            && choice.group.eq_ignore_ascii_case(&group.name)
+                            && choice.option.eq_ignore_ascii_case(&option.name)
+                    });
+                }
+                if !options.iter().any(|value| *value) && !options.is_empty() {
+                    match group.kind.to_ascii_lowercase().as_str() {
+                        "selectall" => options.fill(true),
+                        "selectany" => {
+                            for (option_index, option) in group.options.iter().enumerate() {
+                                if option.default_type.as_deref().is_some_and(|kind| {
+                                    kind.eq_ignore_ascii_case("Required")
+                                        || kind.eq_ignore_ascii_case("Recommended")
+                                }) {
+                                    options[option_index] = true;
+                                }
+                            }
+                        }
+                        _ => options[0] = true,
+                    }
+                }
+                step_groups.push(options);
+            }
+            selected.push(step_groups);
+        }
+        let total_options = steps
+            .iter()
+            .flat_map(|step| step.groups.iter())
+            .map(|group| group.options.len())
+            .sum::<usize>();
+        self.fomod_dialog = Some(FomodDialog {
+            mod_id: record.id.clone(),
+            mod_name: record.name.clone(),
+            module_name: fomod.module_name.clone(),
+            steps,
+            selected,
+            cursor: 0,
+            scroll: 0,
+            message: String::new(),
+        });
+        self.menu_open = false;
+        self.mods_status = format!(
+            "FOMOD configure '{}' ({} option(s)): Up/Down select, Space toggle, Enter apply, Esc cancel",
+            record.name, total_options
+        );
+    }
+
+    fn toggle_fomod_cursor(&mut self) {
+        let Some(dialog) = self.fomod_dialog.as_mut() else {
+            return;
+        };
+        if fomod_dialog_options(dialog) == 0 {
+            dialog.message = "this FOMOD config has no options; press Enter to apply defaults".to_owned();
+            return;
+        }
+        dialog.message.clear();
+        let cursor = dialog.cursor;
+        fomod_toggle_selected(dialog, cursor);
+    }
+
+    fn move_fomod_cursor(&mut self, state: &WindowState, down: bool) {
+        let layout = fomod_layout(state.width, state.height);
+        let Some(dialog) = self.fomod_dialog.as_mut() else {
+            return;
+        };
+        let total = fomod_dialog_options(dialog);
+        if total == 0 {
+            return;
+        }
+        if down {
+            dialog.cursor = (dialog.cursor + 1).min(total - 1);
+        } else {
+            dialog.cursor = dialog.cursor.saturating_sub(1);
+        }
+        dialog.message.clear();
+        let rows = fomod_rows(dialog);
+        let cursor_row = rows
+            .iter()
+            .position(|row| matches!(row, FomodRow::Option { flat, .. } if *flat == dialog.cursor))
+            .unwrap_or(0);
+        if cursor_row < dialog.scroll {
+            dialog.scroll = cursor_row;
+        } else if cursor_row >= dialog.scroll + layout.max_rows {
+            dialog.scroll = cursor_row + 1 - layout.max_rows;
+        }
+        let max_scroll = rows.len().saturating_sub(layout.max_rows);
+        dialog.scroll = dialog.scroll.min(max_scroll);
+    }
+
+    fn handle_fomod_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) {
+        let layout = fomod_layout(state_width, state_height);
+        if hit_rect(x, y, layout.apply) {
+            self.apply_fomod_dialog();
+            return;
+        }
+        if hit_rect(x, y, layout.cancel) {
+            self.fomod_dialog = None;
+            self.mods_status = "FOMOD configure cancelled".to_owned();
+            return;
+        }
+        if x < layout.x
+            || x > layout.x + layout.width
+            || y < layout.list_top
+            || y > layout.list_top + layout.max_rows as f32 * layout.row_height
+        {
+            return;
+        }
+        let Some(dialog) = self.fomod_dialog.as_ref() else {
+            return;
+        };
+        let rows = fomod_rows(dialog);
+        let max_scroll = rows.len().saturating_sub(layout.max_rows);
+        let start = dialog.scroll.min(max_scroll);
+        let row = ((y - layout.list_top) / layout.row_height).floor() as usize;
+        let row_index = start + row;
+        if let Some(FomodRow::Option { flat, .. }) = rows.get(row_index) {
+            let flat = *flat;
+            if let Some(dialog) = self.fomod_dialog.as_mut() {
+                dialog.cursor = flat;
+                dialog.message.clear();
+                fomod_toggle_selected(dialog, flat);
+            }
+        }
+    }
+
+    fn apply_fomod_dialog(&mut self) {
+        let Some(dialog) = self.fomod_dialog.as_ref() else {
+            return;
+        };
+        let mod_id = dialog.mod_id.clone();
+        let mut options = Vec::new();
+        for (step_index, step) in dialog.steps.iter().enumerate() {
+            let mut groups = Vec::new();
+            for (group_index, group) in step.groups.iter().enumerate() {
+                let mut choices = Vec::new();
+                for (option_index, option) in group.options.iter().enumerate() {
+                    let selected = dialog
+                        .selected
+                        .get(step_index)
+                        .and_then(|groups| groups.get(group_index))
+                        .and_then(|options| options.get(option_index))
+                        .copied()
+                        .unwrap_or(false);
+                    if selected {
+                        choices.push(serde_json::json!({
+                            "name": option.name,
+                            "idx": option_index,
+                        }));
+                    }
+                }
+                groups.push(serde_json::json!({
+                    "name": group.name,
+                    "choices": choices,
+                }));
+            }
+            options.push(serde_json::json!({
+                "name": step.name,
+                "groups": groups,
+            }));
+        }
+        let payload = serde_json::json!({ "type": "fomod", "options": options });
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let record = store
+                .configure_fomod(&mod_id, Some(&payload))
+                .map_err(|error| error.to_string())?;
+            let auto_note = record
+                .fomod
+                .as_ref()
+                .filter(|fomod| fomod.auto_selected)
+                .and_then(|fomod| fomod.reason.as_deref())
+                .map(|reason| format!("; fallback defaults used: {reason}"))
+                .unwrap_or_default();
+            Ok(format!(
+                "configured FOMOD '{}' ({}): {} file(s){}; deploy the profile to apply",
+                record.name,
+                record.id,
+                record.files.len(),
+                auto_note
+            ))
+        })();
+        match result {
+            Ok(message) => {
+                self.fomod_dialog = None;
+                self.refresh_mods();
+                self.mods_status = message;
+            }
+            Err(error) => {
+                let message = format!("FOMOD configure failed: {error}");
+                if let Some(dialog) = self.fomod_dialog.as_mut() {
+                    dialog.message = message.clone();
+                }
+                self.mods_status = message;
             }
         }
     }
@@ -4608,16 +5004,22 @@ impl App {
                     .get(self.selected_profile)
                     .is_some_and(|profile| profile.mods.iter().any(|id| id == &mod_id));
                 if let Some((mx, my)) = self.mod_context_main_origin(state.width, state.height) {
-                    let menu_height = 6.0 * MOD_CONTEXT_ITEM_H + 8.0;
+                    let menu_height = 7.0 * MOD_CONTEXT_ITEM_H + 8.0;
                     ui.rect(mx, my, MOD_CONTEXT_W, menu_height, [0.10, 0.12, 0.16], screen);
                     ui.rect(mx, my, MOD_CONTEXT_W, 1.0, [0.34, 0.40, 0.48], screen);
                     let title: String = record.name.chars().take(28).collect();
                     ui.text(&title, mx + 10.0, my + 5.0, 1.0, [1.0, 0.88, 0.60], screen);
+                    let fomod_available = record
+                        .fomod
+                        .as_ref()
+                        .and_then(|fomod| fomod.config.as_ref())
+                        .is_some();
                     let actions = [
                         if enabled { "Disable mod" } else { "Enable mod" },
                         "Set category...  >",
                         "Move earlier in load order",
                         "Move later in load order",
+                        "Configure FOMOD...",
                         "Remove mod from store...",
                     ];
                     for (offset, label) in actions.iter().enumerate() {
@@ -4629,7 +5031,14 @@ impl App {
                         if hovered {
                             ui.rect(mx + 2.0, row_y, MOD_CONTEXT_W - 4.0, MOD_CONTEXT_ITEM_H - 1.0, [0.20, 0.26, 0.34], screen);
                         }
-                        ui.text(label, mx + 12.0, row_y + 5.0, 1.0, [0.92, 0.94, 0.96], screen);
+                        let color = if offset == 4 && !fomod_available {
+                            [0.45, 0.50, 0.55]
+                        } else if offset == 5 {
+                            [0.96, 0.80, 0.76]
+                        } else {
+                            [0.92, 0.94, 0.96]
+                        };
+                        ui.text(label, mx + 12.0, row_y + 5.0, 1.0, color, screen);
                     }
                     if context.category_submenu
                         && let Some((sx, sy)) = self.mod_context_sub_origin(state.width, state.height)
@@ -5003,6 +5412,151 @@ impl App {
                     screen,
                 );
             }
+        }
+        if let Some(dialog) = &self.fomod_dialog {
+            let layout = fomod_layout(state.width, state.height);
+            let x = layout.x;
+            let y = layout.y;
+            let width = layout.width;
+            let height = layout.height;
+            let text_chars = |pixel_width: f32, scale: f32| -> usize {
+                ((pixel_width / (scale * 6.3)).floor() as usize).max(4)
+            };
+            let rows = fomod_rows(dialog);
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            let title: String = format!("Configure FOMOD: {}", dialog.module_name)
+                .chars()
+                .take(text_chars(width - 84.0, 1.4))
+                .collect();
+            ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
+            ui.logo(x + width - 42.0, y + 6.0, 28.0, 28.0, screen);
+            let subtitle: String = format!(
+                "mod '{}' -- changes rebuild mod files; deploy the profile afterwards",
+                dialog.mod_name
+            )
+            .chars()
+            .take(text_chars(width - 32.0, 0.95))
+            .collect();
+            ui.text(&subtitle, x + 16.0, y + 34.0, 0.95, [0.65, 0.72, 0.80], screen);
+            let hint: String = "Up/Down select option | Space/click toggles | Enter applies | Esc cancels"
+                .chars()
+                .take(text_chars(width - 32.0, 0.92))
+                .collect();
+            ui.text(&hint, x + 16.0, y + 54.0, 0.92, [0.62, 0.70, 0.78], screen);
+            ui.rect(x + 12.0, layout.list_top - 8.0, width - 24.0, 1.0, [0.24, 0.29, 0.35], screen);
+            let max_scroll = rows.len().saturating_sub(layout.max_rows);
+            let start = dialog.scroll.min(max_scroll);
+            if rows.is_empty() {
+                ui.text(
+                    "this FOMOD config has no steps/options",
+                    x + 16.0,
+                    layout.list_top,
+                    1.0,
+                    [0.58, 0.66, 0.74],
+                    screen,
+                );
+            } else {
+                for row_index in 0..layout.max_rows {
+                    let index = start + row_index;
+                    let Some(row) = rows.get(index) else {
+                        break;
+                    };
+                    let row_y = layout.list_top + row_index as f32 * layout.row_height;
+                    match row {
+                        FomodRow::Step(label) => {
+                            let text: String = label
+                                .chars()
+                                .take(text_chars(width - 32.0, 1.0))
+                                .collect();
+                            ui.text(&text, x + 16.0, row_y + 2.0, 1.0, [1.0, 0.88, 0.62], screen);
+                        }
+                        FomodRow::Group(label) => {
+                            let text: String = label
+                                .chars()
+                                .take(text_chars(width - 32.0, 0.95))
+                                .collect();
+                            ui.text(&text, x + 24.0, row_y + 2.0, 0.95, [0.62, 0.82, 0.92], screen);
+                        }
+                        FomodRow::Option {
+                            flat,
+                            label,
+                            selected,
+                            toggleable,
+                        } => {
+                            let cursor = *flat == dialog.cursor;
+                            if cursor {
+                                ui.rect(
+                                    x + 20.0,
+                                    row_y - 1.0,
+                                    width - 40.0,
+                                    layout.row_height - 2.0,
+                                    [0.20, 0.26, 0.34],
+                                    screen,
+                                );
+                            }
+                            let text: String = label
+                                .chars()
+                                .take(text_chars(width - 64.0, 1.0))
+                                .collect();
+                            let color = if !*toggleable {
+                                if *selected {
+                                    [0.62, 0.72, 0.68]
+                                } else {
+                                    [0.45, 0.50, 0.55]
+                                }
+                            } else if cursor {
+                                [1.0, 0.95, 0.78]
+                            } else if *selected {
+                                [0.78, 0.93, 0.82]
+                            } else {
+                                [0.78, 0.84, 0.88]
+                            };
+                            ui.text(&text, x + 28.0, row_y + 2.0, 1.0, color, screen);
+                        }
+                    }
+                }
+            }
+            let total_options = fomod_dialog_options(dialog);
+            let selected_count = dialog
+                .selected
+                .iter()
+                .flatten()
+                .flatten()
+                .filter(|selected| **selected)
+                .count();
+            let info = if dialog.message.is_empty() {
+                format!(
+                    "{} of {} option(s) selected | rows {}-{} of {}",
+                    selected_count,
+                    total_options,
+                    if rows.is_empty() { 0 } else { start + 1 },
+                    (start + layout.max_rows).min(rows.len()),
+                    rows.len()
+                )
+            } else {
+                dialog.message.clone()
+            };
+            let info: String = info.chars().take(text_chars(width - 32.0, 0.95)).collect();
+            ui.text(
+                &info,
+                x + 16.0,
+                y + height - 62.0,
+                0.95,
+                if dialog.message.is_empty() {
+                    [0.60, 0.68, 0.76]
+                } else {
+                    [1.0, 0.62, 0.48]
+                },
+                screen,
+            );
+            let (ax, ay, aw, ah) = layout.apply;
+            ui.rect(ax, ay, aw, ah, [0.14, 0.30, 0.22], screen);
+            ui.text("Apply", ax + 24.0, ay + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
+            let (cx, cy, cw, ch) = layout.cancel;
+            ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
+            ui.text("Cancel", cx + 16.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
         }
         if self.confirm_quit_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
@@ -5900,6 +6454,12 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
+                    if self.fomod_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_fomod_click(x, y, state.width, state.height);
+                        }
+                        return;
+                    }
                     if self.collections_open {
                         if button == MouseButton::Left {
                             self.handle_collections_click(x, y, state.width, state.height);
@@ -6260,6 +6820,19 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.fomod_dialog.is_some() {
+                    let layout = fomod_layout(state.width, state.height);
+                    if let Some(dialog) = self.fomod_dialog.as_mut() {
+                        let rows = fomod_rows(dialog);
+                        let max_scroll = rows.len().saturating_sub(layout.max_rows);
+                        if dy < 0.0 {
+                            dialog.scroll = (dialog.scroll + 3).min(max_scroll);
+                        } else if dy > 0.0 {
+                            dialog.scroll = dialog.scroll.saturating_sub(3);
+                        }
+                    }
+                    return;
+                }
                 if self.collections_open {
                     let layout = collections_layout(state.width, state.height);
                     let max_scroll = self
@@ -6333,6 +6906,21 @@ impl App {
                         self.status = "quit cancelled".to_owned();
                     } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
                         event_loop.exit();
+                    }
+                    return;
+                }
+                if self.fomod_dialog.is_some() {
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.fomod_dialog = None;
+                            self.mods_status = "FOMOD configure cancelled".to_owned();
+                        }
+                        Key::Named(NamedKey::Enter) => self.apply_fomod_dialog(),
+                        Key::Named(NamedKey::ArrowUp) => self.move_fomod_cursor(state, false),
+                        Key::Named(NamedKey::ArrowDown) => self.move_fomod_cursor(state, true),
+                        Key::Named(NamedKey::Space) => self.toggle_fomod_cursor(),
+                        Key::Character(text) if text == " " => self.toggle_fomod_cursor(),
+                        _ => {}
                     }
                     return;
                 }
@@ -7354,12 +7942,16 @@ fn main() {
         collections_message: String::new(),
         collections_delete_confirm: None,
         collections_result: std::sync::Arc::new(Mutex::new(None)),
+        fomod_dialog: None,
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
     }
     if app.args.open_collections {
         app.open_collections_dialog();
+    }
+    if let Some(mod_id) = app.args.open_fomod.clone() {
+        app.open_fomod_dialog(&mod_id);
     }
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");
@@ -7434,5 +8026,79 @@ mod tests {
         assert!(small.x + small.width <= 500.0);
         assert!(small.y + small.height <= 360.0);
         assert!(small.actions[0].0 + small.actions[0].2 <= small.x + small.width);
+    }
+
+    #[test]
+    fn fomod_dialog_toggle_semantics_and_layout() {
+        use modsmith_core::fomod::{FomodGroup, FomodOption};
+        let option = |name: &str| FomodOption {
+            name: name.to_owned(),
+            description: None,
+            default_type: None,
+            flags: Vec::new(),
+            files: Vec::new(),
+        };
+        let steps = vec![FomodStep {
+            name: "Step".to_owned(),
+            groups: vec![
+                FomodGroup {
+                    name: "Pick one".to_owned(),
+                    kind: "SelectExactlyOne".to_owned(),
+                    options: vec![option("A"), option("B")],
+                },
+                FomodGroup {
+                    name: "Pick any".to_owned(),
+                    kind: "SelectAny".to_owned(),
+                    options: vec![option("C"), option("D")],
+                },
+                FomodGroup {
+                    name: "Pick at least".to_owned(),
+                    kind: "SelectAtLeastOne".to_owned(),
+                    options: vec![option("E"), option("F")],
+                },
+                FomodGroup {
+                    name: "All".to_owned(),
+                    kind: "SelectAll".to_owned(),
+                    options: vec![option("G")],
+                },
+            ],
+        }];
+        let mut dialog = FomodDialog {
+            mod_id: "id".to_owned(),
+            mod_name: "Mod".to_owned(),
+            module_name: "Module".to_owned(),
+            steps,
+            selected: vec![vec![
+                vec![true, false],
+                vec![true, true],
+                vec![true, false],
+                vec![true],
+            ]],
+            cursor: 0,
+            scroll: 0,
+            message: String::new(),
+        };
+        assert_eq!(fomod_dialog_options(&dialog), 7);
+        fomod_toggle_selected(&mut dialog, 1);
+        assert_eq!(dialog.selected[0][0], vec![false, true]);
+        fomod_toggle_selected(&mut dialog, 2);
+        assert_eq!(dialog.selected[0][1], vec![false, true]);
+        fomod_toggle_selected(&mut dialog, 4);
+        assert_eq!(dialog.selected[0][2], vec![true, false]);
+        fomod_toggle_selected(&mut dialog, 3);
+        fomod_toggle_selected(&mut dialog, 6);
+        assert_eq!(dialog.selected[0][3], vec![true]);
+        let rows = fomod_rows(&dialog);
+        assert!(matches!(rows.first(), Some(FomodRow::Step(_))));
+        let layout = fomod_layout(1280.0, 800.0);
+        assert!(layout.x >= 0.0 && layout.y >= 0.0);
+        assert!(layout.x + layout.width <= 1280.0);
+        assert!(layout.y + layout.height <= 800.0);
+        assert!(layout.max_rows >= 1);
+        assert!(hit_rect(layout.apply.0 + 1.0, layout.apply.1 + 1.0, layout.apply));
+        let small = fomod_layout(400.0, 300.0);
+        assert!(small.x + small.width <= 400.0);
+        assert!(small.y + small.height <= 300.0);
+        assert!(small.apply.0 >= small.x && small.cancel.0 + small.cancel.2 <= small.x + small.width);
     }
 }

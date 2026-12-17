@@ -464,6 +464,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Downloads-sectie toont `download::list_downloads` (grootte + relatief pad), selectie per klik, wiel/↑↓ scroll, `[Refresh]`, `[Import selected]` (bestaande `install_mod_archive`-flow) en `[Delete selected...]` met bevestigingsmodal (`ModsConfirm`-stijl in de dialoog, Enter/Y vs Esc/N) via veilige `download::delete_download_file`.
 - Helper-tests toegevoegd voor slug-parsing, byte-format en dialog-layout (groot/klein venster); live visuele screenshot met echte store toont bestaande collectie (`is2qjo` r6) en downloads-lijst. Docs bijgewerkt.
 
+### Fase 4 — resultaten (deel 59: FOMOD Configure-dialoog in de GUI)
+- Rechtermuis-menu uitgebreid (7 rijen) met `Configure FOMOD...` (dim als de mod geen geparseerde `fomod.config` heeft; klik geeft uitleg). `--open-fomod <mod-id>` opent de dialoog direct voor screenshots/agents.
+- `FomodDialog` toont stappen/groepen/opties uit `record.fomod.config` met huidige selectie uit `record.fomod.selected` (defaults als fallback), cursor, scroll en foutmelding. Selectie-semantiek: SelectExactlyOne (radio), SelectAny (vrij togglen), SelectAtLeastOne (minimaal 1), SelectAll (vast/dim). `↑↓` cursor, `Space`/klik toggelt, wiel scrollt, `Enter`/Apply bouwt collection-format JSON (`{"type":"fomod","options":[...]}`) en roept `Store::configure_fomod` aan; daarna refresh + melding `deploy profile to apply`; core-fallback (`auto_selected`/reason) wordt gemeld. `Esc`/Cancel sluit.
+- Live visuele check op bestaande FOMOD-mod (`d7401a582442d49e`, Armor Cheat Map) toont 1 stap/1 groep/6 opties en huidige selectie; toggle-semantiek en layout met unittests gedekt. Docs/help bijgewerkt.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
