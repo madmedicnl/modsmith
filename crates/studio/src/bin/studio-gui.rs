@@ -28,6 +28,9 @@ const MENU_HEIGHT: f32 = 26.0;
 const FILE_BUTTON_WIDTH: f32 = 70.0;
 const MENU_WIDTH: f32 = 240.0;
 const MENU_ITEM_HEIGHT: f32 = 24.0;
+const LAYERS_WIDTH: f32 = 210.0;
+const LAYER_ROW_HEIGHT: f32 = 20.0;
+const LAYERS_HEADER_HEIGHT: f32 = 26.0;
 const LIST_TOP: f32 = 92.0;
 const EDIT_TOOLS_Y: f32 = 78.0;
 const EDIT_TOOL_HEIGHT: f32 = 22.0;
@@ -1118,6 +1121,8 @@ struct App {
     settings_open: bool,
     settings_selected: usize,
     capturing_binding: Option<usize>,
+    hidden_shapes: BTreeSet<String>,
+    show_textures: bool,
 }
 
 impl App {
@@ -1218,6 +1223,12 @@ impl App {
 
         let outfit_meshes = self.current_meshes();
         for mesh in &outfit_meshes {
+            if self
+                .hidden_shapes
+                .contains(&mesh.name.to_ascii_lowercase())
+            {
+                continue;
+            }
             let base = vertices.len() as u32;
             let paint_this = self.mode == Mode::Weights
                 && self
@@ -1231,7 +1242,7 @@ impl App {
                 .get(&mesh.name.to_ascii_lowercase())
                 .copied();
             let has_uv = mesh.uvs.len() == mesh.positions.len();
-            let use_texture = texture.is_some() && has_uv;
+            let use_texture = self.show_textures && texture.is_some() && has_uv;
             let first_index = indices.len() as u32;
             for (index, (p, n)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
                 // Selection is drawn as a cyan outline overlay (no face tint), so
@@ -1273,7 +1284,7 @@ impl App {
                 .get(&mesh.name.to_ascii_lowercase())
                 .copied();
             let has_uv = mesh.uvs.len() == mesh.positions.len();
-            let use_texture = texture.is_some() && has_uv;
+            let use_texture = self.show_textures && texture.is_some() && has_uv;
             let first_index = indices.len() as u32;
             for (index, (p, n)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
                 let uv = if has_uv { mesh.uvs[index] } else { [0.0, 0.0] };
@@ -1406,6 +1417,64 @@ impl App {
             self.refresh_meshes(state);
             self.status = format!("painted {} vertices", changed);
         }
+    }
+
+    fn layer_count(&self) -> usize {
+        self.session.set().shapes.len() + usize::from(self.mannequin.is_some()) + 1
+    }
+
+    fn layers_origin(&self, width: f32) -> (f32, f32) {
+        (width - LAYERS_WIDTH - 10.0, MENU_HEIGHT + 10.0)
+    }
+
+    fn toggle_mannequin_layer(&mut self) {
+        if let Some(mannequin) = &mut self.mannequin {
+            mannequin.visible = !mannequin.visible;
+            self.status = if mannequin.visible {
+                "mannequin body ON (preview only, never exported)".to_owned()
+            } else {
+                "mannequin body OFF".to_owned()
+            };
+        } else {
+            self.status = "no mannequin layer in this project".to_owned();
+        }
+    }
+
+    fn layer_click(&mut self, x: f32, y: f32, width: f32) -> bool {
+        let (origin_x, origin_y) = self.layers_origin(width);
+        let height = LAYERS_HEADER_HEIGHT + self.layer_count() as f32 * LAYER_ROW_HEIGHT + 6.0;
+        if x < origin_x || x > origin_x + LAYERS_WIDTH || y < origin_y || y > origin_y + height {
+            return false;
+        }
+        let relative = y - origin_y - LAYERS_HEADER_HEIGHT;
+        if relative < 0.0 {
+            return true;
+        }
+        let row = (relative / LAYER_ROW_HEIGHT).floor() as usize;
+        let shape_count = self.session.set().shapes.len();
+        if row < shape_count {
+            let name = self.session.set().shapes[row].name.clone();
+            let key = name.to_ascii_lowercase();
+            if self.hidden_shapes.contains(&key) {
+                self.hidden_shapes.remove(&key);
+                self.status = format!("layer visible: {name}");
+            } else {
+                self.hidden_shapes.insert(key);
+                self.status = format!("layer hidden: {name}");
+            }
+        } else if row == shape_count && self.mannequin.is_some() {
+            self.toggle_mannequin_layer();
+        } else if row == shape_count + usize::from(self.mannequin.is_some()) {
+            self.show_textures = !self.show_textures;
+            self.status = if self.show_textures {
+                "textures ON".to_owned()
+            } else {
+                "textures OFF (flat shading)".to_owned()
+            };
+        } else {
+            return false;
+        }
+        true
     }
 
     fn texture_resolver(&self, project_dir: &Path) -> Option<AssetResolver> {
@@ -2448,6 +2517,62 @@ impl App {
             ui.rect(min_x, min_y, thickness, max_y - min_y, color, screen);
             ui.rect(max_x - thickness, min_y, thickness, max_y - min_y, color, screen);
         }
+        if !self.settings_open && self.prompt.is_none() {
+            let (layer_x, layer_y) = self.layers_origin(state.width);
+            let layer_height = LAYERS_HEADER_HEIGHT
+                + self.layer_count() as f32 * LAYER_ROW_HEIGHT
+                + 6.0;
+            ui.rect(layer_x, layer_y, LAYERS_WIDTH, layer_height, [0.065, 0.08, 0.105], screen);
+            ui.rect(layer_x, layer_y, LAYERS_WIDTH, 1.0, [0.30, 0.36, 0.44], screen);
+            ui.text("LAYERS  (click to toggle)", layer_x + 10.0, layer_y + 6.0, 1.1, [0.85, 0.90, 0.95], screen);
+            let mut row = 0usize;
+            for shape in &self.session.set().shapes {
+                let row_y = layer_y + LAYERS_HEADER_HEIGHT + row as f32 * LAYER_ROW_HEIGHT;
+                let visible = !self.hidden_shapes.contains(&shape.name.to_ascii_lowercase());
+                let label = format!(
+                    "[{}] {}",
+                    if visible { "x" } else { " " },
+                    shape.name
+                );
+                let short: String = label.chars().take(26).collect();
+                ui.text(
+                    &short,
+                    layer_x + 10.0,
+                    row_y + 3.0,
+                    1.0,
+                    if visible { [0.86, 0.90, 0.94] } else { [0.45, 0.50, 0.55] },
+                    screen,
+                );
+                row += 1;
+            }
+            if let Some(mannequin) = &self.mannequin {
+                let row_y = layer_y + LAYERS_HEADER_HEIGHT + row as f32 * LAYER_ROW_HEIGHT;
+                let label = format!(
+                    "[{}] Mannequin ({})",
+                    if mannequin.visible { "x" } else { " " },
+                    mannequin.session.set().name
+                );
+                let short: String = label.chars().take(26).collect();
+                ui.text(
+                    &short,
+                    layer_x + 10.0,
+                    row_y + 3.0,
+                    1.0,
+                    if mannequin.visible { [0.86, 0.90, 0.94] } else { [0.45, 0.50, 0.55] },
+                    screen,
+                );
+                row += 1;
+            }
+            let row_y = layer_y + LAYERS_HEADER_HEIGHT + row as f32 * LAYER_ROW_HEIGHT;
+            ui.text(
+                &format!("[{}] Textures", if self.show_textures { "x" } else { " " }),
+                layer_x + 10.0,
+                row_y + 3.0,
+                1.0,
+                if self.show_textures { [0.86, 0.90, 0.94] } else { [0.45, 0.50, 0.55] },
+                screen,
+            );
+        }
         if self.menu_open {
             let popup_height = MenuAction::ALL.len() as f32 * MENU_ITEM_HEIGHT;
             ui.rect(0.0, MENU_HEIGHT, MENU_WIDTH, popup_height, [0.10, 0.12, 0.16], screen);
@@ -2832,6 +2957,10 @@ impl App {
                     } else if self.menu_open {
                         self.menu_open = false;
                     }
+                    if button == MouseButton::Left && self.layer_click(x, y, state.width) {
+                        self.apply_values_from_session(state);
+                        return;
+                    }
                     if self.mode == Mode::Edit {
                         if button == MouseButton::Left {
                             let tools = [
@@ -3118,18 +3247,7 @@ impl App {
                         return;
                     }
                     Key::Character(_) if plain_keys && key_is(&key, &self.settings.toggle_body) => {
-                        if let Some(mannequin) = &mut self.mannequin {
-                            mannequin.visible = !mannequin.visible;
-                            self.status = if mannequin.visible {
-                                "mannequin body ON (preview only, never exported)".to_owned()
-                            } else {
-                                "mannequin body OFF".to_owned()
-                            };
-                        } else {
-                            self.status =
-                                "no mannequin body (start with --mannequin-set \"CBBE Body\")"
-                                    .to_owned();
-                        }
+                        self.toggle_mannequin_layer();
                         let st = &mut *state;
                         self.apply_values_from_session(st);
                         return;
@@ -3736,6 +3854,8 @@ fn main() {
         settings_open: false,
         settings_selected: 0,
         capturing_binding: None,
+        hidden_shapes: BTreeSet::new(),
+        show_textures: true,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");

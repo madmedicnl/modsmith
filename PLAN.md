@@ -366,6 +366,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 33: expliciete modus-aanduiding in Sliders)
 - Sliders-paneel toont nu linksboven `SLIDER MODE  <set>  <n>/<totaal>` (analoog aan `EDIT ...` en `WEIGHTS ...`); windowtitel bevat eveneens `— Sliders —`. Duidelijkere scheiding van de drie werkmodi.
 
+### Fase 4 — resultaten (deel 34: lagenpaneel in de GUI)
+- Rechtsboven de 3D-view staat een klikbaar LAYERS-paneel: per outfitshape een `[x]`-toggle (`hidden_shapes`), de paspop (`[x] Mannequin (...)`, zelfde state als `B`) en `[x] Textures` (flat shading als uit). Verborgen lagen worden uit `mesh_data` gefilterd maar blijven in de camera-inkadering; statusregel meldt de toggle. Bedoeld om textuurmapping/clipping per laag te inspecteren en makkelijk screenshots te maken.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
