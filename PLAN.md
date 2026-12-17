@@ -373,6 +373,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - LAYERS-paneel verborgen als default; rechtermuisklik in de viewport zonder drag (>4 px = camera-drag) toggelt het paneel; topbalk toont hint `RMB: layers` / `RMB: hide layers`. Klikken op layer-rijen blijven links; camera rechterdrag blijft werken.
 - Demo-mannequin vervangen door vanille `FemaleBody.nif` uit `Fallout4 - Meshes.ba2` (met bijbehorende vanilla `femalebody_d.dds`) i.p.v. CBBE-mesh + vanilla texture, omdat de screenshot een UV/textuur-mismatch toonde (CBBE-shape met vanilla atlas). Voor echte CBBE-projecten moet de CBBE-bodytextuur in de texture-dir zitten.
 
+### Fase 4 — resultaten (deel 36: schone live Fallout 4-testmod + first-person texturebundeling)
+- `studio build` bundelt bij `--asset-dir`/`--asset-ba2` nu ook textures van first-person NIF's (`extra_files` in de build -> zelfde `assets_data`-map en mod-zip; rapport `assets` samengevoegd).
+- Live `fallout4`-profiel: nieuwe mod `ModSmith Clean Test Outfit` (`ad196e304e69f5ea`) gebouwd zonder body-shape: `CleanTestOutfit.nif` bevat alleen `MechanistBody:0` (CBBE-vorm verwijderd), plus `CleanTestOutfit_1st.nif`, `CleanTestOutfit.tri`, `ModSmith_Clean_Outfit.esl` (ARMA/ARMO/COBJ/KYWD, recept 4× cloth bij `WorkbenchChemlab`, itemnaam `ModSmith Clean Outfit`) en gebundelde femalebody/Mechanist-textures. Oude testmod `ModSmith Test Outfit` (`9cf0895dad6f398a`) is uit het profiel gezet; deploy (4 nieuwe hardlinks, 945 unchanged, 4 oude bestanden verwijderd) en `plugins sync` zijn uitgevoerd; `Plugins.txt` bevat nu `*ModSmith_Clean_Outfit.esl`. In-game test door Roy volgt.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
