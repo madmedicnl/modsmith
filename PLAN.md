@@ -493,6 +493,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - `import_preset_file`: valideert bestand + `slider::parse_presets` (minstens één `<Preset>`), kopieert naar `<project>/SliderPresets/` met botsingsveilige naam via `unique_preset_destination` (`_2`, `_3`, ...; nooit overschrijven; bestand in dezelfde map wordt niet gekopieerd), herlaadt en merget presets (project + startup/body + huidige), heropent de presetkiezer met de eerste geïmporteerde preset geselecteerd en scroll naar de juiste rij; melding in dialoog/status. Fouten bij import worden in de heropende dialoog + status getoond. `Esc` in de padprompt annuleert.
 - Help/docs/PLAN bijgewerkt; unittests uitgebreid (drie-knoppen-layout + `unique_preset_destination`), visuele check van de dialoog met Browse-knop.
 
+### Fase 4 — resultaten (deel 65: --preset-file voor game-/mod-presets; Ess geladen)
+- GUI-arg `--preset-file <bestand.xml>` (repeatable) toegevoegd: leest en valideert preset-XML via `slider::parse_presets` (fout/leeg -> exit 3), merget met `merge_presets` in de geladen presets én `startup_presets` (beschikbaar in Load Preset en voor `--mannequin-preset`, blijft behouden na Open/New/Save Preset). `--mannequin-preset`-validatie ziet deze presets nu ook.
+- Live gecontroleerd met de game-preset `Ess` uit `CBBE EXPORT/Tools/BodySlide/SliderPresets/Ess.xml`: GUI gestart met CBBE Body + `--preset-file Ess.xml --mannequin-preset Ess --new-empty`; log `mannequin preset: Ess`, screenshot toont CBBE-body met Ess-vorm. Unittest voor merge-dedupe toegevoegd; docs/help bijgewerkt.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

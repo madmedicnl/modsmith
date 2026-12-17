@@ -378,6 +378,9 @@ struct Args {
     /// BodySlide directory for --mannequin-set (defaults to --dir)
     #[arg(long)]
     mannequin_dir: Option<PathBuf>,
+    /// Additional preset XML file to load (repeatable; e.g. a game/mod preset like Ess.xml)
+    #[arg(long = "preset-file")]
+    preset_files: Vec<PathBuf>,
     /// Preset for the preview mannequin/body (default: auto from the mannequin's
     /// BodySlide/game presets; use 'none' for raw body defaults)
     #[arg(long)]
@@ -2415,6 +2418,7 @@ impl App {
             format!("  Toggle big/small weights [{}];  Tab cycles modes: Sliders -> Edit -> Weights", st.toggle_variant),
             "  File > New = empty mannequin (Ctrl+N); Import Clothing... from installed mods or a .nif path (Ctrl+I)".to_owned(),
             "  Empty mannequin starts with the game/body preview preset (auto; override with --mannequin-preset NAME or none)".to_owned(),
+            "  Extra preset XML files: --preset-file <file.xml> (repeatable) e.g. Ess.xml from a mod/game folder".to_owned(),
             "  File > Load Preset... (Ctrl+L): pick/filter a preset; on an empty/static mannequin it sets the game/body".to_owned(),
             "    preset, on an outfit project it sets the outfit sliders (Up/Down, Enter Load, Esc cancel);".to_owned(),
             "    Browse... opens a path prompt to import a preset .xml into <project>/SliderPresets (no overwrite).".to_owned(),
@@ -9295,7 +9299,32 @@ fn main() {
     if let Some(mannequin_dir) = args.mannequin_dir.as_deref()
         && mannequin_dir != dir
     {
-        presets.extend(slider::load_presets(mannequin_dir));
+        let extra = slider::load_presets(mannequin_dir);
+        merge_presets(&mut presets, &extra);
+    }
+    for preset_file in &args.preset_files {
+        let text = match std::fs::read_to_string(preset_file) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("cannot read preset file {}: {error}", preset_file.display());
+                std::process::exit(3);
+            }
+        };
+        let extra = match slider::parse_presets(&text) {
+            Ok(presets) => presets,
+            Err(error) => {
+                eprintln!("preset file {}: {error}", preset_file.display());
+                std::process::exit(3);
+            }
+        };
+        if extra.is_empty() {
+            eprintln!(
+                "preset file {} contains no <Preset> entries",
+                preset_file.display()
+            );
+            std::process::exit(3);
+        }
+        merge_presets(&mut presets, &extra);
     }
     if let Some(preset_name) = &args.preset
         && !presets
@@ -9805,6 +9834,31 @@ mod tests {
             &[("Demo Width", 40.0), ("Demo Lift", 30.0), ("Demo Body Depth", 25.0)],
         )];
         assert_eq!(choose_mannequin_preset(&demo, &demo_presets, Some("Demo Preset"), None), None);
+    }
+
+    #[test]
+    fn merge_presets_deduplicates_name_and_set() {
+        use modsmith_studio::slider::Preset;
+        let mut target = vec![Preset {
+            name: "Ess".to_owned(),
+            set: "CBBE Pussy".to_owned(),
+            values: vec![("Breasts".to_owned(), 36.0, "big".to_owned())],
+        }];
+        let extra = vec![
+            Preset {
+                name: "Ess".to_owned(),
+                set: "CBBE Pussy".to_owned(),
+                values: vec![("Breasts".to_owned(), 10.0, "big".to_owned())],
+            },
+            Preset {
+                name: "Ess".to_owned(),
+                set: "Other Body".to_owned(),
+                values: Vec::new(),
+            },
+        ];
+        merge_presets(&mut target, &extra);
+        assert_eq!(target.len(), 2);
+        assert_eq!(target[0].values[0].1, 36.0);
     }
 
     #[test]
