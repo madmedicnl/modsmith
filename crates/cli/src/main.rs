@@ -2089,7 +2089,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         Some(p)
                     };
                     let output_path = found.output_path.trim_matches('/');
-                    let asset_report = if asset_dirs.is_empty() && asset_ba2s.is_empty() {
+                    let mut asset_report = if asset_dirs.is_empty() && asset_ba2s.is_empty() {
                         None
                     } else {
                         let built_big = temp_dir.join(&variant_names[0].1);
@@ -2104,14 +2104,6 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             .map_err(|e| CoreError::Other(e.to_string()))?,
                         )
                     };
-                    if let Some(report) = &asset_report {
-                        assets_json = serde_json::json!({
-                            "referenced": report.referenced,
-                            "copied": report.copied,
-                            "copied_from_ba2": report.copied_from_ba2,
-                            "missing": report.missing,
-                        });
-                    }
                     let carrier_entry = if let Some(base) = carrier_esl {
                         let safe = base.trim_end_matches(".esl");
                         let esl_path = temp_dir.join(format!("{safe}.esl"));
@@ -2249,6 +2241,66 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     } else {
                         None
                     };
+                    if let Some(report) = asset_report.as_mut()
+                        && let Some((_, _, _, extra_files, _)) = craft_entry.as_ref()
+                    {
+                        let assets_root = temp_dir.join("assets_data");
+                        for (_, source_path) in extra_files {
+                            let is_nif = source_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("nif"));
+                            if !is_nif {
+                                continue;
+                            }
+                            let extra = assets::bundle_nif_textures(
+                                source_path,
+                                &assets_root,
+                                asset_dirs,
+                                asset_ba2s,
+                            )
+                            .map_err(|e| CoreError::Other(e.to_string()))?;
+                            report.referenced += extra.referenced;
+                            for file in extra.copied {
+                                if !report
+                                    .copied
+                                    .iter()
+                                    .any(|existing| existing.eq_ignore_ascii_case(&file))
+                                {
+                                    report.copied.push(file);
+                                }
+                            }
+                            for file in extra.copied_from_ba2 {
+                                if !report
+                                    .copied_from_ba2
+                                    .iter()
+                                    .any(|existing| existing.eq_ignore_ascii_case(&file))
+                                {
+                                    report.copied_from_ba2.push(file);
+                                }
+                            }
+                            for file in extra.missing {
+                                if !report
+                                    .missing
+                                    .iter()
+                                    .any(|existing| existing.eq_ignore_ascii_case(&file))
+                                {
+                                    report.missing.push(file);
+                                }
+                            }
+                        }
+                        report.copied.sort();
+                        report.copied_from_ba2.sort();
+                        report.missing.sort();
+                    }
+                    if let Some(report) = &asset_report {
+                        assets_json = serde_json::json!({
+                            "referenced": report.referenced,
+                            "copied": report.copied,
+                            "copied_from_ba2": report.copied_from_ba2,
+                            "missing": report.missing,
+                        });
+                    }
                     let zip_path = temp_dir.join("studio-build.zip");
                     {
                         let file = std::fs::File::create(&zip_path).map_err(CoreError::from)?;
