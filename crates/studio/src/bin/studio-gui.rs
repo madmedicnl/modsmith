@@ -393,7 +393,7 @@ struct Args {
     /// Start mode: sliders (default), weights or edit
     #[arg(long, default_value = "sliders")]
     start_mode: String,
-    /// Start edit tool: select (default), move, inflate, deflate or smooth
+    /// Start edit tool: select (default), move, inflate, deflate, smooth, lasso or brush
     #[arg(long, default_value = "select")]
     start_tool: String,
     /// Settings JSON path (default: $XDG_CONFIG_HOME/modsmith/studio-gui.json)
@@ -1361,6 +1361,8 @@ enum EditTool {
     Inflate,
     Deflate,
     Smooth,
+    Lasso,
+    Brush,
 }
 
 impl EditTool {
@@ -1371,6 +1373,8 @@ impl EditTool {
             EditTool::Inflate => "INFLATE",
             EditTool::Deflate => "DEFLATE",
             EditTool::Smooth => "SMOOTH",
+            EditTool::Lasso => "LASSO",
+            EditTool::Brush => "BRUSH",
         }
     }
 }
@@ -2134,6 +2138,25 @@ fn create_gpu(
     }
 }
 
+fn point_in_polygon(x: f32, y: f32, polygon: &[(f32, f32)]) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut previous = polygon.len() - 1;
+    for index in 0..polygon.len() {
+        let (xi, yi) = polygon[index];
+        let (xj, yj) = polygon[previous];
+        let intersects = ((yi > y) != (yj > y))
+            && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        previous = index;
+    }
+    inside
+}
+
 fn cycle_dialog_profile(current: &str, profile_names: &[String], direction: i32) -> String {
     let mut options: Vec<String> = Vec::with_capacity(profile_names.len() + 1);
     options.push(String::new());
@@ -2250,6 +2273,12 @@ struct App {
     edit_undo: Vec<EditAction>,
     edit_redo: Vec<EditAction>,
     dragging_select: bool,
+    dragging_lasso: bool,
+    lasso_points: Vec<(f32, f32)>,
+    dragging_brush_select: bool,
+    brush_select_subtract: bool,
+    selection_additive: bool,
+    selection_subtractive: bool,
     dragging_edit: bool,
     selection_box: Option<((f32, f32), (f32, f32))>,
     edit_drag_offsets: BTreeMap<u16, glam::Vec3>,
@@ -2719,7 +2748,9 @@ impl App {
             format!("  Nudge one pixel: [{}] inflate / [{}] deflate   Select all [{}]   Clear selection [{}]", st.nudge_plus, st.nudge_minus, st.select_all, st.clear_selection),
             "  Delete/Backspace or DEL button: delete selected vertices (not undoable; save project to persist)".to_owned(),
             "  CONF button or File > Conform to Mannequin Body: add missing body slider data from mannequin".to_owned(),
-            "  Left sidebar: click a shape or Up/Down selects active shape; toolbar buttons mirror 1-5".to_owned(),
+            "  [6] Lasso select (drag loop)   [7] Brush select (drag; Shift/Ctrl subtract; [ ] radius)".to_owned(),
+            "  Select modifiers: Shift adds to selection, Ctrl subtracts (box/lasso/brush).".to_owned(),
+            "  Left sidebar: click a shape or Up/Down selects active shape; toolbar buttons mirror 1-7 + DEL/CNF".to_owned(),
             "  Right drag: rotate camera; middle drag: pan; wheel: nudge; Alt+wheel: zoom; F: front view".to_owned(),
             String::new(),
             "WEIGHTS MODE".to_owned(),
@@ -5156,6 +5187,12 @@ impl App {
         self.edit_redo.clear();
         self.selection_box = None;
         self.dragging_select = false;
+        self.dragging_lasso = false;
+        self.lasso_points.clear();
+        self.dragging_brush_select = false;
+        self.brush_select_subtract = false;
+        self.selection_additive = false;
+        self.selection_subtractive = false;
         self.dragging_edit = false;
         self.edit_dirty = false;
         self.edit_drag_offsets.clear();
@@ -6241,6 +6278,12 @@ impl App {
         self.edit_redo.clear();
         self.selection_box = None;
         self.dragging_select = false;
+        self.dragging_lasso = false;
+        self.lasso_points.clear();
+        self.dragging_brush_select = false;
+        self.brush_select_subtract = false;
+        self.selection_additive = false;
+        self.selection_subtractive = false;
         self.dragging_edit = false;
         self.edit_dirty = false;
         self.edit_drag_offsets.clear();
@@ -6264,6 +6307,12 @@ impl App {
         self.dragging_slider = false;
         self.dragging_paint = false;
         self.dragging_select = false;
+        self.dragging_lasso = false;
+        self.lasso_points.clear();
+        self.dragging_brush_select = false;
+        self.brush_select_subtract = false;
+        self.selection_additive = false;
+        self.selection_subtractive = false;
         self.dragging_edit = false;
         self.selection_box = None;
         self.status.clear();
@@ -6470,7 +6519,9 @@ impl App {
             / state.height.max(1.0)
             * radius;
         let offsets: Vec<(u16, glam::Vec3)> = match self.edit_tool {
-            EditTool::Select | EditTool::Smooth => Vec::new(),
+            EditTool::Select | EditTool::Smooth | EditTool::Lasso | EditTool::Brush => {
+                Vec::new()
+            }
             EditTool::Move => {
                 let world_delta =
                     glam::Vec3::new(dx * world_per_pixel, -dy * world_per_pixel, 0.0);
@@ -6608,8 +6659,29 @@ impl App {
         }
     }
 
+    fn projected_mesh_points(&self, state: &WindowState, mesh: &Mesh) -> Vec<Option<(f32, f32)>> {
+        let mvp = self.compute_mvp(state);
+        mesh.positions
+            .iter()
+            .map(|position| {
+                let clip = mvp * glam::Vec4::new(position[0], position[1], position[2], 1.0);
+                if clip.w <= 1e-5 {
+                    return None;
+                }
+                let ndc = clip.truncate() / clip.w;
+                let sx = (ndc.x * 0.5 + 0.5) * state.width;
+                let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * state.height;
+                Some((sx, sy))
+            })
+            .collect()
+    }
+
     fn finish_selection_box(&mut self, state: &mut WindowState) {
         self.dragging_select = false;
+        let additive = self.selection_additive;
+        let subtractive = self.selection_subtractive;
+        self.selection_additive = false;
+        self.selection_subtractive = false;
         let Some((start, end)) = self.selection_box.take() else {
             return;
         };
@@ -6620,28 +6692,121 @@ impl App {
         let Some(mesh) = self.current_edit_mesh() else {
             return;
         };
-        let mvp = self.compute_mvp(state);
-        let mut selection = BTreeSet::new();
-        for (index, position) in mesh.positions.iter().enumerate() {
-            let clip = mvp * glam::Vec4::new(position[0], position[1], position[2], 1.0);
-            if clip.w <= 1e-5 {
+        let projected = self.projected_mesh_points(state, &mesh);
+        let mut selection = if additive || subtractive {
+            self.edit_selection.clone()
+        } else {
+            BTreeSet::new()
+        };
+        for (index, point) in projected.iter().enumerate() {
+            let Some((sx, sy)) = *point else {
                 continue;
-            }
-            let ndc = clip.truncate() / clip.w;
-            let sx = (ndc.x * 0.5 + 0.5) * state.width;
-            let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * state.height;
+            };
             if sx >= self.studio_sidebar_width()
                 && sx >= min_x
                 && sx <= max_x
                 && sy >= min_y
                 && sy <= max_y
             {
-                selection.insert(index as u16);
+                if subtractive {
+                    selection.remove(&(index as u16));
+                } else {
+                    selection.insert(index as u16);
+                }
             }
         }
         let count = selection.len();
         self.edit_selection = selection;
-        self.status = format!("selected {count} vertex/vertices on {}", self.edit_shape);
+        self.status = format!(
+            "{} {count} vertex/vertices on {}",
+            if subtractive {
+                "removed/selected"
+            } else if additive {
+                "added to selection;"
+            } else {
+                "selected"
+            },
+            self.edit_shape
+        );
+        self.apply_values_from_session(state);
+    }
+
+    fn brush_select_at_cursor(&mut self, state: &WindowState) {
+        let Some(mesh) = self.current_edit_mesh() else {
+            return;
+        };
+        let projected = self.projected_mesh_points(state, &mesh);
+        let cx = self.cursor.x as f32;
+        let cy = self.cursor.y as f32;
+        let radius_sq = self.brush_radius * self.brush_radius;
+        for (index, point) in projected.iter().enumerate() {
+            let Some((sx, sy)) = *point else {
+                continue;
+            };
+            if sx < self.studio_sidebar_width() {
+                continue;
+            }
+            let dx = sx - cx;
+            let dy = sy - cy;
+            if dx * dx + dy * dy <= radius_sq {
+                let index = index as u16;
+                if self.brush_select_subtract {
+                    self.edit_selection.remove(&index);
+                } else {
+                    self.edit_selection.insert(index);
+                }
+            }
+        }
+    }
+
+    fn finish_lasso_selection(&mut self, state: &mut WindowState) {
+        self.dragging_lasso = false;
+        let polygon = std::mem::take(&mut self.lasso_points);
+        let additive = self.selection_additive;
+        let subtractive = self.selection_subtractive;
+        self.selection_additive = false;
+        self.selection_subtractive = false;
+        if polygon.len() < 3 {
+            self.status = "lasso needs at least 3 points (drag a loop around vertices)".to_owned();
+            return;
+        }
+        let Some(mesh) = self.current_edit_mesh() else {
+            return;
+        };
+        let projected = self.projected_mesh_points(state, &mesh);
+        let mut selection = if additive || subtractive {
+            self.edit_selection.clone()
+        } else {
+            BTreeSet::new()
+        };
+        let count_before = selection.len();
+        for (index, point) in projected.iter().enumerate() {
+            let Some((sx, sy)) = *point else {
+                continue;
+            };
+            if sx < self.studio_sidebar_width() {
+                continue;
+            }
+            if point_in_polygon(sx, sy, &polygon) {
+                if subtractive {
+                    selection.remove(&(index as u16));
+                } else {
+                    selection.insert(index as u16);
+                }
+            }
+        }
+        let total = selection.len();
+        self.edit_selection = selection;
+        self.status = format!(
+            "lasso {} vertices on {} ({} selected total)",
+            if total >= count_before {
+                format!("added {}", total - count_before)
+            } else {
+                format!("removed {}", count_before - total)
+            },
+            self.edit_shape,
+            total
+        );
         self.apply_values_from_session(state);
     }
 
@@ -7949,10 +8114,18 @@ impl App {
                 shapes.len()
             );
             ui.text(&title, 10.0, TITLE_Y, 1.5, [0.95, 0.95, 0.95], screen);
-            let sub = format!(
-                "SEL {} verts  A ALL  C CLEAR  +/- NUDGE",
-                self.edit_selection.len()
-            );
+            let sub = if matches!(self.edit_tool, EditTool::Brush | EditTool::Lasso) {
+                format!(
+                    "SEL {}  RAD {:.0} [ ]  A ALL  C CLEAR",
+                    self.edit_selection.len(),
+                    self.brush_radius
+                )
+            } else {
+                format!(
+                    "SEL {} verts  A ALL  C CLEAR  +/- NUDGE",
+                    self.edit_selection.len()
+                )
+            };
             ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.95, 0.72, 0.58], screen);
             let tools = [
                 (Some(EditTool::Select), "SEL"),
@@ -7960,12 +8133,14 @@ impl App {
                 (Some(EditTool::Inflate), "INF"),
                 (Some(EditTool::Deflate), "DEF"),
                 (Some(EditTool::Smooth), "SMO"),
+                (Some(EditTool::Lasso), "LAS"),
+                (Some(EditTool::Brush), "BRU"),
                 (None, "DEL"),
                 (None, "CONF"),
             ];
             let pad = 4.0f32;
             let gap = 3.0f32;
-            let button_width = (STUDIO_SIDEBAR_WIDTH - pad * 2.0 - gap * 6.0) / 7.0;
+            let button_width = (STUDIO_SIDEBAR_WIDTH - pad * 2.0 - gap * 8.0) / 9.0;
             for (index, (tool, label)) in tools.iter().enumerate() {
                 let x = pad + index as f32 * (button_width + gap);
                 let active = tool.is_some_and(|tool| self.edit_tool == tool);
@@ -7979,9 +8154,9 @@ impl App {
                 );
                 ui.text(
                     label,
-                    x + 4.0,
+                    x + 3.0,
                     EDIT_TOOLS_Y + 5.0,
-                    0.92,
+                    0.82,
                     if active { [1.0, 0.95, 0.75] } else { [0.75, 0.80, 0.85] },
                     screen,
                 );
@@ -8221,6 +8396,53 @@ impl App {
             ui.rect(min_x, max_y - thickness, max_x - min_x, thickness, color, screen);
             ui.rect(min_x, min_y, thickness, max_y - min_y, color, screen);
             ui.rect(max_x - thickness, min_y, thickness, max_y - min_y, color, screen);
+        }
+        if self.dragging_lasso && self.lasso_points.len() >= 2 {
+            for pair in self.lasso_points.windows(2) {
+                ui.line(
+                    pair[0].0,
+                    pair[0].1,
+                    pair[1].0,
+                    pair[1].1,
+                    2.0,
+                    [1.0, 0.85, 0.30],
+                    screen,
+                );
+            }
+            if let (Some(first), Some(last)) = (self.lasso_points.first(), self.lasso_points.last()) {
+                ui.line(first.0, first.1, last.0, last.1, 1.0, [0.95, 0.72, 0.25], screen);
+            }
+        }
+        if self.mode == Mode::Edit
+            && self.edit_tool == EditTool::Brush
+            && self.cursor.x as f32 > self.studio_sidebar_width()
+            && self.prompt.is_none()
+            && !self.settings_open
+            && !self.controls_open
+            && self.batch_dialog.is_none()
+            && self.build_dialog.is_none()
+            && self.import_dialog.is_none()
+            && self.preset_dialog.is_none()
+            && !self.confirm_quit_open
+        {
+            let cx = self.cursor.x as f32;
+            let cy = self.cursor.y as f32;
+            let radius = self.brush_radius;
+            let mut previous = (cx + radius, cy);
+            for step in 1..=40 {
+                let angle = step as f32 / 40.0 * std::f32::consts::TAU;
+                let point = (cx + radius * angle.cos(), cy + radius * angle.sin());
+                ui.line(
+                    previous.0,
+                    previous.1,
+                    point.0,
+                    point.1,
+                    1.5,
+                    [1.0, 0.85, 0.30],
+                    screen,
+                );
+                previous = point;
+            }
         }
         if self.layers_open && !self.settings_open && self.prompt.is_none() {
             let (layer_x, layer_y) = self.layers_origin(state.width);
@@ -9383,7 +9605,20 @@ impl App {
                         self.right_dragged = true;
                     }
                 }
-                if self.dragging_select {
+                if self.dragging_lasso && self.mode == Mode::Edit {
+                    let point = (position.x as f32, position.y as f32);
+                    if self
+                        .lasso_points
+                        .last()
+                        .map(|last| (last.0 - point.0).abs() + (last.1 - point.1).abs() > 2.0)
+                        .unwrap_or(true)
+                    {
+                        self.lasso_points.push(point);
+                    }
+                } else if self.dragging_brush_select && self.mode == Mode::Edit {
+                    let st = &*state;
+                    self.brush_select_at_cursor(st);
+                } else if self.dragging_select {
                     if let Some((start, _)) = self.selection_box {
                         self.selection_box = Some((start, (position.x as f32, position.y as f32)));
                     }
@@ -9715,19 +9950,21 @@ impl App {
                                 EditTool::Inflate,
                                 EditTool::Deflate,
                                 EditTool::Smooth,
+                                EditTool::Lasso,
+                                EditTool::Brush,
                             ];
                             let pad = 4.0f32;
                             let gap = 3.0f32;
-                            let button_width = (self.studio_sidebar_width() - pad * 2.0 - gap * 6.0) / 7.0;
+                            let button_width = (self.studio_sidebar_width() - pad * 2.0 - gap * 8.0) / 9.0;
                             if x <= self.studio_sidebar_width()
                                 && (EDIT_TOOLS_Y..EDIT_TOOLS_Y + EDIT_TOOL_HEIGHT).contains(&y)
                             {
                                 let index = (((x - pad) / (button_width + gap)).floor() as usize)
-                                    .min(6);
+                                    .min(8);
                                 if index < tools.len() {
                                     self.edit_tool = tools[index];
                                     self.status = format!("tool {}", self.edit_tool.label());
-                                } else if index == 5 {
+                                } else if index == 7 {
                                     self.delete_selected_vertices(state);
                                 } else {
                                     self.conform_to_mannequin(state);
@@ -9744,12 +9981,36 @@ impl App {
                             } else if x > self.studio_sidebar_width() {
                                 match self.edit_tool {
                                     EditTool::Select => {
+                                        self.selection_additive = self.modifiers.shift_key();
+                                        self.selection_subtractive = self.modifiers.control_key();
                                         self.dragging_select = true;
                                         self.selection_box = Some(((x, y), (x, y)));
                                     }
+                                    EditTool::Lasso => {
+                                        self.selection_additive = self.modifiers.shift_key();
+                                        self.selection_subtractive = self.modifiers.control_key();
+                                        self.dragging_lasso = true;
+                                        self.lasso_points = vec![(x, y)];
+                                        self.status = "lasso: drag a loop around vertices (Shift add / Ctrl subtract)".to_owned();
+                                    }
+                                    EditTool::Brush => {
+                                        self.brush_select_subtract = self.modifiers.shift_key()
+                                            || self.modifiers.control_key();
+                                        if !self.brush_select_subtract {
+                                            self.edit_selection.clear();
+                                        }
+                                        self.dragging_brush_select = true;
+                                        let st = &*state;
+                                        self.brush_select_at_cursor(st);
+                                        self.status = format!(
+                                            "brush select ({:.0}px): drag to {} vertices; [ / ] radius",
+                                            self.brush_radius,
+                                            if self.brush_select_subtract { "remove" } else { "add" }
+                                        );
+                                    }
                                     EditTool::Move | EditTool::Inflate | EditTool::Deflate => {
                                         if self.edit_selection.is_empty() {
-                                            self.status = "select vertices first (tool 1: drag a box)".to_owned();
+                                            self.status = "select vertices first (tool 1: drag a box, 6 lasso, 7 brush)".to_owned();
                                         } else {
                                             self.dragging_edit = true;
                                             self.edit_drag_offsets.clear();
@@ -9818,6 +10079,19 @@ impl App {
                             self.layers_open = !self.layers_open;
                         }
                     }
+                    if self.dragging_lasso {
+                        self.finish_lasso_selection(state);
+                    }
+                    if self.dragging_brush_select {
+                        self.dragging_brush_select = false;
+                        self.brush_select_subtract = false;
+                        self.status = format!(
+                            "brush selected {} vertex/vertices on {}",
+                            self.edit_selection.len(),
+                            self.edit_shape
+                        );
+                        self.apply_values_from_session(state);
+                    }
                     if self.dragging_select {
                         self.finish_selection_box(state);
                     }
@@ -9842,7 +10116,13 @@ impl App {
                     self.dragging_mesh = false;
                     self.dragging_pan = false;
                     self.dragging_select = false;
+                    self.dragging_lasso = false;
+                    self.dragging_brush_select = false;
                     self.dragging_edit = false;
+                    if self.edit_selection.is_empty() {
+                        self.selection_additive = false;
+                        self.selection_subtractive = false;
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -10775,6 +11055,22 @@ impl App {
                             self.edit_tool = EditTool::Smooth;
                             self.status = "tool SMOOTH (click selected region)".to_owned();
                         }
+                        Key::Character(ref ch) if plain_keys && ch == "6" => {
+                            self.edit_tool = EditTool::Lasso;
+                            self.status = "tool LASSO (drag loop; Shift add / Ctrl subtract)".to_owned();
+                        }
+                        Key::Character(ref ch) if plain_keys && ch == "7" => {
+                            self.edit_tool = EditTool::Brush;
+                            self.status = "tool BRUSH SELECT (drag; Shift/Ctrl subtract; [ ] radius)".to_owned();
+                        }
+                        Key::Character(ref ch) if plain_keys && ch == "[" => {
+                            self.brush_radius = (self.brush_radius - 5.0).clamp(5.0, 200.0);
+                            self.status = format!("brush radius {:.0}px", self.brush_radius);
+                        }
+                        Key::Character(ref ch) if plain_keys && ch == "]" => {
+                            self.brush_radius = (self.brush_radius + 5.0).clamp(5.0, 200.0);
+                            self.status = format!("brush radius {:.0}px", self.brush_radius);
+                        }
                         Key::Character(_) if plain_keys && key_is(&key, &self.settings.nudge_plus) => {
                             let step = self.one_pixel_step(state);
                             self.nudge_selected(state, step);
@@ -11186,8 +11482,10 @@ fn main() {
         "inflate" => EditTool::Inflate,
         "deflate" => EditTool::Deflate,
         "smooth" => EditTool::Smooth,
+        "lasso" => EditTool::Lasso,
+        "brush" | "brush-select" => EditTool::Brush,
         other => {
-            eprintln!("invalid --start-tool '{other}' (use select, move, inflate, deflate or smooth)");
+            eprintln!("invalid --start-tool '{other}' (use select, move, inflate, deflate, smooth, lasso or brush)");
             std::process::exit(2);
         }
     };
@@ -11372,6 +11670,12 @@ fn main() {
         edit_undo: Vec::new(),
         edit_redo: Vec::new(),
         dragging_select: false,
+        dragging_lasso: false,
+        lasso_points: Vec::new(),
+        dragging_brush_select: false,
+        brush_select_subtract: false,
+        selection_additive: false,
+        selection_subtractive: false,
         dragging_edit: false,
         selection_box: None,
         edit_drag_offsets: BTreeMap::new(),
@@ -11753,6 +12057,18 @@ mod tests {
         );
         assert!(reorder_in_category(&list, "A", "A", true).is_none());
         assert!(reorder_in_category(&list, "A", "X", true).is_none());
+    }
+
+    #[test]
+    fn lasso_point_in_polygon() {
+        let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        assert!(point_in_polygon(5.0, 5.0, &square));
+        assert!(!point_in_polygon(15.0, 5.0, &square));
+        assert!(!point_in_polygon(-1.0, 5.0, &square));
+        assert!(!point_in_polygon(5.0, 5.0, &[(0.0, 0.0), (10.0, 0.0)]));
+        let triangle = [(0.0, 0.0), (20.0, 0.0), (0.0, 20.0)];
+        assert!(point_in_polygon(2.0, 2.0, &triangle));
+        assert!(!point_in_polygon(18.0, 18.0, &triangle));
     }
 
     #[test]

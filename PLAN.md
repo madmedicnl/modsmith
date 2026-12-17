@@ -538,6 +538,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 75: profielkeuze als Left/Right drop-down in Build Mod en Batch Build)
 - `BuildDialog`-veld 3 en `BatchDialog`-veld 4 zijn nu profiel-dropdowns: `←`/`→` cycled door `<none>` + geladen profielen (`cycle_dialog_profile`), weergave `< profiel >` of `< (none) >`; profielen worden bij openen van de dialogen en bij Studio-start geladen (`ensure_profiles_loaded`). Velden blijven ook typbaar; labels/hints vermelden Left/Right. Help/docs/unittest bijgewerkt.
 
+### Fase 4 — resultaten (deel 76: Edit-mode lasso- en brush-selectie + selectie-modifiers)
+- `EditTool` uitgebreid met `Lasso` (toets 6, knop LAS) en `Brush` (toets 7, knop BRU); toolbar heeft nu 9 compacte knoppen (`SEL MOV INF DEF SMO LAS BRU DEL CONF`, 0.82 font). Lasso sleept een polygoon (gele lus + sluitlijn) en selecteert via `point_in_polygon` (unittest) alle geprojecteerde vertices in de lus; Brush sleept een cirkel (`brush_radius`, standaard 40px, `[`/`]` ±5px, cirkel-overlay) en voegt/verwijdert vertices binnen de radius. Box/lasso/brush ondersteunen **Shift** = toevoegen en **Ctrl** = aftrekken (brush: Shift/Ctrl = aftrekken); `selection_box`, lasso- en brush-drag-state netjes gereset bij mode-switch/open/new/release. `projected_mesh_points` hergebruikt de MVP-projectie; `--start-tool lasso|brush` ondersteund; help/docs bijgewerkt; tests/clippy groen.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
