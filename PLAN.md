@@ -428,6 +428,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - `ModRecord` heeft `game: Option<String>` (fo4/cp2077/starfield), geserialiseerd in `meta.json`. `canonical_game()` normaliseert aliassen; `Store::set_mod_game`; `add_archive*` neemt Nexus-game over; `enable_mod` vult game uit profiel of weigert mismatches (`Invalid`); `Store::open` doet eenmalige backfill (`state/mod_games_v1`) via profiel-lidmaatschap, Nexus en legacy-fallback (alleen voor oude records zonder game; deploy_root=game telt als fo4). GUI `Add Mod...` zet game van geselecteerd profiel voor nieuwe mods zonder game; GUI-filters gebruiken uitsluitend `record.game == profile.game` (heuristiek uit GUI verwijderd). Live store: 85/86 → fo4, preloader-bundle na deploy_root-fix ook fo4; unit-tests voor canonical names en enable/verkeerde game.
 - Docs bijgewerkt: game-filter gebaseerd op expliciete metadata.
 
+### Fase 4 — resultaten (deel 49: Mods-lijst met categoriegroepen, laadvolgordenummers en weergaveschakelaar)
+- `mods_display_rows()` vervangt `mods_display_list`: enabled mods krijgen een 1-based laadvolgnummer via `loadorder::sort_mod_ids`; standaard `mods_group_by_category=true` toont categoriekoppen in volgorde `UNCATEGORIZED` + `DEFAULT_CATEGORIES`, met per categorie enabled mods (op laadvolgorde, genummerd) en disabled mods (alfabetisch, `--`). `View: Cat` / `View: Order`-knop (7e knop, responsieve layout) en Settings-rij `Mods list: group by category` schakelen naar vlakke laadvolgorde-weergave (enabled genummerd, `DISABLED`-kop voor rest, categorietag rechts). Hash/ID-kolom verwijderd; `#n | [x] | naam` layout. Klikken op koppen negeren; op mods togglen zoals voorheen. Title toont aantal mods + actieve sortering.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

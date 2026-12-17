@@ -104,6 +104,7 @@ struct Settings {
     smooth_strength: f32,
     inflate_drag_scale: f32,
     mods_font_px: f32,
+    mods_group_by_category: bool,
     confirm_on_quit: bool,
     settings_version: Option<u32>,
 }
@@ -133,6 +134,7 @@ impl Default for Settings {
             smooth_strength: 0.25,
             inflate_drag_scale: 1.0,
             mods_font_px: 14.0,
+            mods_group_by_category: true,
             confirm_on_quit: true,
             settings_version: Some(3),
         }
@@ -222,7 +224,7 @@ impl Settings {
     }
 
     fn row_count() -> usize {
-        ACTION_COUNT + 7
+        ACTION_COUNT + 8
     }
 
     fn row_label(index: usize) -> String {
@@ -236,7 +238,8 @@ impl Settings {
                 3 => "Inflate/deflate drag scale".to_owned(),
                 4 => "Mods/profiles font size (px)".to_owned(),
                 5 => "Confirm before quitting".to_owned(),
-                _ => "Nexus API key".to_owned(),
+                6 => "Nexus API key".to_owned(),
+                _ => "Mods list: group by category".to_owned(),
             }
         }
     }
@@ -252,7 +255,8 @@ impl Settings {
                 3 => format!("{:.2}", self.inflate_drag_scale),
                 4 => format!("{:.0} px", self.mods_font_px),
                 5 => if self.confirm_on_quit { "on" } else { "off" }.to_owned(),
-                _ => String::new(),
+                6 => String::new(),
+                _ => if self.mods_group_by_category { "on" } else { "off" }.to_owned(),
             }
         }
     }
@@ -263,7 +267,11 @@ impl Settings {
             self.confirm_on_quit = !self.confirm_on_quit;
             return;
         }
-        if offset >= 6 {
+        if offset == 6 {
+            return;
+        }
+        if offset >= 7 {
+            self.mods_group_by_category = !self.mods_group_by_category;
             return;
         }
         if offset == 4 {
@@ -532,6 +540,11 @@ enum Workspace {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModsConfirm {
     Purge,
+}
+
+enum ModsRow {
+    Header { category: String, count: usize },
+    Mod { record: Box<ModRecord>, enabled: bool, load_number: Option<usize> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1674,7 +1687,8 @@ impl App {
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod row to toggle,".to_owned(),
-            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins; F5 refresh, Tab -> Studio.".to_owned(),
+            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile;".to_owned(),
+            "    View: Cat/Order toggles category grouping vs load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
             "  Sidebar pin: click 'P' in the top-right corner of the sidebar to pin/unpin it;".to_owned(),
             "    unpinned collapses to a thin left bar — hover the left edge to peek (default pinned).".to_owned(),
@@ -2120,15 +2134,10 @@ impl App {
         }
     }
 
-    fn mods_display_list(&self) -> Vec<(ModRecord, bool)> {
-        let enabled_ids: Vec<String> = self
-            .profiles
-            .get(self.selected_profile)
-            .map(|profile| profile.mods.clone())
-            .unwrap_or_default();
-        let profile_game = self
-            .profiles
-            .get(self.selected_profile)
+    fn mods_display_rows(&self) -> Vec<ModsRow> {
+        let profile = self.profiles.get(self.selected_profile);
+        let enabled_ids: Vec<String> = profile.map(|profile| profile.mods.clone()).unwrap_or_default();
+        let profile_game = profile
             .and_then(|profile| modsmith_core::store::canonical_game(&profile.game).map(str::to_owned));
         let mut records: BTreeMap<String, ModRecord> = self
             .mods
@@ -2143,19 +2152,58 @@ impl App {
             })
             .map(|record| (record.id.clone(), record.clone()))
             .collect();
-        let ordered = loadorder::sort_mod_ids(&enabled_ids, |id| {
+        let ordered_ids = loadorder::sort_mod_ids(&enabled_ids, |id| {
             records.get(id).and_then(|record| record.category.clone())
         });
-        let mut out = Vec::with_capacity(records.len());
-        for id in ordered {
+        let mut enabled: Vec<(ModRecord, usize)> = Vec::new();
+        let mut number = 0usize;
+        for id in ordered_ids {
             if let Some(record) = records.remove(&id) {
-                out.push((record, true));
+                number += 1;
+                enabled.push((record, number));
             }
         }
-        let mut rest: Vec<ModRecord> = records.into_values().collect();
-        rest.sort_by_key(|record| record.name.to_ascii_lowercase());
-        out.extend(rest.into_iter().map(|record| (record, false)));
-        out
+        let mut disabled: Vec<ModRecord> = records.into_values().collect();
+        disabled.sort_by_key(|record| record.name.to_ascii_lowercase());
+        let mut rows = Vec::new();
+        if self.settings.mods_group_by_category {
+            let mut categories: Vec<&str> = vec![loadorder::UNCATEGORIZED];
+            categories.extend(loadorder::DEFAULT_CATEGORIES.iter().copied());
+            for category in categories {
+                let mut members: Vec<(ModRecord, bool, Option<usize>)> = Vec::new();
+                for (record, load_number) in &enabled {
+                    if loadorder::category_label(record.category.as_deref()) == category {
+                        members.push((record.clone(), true, Some(*load_number)));
+                    }
+                }
+                for record in &disabled {
+                    if loadorder::category_label(record.category.as_deref()) == category {
+                        members.push((record.clone(), false, None));
+                    }
+                }
+                if members.is_empty() {
+                    continue;
+                }
+                rows.push(ModsRow::Header {
+                    category: category.to_owned(),
+                    count: members.len(),
+                });
+                for (record, enabled, load_number) in members {
+                    rows.push(ModsRow::Mod { record: Box::new(record), enabled, load_number });
+                }
+            }
+        } else {
+            for (record, load_number) in enabled {
+                rows.push(ModsRow::Mod { record: Box::new(record), enabled: true, load_number: Some(load_number) });
+            }
+            if !disabled.is_empty() {
+                rows.push(ModsRow::Header { category: "DISABLED".to_owned(), count: disabled.len() });
+                for record in disabled {
+                    rows.push(ModsRow::Mod { record: Box::new(record), enabled: false, load_number: None });
+                }
+            }
+        }
+        rows
     }
 
     fn mods_profile_name(&self) -> Option<String> {
@@ -2871,10 +2919,10 @@ impl App {
         let available = (state_width - main_x - 16.0).max(80.0);
         let gap = 6.0f32;
         let min_width = 86.0f32;
-        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 6);
+        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 7);
         let button_width = ((available - gap * (cols - 1) as f32) / cols as f32).min(118.0);
         let mut rects = Vec::new();
-        for index in 0..6 {
+        for index in 0..7 {
             let row = index / cols;
             let col = index % cols;
             let x = main_x + 16.0 + col as f32 * (button_width + gap);
@@ -2889,8 +2937,8 @@ impl App {
         let available = (state_width - main_x - 16.0).max(80.0);
         let gap = 6.0f32;
         let min_width = 86.0f32;
-        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 6);
-        6usize.div_ceil(cols)
+        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 7);
+        7usize.div_ceil(cols)
     }
 
     fn mods_list_top(&self, state_width: f32) -> f32 {
@@ -3429,10 +3477,15 @@ impl App {
             ui.rect(0.0, TITLE_Y, 6.0, 46.0, [0.20, 0.26, 0.33], screen);
         }
         // Main toolbar + mods list
-        let list = self.mods_display_list();
+        let rows_list = self.mods_display_rows();
+        let mod_count = rows_list
+            .iter()
+            .filter(|row| matches!(row, ModsRow::Mod { .. }))
+            .count();
         let profile_name = self.mods_profile_name().unwrap_or_else(|| "(no profile)".to_owned());
+        let view_label = if self.settings.mods_group_by_category { "category" } else { "load order" };
         ui.text(
-            &format!("MODS — profile '{}' ({} mod(s))", profile_name, list.len()),
+            &format!("MODS — profile '{}' ({} mod(s), sorted by {})", profile_name, mod_count, view_label),
             mods_panel + 16.0,
             TITLE_Y,
             1.45,
@@ -3450,7 +3503,15 @@ impl App {
             [0.65, 0.72, 0.80],
             screen,
         );
-        let buttons = ["Refresh", "Deploy", "Purge", "Sync Plugins", "Add Mod...", "New Profile..."];
+        let buttons = [
+            "Refresh",
+            "Deploy",
+            "Purge",
+            "Sync Plugins",
+            "Add Mod...",
+            "New Profile...",
+            if self.settings.mods_group_by_category { "View: Cat" } else { "View: Order" },
+        ];
         for (index, x, y, width, height) in self.mods_button_rects(state.width) {
             ui.rect(x, y, width, height, [0.14, 0.19, 0.25], screen);
             let raw = buttons[index];
@@ -3458,6 +3519,7 @@ impl App {
                 3 if width < 100.0 => "Sync",
                 4 if width < 100.0 => "Add Mod",
                 5 if width < 100.0 => "New Prof",
+                6 if width < 96.0 => if self.settings.mods_group_by_category { "Cat" } else { "Order" },
                 _ => raw,
             };
             let max_chars = (((width - 10.0) / 6.5).floor() as usize).max(3);
@@ -3470,37 +3532,59 @@ impl App {
         let visible = ((state.height - list_top - 34.0) / mod_row_height).floor().max(1.0) as usize;
         for row in 0..visible {
             let index = self.mod_scroll + row;
-            let Some((record, enabled)) = list.get(index) else {
+            let Some(entry) = rows_list.get(index) else {
                 break;
             };
             let y = list_top + row as f32 * mod_row_height;
-            if (row % 2) == 0 {
-                ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.065, 0.08, 0.105], screen);
+            match entry {
+                ModsRow::Header { category, count } => {
+                    ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.12, 0.15, 0.20], screen);
+                    let header = format!("> {category}  ({count})");
+                    ui.text(&header, mods_panel + 14.0, y + 3.0, (font_scale * 0.92).max(0.75), [1.0, 0.86, 0.58], screen);
+                }
+                ModsRow::Mod { record, enabled, load_number } => {
+                    if (row % 2) == 0 {
+                        ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.065, 0.08, 0.105], screen);
+                    }
+                    let number_text = load_number
+                        .map(|number| format!("#{number}"))
+                        .unwrap_or_else(|| "--".to_owned());
+                    ui.text(
+                        &number_text,
+                        mods_panel + 12.0,
+                        y + 3.0,
+                        (font_scale * 0.85).max(0.72),
+                        if *enabled { [0.74, 0.82, 0.90] } else { [0.42, 0.47, 0.52] },
+                        screen,
+                    );
+                    ui.text(
+                        &format!("[{}]", if *enabled { "x" } else { " " }),
+                        mods_panel + 54.0,
+                        y + 3.0,
+                        font_scale,
+                        if *enabled { [0.60, 0.92, 0.65] } else { [0.48, 0.53, 0.58] },
+                        screen,
+                    );
+                    let meta_width = if self.settings.mods_group_by_category { 0.0 } else { 170.0 };
+                    let max_name_chars = (((state.width - mods_panel - 260.0 - meta_width).max(120.0)) / (self.settings.mods_font_px * 0.62)).max(12.0) as usize;
+                    let name: String = record.name.chars().take(max_name_chars).collect();
+                    ui.text(
+                        &name,
+                        mods_panel + 88.0,
+                        y + 3.0,
+                        font_scale,
+                        if *enabled { [0.92, 0.95, 0.97] } else { [0.62, 0.67, 0.72] },
+                        screen,
+                    );
+                    if !self.settings.mods_group_by_category {
+                        let category = loadorder::category_label(record.category.as_deref());
+                        ui.text(category, state.width - 180.0, y + 4.0, detail_scale, [0.58, 0.66, 0.74], screen);
+                    }
+                }
             }
-            ui.text(
-                &format!("[{}]", if *enabled { "x" } else { " " }),
-                mods_panel + 14.0,
-                y + 3.0,
-                font_scale,
-                if *enabled { [0.60, 0.92, 0.65] } else { [0.48, 0.53, 0.58] },
-                screen,
-            );
-            let max_name_chars = (((state.width - mods_panel - 330.0).max(120.0)) / (self.settings.mods_font_px * 0.62)).max(12.0) as usize;
-            let name: String = record.name.chars().take(max_name_chars).collect();
-            ui.text(
-                &name,
-                mods_panel + 46.0,
-                y + 3.0,
-                font_scale,
-                if *enabled { [0.92, 0.95, 0.97] } else { [0.62, 0.67, 0.72] },
-                screen,
-            );
-            let meta = format!("{}  [{}]", record.id, record.category.as_deref().unwrap_or("-"));
-            let meta_short: String = meta.chars().take(36).collect();
-            ui.text(&meta_short, state.width - 240.0, y + 4.0, detail_scale, [0.55, 0.63, 0.70], screen);
         }
-        if list.is_empty() {
-            let game_note = self.mods_profile_name().and_then(|_| self.profiles.get(self.selected_profile)).map(|p| p.game.as_str()).unwrap_or("");
+        if mod_count == 0 {
+            let game_note = self.profiles.get(self.selected_profile).map(|p| p.game.as_str()).unwrap_or("");
             ui.text(&format!("no mods for game '{}' in the store", game_note), mods_panel + 16.0, list_top, 1.05, [0.65, 0.72, 0.80], screen);
         }
         let status = if self.mods_status.is_empty() { "F5: refresh   Tab: Studio   Ctrl+B: Build Mod   F1: controls" } else { self.mods_status.as_str() };
@@ -4548,13 +4632,23 @@ impl App {
                                         });
                                         self.menu_open = false;
                                     }
+                                    6 => {
+                                        self.settings.mods_group_by_category = !self.settings.mods_group_by_category;
+                                        self.save_settings();
+                                        self.mod_scroll = 0;
+                                        self.mods_status = if self.settings.mods_group_by_category {
+                                            "view: mods grouped by category".to_owned()
+                                        } else {
+                                            "view: mods sorted by load order".to_owned()
+                                        };
+                                    }
                                     _ => {}
                                 }
                             } else if y >= self.mods_list_top(state.width) {
                                 let row = ((y - self.mods_list_top(state.width)) / self.mod_row_height()).floor() as usize;
                                 let index = self.mod_scroll + row;
-                                let list = self.mods_display_list();
-                                if let Some((record, _)) = list.get(index) {
+                                let rows_list = self.mods_display_rows();
+                                if let Some(ModsRow::Mod { record, .. }) = rows_list.get(index) {
                                     let mod_id = record.id.clone();
                                     self.toggle_mod(&mod_id);
                                 }
@@ -4735,7 +4829,7 @@ impl App {
                     if self.mods_confirm.is_some() {
                         return;
                     }
-                    let list_len = self.mods_display_list().len();
+                    let list_len = self.mods_display_rows().len();
                     let visible = ((state.height - self.mods_list_top(state.width) - 34.0) / self.mod_row_height()).floor().max(1.0) as usize;
                     let max_scroll = list_len.saturating_sub(visible);
                     if dy < 0.0 {
@@ -4921,6 +5015,9 @@ impl App {
                                 self.capturing_binding = Some(self.settings_selected);
                             } else if self.settings_selected == ACTION_COUNT + 5 {
                                 self.settings.confirm_on_quit = !self.settings.confirm_on_quit;
+                                self.save_settings();
+                            } else if self.settings_selected == ACTION_COUNT + 7 {
+                                self.settings.mods_group_by_category = !self.settings.mods_group_by_category;
                                 self.save_settings();
                             } else if self.settings_selected == ACTION_COUNT + 6 {
                                 self.settings_open = false;
