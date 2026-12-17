@@ -369,6 +369,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 34: lagenpaneel in de GUI)
 - Rechtsboven de 3D-view staat een klikbaar LAYERS-paneel: per outfitshape een `[x]`-toggle (`hidden_shapes`), de paspop (`[x] Mannequin (...)`, zelfde state als `B`) en `[x] Textures` (flat shading als uit). Verborgen lagen worden uit `mesh_data` gefilterd maar blijven in de camera-inkadering; statusregel meldt de toggle. Bedoeld om textuurmapping/clipping per laag te inspecteren en makkelijk screenshots te maken.
 
+### Fase 4 — resultaten (deel 35: LAYERS onder rechtermuisklik + vanilla body in demo)
+- LAYERS-paneel verborgen als default; rechtermuisklik in de viewport zonder drag (>4 px = camera-drag) toggelt het paneel; topbalk toont hint `RMB: layers` / `RMB: hide layers`. Klikken op layer-rijen blijven links; camera rechterdrag blijft werken.
+- Demo-mannequin vervangen door vanille `FemaleBody.nif` uit `Fallout4 - Meshes.ba2` (met bijbehorende vanilla `femalebody_d.dds`) i.p.v. CBBE-mesh + vanilla texture, omdat de screenshot een UV/textuur-mismatch toonde (CBBE-shape met vanilla atlas). Voor echte CBBE-projecten moet de CBBE-bodytextuur in de texture-dir zitten.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

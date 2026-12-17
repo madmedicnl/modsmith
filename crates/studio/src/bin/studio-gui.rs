@@ -1123,6 +1123,10 @@ struct App {
     capturing_binding: Option<usize>,
     hidden_shapes: BTreeSet<String>,
     show_textures: bool,
+    layers_open: bool,
+    right_pressed: bool,
+    right_press_origin: (f64, f64),
+    right_dragged: bool,
 }
 
 impl App {
@@ -2301,6 +2305,14 @@ impl App {
             [0.72, 0.78, 0.84],
             screen,
         );
+        ui.text(
+            if self.layers_open { "RMB: hide layers" } else { "RMB: layers" },
+            state.width - 132.0,
+            6.0,
+            1.15,
+            [0.58, 0.68, 0.74],
+            screen,
+        );
         if self.mode == Mode::Edit {
             let shapes = &self.session.set().shapes;
             let title = format!(
@@ -2517,7 +2529,7 @@ impl App {
             ui.rect(min_x, min_y, thickness, max_y - min_y, color, screen);
             ui.rect(max_x - thickness, min_y, thickness, max_y - min_y, color, screen);
         }
-        if !self.settings_open && self.prompt.is_none() {
+        if self.layers_open && !self.settings_open && self.prompt.is_none() {
             let (layer_x, layer_y) = self.layers_origin(state.width);
             let layer_height = LAYERS_HEADER_HEIGHT
                 + self.layer_count() as f32 * LAYER_ROW_HEIGHT
@@ -2895,6 +2907,13 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 let previous = self.cursor;
                 self.cursor = position;
+                if self.right_pressed {
+                    let dx = position.x - self.right_press_origin.0;
+                    let dy = position.y - self.right_press_origin.1;
+                    if dx * dx + dy * dy > 16.0 {
+                        self.right_dragged = true;
+                    }
+                }
                 if self.dragging_select {
                     if let Some((start, _)) = self.selection_box {
                         self.selection_box = Some((start, (position.x as f32, position.y as f32)));
@@ -2957,9 +2976,17 @@ impl App {
                     } else if self.menu_open {
                         self.menu_open = false;
                     }
-                    if button == MouseButton::Left && self.layer_click(x, y, state.width) {
+                    if button == MouseButton::Left
+                        && self.layers_open
+                        && self.layer_click(x, y, state.width)
+                    {
                         self.apply_values_from_session(state);
                         return;
+                    }
+                    if button == MouseButton::Right && x > PANEL_WIDTH {
+                        self.right_pressed = true;
+                        self.right_press_origin = (self.cursor.x, self.cursor.y);
+                        self.right_dragged = false;
                     }
                     if self.mode == Mode::Edit {
                         if button == MouseButton::Left {
@@ -3057,6 +3084,15 @@ impl App {
                         self.dragging_mesh = true;
                     }
                 } else {
+                    if button == MouseButton::Right && self.right_pressed {
+                        let toggle = !self.right_dragged
+                            && self.cursor.x as f32 > PANEL_WIDTH;
+                        self.right_pressed = false;
+                        self.right_dragged = false;
+                        if toggle {
+                            self.layers_open = !self.layers_open;
+                        }
+                    }
                     if self.dragging_select {
                         self.finish_selection_box(state);
                     }
@@ -3856,6 +3892,10 @@ fn main() {
         capturing_binding: None,
         hidden_shapes: BTreeSet::new(),
         show_textures: true,
+        layers_open: false,
+        right_pressed: false,
+        right_press_origin: (0.0, 0.0),
+        right_dragged: false,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");
