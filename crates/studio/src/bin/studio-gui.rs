@@ -1122,6 +1122,26 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn mod_search_matches(
+    query: &str,
+    name: &str,
+    id: &str,
+    category: &str,
+    nexus_category: &str,
+    nexus_file_name: &str,
+) -> bool {
+    let query = query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {} {} {}",
+        name, id, category, nexus_category, nexus_file_name
+    )
+    .to_ascii_lowercase();
+    query.split_whitespace().all(|term| haystack.contains(term))
+}
+
 fn mod_checkbox_hit(x: f32, mods_panel: f32) -> bool {
     x >= mods_panel + 48.0 && x <= mods_panel + 86.0
 }
@@ -2194,6 +2214,8 @@ struct App {
     selected_mod: Option<String>,
     mod_scroll: usize,
     mods_status: String,
+    mod_search: String,
+    mod_search_active: bool,
     mods_tooltip_until: Option<Instant>,
     mods_tooltip_hovering: bool,
     mods_loaded: bool,
@@ -2603,6 +2625,7 @@ impl App {
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod name selects,".to_owned(),
+            "    Ctrl+F searches mods (name/id/category); type filters live, Enter selects first match, Esc clears;".to_owned(),
             "    click the [x] checkbox to enable/disable; drag an enabled mod row up/down within its category to".to_owned(),
             "    reorder load order (green drop line, Esc cancels); right-click a mod for actions; hovering the".to_owned(),
             "    mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
@@ -3701,6 +3724,23 @@ impl App {
                         report.fomod_defaulted.len()
                     ));
                 }
+                if !report.ini_tweaks_applied.is_empty() {
+                    let targets: Vec<String> = report
+                        .ini_tweaks_applied
+                        .iter()
+                        .map(|applied| {
+                            format!(
+                                "{} ({} key(s))",
+                                applied.target_file, applied.keys_set
+                            )
+                        })
+                        .collect();
+                    message.push_str(&format!(
+                        "; {} collection setting file(s) applied: {}",
+                        report.ini_tweaks_applied.len(),
+                        targets.join(", ")
+                    ));
+                }
                 if let Some(first) = report.errors.first() {
                     message.push_str(&format!("; first error: {first}"));
                 }
@@ -4226,13 +4266,85 @@ impl App {
             .is_some_and(|mod_game| mod_game == game)
     }
 
+    fn mod_matches_search(&self, record: &ModRecord) -> bool {
+        let category = loadorder::category_label(record.category.as_deref());
+        mod_search_matches(
+            &self.mod_search,
+            &record.name,
+            &record.id,
+            category,
+            record.nexus_category.as_deref().unwrap_or(""),
+            record
+                .nexus
+                .as_ref()
+                .and_then(|nexus| nexus.file_name.as_deref())
+                .unwrap_or(""),
+        )
+    }
+
+    fn mods_search_rect(&self, state_width: f32) -> (f32, f32, f32, f32) {
+        let panel = self.mods_sidebar_width();
+        let width = (state_width - panel - 32.0).clamp(140.0, 360.0);
+        (panel + 16.0, SUBTITLE_Y - 2.0, width, 20.0)
+    }
+
+    fn update_mod_search_status(&mut self) {
+        let query = self.mod_search.trim().to_owned();
+        if query.is_empty() {
+            self.mods_status =
+                "search mods: type a name/id/category; Enter selects first match; Esc clears"
+                    .to_owned();
+            return;
+        }
+        let matches = self
+            .mods_display_rows()
+            .iter()
+            .filter(|row| matches!(row, ModsRow::Mod { .. }))
+            .count();
+        self.mods_status = format!(
+            "search '{}': {} match(es) -- Enter selects first, Esc clears",
+            query, matches
+        );
+    }
+
+    fn jump_to_first_search_match(&mut self, state: &WindowState) {
+        let rows = self.mods_display_rows();
+        let found = rows.iter().enumerate().find_map(|(index, row)| match row {
+            ModsRow::Mod { record, .. } => Some((index, (**record).clone())),
+            _ => None,
+        });
+        let Some((index, record)) = found else {
+            self.mods_status = format!(
+                "no mods match search '{}'",
+                self.mod_search.trim()
+            );
+            return;
+        };
+        self.selected_mod = Some(record.id.clone());
+        let visible = ((state.height - self.mods_list_top(state.width) - 34.0)
+            / self.mod_row_height())
+        .floor()
+        .max(1.0) as usize;
+        if index < self.mod_scroll {
+            self.mod_scroll = index;
+        } else if index >= self.mod_scroll + visible {
+            self.mod_scroll = index + 1 - visible;
+        }
+        self.mods_status = format!(
+            "selected search match '{}' ({})",
+            record.name, record.id
+        );
+    }
+
     fn mods_display_rows(&self) -> Vec<ModsRow> {
+        let searching = !self.mod_search.trim().is_empty();
         let profile = self.profiles.get(self.selected_profile);
         let enabled_ids: Vec<String> = profile.map(|profile| profile.mods.clone()).unwrap_or_default();
         let mut records: BTreeMap<String, ModRecord> = self
             .mods
             .iter()
             .filter(|record| self.mod_record_matches_profile(record))
+            .filter(|record| self.mod_matches_search(record))
             .map(|record| (record.id.clone(), record.clone()))
             .collect();
         let ordered_ids = loadorder::sort_mod_ids(&enabled_ids, |id| {
@@ -4271,7 +4383,7 @@ impl App {
                     category: category.to_owned(),
                     count: members.len(),
                 });
-                if self.category_collapsed(category) {
+                if !searching && self.category_collapsed(category) {
                     continue;
                 }
                 for (record, enabled, load_number) in members {
@@ -4284,7 +4396,7 @@ impl App {
             }
             if !disabled.is_empty() {
                 rows.push(ModsRow::Header { category: "DISABLED".to_owned(), count: disabled.len() });
-                if !self.category_collapsed("DISABLED") {
+                if searching || !self.category_collapsed("DISABLED") {
                     for record in disabled {
                         rows.push(ModsRow::Mod { record: Box::new(record), enabled: false, load_number: None });
                     }
@@ -6462,21 +6574,64 @@ impl App {
         }
         // Main toolbar + mods list
         let rows_list = self.mods_display_rows();
-        let mod_count = self
+        let total_mod_count = self
             .mods
             .iter()
             .filter(|record| self.mod_record_matches_profile(record))
             .count();
+        let mod_count = self
+            .mods
+            .iter()
+            .filter(|record| {
+                self.mod_record_matches_profile(record) && self.mod_matches_search(record)
+            })
+            .count();
         let profile_name = self.mods_profile_name().unwrap_or_else(|| "(no profile)".to_owned());
         let view_label = if self.settings.mods_group_by_category { "category" } else { "load order" };
-        ui.text(
-            &format!("MODS - profile '{}' ({} mod(s), sorted by {})", profile_name, mod_count, view_label),
-            mods_panel + 16.0,
-            TITLE_Y,
-            1.45,
-            [0.95, 0.95, 0.95],
+        let title = if self.mod_search.trim().is_empty() {
+            format!("MODS - profile '{}' ({} mod(s), sorted by {})", profile_name, total_mod_count, view_label)
+        } else {
+            format!(
+                "MODS - profile '{}' ({} match(es) of {}, sorted by {})",
+                profile_name, mod_count, total_mod_count, view_label
+            )
+        };
+        ui.text(&title, mods_panel + 16.0, TITLE_Y, 1.45, [0.95, 0.95, 0.95], screen);
+        let (sx, sy, sw, sh) = self.mods_search_rect(state.width);
+        ui.rect(
+            sx,
+            sy,
+            sw,
+            sh,
+            if self.mod_search_active {
+                [0.10, 0.15, 0.21]
+            } else {
+                [0.065, 0.085, 0.11]
+            },
             screen,
         );
+        if self.mod_search_active {
+            ui.rect(sx, sy, sw, 1.5, [0.40, 0.65, 0.88], screen);
+            ui.rect(sx, sy + sh - 1.5, sw, 1.5, [0.40, 0.65, 0.88], screen);
+        }
+        let search_chars = (((sw - 16.0) / 6.4).floor() as usize).max(10);
+        let search_text = if self.mod_search.is_empty() {
+            if self.mod_search_active {
+                "Search mods... _".to_owned()
+            } else {
+                "Search mods  (Ctrl+F)".to_owned()
+            }
+        } else {
+            let suffix = if self.mod_search_active { "_" } else { "" };
+            format!("Search: {}{}", self.mod_search, suffix)
+        };
+        let search_text: String = search_text.chars().take(search_chars).collect();
+        let search_color = if self.mod_search_active || !self.mod_search.is_empty() {
+            [1.0, 0.94, 0.78]
+        } else {
+            [0.48, 0.56, 0.65]
+        };
+        ui.text(&search_text, sx + 7.0, sy + 4.0, 0.98, search_color, screen);
         let buttons = [
             "Refresh",
             "Deploy",
@@ -6573,8 +6728,19 @@ impl App {
             }
         }
         if rows_list.is_empty() {
-            let game_note = self.profiles.get(self.selected_profile).map(|p| p.game.as_str()).unwrap_or("");
-            ui.text(&format!("no mods for game '{}' in the store", game_note), mods_panel + 16.0, list_top, 1.05, [0.65, 0.72, 0.80], screen);
+            if !self.mod_search.trim().is_empty() {
+                let message: String = format!(
+                    "no mods match search '{}' (Esc clears)",
+                    self.mod_search.trim()
+                )
+                .chars()
+                .take(80)
+                .collect();
+                ui.text(&message, mods_panel + 16.0, list_top, 1.05, [1.0, 0.78, 0.58], screen);
+            } else {
+                let game_note = self.profiles.get(self.selected_profile).map(|p| p.game.as_str()).unwrap_or("");
+                ui.text(&format!("no mods for game '{}' in the store", game_note), mods_panel + 16.0, list_top, 1.05, [0.65, 0.72, 0.80], screen);
+            }
         }
         if let Some(drag) = &self.mod_drag
             && drag.dragging
@@ -6630,7 +6796,7 @@ impl App {
             && Instant::now() < until
         {
             let hint_text = format!(
-                "Click [x] enable/disable | click name select | drag within category | View button: Load Order/Category | Ctrl +/- font {:.0}px",
+                "Click [x] enable/disable | click name select | drag within category | Ctrl+F search | View: Load Order/Category | Ctrl +/- font {:.0}px",
                 self.settings.mods_font_px
             );
             let scale = 0.95f32;
@@ -6869,8 +7035,12 @@ impl App {
                     format!("{}d", age_secs / 86_400)
                 };
                 let line2 = format!(
-                    "profile '{}' | domain {} | installed {} ago | {}",
-                    collection.profile, collection.domain, age, collection.slug
+                    "profile '{}' | domain {} | installed {} ago | {} | {} INI tweak(s)",
+                    collection.profile,
+                    collection.domain,
+                    age,
+                    collection.slug,
+                    collection.ini_tweaks.len()
                 );
                 let line2: String = line2.chars().take(text_chars(width - 32.0, 0.95)).collect();
                 ui.text(&line2, x + 16.0, y + 92.0, 0.95, [0.58, 0.66, 0.74], screen);
@@ -8800,6 +8970,9 @@ impl App {
                             return;
                         }
                         if button == MouseButton::Right {
+                            if self.mod_search_active {
+                                self.mod_search_active = false;
+                            }
                             if self.mods_sidebar_expanded() && x <= MODS_PANEL_WIDTH && y >= LIST_TOP - 8.0 {
                                 let row = ((y - (LIST_TOP - 8.0)) / self.profile_row_height()).floor();
                                 if row >= 0.0 {
@@ -8832,6 +9005,14 @@ impl App {
                             return;
                         }
                         if button == MouseButton::Left {
+                            if hit_rect(x, y, self.mods_search_rect(state.width)) {
+                                self.mod_search_active = true;
+                                self.update_mod_search_status();
+                                return;
+                            }
+                            if self.mod_search_active {
+                                self.mod_search_active = false;
+                            }
                             if self.mods_sidebar_expanded() && x <= MODS_PANEL_WIDTH {
                                 let row = ((y - (LIST_TOP - 8.0)) / self.profile_row_height()).floor();
                                 if y >= LIST_TOP - 8.0 && row >= 0.0 {
@@ -9583,6 +9764,36 @@ impl App {
                     }
                     return;
                 }
+                if self.workspace == Workspace::Mods && self.mod_search_active {
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.mod_search.clear();
+                            self.mod_search_active = false;
+                            self.mod_scroll = 0;
+                            self.mods_status = "search cleared".to_owned();
+                        }
+                        Key::Named(NamedKey::Enter) => self.jump_to_first_search_match(state),
+                        Key::Named(NamedKey::Backspace) => {
+                            self.mod_search.pop();
+                            self.mod_scroll = 0;
+                            self.update_mod_search_status();
+                        }
+                        Key::Named(NamedKey::Space) => {
+                            self.mod_search.push(' ');
+                            self.mod_scroll = 0;
+                            self.update_mod_search_status();
+                        }
+                        Key::Character(text)
+                            if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                        {
+                            self.mod_search.push_str(text);
+                            self.mod_scroll = 0;
+                            self.update_mod_search_status();
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 let plain_keys = !self.modifiers.control_key() && !self.modifiers.alt_key();
                 if self.modifiers.control_key() {
                     let lower = match &key {
@@ -9590,6 +9801,11 @@ impl App {
                         _ => String::new(),
                     };
                     match lower.as_str() {
+                        "f" if self.workspace == Workspace::Mods => {
+                            self.mod_search_active = true;
+                            self.update_mod_search_status();
+                            return;
+                        }
                         "n" => {
                             self.workspace = Workspace::Studio;
                             self.new_empty_outfit(state);
@@ -9680,6 +9896,11 @@ impl App {
                             if self.mod_drag.is_some() {
                                 self.mod_drag = None;
                                 self.mods_status = "mod drag cancelled".to_owned();
+                            } else if !self.mod_search.is_empty() {
+                                self.mod_search.clear();
+                                self.mod_search_active = false;
+                                self.mod_scroll = 0;
+                                self.mods_status = "search cleared".to_owned();
                             } else if self.profile_context.is_some() || self.mod_context.is_some() {
                                 self.profile_context = None;
                                 self.mod_context = None;
@@ -10526,6 +10747,8 @@ fn main() {
         selected_mod: None,
         mod_scroll: 0,
         mods_status: String::new(),
+        mod_search: String::new(),
+        mod_search_active: false,
         mods_tooltip_until: None,
         mods_tooltip_hovering: false,
         mods_loaded: false,
@@ -10642,6 +10865,66 @@ mod tests {
         assert!(small.x + small.width <= 500.0);
         assert!(small.y + small.height <= 360.0);
         assert!(small.actions[0].0 + small.actions[0].2 <= small.x + small.width);
+    }
+
+    #[test]
+    fn mod_search_matches_name_id_category_and_terms() {
+        assert!(mod_search_matches(
+            "",
+            "CBBE",
+            "abc",
+            "VISUALS",
+            "Models and Textures",
+            "CBBE.zip"
+        ));
+        assert!(mod_search_matches(
+            "cbbe",
+            "CBBE Body",
+            "abc",
+            "VISUALS",
+            "",
+            ""
+        ));
+        assert!(mod_search_matches(
+            "visuals cbbe",
+            "CBBE Body",
+            "abc",
+            "VISUALS",
+            "",
+            ""
+        ));
+        assert!(mod_search_matches(
+            "textures",
+            "Outfit",
+            "abc",
+            "OUTFITS & APPEARANCE",
+            "Models and Textures",
+            ""
+        ));
+        assert!(mod_search_matches(
+            "abc",
+            "Outfit",
+            "abc",
+            "OUTFITS & APPEARANCE",
+            "",
+            ""
+        ));
+        assert!(mod_search_matches(
+            "cbbe body",
+            "CBBE Body",
+            "abc",
+            "OUTFITS",
+            "",
+            ""
+        ));
+        assert!(!mod_search_matches(
+            "missing",
+            "CBBE Body",
+            "abc",
+            "OUTFITS",
+            "",
+            ""
+        ));
     }
 
     #[test]
