@@ -24,7 +24,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Icon, Window, WindowId};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const STUDIO_SIDEBAR_WIDTH: f32 = 340.0;
@@ -39,7 +39,7 @@ const MODS_TAB_X: f32 = 76.0;
 const MODS_TAB_W: f32 = 58.0;
 const STUDIO_TAB_X: f32 = 138.0;
 const STUDIO_TAB_W: f32 = 64.0;
-const WORKSPACE_TITLE_X: f32 = 212.0;
+const WORKSPACE_TITLE_X: f32 = 240.0;
 const MODS_PANEL_WIDTH: f32 = 300.0;
 const MODS_TOOLBAR_Y: f32 = 78.0;
 const MODS_BUTTON_H: f32 = 24.0;
@@ -633,6 +633,7 @@ struct UiVertex {
     position: [f32; 2],
     color: [f32; 3],
     uv: [f32; 2],
+    kind: f32,
 }
 
 #[repr(C)]
@@ -677,12 +678,23 @@ impl<'a> UiBuilder<'a> {
                 position: pos,
                 color,
                 uv: white,
+                kind: 0.0,
             });
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn quad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4], color: [f32; 3], screen: (f32, f32)) {
+    fn quad_kind(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        uv: [f32; 4],
+        color: [f32; 3],
+        screen: (f32, f32),
+        kind: f32,
+    ) {
         let a = Self::ndc(x0, y0, screen.0, screen.1);
         let b = Self::ndc(x1, y0, screen.0, screen.1);
         let c = Self::ndc(x1, y1, screen.0, screen.1);
@@ -700,8 +712,28 @@ impl<'a> UiBuilder<'a> {
                 position: pos,
                 color,
                 uv: tex,
+                kind,
             });
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn quad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4], color: [f32; 3], screen: (f32, f32)) {
+        self.quad_kind(x0, y0, x1, y1, uv, color, screen, 0.0);
+    }
+
+    /// Draw the embedded RGBA brand logo from the UI logo texture.
+    fn logo(&mut self, x: f32, y: f32, w: f32, h: f32, screen: (f32, f32)) {
+        self.quad_kind(
+            x,
+            y,
+            x + w,
+            y + h,
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            screen,
+            1.0,
+        );
     }
 
     /// Draw a thin 2D line segment in screen pixels (used for selection outlines).
@@ -728,6 +760,7 @@ impl<'a> UiBuilder<'a> {
                 position: pos,
                 color,
                 uv: white,
+                kind: 0.0,
             });
         }
     }
@@ -824,26 +857,62 @@ struct VsIn {
     @location(0) position: vec2<f32>,
     @location(1) color: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) kind: f32,
 };
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec3<f32>,
     @location(1) uv: vec2<f32>,
+    @location(2) kind: f32,
 };
 @group(0) @binding(0) var font_tex: texture_2d<f32>;
 @group(0) @binding(1) var font_sampler: sampler;
+@group(0) @binding(2) var logo_tex: texture_2d<f32>;
+@group(0) @binding(3) var logo_sampler: sampler;
 @vertex fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip = vec4<f32>(in.position, 0.0, 1.0);
     out.color = in.color;
     out.uv = in.uv;
+    out.kind = in.kind;
     return out;
 }
 @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let coverage = textureSample(font_tex, font_sampler, in.uv).r;
-    return vec4<f32>(in.color, coverage);
+    let logo = textureSample(logo_tex, logo_sampler, in.uv);
+    let font_rgba = vec4<f32>(in.color, coverage);
+    let logo_rgba = vec4<f32>(logo.rgb * in.color, logo.a);
+    return mix(font_rgba, logo_rgba, step(0.5, in.kind));
 }
 "#;
+
+const LOGO_PNG: &[u8] = include_bytes!("../../../../assets/modsmith-logo-128.png");
+
+fn load_logo_rgba() -> (u32, u32, Vec<u8>) {
+    let decoder = png::Decoder::new(std::io::Cursor::new(LOGO_PNG));
+    let mut reader = decoder
+        .read_info()
+        .expect("embedded ModSmith logo PNG must be valid");
+    let buffer_size = reader
+        .output_buffer_size()
+        .expect("embedded ModSmith logo PNG must have a known size");
+    let mut buffer = vec![0u8; buffer_size];
+    let info = reader
+        .next_frame(&mut buffer)
+        .expect("embedded ModSmith logo PNG must decode");
+    let bytes = &buffer[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => bytes
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+            .collect(),
+        other => panic!("embedded ModSmith logo must be RGBA or RGB, got {other:?}"),
+    };
+    (info.width, info.height, rgba)
+}
 
 fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     device
@@ -1095,6 +1164,22 @@ fn create_gpu(
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
     });
     let ui_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1112,7 +1197,7 @@ fn create_gpu(
             buffers: &[wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<UiVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x3, 2 => Float32x2],
+                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x3, 2 => Float32x2, 3 => Float32],
             }],
         },
         fragment: Some(wgpu::FragmentState {
@@ -1183,6 +1268,49 @@ fn create_gpu(
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
+    let (logo_width, logo_height, logo_rgba) = load_logo_rgba();
+    let logo_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("studio logo texture"),
+        size: wgpu::Extent3d {
+            width: logo_width,
+            height: logo_height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &logo_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &logo_rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(logo_width * 4),
+            rows_per_image: Some(logo_height),
+        },
+        wgpu::Extent3d {
+            width: logo_width,
+            height: logo_height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let logo_view = logo_texture.create_view(&Default::default());
+    let logo_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("studio logo sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
     let ui_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("studio ui bind group"),
         layout: &ui_bind_layout,
@@ -1194,6 +1322,14 @@ fn create_gpu(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::Sampler(&font_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&logo_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(&logo_sampler),
             },
         ],
     });
@@ -3830,6 +3966,7 @@ impl App {
             );
             ui.text(label, x + 8.0, 6.0, 1.25, if active { [1.0, 0.94, 0.72] } else { [0.70, 0.76, 0.82] }, screen);
         }
+        ui.logo(212.0, 1.0, 24.0, 24.0, screen);
         if self.workspace == Workspace::Mods {
             ui.text(
                 right_hint_active,
@@ -3948,7 +4085,7 @@ impl App {
         let profile_name = self.mods_profile_name().unwrap_or_else(|| "(no profile)".to_owned());
         let view_label = if self.settings.mods_group_by_category { "category" } else { "load order" };
         ui.text(
-            &format!("MODS — profile '{}' ({} mod(s), sorted by {})", profile_name, mod_count, view_label),
+            &format!("MODS - profile '{}' ({} mod(s), sorted by {})", profile_name, mod_count, view_label),
             mods_panel + 16.0,
             TITLE_Y,
             1.45,
@@ -4909,8 +5046,11 @@ impl ApplicationHandler for App {
             return;
         }
         self.sync_mannequin();
+        let (logo_width, logo_height, logo_rgba) = load_logo_rgba();
+        let window_icon = Icon::from_rgba(logo_rgba, logo_width, logo_height).ok();
         let attributes = Window::default_attributes()
             .with_title(format!("ModSmith Studio — {}", self.session.set().name))
+            .with_window_icon(window_icon)
             .with_inner_size(LogicalSize::new(1280.0, 800.0));
         let window = Arc::new(event_loop.create_window(attributes).expect("create window"));
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());

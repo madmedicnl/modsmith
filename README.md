@@ -37,6 +37,10 @@ DLL's van een uitgezette mod blijven nooit actief: `profiles disable` verplaatst
 
 FOMODs worden bij automatische installatie altijd met de default-optie geïnstalleerd; de output meldt welke mods je achteraf met `mods configure` kunt aanpassen als de mod geen eigen settingsmenu heeft.
 
+## Branding
+
+Het logo en applicatie-icoon staan in `assets/` (`modsmith-logo.png` als bron, geschaalde PNG-iconen en `modsmith.ico`). De GUI toont het logo in de topbar en gebruikt het als venstericoon; zie `assets/README.md`.
+
 ## Agent-gebruik
 
 Alle functionaliteit is headless via de CLI aan te sturen met `--json`-output en zonder prompts. Zie sectie 3 van [PLAN.md](PLAN.md).

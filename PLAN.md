@@ -453,6 +453,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 56: Play-knop per profiel)
 - Mods-workspace: groene **Play**-knop per profielrij. `play_profile()` selecteert/onthoudt profiel en start een achtergrondthread die `deploy::deploy` (zonder force) + voor FO4 `plugins::sync_plugins` uitvoert en daarna het spel start via `steam -applaunch <appid>` (FO4 377160, CP2077 1091500, Starfield 1716740), fallback `~/.local/share/Steam/steam.sh` en `xdg-open steam://rungameid/<appid>`. `play_in_progress` voorkomt dubbele starts (knop toont `...`); `about_to_wait` pollt `play_result` via Arc<Mutex<...>>, ververst mods en zet status (`Play failed: ...` bij conflict/sync-fout vóór launch). GUI blijft responsief tijdens deploy.
 
+### Fase 4 — resultaten (deel 57: logo en applicatie-icoon)
+- Bronlogo toegevoegd als `assets/modsmith-logo.png` (1254x1254 RGBA) plus geschaalde PNG's (512/256/128/64/32/16) en Windows `modsmith.ico`; `assets/README.md` documenteert de bestanden.
+- GUI: `studio-gui` embedt `modsmith-logo-128.png`, decodeert die via de bestaande `png`-crate, tekent het logo 24x24 in de topbar (UI-shader uitgebreid met logo-textuur/bindings en `kind`-vertexveld voor RGBA-quads) en zet hetzelfde beeld als venstericoon (`winit::window::Icon::from_rgba`). Werkbladtitel x verschoven naar 240px; overbodige em-dash in Mods-titel vervangen door ASCII-hyphen (font heeft geen U+2014).
+- Core download-voorbereiding voor de volgende GUI-stap: `download::list_downloads` en `download::delete_download_file` (weigert paden buiten `<data>/downloads`, ruimt lege mappen op) met unittest.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

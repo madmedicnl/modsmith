@@ -319,6 +319,10 @@ Bovenin de GUI staan nu twee werkbladen: **Mods** (standaard bij openen) en **St
 - `F5` ververst de lijsten, het muiswiel scrollt de modlijst, de statusregel onderaan toont resultaten/fouten. `Ctrl+B` (Build Mod), `File → Open/...` en `File → Settings...` schakelen automatisch naar Studio waar hun dialogen wonen.
 - Nog niet in dit werkblad: mods verwijderen, collecties/downloadbeheer, profielen verwijderen en drag-and-drop volgorde/categorie wijzigen (blijven CLI).
 
+## 7k. Logo en applicatie-icoon
+
+Het logo staat in `assets/modsmith-logo.png` (1254 x 1254 RGBA, transparante achtergrond), met geschaalde iconen `modsmith-logo-512/256/128/64/32/16.png` en `assets/modsmith.ico` voor Windows. `studio-gui` embedt het 128px-icoon: het logo staat 24 x 24 px in de topbar naast de werkbladnaam en wordt via `winit::window::Icon` als venstericoon gezet (op Wayland bepaalt de desktop/.desktop-integratie het taakbalkicoon; de PNG's en het `.ico` staan klaar voor packaging).
+
 ## 8. Commando-overzicht
 
 ```sh
