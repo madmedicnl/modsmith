@@ -520,6 +520,9 @@ enum ModsCommand {
         /// JSON file with FOMOD choices (defaults are used when omitted or invalid)
         #[arg(long)]
         fomod_choices: Option<PathBuf>,
+        /// Game this mod belongs to: fo4, cp2077 or starfield
+        #[arg(long)]
+        game: Option<String>,
     },
     /// List mods in the store
     List,
@@ -936,10 +939,14 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     archive,
                     name,
                     fomod_choices,
+                    game,
                 } => {
                     let choices = read_choices_file(fomod_choices.as_deref())?;
                     let outcome =
                         store.add_archive_full(archive, name.as_deref(), None, choices.as_ref())?;
+                    if let Some(game) = game.as_deref() {
+                        store.set_mod_game(&outcome.record.id, game)?;
+                    }
                     let mut human = format!(
                         "{} mod {} '{}' ({} files)",
                         if outcome.created { "added" } else { "existing" },

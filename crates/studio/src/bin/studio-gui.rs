@@ -28,6 +28,9 @@ use winit::window::{Window, WindowId};
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const STUDIO_SIDEBAR_WIDTH: f32 = 340.0;
 const SIDEBAR_COLLAPSED_W: f32 = 16.0;
+const MOD_CONTEXT_W: f32 = 220.0;
+const MOD_CONTEXT_ITEM_H: f32 = 24.0;
+const MOD_CATEGORY_SUB_W: f32 = 230.0;
 const ROW_HEIGHT: f32 = 30.0;
 const MENU_HEIGHT: f32 = 26.0;
 const FILE_BUTTON_WIDTH: f32 = 70.0;
@@ -545,6 +548,13 @@ enum ModsConfirm {
 enum ModsRow {
     Header { category: String, count: usize },
     Mod { record: Box<ModRecord>, enabled: bool, load_number: Option<usize> },
+}
+
+struct ModContextMenu {
+    mod_id: String,
+    x: f32,
+    y: f32,
+    category_submenu: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1322,6 +1332,7 @@ struct App {
     nexus_key_set: bool,
     nexus_usage: Option<NexusUsage>,
     nexus_user: Option<String>,
+    mod_context: Option<ModContextMenu>,
 }
 
 impl App {
@@ -2108,6 +2119,89 @@ impl App {
                 }
             }
         }
+    }
+
+    fn mod_context_main_origin(&self, state_width: f32, state_height: f32) -> Option<(f32, f32)> {
+        let context = self.mod_context.as_ref()?;
+        let x = context.x.clamp(4.0, (state_width - MOD_CONTEXT_W - 4.0).max(4.0));
+        let height = 3.0 * MOD_CONTEXT_ITEM_H + 8.0;
+        let y = context.y.clamp(4.0, (state_height - height - 4.0).max(4.0));
+        Some((x, y))
+    }
+
+    fn mod_context_sub_origin(&self, state_width: f32, state_height: f32) -> Option<(f32, f32)> {
+        let (mx, my) = self.mod_context_main_origin(state_width, state_height)?;
+        let x = if mx + MOD_CONTEXT_W + MOD_CATEGORY_SUB_W + 2.0 <= state_width {
+            mx + MOD_CONTEXT_W
+        } else {
+            (mx - MOD_CATEGORY_SUB_W).max(4.0)
+        };
+        let height = 13.0 * MOD_CONTEXT_ITEM_H + 8.0;
+        let y = my.clamp(4.0, (state_height - height - 4.0).max(4.0));
+        Some((x, y))
+    }
+
+    fn set_mod_category_from_menu(&mut self, mod_id: &str, category: Option<&str>) {
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            store.set_category(mod_id, category).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "category for {mod_id}: {}",
+                category.unwrap_or("UNCATEGORIZED")
+            ))
+        })();
+        self.refresh_mods();
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("set category failed: {error}"),
+        };
+    }
+
+    fn handle_mod_context_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) -> bool {
+        let Some(context) = self.mod_context.as_ref() else {
+            return false;
+        };
+        let mod_id = context.mod_id.clone();
+        let submenu = context.category_submenu;
+        if let Some((mx, my)) = self.mod_context_main_origin(state_width, state_height) {
+            let height = 3.0 * MOD_CONTEXT_ITEM_H + 8.0;
+            if x >= mx && x <= mx + MOD_CONTEXT_W && y >= my && y <= my + height {
+                let row = ((y - my - 4.0) / MOD_CONTEXT_ITEM_H).floor() as isize;
+                match row {
+                    1 => {
+                        self.mod_context = None;
+                        self.toggle_mod(&mod_id);
+                    }
+                    2 => {
+                        if let Some(context) = &mut self.mod_context {
+                            context.category_submenu = true;
+                        }
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+        }
+        if submenu
+            && let Some((sx, sy)) = self.mod_context_sub_origin(state_width, state_height)
+        {
+            let height = 13.0 * MOD_CONTEXT_ITEM_H + 8.0;
+            if x >= sx && x <= sx + MOD_CATEGORY_SUB_W && y >= sy && y <= sy + height {
+                let row = ((y - sy - 4.0) / MOD_CONTEXT_ITEM_H).floor() as usize;
+                if row < 13 {
+                    let category = if row == 0 {
+                        None
+                    } else {
+                        Some(loadorder::DEFAULT_CATEGORIES[row - 1])
+                    };
+                    self.mod_context = None;
+                    self.set_mod_category_from_menu(&mod_id, category);
+                }
+                return true;
+            }
+        }
+        self.mod_context = None;
+        true
     }
 
     fn refresh_mods(&mut self) {
@@ -3602,6 +3696,82 @@ impl App {
             let usage_w = usage_short.chars().count() as f32 * 6.9;
             ui.text(&usage_short, (state.width - usage_w - 12.0).max(10.0), state.height - 22.0, 1.05, [0.58, 0.68, 0.75], screen);
         }
+        if let Some(context) = &self.mod_context {
+            let mod_id = context.mod_id.clone();
+            let rows_list = self.mods_display_rows();
+            let record = self
+                .mods
+                .iter()
+                .find(|record| record.id == mod_id)
+                .cloned()
+                .or_else(|| {
+                    rows_list.iter().find_map(|row| match row {
+                        ModsRow::Mod { record, .. } if record.id == mod_id => Some((**record).clone()),
+                        _ => None,
+                    })
+                });
+            if let Some(record) = record {
+                let enabled = self
+                    .profiles
+                    .get(self.selected_profile)
+                    .is_some_and(|profile| profile.mods.iter().any(|id| id == &mod_id));
+                if let Some((mx, my)) = self.mod_context_main_origin(state.width, state.height) {
+                    let menu_height = 3.0 * MOD_CONTEXT_ITEM_H + 8.0;
+                    ui.rect(mx, my, MOD_CONTEXT_W, menu_height, [0.10, 0.12, 0.16], screen);
+                    ui.rect(mx, my, MOD_CONTEXT_W, 1.0, [0.34, 0.40, 0.48], screen);
+                    let title: String = record.name.chars().take(28).collect();
+                    ui.text(&title, mx + 10.0, my + 5.0, 1.0, [1.0, 0.88, 0.60], screen);
+                    let actions = [
+                        if enabled { "Disable mod" } else { "Enable mod" },
+                        "Set category...  >",
+                    ];
+                    for (offset, label) in actions.iter().enumerate() {
+                        let row_y = my + 4.0 + (offset + 1) as f32 * MOD_CONTEXT_ITEM_H;
+                        let hovered = (self.cursor.x as f32) >= mx
+                            && (self.cursor.x as f32) <= mx + MOD_CONTEXT_W
+                            && (self.cursor.y as f32) >= row_y
+                            && (self.cursor.y as f32) < row_y + MOD_CONTEXT_ITEM_H;
+                        if hovered {
+                            ui.rect(mx + 2.0, row_y, MOD_CONTEXT_W - 4.0, MOD_CONTEXT_ITEM_H - 1.0, [0.20, 0.26, 0.34], screen);
+                        }
+                        ui.text(label, mx + 12.0, row_y + 5.0, 1.0, [0.92, 0.94, 0.96], screen);
+                    }
+                    if context.category_submenu
+                        && let Some((sx, sy)) = self.mod_context_sub_origin(state.width, state.height)
+                    {
+                        let sub_height = 13.0 * MOD_CONTEXT_ITEM_H + 8.0;
+                        ui.rect(sx, sy, MOD_CATEGORY_SUB_W, sub_height, [0.10, 0.12, 0.16], screen);
+                        ui.rect(sx, sy, MOD_CATEGORY_SUB_W, 1.0, [0.34, 0.40, 0.48], screen);
+                        let current = loadorder::category_label(record.category.as_deref());
+                        for index in 0..13usize {
+                            let category = if index == 0 {
+                                loadorder::UNCATEGORIZED
+                            } else {
+                                loadorder::DEFAULT_CATEGORIES[index - 1]
+                            };
+                            let row_y = sy + 4.0 + index as f32 * MOD_CONTEXT_ITEM_H;
+                            let active = category.eq_ignore_ascii_case(current);
+                            let hovered = (self.cursor.x as f32) >= sx
+                                && (self.cursor.x as f32) <= sx + MOD_CATEGORY_SUB_W
+                                && (self.cursor.y as f32) >= row_y
+                                && (self.cursor.y as f32) < row_y + MOD_CONTEXT_ITEM_H;
+                            if hovered || active {
+                                ui.rect(
+                                    sx + 2.0,
+                                    row_y,
+                                    MOD_CATEGORY_SUB_W - 4.0,
+                                    MOD_CONTEXT_ITEM_H - 1.0,
+                                    if hovered { [0.20, 0.26, 0.34] } else { [0.15, 0.18, 0.23] },
+                                    screen,
+                                );
+                            }
+                            let label = format!("{}{}", if active { "* " } else { "  " }, category);
+                            ui.text(&label, sx + 8.0, row_y + 5.0, 0.95, if active { [1.0, 0.90, 0.58] } else { [0.88, 0.92, 0.95] }, screen);
+                        }
+                    }
+                }
+            }
+        }
         self.draw_menu_popup(ui, state, screen);
         if let Some(confirm) = self.mods_confirm {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
@@ -4561,6 +4731,10 @@ impl App {
                     } else if self.menu_open {
                         self.menu_open = false;
                     }
+                    if self.workspace == Workspace::Mods && self.mod_context.is_some() {
+                        self.handle_mod_context_click(x, y, state.width, state.height);
+                        return;
+                    }
                     if button == MouseButton::Left && self.sidebar_pin_hit(x, y) {
                         if self.workspace == Workspace::Mods {
                             self.mods_sidebar_pinned = !self.mods_sidebar_pinned;
@@ -4583,6 +4757,23 @@ impl App {
                     }
                     if self.workspace == Workspace::Mods {
                         if self.mods_confirm.is_some() {
+                            return;
+                        }
+                        if button == MouseButton::Right {
+                            let list_top = self.mods_list_top(state.width);
+                            if x > self.mods_sidebar_width() && y >= list_top {
+                                let row = ((y - list_top) / self.mod_row_height()).floor() as usize;
+                                let index = self.mod_scroll + row;
+                                let rows_list = self.mods_display_rows();
+                                if let Some(ModsRow::Mod { record, .. }) = rows_list.get(index) {
+                                    self.mod_context = Some(ModContextMenu {
+                                        mod_id: record.id.clone(),
+                                        x,
+                                        y,
+                                        category_submenu: false,
+                                    });
+                                }
+                            }
                             return;
                         }
                         if button == MouseButton::Left {
@@ -5118,7 +5309,13 @@ impl App {
                         return;
                     }
                     match &key {
-                        Key::Named(NamedKey::Escape) => self.request_quit(),
+                        Key::Named(NamedKey::Escape) => {
+                            if self.mod_context.is_some() {
+                                self.mod_context = None;
+                            } else {
+                                self.request_quit();
+                            }
+                        }
                         Key::Named(NamedKey::F5) => self.refresh_mods(),
                         Key::Named(NamedKey::F1) => {
                             self.workspace = Workspace::Studio;
@@ -5806,6 +6003,7 @@ fn main() {
         nexus_key_set,
         nexus_usage,
         nexus_user: None,
+        mod_context: None,
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();

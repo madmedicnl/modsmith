@@ -549,6 +549,13 @@ pub fn install_collection(
                         item.choices.as_ref(),
                     ) {
                         Ok(outcome) => {
+                            if let Some(category) = item
+                                .details
+                                .as_ref()
+                                .and_then(|details| details.category.as_deref())
+                            {
+                                let _ = store.set_nexus_category(&outcome.record.id, category);
+                            }
                             if let Err(error) = register_mod(store, profile_name, &outcome, &mut report)
                             {
                                 report.errors.push(format!("{}: {error}", item.name));
@@ -600,6 +607,13 @@ pub fn install_collection(
                     {
                         report.errors.push(format!("{}: {error}", item.name));
                         continue;
+                    }
+                    if let Some(category) = item
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.category.as_deref())
+                    {
+                        let _ = store.set_nexus_category(&outcome.record.id, category);
                     }
                     if let Err(error) = register_mod(store, profile_name, &outcome, &mut report) {
                         report.errors.push(format!("{}: {error}", item.name));

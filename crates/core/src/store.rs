@@ -116,6 +116,9 @@ pub struct ModRecord {
     /// Game this mod belongs to: `"fo4"`, `"cp2077"` or `"starfield"`.
     #[serde(default)]
     pub game: Option<String>,
+    /// Original category label from Nexus/collection metadata, if known.
+    #[serde(default)]
+    pub nexus_category: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +181,7 @@ impl Store {
             std::fs::create_dir_all(dir)?;
         }
         let _ = store.backfill_mod_games();
+        let _ = store.backfill_nexus_categories();
         Ok(store)
     }
 
@@ -320,6 +324,101 @@ impl Store {
 
     /// Import an archive into the content-addressed store. Idempotent: the same
     /// archive yields the same mod id and is not re-extracted.
+    /// Record the Nexus category label and derive the deploy-order category
+    /// when the mod does not have an explicit category yet.
+    pub fn set_nexus_category(&self, mod_id: &str, category: &str) -> Result<ModRecord> {
+        let mut record = self.load_mod(mod_id)?;
+        let trimmed = category.trim();
+        if trimmed.is_empty() {
+            return Ok(record);
+        }
+        record.nexus_category = Some(trimmed.to_owned());
+        if record.category.is_none()
+            && let Some(mapped) = crate::loadorder::category_from_nexus(trimmed)
+        {
+            record.category = Some(mapped.to_owned());
+        }
+        write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
+        Ok(record)
+    }
+
+    fn backfill_nexus_categories(&self) -> Result<()> {
+        let marker = self.root.join("state").join("mod_categories_v2");
+        if marker.is_file() {
+            return Ok(());
+        }
+        let mut mods = self.list_mods()?;
+        let mut by_nexus: std::collections::HashMap<(u64, Option<String>), usize> = std::collections::HashMap::new();
+        let mut by_name: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (index, record) in mods.iter().enumerate() {
+            if let Some(nexus) = &record.nexus {
+                by_nexus.insert((nexus.mod_id, nexus.collection.clone()), index);
+                by_nexus.insert((nexus.mod_id, None), index);
+            }
+            by_name.insert(record.name.to_ascii_lowercase(), index);
+        }
+        if let Ok(entries) = std::fs::read_dir(self.collections_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                let Some(items) = value
+                    .get("manifest")
+                    .and_then(|manifest| manifest.get("mods"))
+                    .and_then(|mods| mods.as_array())
+                else {
+                    continue;
+                };
+                for item in items {
+                    let Some(category) = item
+                        .get("details")
+                        .and_then(|details| details.get("category"))
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|category| !category.is_empty())
+                    else {
+                        continue;
+                    };
+                    let mod_id = item
+                        .get("source")
+                        .and_then(|source| source.get("modId"))
+                        .and_then(|value| value.as_u64());
+                    let name = item.get("name").and_then(|value| value.as_str());
+                    let found = mod_id
+                        .and_then(|id| by_nexus.get(&(id, None)).copied())
+                        .or_else(|| name.and_then(|name| by_name.get(&name.to_ascii_lowercase()).copied()));
+                    let Some(index) = found else {
+                        continue;
+                    };
+                    let record = &mut mods[index];
+                    let had_nexus_category = record.nexus_category.is_some();
+                    if record.nexus_category.is_none() {
+                        record.nexus_category = Some(category.to_owned());
+                    }
+                    if (record.category.is_none() || had_nexus_category)
+                        && let Some(mapped) = crate::loadorder::category_from_nexus(category)
+                    {
+                        record.category = Some(mapped.to_owned());
+                    } else if had_nexus_category && crate::loadorder::category_from_nexus(category).is_none() {
+                        record.category = None;
+                    }
+                }
+            }
+        }
+        for record in &mods {
+            write_json_atomic(&self.mod_meta_path(&record.id), record)?;
+        }
+        write_json_atomic(&marker, &serde_json::json!({"version": 1}))?;
+        Ok(())
+    }
+
     pub fn add_archive(&self, archive_path: &Path, name: Option<&str>) -> Result<AddOutcome> {
         self.add_archive_with_source(archive_path, name, None)
     }
@@ -519,6 +618,7 @@ impl Store {
                     .as_ref()
                     .and_then(|nexus| canonical_game(&nexus.game))
                     .map(str::to_owned),
+                nexus_category: None,
             };
             // Metadata is written last so a partially imported mod is never listed.
             write_json_atomic(&self.mod_meta_path(&id), &record)?;
@@ -1086,6 +1186,7 @@ mod game_scope_tests {
             category: None,
             deploy_root: None,
             game: None,
+            nexus_category: None,
         }
     }
 
