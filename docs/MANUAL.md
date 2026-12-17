@@ -301,14 +301,16 @@ De padprompt werkt met typen, `Backspace`, `Enter` (OK) en `Esc` (annuleren).
 
 Bovenin de GUI staan nu twee werkbladen: **Mods** (standaard bij openen) en **Studio** (klik op de tab; `Tab` schakelt vanuit Mods terug naar Studio, `--start-workspace studio` start direct in Studio).
 - **Links**: de profielen uit de store (`profiles`-lijst, met game en aantal mods). Klik een profiel om het te selecteren. De zijbalk is standaard **gepind** open; klik op de **P-knop** rechtsboven in de zijbalk om los te pinnen. Losgepind klapt de zijbalk na gebruik in tot een smalle strook links; beweeg de muis naar de linkerrand om hem weer te laten verschijnen (hover-peek). De modlijst schuift dan mee zodat je gefocust kunt werken.
-- **Rechtsboven**: knoppen `Refresh`, `Deploy`, `Purge`, `Sync Plugins`.
+- **Rechtsboven**: knoppen `Refresh`, `Deploy`, `Purge`, `Sync Plugins`, `Add Mod...`, `New Profile...`.
+  - `Add Mod...` opent een padprompt voor een `.zip`/`.7z`/`.rar` archief; de core importeert het in de store (FOMOD-valkuilen worden automatisch met defaults afgehandeld en gemeld). Daarna verschijnt de mod in de lijst.
+  - `New Profile...` vraagt `<naam> [game]` (game default `fo4`) en maakt het profiel aan; het nieuwe profiel wordt direct geselecteerd.
   - `Deploy` draait `deploy::deploy` zonder force (conflicten melden zich als fout in de statusregel; er wordt niets overschreven).
   - `Purge` vraagt eerst om bevestiging (`Enter`/`Y` = purgen, `Esc`/`N` = annuleren) en draait daarna `deploy::purge`.
   - `Sync Plugins` draait `plugins::sync_plugins` voor Fallout 4-profielen.
 - **Modlijst**: ingeschakelde mods staan bovenaan in effectieve laadvolgorde (categorie + enable-volgorde), daaronder de uitgeschakelde mods alfabetisch. Klik op een modregel om die mod in het geselecteerde profiel te enablen/disablen; disablen parkeert direct actieve DLL's via `deactivate_mod_dlls` (zelfde veiligheid als de CLI).
 - **Lettergrootte**: profielnamen en modnamen in dit werkblad staan standaard op **14 px** (meta-regels 12 px); met **Ctrl + / Ctrl -** (alleen in het Mods-werkblad, niet in Studio) wijzig je de grootte in stappen van 1 px (7-24 px), **Ctrl+0** zet terug naar 14 px. De rijhoogte schaalt mee, en de waarde wordt bewaard in Settings (`Mods/profiles font size (px)`).
 - `F5` ververst de lijsten, het muiswiel scrollt de modlijst, de statusregel onderaan toont resultaten/fouten. `Ctrl+B` (Build Mod), `File → Open/...` en `File → Settings...` schakelen automatisch naar Studio waar hun dialogen wonen.
-- Nog niet in dit werkblad: mods installeren/verwijderen, collecties en downloadbeheer (blijven CLI), en drag-and-drop volgorde/categorie wijzigen.
+- Nog niet in dit werkblad: mods verwijderen, collecties/downloadbeheer, profielen verwijderen en drag-and-drop volgorde/categorie wijzigen (blijven CLI).
 
 ## 8. Commando-overzicht
 

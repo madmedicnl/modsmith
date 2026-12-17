@@ -424,6 +424,8 @@ enum PromptAction {
     SaveProjectAs,
     ExportNif,
     SavePresetAs,
+    InstallMod,
+    NewProfile,
 }
 
 struct Prompt {
@@ -2360,6 +2362,74 @@ impl App {
         }
     }
 
+    fn install_mod_archive(&mut self, raw: &str) {
+        let path = expand_path(raw);
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            let outcome = store
+                .add_archive(&path, None)
+                .map_err(|e| e.to_string())?;
+            let record = store
+                .set_category(&outcome.record.id, outcome.record.category.as_deref())
+                .unwrap_or(outcome.record.clone());
+            let fomod_note = if outcome
+                .record
+                .fomod
+                .as_ref()
+                .is_some_and(|fomod| fomod.auto_selected)
+            {
+                " (FOMOD default options used)"
+            } else {
+                ""
+            };
+            Ok(format!(
+                "{} mod {} '{}' ({} file(s)){fomod_note}",
+                if outcome.created { "installed" } else { "existing" },
+                record.id,
+                record.name,
+                record.files.len()
+            ))
+        })();
+        self.refresh_mods();
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("install failed: {error}"),
+        };
+    }
+
+    fn create_profile_from_prompt(&mut self, raw: &str) {
+        let parts: Vec<&str> = raw.split_whitespace().collect();
+        let Some(name) = parts.first().copied() else {
+            self.mods_status = "profile name is empty".to_owned();
+            return;
+        };
+        let game = parts.get(1).copied().unwrap_or("fo4");
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            let profile = store
+                .create_profile(name, game)
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "created profile '{}' for {}",
+                profile.name, profile.game
+            ))
+        })();
+        self.refresh_mods();
+        if result.is_ok()
+            && let Some(index) = self
+                .profiles
+                .iter()
+                .position(|profile| profile.name.eq_ignore_ascii_case(name))
+        {
+            self.selected_profile = index;
+            self.mod_scroll = 0;
+        }
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("create profile failed: {error}"),
+        };
+    }
+
     fn execute_prompt(&mut self, state: &mut WindowState) {
         let Some(prompt) = self.prompt.take() else {
             return;
@@ -2384,6 +2454,8 @@ impl App {
             }
             PromptAction::ExportNif => self.export_nif(&value),
             PromptAction::SavePresetAs => self.save_preset(Some(&value)),
+            PromptAction::InstallMod => self.install_mod_archive(&value),
+            PromptAction::NewProfile => self.create_profile_from_prompt(&value),
         }
     }
 
@@ -3240,7 +3312,7 @@ impl App {
             [0.65, 0.72, 0.80],
             screen,
         );
-        let buttons = ["Refresh", "Deploy", "Purge", "Sync Plugins"];
+        let buttons = ["Refresh", "Deploy", "Purge", "Sync Plugins", "Add Mod...", "New Profile..."];
         for (index, label) in buttons.iter().enumerate() {
             let x = mods_panel + 16.0 + index as f32 * (MODS_BUTTON_W + MODS_BUTTON_GAP);
             ui.rect(x, MODS_TOOLBAR_Y, MODS_BUTTON_W, MODS_BUTTON_H, [0.14, 0.19, 0.25], screen);
@@ -4277,6 +4349,29 @@ impl App {
                                         1 => self.deploy_profile(),
                                         2 => self.mods_confirm = Some(ModsConfirm::Purge),
                                         3 => self.sync_plugins_profile(),
+                                        4 => {
+                                            let default = if let Ok(home) = std::env::var("HOME") {
+                                                format!("{home}/Downloads/")
+                                            } else {
+                                                String::new()
+                                            };
+                                            self.prompt = Some(Prompt {
+                                                title: "Install mod archive".to_owned(),
+                                                hint: "Path to .zip / .7z / .rar (FOMOD defaults are applied automatically)".to_owned(),
+                                                value: default,
+                                                action: PromptAction::InstallMod,
+                                            });
+                                            self.menu_open = false;
+                                        }
+                                        5 => {
+                                            self.prompt = Some(Prompt {
+                                                title: "Create profile".to_owned(),
+                                                hint: "Format: <name> [game]  (game defaults to fo4; e.g. 'mymods fo4')".to_owned(),
+                                                value: "newprofile fo4".to_owned(),
+                                                action: PromptAction::NewProfile,
+                                            });
+                                            self.menu_open = false;
+                                        }
                                         _ => {}
                                     }
                                 }

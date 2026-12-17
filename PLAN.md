@@ -411,6 +411,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Beide werkbladen hebben een pin-knop (`P`) rechtsboven in de zijbalk; default `pinned = true`. Losgepind (`pinned=false`) klapt de zijbalk in tot `SIDEBAR_COLLAPSED_W=16px`-strook; hover over de linkerrand zet `peek=true` en laat de zijbalk (en in Mods de modlijst) weer volledig verschijnen; muis voorbij de paneelbreedte klapt weer in. Pin-klik togglet en reset peek; statusregel meldt pinned/unpinned.
 - Studio: paneelbreedte, viewport-aspect/MVP, paint-/selectie-hit-tests, toolbuttons, slider/weights/edit-lijsten en pin-hit gebruiken nu dynamische `studio_sidebar_width()`; inhoud wordt alleen getekend wanneer expanded, anders een subtiele randstrook. Mods: dynamische `mods_sidebar_width()` voor profielpaneel, toolbar- en lijstposities, plus collapsed strook; pin-/profiel-hitboxes respecteren expanded state. Controls/help en docs bijgewerkt.
 
+### Fase 4 — resultaten (deel 45: Mods-GUI — mods toevoegen en profielen aanmaken)
+- Mods-toolbar uitgebreid met `Add Mod...` en `New Profile...` (6 knoppen). `Add Mod...` opent een padprompt en roept `Store::add_archive` aan (bestaande mod hergebruikt; FOMOD-defaults worden gemeld); daarna `refresh_mods`. `New Profile...` parset `<naam> [game]` (default fo4), roept `Store::create_profile` aan en selecteert het nieuwe profiel.
+- PromptAction/Prompt-modal uitgebreid met InstallMod/NewProfile; foutmeldingen in `mods_status`. Nog niet: mods verwijderen, collecties/downloads en volgorde/categorie in GUI.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
