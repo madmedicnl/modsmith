@@ -351,6 +351,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 29: selectie als cyaan randlijn i.p.v. oranje waas)
 - Selectie-tint volledig verwijderd uit het weight-heatmapkanaal; in Edit-modus wordt de selectie nu als 2D-overlay van cyaan randlijnen (grens tussen geselecterde en niet-geselecteerde vertices, of wireframe bij alles-geselecteerd, max 6000 lijnen) geprojecteerd via dezelfde MVP. Hierdoor blijven texture, vorm en clipping volledig zichtbaar tijdens Select/Move/Inflate/Deflate/Smooth; weight-heatmap in Weights-modus is ongewijzigd.
 
+### Fase 4 — resultaten (deel 30: Inflate/Deflate responsiever + +/- nudge)
+- Inflate/Deflate gebruiken nu de dominante sleepas (omhoog of rechts = toolrichting, omlaag/links = omgekeerd), factor verhoogd van 0.8 naar 1.8, en tonen live in de statusregel hoeveel geselecteerde vertices worden geïnflateerd/gedeflateerd. `+`/`=` en `-`/`_` geven direct een inflate/deflate-stap van 2% van de scene-radius op de selectie (met undo). Core-offsetpad geverifieerd met probe: 100 vertices 3.0 langs normalen verplaatsen wijzigt `morphed_meshes` exact 3.000 en herberekent normals.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

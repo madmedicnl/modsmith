@@ -1713,11 +1713,12 @@ impl App {
                     .collect()
             }
             EditTool::Inflate | EditTool::Deflate => {
-                let amount = if self.edit_tool == EditTool::Inflate {
-                    -dy * world_per_pixel * 0.8
-                } else {
-                    dy * world_per_pixel * 0.8
-                };
+                // Use the dominant drag axis: up or right = tool direction,
+                // down or left = opposite. This keeps inflate/deflate responsive
+                // whether the user drags vertically or horizontally.
+                let drive = if dy.abs() >= dx.abs() { -dy } else { dx };
+                let sign = if self.edit_tool == EditTool::Inflate { 1.0 } else { -1.0 };
+                let amount = sign * drive * world_per_pixel * 1.8;
                 self.edit_selection
                     .iter()
                     .filter_map(|index| {
@@ -1734,6 +1735,40 @@ impl App {
             for (index, delta) in offsets {
                 *self.edit_drag_offsets.entry(index).or_insert(glam::Vec3::ZERO) += delta;
             }
+            let verb = match self.edit_tool {
+                EditTool::Inflate => "inflating",
+                EditTool::Deflate => "deflating",
+                EditTool::Move => "moving",
+                _ => "editing",
+            };
+            self.status = format!("{verb} {} selected vertices", self.edit_selection.len());
+            self.apply_values_from_session(state);
+        }
+    }
+
+    fn nudge_selected(&mut self, state: &mut WindowState, amount: f32) {
+        if self.edit_selection.is_empty() {
+            self.status = "select vertices first (tool 1: drag a box)".to_owned();
+            return;
+        }
+        let Some(mesh) = self.current_edit_mesh() else {
+            return;
+        };
+        let offsets: Vec<(u16, glam::Vec3)> = self
+            .edit_selection
+            .iter()
+            .filter_map(|index| {
+                let normal = mesh.normals.get(*index as usize)?;
+                Some((*index, glam::Vec3::from(*normal) * amount))
+            })
+            .collect();
+        if self.apply_edit_offsets(&offsets, true) {
+            self.status = format!(
+                "{} {} selected vertices by {:.2}",
+                if amount >= 0.0 { "inflated" } else { "deflated" },
+                offsets.len(),
+                amount.abs()
+            );
             self.apply_values_from_session(state);
         }
     }
@@ -2047,7 +2082,7 @@ impl App {
         } else if self.mode == Mode::Weights {
             "LEFT PAINT  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  F RESET  B BODY  TAB MODE  ESC QUIT".to_owned()
         } else if self.mode == Mode::Edit {
-            "LEFT TOOL  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  1-5 TOOLS  A ALL  C CLEAR  Z/Y UNDO  B BODY  TAB MODE".to_owned()
+            "LEFT TOOL  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  1-5 TOOLS  +/- INFLATE/DEFLATE  A ALL  C CLEAR  Z/Y UNDO  B BODY  TAB MODE".to_owned()
         } else {
             format!(
                 "SHOWING {}-{} OF {}  |  LEFT ROTATE  RIGHT PAN  WHEEL ZOOM  F RESET  S SAVE PRESET  B BODY  TAB MODE  ESC QUIT",
@@ -2796,15 +2831,23 @@ impl App {
                         }
                         Key::Character(ref ch) if ch == "3" => {
                             self.edit_tool = EditTool::Inflate;
-                            self.status = "tool INFLATE (drag up/down on selected vertices)".to_owned();
+                            self.status = "tool INFLATE (drag up/right to inflate; use + / - to nudge)".to_owned();
                         }
                         Key::Character(ref ch) if ch == "4" => {
                             self.edit_tool = EditTool::Deflate;
-                            self.status = "tool DEFLATE (drag up/down on selected vertices)".to_owned();
+                            self.status = "tool DEFLATE (drag up/right to deflate; use + / - to nudge)".to_owned();
                         }
                         Key::Character(ref ch) if ch == "5" => {
                             self.edit_tool = EditTool::Smooth;
                             self.status = "tool SMOOTH (click selected region)".to_owned();
+                        }
+                        Key::Character(ref ch) if ch == "+" || ch == "=" => {
+                            let (_, radius) = self.scene_geometry();
+                            self.nudge_selected(state, radius * 0.02);
+                        }
+                        Key::Character(ref ch) if ch == "-" || ch == "_" => {
+                            let (_, radius) = self.scene_geometry();
+                            self.nudge_selected(state, -radius * 0.02);
                         }
                         Key::Character(ref ch) if ch.eq_ignore_ascii_case("a") => {
                             let count = self.current_edit_mesh().map(|mesh| mesh.positions.len()).unwrap_or(0);
