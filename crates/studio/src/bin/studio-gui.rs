@@ -45,7 +45,9 @@ const MODS_TAB_X: f32 = 76.0;
 const MODS_TAB_W: f32 = 58.0;
 const STUDIO_TAB_X: f32 = 138.0;
 const STUDIO_TAB_W: f32 = 64.0;
-const WORKSPACE_TITLE_X: f32 = 212.0;
+const MATERIALS_TAB_X: f32 = 206.0;
+const MATERIALS_TAB_W: f32 = 96.0;
+const WORKSPACE_TITLE_X: f32 = 310.0;
 const MODS_PANEL_WIDTH: f32 = 300.0;
 const MODS_TOOLBAR_Y: f32 = 78.0;
 const MODS_BUTTON_H: f32 = 24.0;
@@ -400,7 +402,7 @@ struct Args {
     /// Settings JSON path (default: $XDG_CONFIG_HOME/modsmith/studio-gui.json)
     #[arg(long)]
     settings: Option<PathBuf>,
-    /// Start workspace: mods (default) or studio
+    /// Start workspace: mods (default), studio or materials
     #[arg(long, default_value = "mods")]
     start_workspace: String,
     /// Start with the Mods Collections & Downloads dialog open (screenshot/agent testing)
@@ -618,18 +620,14 @@ struct MaterialSwapDialog {
     enable_in_profile: bool,
     message: String,
     resolver: Option<AssetResolver>,
-    original_textures: HashMap<String, Option<usize>>,
-    preview_cache: HashMap<String, Option<usize>>,
     library_swatches: HashMap<String, Vec<[u8; 3]>>,
 }
 
-const MATERIAL_ROW_H: f32 = 46.0;
+const MATERIAL_ROW_H: f32 = 48.0;
 
 struct MaterialDialogLayout {
     x: f32,
-    y: f32,
     width: f32,
-    height: f32,
     slots_rect: (f32, f32, f32, f32),
     filter_rect: (f32, f32, f32, f32),
     library_rect: (f32, f32, f32, f32),
@@ -641,40 +639,31 @@ struct MaterialDialogLayout {
 }
 
 fn material_dialog_layout(state_width: f32, state_height: f32) -> MaterialDialogLayout {
-    let width = (state_width - 28.0)
-        .clamp(540.0, 980.0)
-        .min((state_width - 12.0).max(300.0));
-    let height = (state_height - 26.0)
-        .clamp(390.0, 660.0)
-        .min((state_height - 12.0).max(280.0));
-    let x = ((state_width - width) * 0.5).max(0.0);
-    let y = ((state_height - height) * 0.5).max(0.0);
-    let content_top = y + 62.0;
-    let footer_h = 68.0;
-    let content_h = (height - 62.0 - footer_h - 10.0).max(70.0);
+    let x = 14.0;
+    let width = (state_width - 28.0).max(300.0);
+    let content_top = MENU_HEIGHT + 62.0;
+    let footer_h = 70.0;
+    let content_h = (state_height - content_top - footer_h - 6.0).max(70.0);
     let gap = 10.0;
-    let body_w = width - 28.0;
-    let left_w = ((body_w - gap) * 0.44).max(150.0);
-    let right_w = (body_w - gap - left_w).max(150.0);
-    let left_x = x + 14.0;
+    let left_w = ((width - gap) * 0.44).max(150.0);
+    let right_w = (width - gap - left_w).max(150.0);
+    let left_x = x;
     let right_x = left_x + left_w + gap;
     let slots_rect = (left_x, content_top + 22.0, left_w, (content_h - 22.0).max(40.0));
     let filter_rect = (right_x, content_top + 22.0, right_w, 24.0);
     let library_rect = (right_x, content_top + 52.0, right_w, (content_h - 52.0).max(40.0));
     let slots_rows = ((slots_rect.3 / MATERIAL_ROW_H).floor().max(1.0)) as usize;
     let library_rows = ((library_rect.3 / MATERIAL_ROW_H).floor().max(1.0)) as usize;
-    let button_y = y + height - 38.0;
+    let button_y = state_height - 40.0;
     let cancel_w = 82.0;
     let apply_w = 164.0;
-    let cancel_rect = (x + width - 14.0 - cancel_w, button_y, cancel_w, 26.0);
+    let cancel_rect = (x + width - cancel_w, button_y, cancel_w, 26.0);
     let apply_rect = (cancel_rect.0 - 8.0 - apply_w, button_y, apply_w, 26.0);
-    let toggle_w = (apply_rect.0 - (x + 14.0) - 8.0).clamp(80.0, 330.0);
-    let toggle_rect = (x + 14.0, button_y, toggle_w, 26.0);
+    let toggle_w = (apply_rect.0 - x - 8.0).clamp(80.0, 360.0);
+    let toggle_rect = (x, button_y, toggle_w, 26.0);
     MaterialDialogLayout {
         x,
-        y,
         width,
-        height,
         slots_rect,
         filter_rect,
         library_rect,
@@ -879,32 +868,6 @@ fn build_gui_material_resolver(
     AssetResolver::new(&dirs, ba2s).ok()
 }
 
-fn load_material_preview_texture(
-    entry: &materials::MaterialEntry,
-    resolver: &AssetResolver,
-) -> Option<LoadedTexture> {
-    let diffuse = entry.diffuse.as_ref()?;
-    let bytes = resolver.read(diffuse).ok()??;
-    let (width, height, rgba) = dds::decode_dds(&bytes).ok()?;
-    let has_alpha = texture_has_cutout_alpha(&rgba);
-    let normal = entry
-        .normal
-        .as_ref()
-        .and_then(|path| load_aux_texture(resolver, path));
-    let specular = entry
-        .specular
-        .as_ref()
-        .and_then(|path| load_aux_texture(resolver, path));
-    Some(LoadedTexture {
-        width,
-        height,
-        rgba,
-        has_alpha,
-        normal,
-        specular,
-    })
-}
-
 fn safe_plugin_name(display: &str) -> String {
     let mut base = String::new();
     for ch in display.chars() {
@@ -966,6 +929,7 @@ fn tri_data_relative_path(output_path: &str, output_file: &str) -> String {
 enum Workspace {
     Studio,
     Mods,
+    Materials,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1933,8 +1897,6 @@ impl<'a> UiBuilder<'a> {
 struct GpuMesh {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
-    bind_group_layout: wgpu::BindGroupLayout,
-    preview_sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -2007,7 +1969,10 @@ struct VsOut {
     let invmax = inverseSqrt(max(max(dot(t, t), dot(b, b)), 1e-8));
     let tangent = t * invmax;
     let bitangent = b * invmax;
-    let n = normalize(tangent * normal_sample.x + bitangent * normal_sample.y + n_geom * normal_sample.z);
+    // Keep tangent-space normals subtle; FO4 smooth-spec maps are not a
+    // physically based glossiness channel and strong highlights make skin
+    // and cloth look wet/plastic in the preview.
+    let n = normalize(tangent * normal_sample.x * 0.6 + bitangent * normal_sample.y * 0.6 + n_geom * normal_sample.z);
     let light = normalize(vec3<f32>(0.35, 0.65, 1.0));
     let diffuse = max(dot(n, light), 0.0);
     let rim = pow(1.0 - abs(n.z), 2.0);
@@ -2015,11 +1980,13 @@ struct VsOut {
     let base = mix(vec3<f32>(0.32, 0.60, 0.70), sampled, step(0.5, in.textured));
     let view_dir = vec3<f32>(0.0, 0.0, 1.0);
     let half_vec = normalize(light + view_dir);
-    let spec_power = pow(max(dot(n, half_vec), 0.0), 32.0);
-    let spec_intensity = max(specular_sample.r, max(specular_sample.g, specular_sample.b));
-    let shaded = base * (0.30 + 0.70 * diffuse)
-        + vec3<f32>(0.95, 0.48, 0.18) * rim * 0.12
-        + vec3<f32>(1.0, 0.96, 0.88) * spec_power * spec_intensity * 0.35;
+    let spec_power = pow(max(dot(n, half_vec), 0.0), 64.0);
+    // FO4 specular maps are usually mostly flat white/blue in unused channels;
+    // only the red-channel mask gives a reliable, very light sheen here.
+    let spec_intensity = clamp(specular_sample.r, 0.0, 0.35);
+    let shaded = base * (0.34 + 0.66 * diffuse)
+        + vec3<f32>(0.95, 0.48, 0.18) * rim * 0.10
+        + vec3<f32>(1.0, 0.97, 0.92) * spec_power * spec_intensity * 0.10;
     let w = clamp(in.weight, 0.0, 1.0);
     let color = mix(shaded, vec3<f32>(0.95, 0.22, 0.10), w * 0.85);
     return vec4<f32>(color, 1.0);
@@ -2594,8 +2561,6 @@ fn create_gpu(
         mesh: GpuMesh {
             pipeline: mesh_pipeline,
             bind_group,
-            bind_group_layout,
-            preview_sampler,
             uniform_buffer,
             vertex_buffer,
             index_buffer,
@@ -3220,9 +3185,10 @@ impl App {
             "    preset, on an outfit project it sets the outfit sliders (Up/Down, Enter Load, Esc cancel);".to_owned(),
             "    Browse... opens a path prompt to import a preset .xml into <project>/SliderPresets (no overwrite).".to_owned(),
             "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+Shift+B Batch Build, Ctrl+M Material Swap, Ctrl+E Export NIF".to_owned(),
-            "  Material Swap: pick a slot (1), filter/pick a .bgsm/.bgem material (2); click = preview + assign,".to_owned(),
-            "    Enter on APPLY & INSTALL packages swapped NIF + material + textures as a new mod; Esc cancels.".to_owned(),
-            "    In Mods select a mod row first, then toolbar Materials... (uses its main NIF).".to_owned(),
+            "  Materials tab: pick a slot (1), filter/pick a .bgsm/.bgem material (2); click = assign + swatch preview,".to_owned(),
+            "    Enter on APPLY & INSTALL packages swapped NIF + material + textures as a new mod; Esc/CLEAR clears assignments.".to_owned(),
+            "    Open it from Studio File > Material Swap... (Ctrl+M), or select a mod in Mods and click Materials...;".to_owned(),
+            "    the swap runs in its own tab and does not change the Studio preview.".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures, alpha cutout)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod name selects,".to_owned(),
@@ -3230,7 +3196,7 @@ impl App {
             "    click the [x] checkbox to enable/disable; drag an enabled mod row up/down within its category to".to_owned(),
             "    reorder load order (green drop line, Esc cancels); right-click a mod for actions; hovering the".to_owned(),
             "    mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
-            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus / Materials;".to_owned(),
+            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus / Materials; (Materials opens the separate Materials tab)".to_owned(),
             "    View: Load Order/Category toggles category grouping vs flat load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
             "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional;".to_owned(),
             "      Check (dry-run) inspects collection without downloading; click a download to select,".to_owned(),
@@ -3892,11 +3858,12 @@ impl App {
     }
 
     fn open_material_swap_dialog(&mut self) -> bool {
+        let opened_from_mods = self.workspace == Workspace::Mods;
         self.menu_open = false;
         self.settings_open = false;
         self.ensure_profiles_loaded();
         let target: Option<(PathBuf, String, String, String, String)> = (|| {
-            if self.workspace == Workspace::Mods
+            if opened_from_mods
                 && let Some(mod_id) = self.selected_mod.clone()
             {
                 let store = Store::open_default().ok()?;
@@ -3951,10 +3918,10 @@ impl App {
             None
         })();
         let Some((target_nif, mesh_path, target_label, mod_base_name, category)) = target else {
-            let message = "Material Swap: select an outfit/weapon mod in Mods (or open a Studio outfit) with a .nif first";
-            if self.workspace == Workspace::Mods {
-                self.mods_status = message.to_owned();
-            }
+            self.workspace = Workspace::Materials;
+            self.material_dialog = None;
+            let message = "select an outfit/weapon mod in Mods and click Materials..., or open a Studio outfit and choose File > Material Swap...";
+            self.mods_status = message.to_owned();
             self.status = message.to_owned();
             return false;
         };
@@ -3986,12 +3953,7 @@ impl App {
             &self.args.texture_ba2s,
         );
         let mut slots: Vec<MaterialSlotUi> = Vec::new();
-        let mut original_textures: HashMap<String, Option<usize>> = HashMap::new();
         for raw in &raw_slots {
-            original_textures.insert(
-                raw.shape.to_ascii_lowercase(),
-                self.shape_textures.get(&raw.shape.to_ascii_lowercase()).copied(),
-            );
             let key = raw
                 .normalized_material
                 .clone()
@@ -4065,8 +4027,6 @@ impl App {
             install_profile,
             message: String::new(),
             resolver,
-            original_textures,
-            preview_cache: HashMap::new(),
             library_swatches: HashMap::new(),
         };
         refresh_material_filter(&mut dialog);
@@ -4074,164 +4034,32 @@ impl App {
             dialog.message = "No .bgsm/.bgem materials found (add --material-root <mod/Data dir>)".to_owned();
         }
         self.material_dialog = Some(dialog);
+        self.workspace = Workspace::Materials;
         true
     }
 
-    fn rebuild_preview_textures(&mut self, state: &mut WindowState) {
+    fn assign_material_to_selected_slot(&mut self, library_index: usize) {
+        if let Some(dialog) = self.material_dialog.as_mut()
+            && let Some(slot) = dialog.slots.get_mut(dialog.selected_slot)
         {
-            let gpu = &mut state.gpu;
-            gpu.mesh.texture_bind_groups.clear();
-            gpu.mesh._texture_objects.truncate(1);
-            gpu.mesh._texture_views.truncate(1);
-            for loaded in &self.textures {
-                let (texture, view, group) = create_texture_bind_group(
-                    &gpu.device,
-                    &gpu.queue,
-                    &gpu.mesh.bind_group_layout,
-                    &gpu.mesh.uniform_buffer,
-                    &gpu.mesh.preview_sampler,
-                    Some(loaded),
-                );
-                gpu.mesh._texture_objects.push(texture);
-                gpu.mesh._texture_views.push(view);
-                gpu.mesh.texture_bind_groups.push(group);
-            }
-        }
-        self.apply_values_from_session(state);
-    }
-
-    fn refresh_material_dialog_preview(&mut self, state: &mut WindowState) {
-        let Some(dialog) = self.material_dialog.as_ref() else {
-            return;
-        };
-        let originals = dialog.original_textures.clone();
-        let jobs: Vec<(Vec<String>, usize)> = dialog
-            .slots
-            .iter()
-            .filter_map(|slot| {
-                slot.replacement.map(|index| {
-                    (
-                        slot.shapes
-                            .iter()
-                            .map(|shape| shape.to_ascii_lowercase())
-                            .collect::<Vec<_>>(),
-                        index,
-                    )
-                })
-            })
-            .collect();
-        for (shape, original) in originals {
-            match original {
-                Some(index) => {
-                    self.shape_textures.insert(shape, index);
-                }
-                None => {
-                    self.shape_textures.remove(&shape);
-                }
-            }
-        }
-        let mut missing_preview = None;
-        for (shapes, library_index) in jobs {
-            let Some(entry) = self
-                .material_dialog
-                .as_ref()
-                .and_then(|dialog| dialog.library.get(library_index))
-                .cloned()
-            else {
-                continue;
-            };
-            let cache_key = format!("{}|{}", entry.data_path, entry.source_label);
-            let cached = self
-                .material_dialog
-                .as_ref()
-                .and_then(|dialog| dialog.preview_cache.get(&cache_key).copied());
-            let texture_index = match cached {
-                Some(index) => index,
-                None => {
-                    let loaded = self
-                        .material_dialog
-                        .as_ref()
-                        .and_then(|dialog| dialog.resolver.as_ref())
-                        .and_then(|resolver| load_material_preview_texture(&entry, resolver));
-                    let index = match loaded {
-                        Some(texture) => {
-                            let index = self.textures.len();
-                            self.textures.push(texture);
-                            Some(index)
-                        }
-                        None => None,
-                    };
-                    if let Some(dialog) = self.material_dialog.as_mut() {
-                        dialog.preview_cache.insert(cache_key, index);
-                    }
-                    index
-                }
-            };
-            match texture_index {
-                Some(index) => {
-                    for shape in shapes {
-                        self.shape_textures.insert(shape, index);
-                    }
-                }
-                None => missing_preview = Some(entry.name.clone()),
-            }
-        }
-        if let Some(name) = missing_preview
-            && let Some(dialog) = self.material_dialog.as_mut()
-            && dialog.message.is_empty()
-        {
-            dialog.message = format!(
-                "preview texture for '{name}' unavailable (BC7/missing); swatch shown"
-            );
-        }
-        self.rebuild_preview_textures(state);
-    }
-
-    fn assign_material_to_selected_slot(&mut self, state: &mut WindowState, library_index: usize) {
-        let assigned = if let Some(dialog) = self.material_dialog.as_mut() {
-            if let Some(slot) = dialog.slots.get_mut(dialog.selected_slot) {
-                slot.replacement = Some(library_index);
-                dialog.message.clear();
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if assigned {
-            self.refresh_material_dialog_preview(state);
+            slot.replacement = Some(library_index);
+            dialog.message.clear();
         }
     }
 
-    fn close_material_dialog(&mut self, state: &mut WindowState, restore: bool) {
-        if let Some(dialog) = self.material_dialog.take()
-            && restore
-        {
-            for (shape, original) in dialog.original_textures {
-                match original {
-                    Some(index) => {
-                        self.shape_textures.insert(shape, index);
-                    }
-                    None => {
-                        self.shape_textures.remove(&shape);
-                    }
-                }
+    fn clear_material_assignments(&mut self) {
+        if let Some(dialog) = self.material_dialog.as_mut() {
+            for slot in &mut dialog.slots {
+                slot.replacement = None;
             }
-            self.rebuild_preview_textures(state);
-        }
-    }
-
-    fn cancel_material_dialog(&mut self, state: &mut WindowState) {
-        self.close_material_dialog(state, true);
-        let message = "material swap cancelled";
-        self.status = message.to_owned();
-        if self.workspace == Workspace::Mods {
-            self.mods_status = message.to_owned();
+            dialog.message = "material swap assignments cleared".to_owned();
         }
     }
 
     fn ensure_material_dialog_swatches(&mut self, state: &WindowState) {
+        if self.workspace != Workspace::Materials {
+            return;
+        }
         let layout = material_dialog_layout(state.width, state.height);
         let Some(dialog) = self.material_dialog.as_ref() else {
             return;
@@ -4253,6 +4081,20 @@ impl App {
                 pending.push((key, entry.clone()));
             }
         }
+        for slot in &dialog.slots {
+            let Some(library_index) = slot.replacement else {
+                continue;
+            };
+            let Some(entry) = dialog.library.get(library_index) else {
+                continue;
+            };
+            let key = format!("{}|{}", entry.data_path, entry.source_label);
+            if !dialog.library_swatches.contains_key(&key)
+                && !pending.iter().any(|(existing, _)| existing == &key)
+            {
+                pending.push((key, entry.clone()));
+            }
+        }
         if pending.is_empty() {
             return;
         }
@@ -4271,7 +4113,7 @@ impl App {
         }
     }
 
-    fn apply_material_dialog(&mut self, state: &mut WindowState) {
+    fn apply_material_dialog(&mut self, _state: &mut WindowState) {
         let result: Result<(String, bool), String> = (|| {
             let dialog = self
                 .material_dialog
@@ -4430,14 +4272,17 @@ impl App {
         })();
         match result {
             Ok((message, refresh)) => {
-                self.close_material_dialog(state, true);
+                if let Some(dialog) = self.material_dialog.as_mut() {
+                    for slot in &mut dialog.slots {
+                        slot.replacement = None;
+                    }
+                    dialog.message = message.clone();
+                }
                 if refresh {
                     self.refresh_mods();
                 }
                 self.status = message.clone();
-                if self.workspace == Workspace::Mods {
-                    self.mods_status = message;
-                }
+                self.mods_status = message;
             }
             Err(error) => {
                 if let Some(dialog) = self.material_dialog.as_mut() {
@@ -4498,11 +4343,11 @@ impl App {
             }
         }
         if let Some(library_index) = assign_index {
-            self.assign_material_to_selected_slot(state, library_index);
+            self.assign_material_to_selected_slot(library_index);
         } else if apply {
             self.apply_material_dialog(state);
         } else if cancel {
-            self.cancel_material_dialog(state);
+            self.clear_material_assignments();
         }
     }
 
@@ -4634,11 +4479,11 @@ impl App {
             }
         }
         if let Some(index) = assign_index {
-            self.assign_material_to_selected_slot(state, index);
+            self.assign_material_to_selected_slot(index);
         } else if apply {
             self.apply_material_dialog(state);
         } else if cancel {
-            self.cancel_material_dialog(state);
+            self.clear_material_assignments();
         }
     }
 
@@ -8293,6 +8138,7 @@ impl App {
         for (label, x, width, active) in [
             ("Mods", MODS_TAB_X, MODS_TAB_W, self.workspace == Workspace::Mods),
             ("Studio", STUDIO_TAB_X, STUDIO_TAB_W, self.workspace == Workspace::Studio),
+            ("Materials", MATERIALS_TAB_X, MATERIALS_TAB_W, self.workspace == Workspace::Materials),
         ] {
             ui.rect(
                 x,
@@ -8304,24 +8150,37 @@ impl App {
             );
             ui.text(label, x + 8.0, 6.0, 1.25, if active { [1.0, 0.94, 0.72] } else { [0.70, 0.76, 0.82] }, screen);
         }
-        if self.workspace == Workspace::Mods {
-            ui.text(
-                right_hint_active,
-                state.width - 210.0,
-                6.0,
-                1.1,
-                [0.58, 0.68, 0.74],
-                screen,
-            );
-        } else {
-            ui.text(
-                if self.layers_open { right_hint_active } else { right_hint_inactive },
-                state.width - 132.0,
-                6.0,
-                1.15,
-                [0.58, 0.68, 0.74],
-                screen,
-            );
+        match self.workspace {
+            Workspace::Mods => {
+                ui.text(
+                    right_hint_active,
+                    state.width - 210.0,
+                    6.0,
+                    1.1,
+                    [0.58, 0.68, 0.74],
+                    screen,
+                );
+            }
+            Workspace::Studio => {
+                ui.text(
+                    if self.layers_open { right_hint_active } else { right_hint_inactive },
+                    state.width - 132.0,
+                    6.0,
+                    1.15,
+                    [0.58, 0.68, 0.74],
+                    screen,
+                );
+            }
+            Workspace::Materials => {
+                ui.text(
+                    "Ctrl+M: new target",
+                    state.width - 175.0,
+                    6.0,
+                    1.05,
+                    [0.58, 0.68, 0.74],
+                    screen,
+                );
+            }
         }
     }
 
@@ -9451,56 +9310,87 @@ impl App {
                 .collect();
             ui.text(&hint, x + 16.0, y + 82.0, 1.1, [0.85, 0.90, 0.95], screen);
         }
-        self.build_material_dialog_ui(&mut *ui, state, screen);
         ui.font_scale = 1.0;
     }
 
-    fn build_material_dialog_ui(
+    fn build_materials_workspace_ui(
         &self,
         ui: &mut UiBuilder,
         state: &WindowState,
         screen: (f32, f32),
     ) {
+        ui.rect(0.0, 0.0, state.width, state.height, [0.04, 0.05, 0.07], screen);
+        self.draw_topbar(ui, state, screen, "Pick slot + material", "");
+        ui.text(
+            "Materials",
+            WORKSPACE_TITLE_X,
+            6.0,
+            1.25,
+            [0.85, 0.90, 0.94],
+            screen,
+        );
+        let fit = |text: &str, width: f32, scale: f32| -> String {
+            let max_chars = ((width / (scale * 6.3)).floor() as usize).max(4);
+            text.chars().take(max_chars).collect()
+        };
         let Some(dialog) = &self.material_dialog else {
+            ui.rect(
+                14.0,
+                MENU_HEIGHT + 10.0,
+                (state.width - 28.0).max(200.0),
+                (state.height - MENU_HEIGHT - 20.0).max(120.0),
+                [0.07, 0.085, 0.11],
+                screen,
+            );
+            let lines = [
+                "No target selected yet.",
+                "",
+                "1. Go to Mods, select an outfit or weapon mod and click the toolbar button Materials...",
+                "2. Or open an outfit in Studio and choose File > Material Swap... (Ctrl+M).",
+                "",
+                "The swap runs in this separate Materials tab and never changes the Studio preview.",
+                "Pick a slot, click a material to preview + assign it, then press APPLY & INSTALL.",
+            ];
+            let mut y = MENU_HEIGHT + 28.0;
+            for (index, line) in lines.iter().enumerate() {
+                let text = fit(line, state.width - 60.0, if index == 0 { 1.15 } else { 1.0 });
+                ui.text(
+                    &text,
+                    28.0,
+                    y,
+                    if index == 0 { 1.15 } else { 1.0 },
+                    if index == 0 { [1.0, 0.92, 0.66] } else { [0.72, 0.80, 0.88] },
+                    screen,
+                );
+                y += if index == 0 { 28.0 } else { 22.0 };
+            }
             return;
         };
         let layout = material_dialog_layout(state.width, state.height);
-        let fit = |text: &str, width: f32, scale: f32| -> String {
-            let max_chars = ((width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4);
-            text.chars().take(max_chars).collect()
-        };
-        ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
-        ui.rect(layout.x, layout.y, layout.width, layout.height, [0.10, 0.12, 0.16], screen);
-        ui.rect(layout.x, layout.y, layout.width, 2.0, [0.38, 0.48, 0.60], screen);
-        let title = fit(
-            "Material Swap - easy outfit/weapon material change",
-            layout.width - 32.0,
-            1.32,
-        );
-        ui.text(&title, layout.x + 16.0, layout.y + 10.0, 1.32, [1.0, 0.95, 0.80], screen);
-        let target_line = fit(&format!("Target: {}", dialog.target_label), layout.width - 32.0, 0.90);
+        let header = format!("Material Swap - {}", dialog.target_label);
         ui.text(
-            &target_line,
-            layout.x + 16.0,
-            layout.y + 33.0,
-            0.90,
-            [0.72, 0.82, 0.92],
+            &fit(&header, layout.width, 1.15),
+            layout.x,
+            MENU_HEIGHT + 6.0,
+            1.15,
+            [1.0, 0.95, 0.80],
             screen,
         );
-        let hint_or_message = if dialog.message.is_empty() {
-            "Click a slot, then click a material on the right to preview. Tab/arrows navigate; Enter assigns; Esc cancels."
+        let subtitle = if dialog.message.is_empty() {
+            "Click a slot (1), then click a material (2) to assign + preview. Tab/arrows navigate; Enter assigns; Esc clears; Apply installs a new mod."
                 .to_owned()
         } else {
             dialog.message.clone()
         };
-        let hint_or_message = fit(&hint_or_message, layout.width - 32.0, 0.84);
         ui.text(
-            &hint_or_message,
-            layout.x + 16.0,
-            layout.y + 47.0,
-            0.84,
+            &fit(&subtitle, layout.width, 0.86),
+            layout.x,
+            MENU_HEIGHT + 25.0,
+            0.86,
             if dialog.message.is_empty() {
                 [0.56, 0.64, 0.72]
+            } else if dialog.message.contains("installed") {
+                [0.62, 0.94, 0.70]
             } else {
                 [1.0, 0.72, 0.50]
             },
@@ -9536,25 +9426,42 @@ impl App {
                 ui.rect(sx + 2.0, row_y + 1.0, sw - 4.0, MATERIAL_ROW_H - 2.0, [0.18, 0.24, 0.33], screen);
                 ui.rect(sx + 2.0, row_y + 1.0, 3.0, MATERIAL_ROW_H - 2.0, [0.62, 0.86, 1.0], screen);
             }
-            draw_material_swatch(ui, sx + 8.0, row_y + 6.0, 34.0, &slot.swatch, screen);
-            let shape_label = fit(&slot.shapes.join(", "), sw - 56.0, 0.95);
-            ui.text(&shape_label, sx + 48.0, row_y + 3.0, 0.95, [1.0, 0.96, 0.84], screen);
+            draw_material_swatch(ui, sx + 8.0, row_y + 11.0, 26.0, &slot.swatch, screen);
+            ui.text(">", sx + 37.0, row_y + 15.0, 0.90, [0.65, 0.72, 0.80], screen);
+            let replacement_grid = slot.replacement.and_then(|library_index| {
+                let entry = dialog.library.get(library_index)?;
+                let key = format!("{}|{}", entry.data_path, entry.source_label);
+                dialog.library_swatches.get(&key)
+            });
+            if let Some(grid) = replacement_grid {
+                draw_material_swatch(ui, sx + 50.0, row_y + 11.0, 26.0, grid, screen);
+            } else {
+                ui.rect(sx + 49.0, row_y + 10.0, 28.0, 28.0, [0.25, 0.30, 0.36], screen);
+                ui.rect(sx + 50.0, row_y + 11.0, 26.0, 26.0, [0.09, 0.11, 0.14], screen);
+            }
+            let shape_label = fit(&slot.shapes.join(", "), sw - 88.0, 0.94);
+            ui.text(&shape_label, sx + 82.0, row_y + 3.0, 0.94, [1.0, 0.96, 0.84], screen);
             let material_label = if slot.normalized_material.is_some() || !slot.material.is_empty() {
                 slot.normalized_material.clone().unwrap_or_else(|| slot.material.clone())
             } else {
                 "(no material; NIF textures only)".to_owned()
             };
-            let material_label = fit(&material_label, sw - 56.0, 0.78);
-            ui.text(&material_label, sx + 48.0, row_y + 17.0, 0.78, [0.62, 0.72, 0.82], screen);
+            ui.text(
+                &fit(&material_label, sw - 88.0, 0.78),
+                sx + 82.0,
+                row_y + 17.0,
+                0.78,
+                [0.62, 0.72, 0.82],
+                screen,
+            );
             let replacement_label = match slot.replacement.and_then(|lib| dialog.library.get(lib)) {
                 Some(entry) => format!("-> {} ({})", entry.name, entry.source_label),
                 None => "-> click a material on the right".to_owned(),
             };
-            let replacement_label = fit(&replacement_label, sw - 56.0, 0.80);
             ui.text(
-                &replacement_label,
-                sx + 48.0,
-                row_y + 29.5,
+                &fit(&replacement_label, sw - 88.0, 0.80),
+                sx + 82.0,
+                row_y + 30.0,
                 0.80,
                 if slot.replacement.is_some() {
                     [0.62, 0.94, 0.70]
@@ -9567,7 +9474,7 @@ impl App {
 
         let (fx, fy, fw, fh) = layout.filter_rect;
         let lib_header = format!(
-            "2. MATERIALS ({} shown / {}) - click = preview + assign",
+            "2. MATERIALS ({} shown / {}) - click = assign + swatch preview",
             dialog.filtered.len(),
             dialog.library.len()
         );
@@ -9601,9 +9508,8 @@ impl App {
                 if dialog.focus == MaterialFocus::Filter { "_" } else { "" }
             )
         };
-        let filter_text = fit(&filter_text, fw - 14.0, 0.90);
         ui.text(
-            &filter_text,
+            &fit(&filter_text, fw - 14.0, 0.90),
             fx + 7.0,
             fy + 5.0,
             0.90,
@@ -9652,17 +9558,16 @@ impl App {
             let key = format!("{}|{}", entry.data_path, entry.source_label);
             let fallback = materials::fallback_swatch(&entry.data_path);
             let swatch = dialog.library_swatches.get(&key).unwrap_or(&fallback);
-            draw_material_swatch(ui, lx + 8.0, row_y + 6.0, 34.0, swatch, screen);
+            draw_material_swatch(ui, lx + 8.0, row_y + 7.0, 34.0, swatch, screen);
             let name = if assigned {
                 format!("{}  [selected]", entry.name)
             } else {
                 entry.name.clone()
             };
-            let name = fit(&name, lw - 56.0, 0.94);
             ui.text(
-                &name,
+                &fit(&name, lw - 56.0, 0.94),
                 lx + 48.0,
-                row_y + 3.0,
+                row_y + 4.0,
                 0.94,
                 if assigned { [0.66, 0.96, 0.72] } else { [0.94, 0.96, 0.98] },
                 screen,
@@ -9673,8 +9578,14 @@ impl App {
                 .and_then(|path| path.rsplit('/').next())
                 .unwrap_or("(no diffuse texture)");
             let detail = format!("{}  |  {}", entry.source_label, diffuse_name);
-            let detail = fit(&detail, lw - 56.0, 0.76);
-            ui.text(&detail, lx + 48.0, row_y + 17.0, 0.76, [0.62, 0.70, 0.78], screen);
+            ui.text(
+                &fit(&detail, lw - 56.0, 0.76),
+                lx + 48.0,
+                row_y + 18.0,
+                0.76,
+                [0.62, 0.70, 0.78],
+                screen,
+            );
             let format_label = if entry.format == "json" {
                 "JSON".to_owned()
             } else {
@@ -9686,33 +9597,15 @@ impl App {
                 entry.data_path,
                 entry.textures.len()
             );
-            let format_line = fit(&format_line, lw - 56.0, 0.74);
-            ui.text(&format_line, lx + 48.0, row_y + 29.5, 0.74, [0.48, 0.55, 0.62], screen);
+            ui.text(
+                &fit(&format_line, lw - 56.0, 0.74),
+                lx + 48.0,
+                row_y + 31.0,
+                0.74,
+                [0.48, 0.55, 0.62],
+                screen,
+            );
         }
-
-        let mut footer = if dialog.message.is_empty() {
-            let replacement_count = dialog
-                .slots
-                .iter()
-                .filter(|slot| slot.replacement.is_some())
-                .count();
-            format!(
-                "New mod: '{}'  |  category: {}  |  slots: {}/{} assigned",
-                dialog.mod_base_name,
-                dialog.category,
-                replacement_count,
-                dialog.slots.len()
-            )
-        } else {
-            dialog.message.clone()
-        };
-        let footer_color = if dialog.message.is_empty() {
-            [0.62, 0.72, 0.82]
-        } else {
-            [1.0, 0.72, 0.50]
-        };
-        footer = fit(&footer, layout.width - 32.0, 0.86);
-        ui.text(&footer, layout.x + 16.0, layout.y + layout.height - 54.0, 0.86, footer_color, screen);
 
         let (tx, ty, tw, th) = layout.toggle_rect;
         ui.rect(
@@ -9734,9 +9627,8 @@ impl App {
             (Some(profile), false) => format!("[ ] Install mod only (do not enable in {profile})"),
             (None, _) => "Install mod only (no FO4 profile to enable)".to_owned(),
         };
-        let toggle_text = fit(&toggle_text, tw - 14.0, 0.86);
         ui.text(
-            &toggle_text,
+            &fit(&toggle_text, tw - 14.0, 0.86),
             tx + 7.0,
             ty + 6.0,
             0.86,
@@ -9789,7 +9681,7 @@ impl App {
             },
             screen,
         );
-        ui.text("CANCEL", cx + 10.0, cy + 6.0, 0.92, [0.88, 0.92, 0.96], screen);
+        ui.text("CLEAR", cx + 16.0, cy + 6.0, 0.92, [0.88, 0.92, 0.96], screen);
     }
 
     fn build_ui(&self, state: &WindowState) -> Vec<UiVertex> {
@@ -9797,6 +9689,10 @@ impl App {
         let screen = (state.width, state.height);
         if self.workspace == Workspace::Mods {
             self.build_mods_ui(&mut ui, state, screen);
+            return ui.vertices;
+        }
+        if self.workspace == Workspace::Materials {
+            self.build_materials_workspace_ui(&mut ui, state, screen);
             return ui.vertices;
         }
         let count = self.session.slider_count();
@@ -9814,7 +9710,7 @@ impl App {
             dirty_mark,
             self.project_dir.display()
         );
-        let title_chars = (((state.width - WORKSPACE_TITLE_X - 150.0) / 7.2).floor() as usize).max(18);
+        let title_chars = (((state.width - WORKSPACE_TITLE_X - 185.0) / 8.4).floor() as usize).max(18);
         let shown_title: String = project_title.chars().take(title_chars).collect();
         ui.text(
             &shown_title,
@@ -11033,7 +10929,6 @@ impl App {
                 .collect();
             ui.text(&note, x + 16.0, y + 118.0, 0.95, [0.55, 0.62, 0.68], screen);
         }
-        self.build_material_dialog_ui(&mut ui, state, screen);
         ui.font_scale = 1.0;
         ui.vertices
     }
@@ -11257,7 +11152,6 @@ impl ApplicationHandler for App {
                 && self.fomod_dialog.is_none()
                 && self.mod_drag.is_none()
                 && self.nexus_dialog.is_none()
-                && self.material_dialog.is_none()
                 && self.mod_context.is_none()
                 && self.profile_context.is_none()
                 && self.mods_confirm.is_none()
@@ -11338,7 +11232,7 @@ impl App {
                             self.mods_sidebar_peek = true;
                         }
                     }
-                } else if !self.studio_sidebar_pinned {
+                } else if self.workspace == Workspace::Studio && !self.studio_sidebar_pinned {
                     if self.studio_sidebar_peek {
                         if cursor_x > STUDIO_SIDEBAR_WIDTH {
                             self.studio_sidebar_peek = false;
@@ -11412,12 +11306,6 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
-                    if self.material_dialog.is_some() {
-                        if button == MouseButton::Left {
-                            self.handle_material_dialog_click(x, y, state);
-                        }
-                        return;
-                    }
                     if self.nexus_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_nexus_click(x, y, state);
@@ -11458,6 +11346,11 @@ impl App {
                             } else if (STUDIO_TAB_X..STUDIO_TAB_X + STUDIO_TAB_W).contains(&x) {
                                 self.workspace = Workspace::Studio;
                                 self.menu_open = false;
+                            } else if (MATERIALS_TAB_X..MATERIALS_TAB_X + MATERIALS_TAB_W).contains(&x) {
+                                self.menu_open = false;
+                                if self.workspace != Workspace::Materials {
+                                    self.open_material_swap_dialog();
+                                }
                             } else if (MODS_TAB_X..MODS_TAB_X + MODS_TAB_W).contains(&x) {
                                 self.workspace = Workspace::Mods;
                                 if !self.mods_loaded {
@@ -11482,6 +11375,12 @@ impl App {
                         }
                     } else if self.menu_open {
                         self.menu_open = false;
+                    }
+                    if self.workspace == Workspace::Materials {
+                        if button == MouseButton::Left {
+                            self.handle_material_dialog_click(x, y, state);
+                        }
+                        return;
                     }
                     if self.workspace == Workspace::Mods && self.profile_context.is_some() {
                         self.handle_profile_context_click(x, y, state.width, state.height);
@@ -11892,7 +11791,7 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
-                if self.material_dialog.is_some() {
+                if self.workspace == Workspace::Materials {
                     let layout = material_dialog_layout(state.width, state.height);
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
@@ -12043,8 +11942,39 @@ impl App {
                     }
                     return;
                 }
-                if self.material_dialog.is_some() {
-                    self.handle_material_dialog_key(&key, state);
+                if self.workspace == Workspace::Materials {
+                    if self.menu_open {
+                        if matches!(&key, Key::Named(NamedKey::Escape)) {
+                            self.menu_open = false;
+                        }
+                        return;
+                    }
+                    if self.modifiers.control_key() {
+                        let lower = match &key {
+                            Key::Character(text) => text.to_ascii_lowercase(),
+                            _ => String::new(),
+                        };
+                        match lower.as_str() {
+                            "q" => self.request_quit(),
+                            "m" => {
+                                self.open_material_swap_dialog();
+                            }
+                            "1" => {
+                                self.workspace = Workspace::Mods;
+                                if !self.mods_loaded {
+                                    self.refresh_mods();
+                                }
+                            }
+                            "2" => self.workspace = Workspace::Studio,
+                            _ => {}
+                        }
+                        return;
+                    }
+                    if self.material_dialog.is_some() {
+                        self.handle_material_dialog_key(&key, state);
+                    } else if matches!(&key, Key::Named(NamedKey::Escape)) {
+                        self.workspace = Workspace::Studio;
+                    }
                     return;
                 }
                 if self.nexus_dialog.is_some() {
@@ -13319,8 +13249,9 @@ fn main() {
     let start_workspace = match args.start_workspace.to_ascii_lowercase().as_str() {
         "studio" => Workspace::Studio,
         "mods" => Workspace::Mods,
+        "materials" => Workspace::Materials,
         other => {
-            eprintln!("invalid --start-workspace '{other}' (use studio or mods)");
+            eprintln!("invalid --start-workspace '{other}' (use mods, studio or materials)");
             std::process::exit(2);
         }
     };
@@ -13599,6 +13530,11 @@ fn main() {
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
+    } else if app.workspace == Workspace::Materials {
+        app.ensure_profiles_loaded();
+        if app.material_dialog.is_none() {
+            app.open_material_swap_dialog();
+        }
     } else {
         app.ensure_profiles_loaded();
     }
@@ -13895,16 +13831,18 @@ mod tests {
     fn material_dialog_layout_fits_small_and_large_windows() {
         for (width, height) in [(640.0, 480.0), (1280.0, 800.0)] {
             let layout = material_dialog_layout(width, height);
-            assert!(layout.x >= 0.0 && layout.y >= 0.0);
+            assert!(layout.x >= 0.0 && layout.width > 0.0);
             assert!(layout.x + layout.width <= width + 0.01);
-            assert!(layout.y + layout.height <= height + 0.01);
             assert!(layout.slots_rows >= 1 && layout.library_rows >= 1);
             assert!(
                 layout.slots_rect.0 + layout.slots_rect.2
                     <= layout.filter_rect.0 + 0.01
             );
+            assert!(layout.slots_rect.1 + layout.slots_rect.3 <= height);
+            assert!(layout.library_rect.1 + layout.library_rect.3 <= height);
             assert!(layout.apply_rect.0 >= layout.toggle_rect.0 + layout.toggle_rect.2 - 0.01);
             assert!(layout.cancel_rect.0 + layout.cancel_rect.2 <= layout.x + layout.width);
+            assert!(layout.apply_rect.1 + layout.apply_rect.3 <= height);
         }
     }
 
