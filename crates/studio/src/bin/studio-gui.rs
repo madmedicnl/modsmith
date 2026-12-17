@@ -601,6 +601,39 @@ struct ModContextMenu {
     category_submenu: bool,
 }
 
+#[derive(Clone)]
+struct ModDragState {
+    mod_id: String,
+    mod_name: String,
+    category: String,
+    start_y: f32,
+    pointer_x: f32,
+    pointer_y: f32,
+    dragging: bool,
+}
+
+fn reorder_in_category(
+    list: &[String],
+    drag_id: &str,
+    target_id: &str,
+    after: bool,
+) -> Option<Vec<String>> {
+    if drag_id == target_id {
+        return None;
+    }
+    let from = list.iter().position(|id| id == drag_id)?;
+    let mut reordered = list.to_vec();
+    let item = reordered.remove(from);
+    let target_position = reordered.iter().position(|id| id == target_id)?;
+    let insert = if after {
+        target_position + 1
+    } else {
+        target_position
+    };
+    reordered.insert(insert, item);
+    Some(reordered)
+}
+
 struct ProfileContextMenu {
     profile_name: String,
     x: f32,
@@ -845,7 +878,7 @@ struct CollectionsLayout {
     field: (f32, f32, f32, f32),
     optional: (f32, f32, f32, f32),
     install: (f32, f32, f32, f32),
-    actions: [(f32, f32, f32, f32); 3],
+    actions: [(f32, f32, f32, f32); 4],
     list_top: f32,
     row_height: f32,
     max_rows: usize,
@@ -878,12 +911,13 @@ fn collections_layout(state_width: f32, state_height: f32) -> CollectionsLayout 
         24.0,
     );
     let gap = 6.0;
-    let action_width = ((width - 32.0 - 2.0 * gap) / 3.0).max(40.0);
+    let action_width = ((width - 32.0 - 3.0 * gap) / 4.0).max(40.0);
     let action_y = y + height - 42.0;
     let actions = [
         (x + 16.0, action_y, action_width, 24.0),
         (x + 16.0 + action_width + gap, action_y, action_width, 24.0),
         (x + 16.0 + 2.0 * (action_width + gap), action_y, action_width, 24.0),
+        (x + 16.0 + 3.0 * (action_width + gap), action_y, action_width, 24.0),
     ];
     let list_top = y + 208.0;
     let row_height = 20.0;
@@ -2038,6 +2072,7 @@ struct App {
     nexus_usage: Option<NexusUsage>,
     nexus_user: Option<String>,
     mod_context: Option<ModContextMenu>,
+    mod_drag: Option<ModDragState>,
     profile_context: Option<ProfileContextMenu>,
     play_in_progress: Option<String>,
     play_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
@@ -2431,12 +2466,14 @@ impl App {
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod name selects,".to_owned(),
-            "    click the [x] checkbox to enable/disable; right-click a mod for actions; hovering the mod list".to_owned(),
-            "    briefly shows the controls tooltip (2 seconds).".to_owned(),
+            "    click the [x] checkbox to enable/disable; drag an enabled mod row up/down within its category to".to_owned(),
+            "    reorder load order (green drop line, Esc cancels); right-click a mod for actions; hovering the".to_owned(),
+            "    mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
             "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections;".to_owned(),
             "    View: Cat/Order toggles category grouping vs load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
             "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional;".to_owned(),
-            "      click a download to select, Import selected / Delete selected (confirm), wheel scrolls, Esc closes.".to_owned(),
+            "      Check (dry-run) inspects collection without downloading; click a download to select,".to_owned(),
+            "      Import selected / Delete selected (confirm), Refresh, wheel scrolls, Esc closes.".to_owned(),
             "    Right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
             "  Sidebar pin: click 'P' in the top-right corner of the sidebar to pin/unpin it;".to_owned(),
@@ -3097,11 +3134,71 @@ impl App {
             self.refresh_collections_data();
             let message = match result {
                 Ok(message) => message,
-                Err(error) => format!("collection install failed: {error}"),
+                Err(error) => format!("collection task failed: {error}"),
             };
             self.mods_status = message.clone();
             self.collections_message = message;
         }
+    }
+
+    fn start_collection_preview(&mut self) {
+        if self.collections_busy {
+            self.collections_message =
+                "wait for the current collection task to finish".to_owned();
+            return;
+        }
+        let Some(slug) = collection_slug_from_input(&self.collections_slug) else {
+            self.collections_message =
+                "enter a collection slug or Nexus collection URL first".to_owned();
+            return;
+        };
+        let Some(profile) = self.profiles.get(self.selected_profile).cloned() else {
+            self.collections_message = "no profile selected".to_owned();
+            return;
+        };
+        let domain = modsmith_core::games::nexus_domain(&profile.game).map(str::to_owned);
+        let include_optional = self.collections_optional;
+        self.collections_busy = true;
+        self.collections_message = format!(
+            "checking collection '{slug}' (dry-run, no downloads)..."
+        );
+        self.mods_status = self.collections_message.clone();
+        let slot = self.collections_result.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let client = NexusClient::from_config().map_err(|error| error.to_string())?;
+                let info = collections::inspect_collection(
+                    &client,
+                    &slug,
+                    domain.as_deref(),
+                    None,
+                )
+                .map_err(|error| error.to_string())?;
+                let total = info.mod_files.len();
+                let optional = info.mod_files.iter().filter(|file| file.optional).count();
+                let required = total.saturating_sub(optional);
+                let would_process = if include_optional { total } else { required };
+                Ok(format!(
+                    "check '{}' ({}) r{}: {} mod file(s) ({} required, {} optional); install would process {} mod(s){} into profile '{}' -- press Install to download",
+                    info.collection.name,
+                    info.collection.slug,
+                    info.revision_number,
+                    total,
+                    required,
+                    optional,
+                    would_process,
+                    if include_optional {
+                        " (optional included)"
+                    } else {
+                        ""
+                    },
+                    profile.name
+                ))
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
     }
 
     fn start_collection_install(&mut self) {
@@ -3214,17 +3311,21 @@ impl App {
             self.collections_optional = !self.collections_optional;
             return;
         }
-        if hit_rect(x, y, layout.actions[2]) {
+        if hit_rect(x, y, layout.actions[0]) {
+            self.start_collection_preview();
+            return;
+        }
+        if hit_rect(x, y, layout.actions[3]) {
             self.refresh_mods();
             self.refresh_collections_data();
             self.collections_message = "downloads refreshed".to_owned();
             self.mods_status = self.collections_message.clone();
             return;
         }
-        if hit_rect(x, y, layout.actions[0]) {
+        if hit_rect(x, y, layout.actions[1]) {
             if self.collections_busy {
                 self.collections_message =
-                    "wait for the collection install to finish".to_owned();
+                    "wait for the collection task to finish".to_owned();
                 return;
             }
             if let Some(index) = self.collections_selected_download
@@ -3238,10 +3339,10 @@ impl App {
             }
             return;
         }
-        if hit_rect(x, y, layout.actions[1]) {
+        if hit_rect(x, y, layout.actions[2]) {
             if self.collections_busy {
                 self.collections_message =
-                    "wait for the collection install to finish".to_owned();
+                    "wait for the collection task to finish".to_owned();
                 return;
             }
             if let Some(index) = self.collections_selected_download
@@ -3850,6 +3951,117 @@ impl App {
         self.mods_status = match result {
             Ok(message) => message,
             Err(error) => format!("move failed: {error}"),
+        };
+    }
+
+    fn finish_mod_drag(&mut self, state: &WindowState) {
+        let Some(drag) = self.mod_drag.take() else {
+            return;
+        };
+        if !drag.dragging {
+            return;
+        }
+        let rows_list = self.mods_display_rows();
+        let list_top = self.mods_list_top(state.width);
+        let row_height = self.mod_row_height();
+        let visible = ((state.height - list_top - 34.0) / row_height)
+            .floor()
+            .max(1.0) as usize;
+        if drag.pointer_y < list_top
+            || drag.pointer_y > list_top + visible as f32 * row_height
+        {
+            self.mods_status = format!(
+                "drag of '{}' cancelled (dropped outside the load-order list)",
+                drag.mod_name
+            );
+            return;
+        }
+        let row = ((drag.pointer_y - list_top) / row_height).floor() as usize;
+        let index = self.mod_scroll + row;
+        let target = match rows_list.get(index) {
+            Some(ModsRow::Mod {
+                record,
+                enabled: true,
+                ..
+            }) if record.id != drag.mod_id
+                && loadorder::category_label(record.category.as_deref()) == drag.category =>
+            {
+                let row_top = list_top + row as f32 * row_height;
+                Some((
+                    record.id.clone(),
+                    record.name.clone(),
+                    drag.pointer_y > row_top + row_height * 0.5,
+                ))
+            }
+            _ => None,
+        };
+        let Some((target_id, target_name, after)) = target else {
+            self.mods_status = format!(
+                "drop '{}' on an enabled mod in '{}' to reorder load order",
+                drag.mod_name, drag.category
+            );
+            return;
+        };
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.mods_status = "no profile selected".to_owned();
+            return;
+        };
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let mut profile = store
+                .load_profile(&profile_name)
+                .map_err(|error| error.to_string())?;
+            if !profile.mods.iter().any(|id| id == &drag.mod_id) {
+                return Err("only enabled mods can be reordered".to_owned());
+            }
+            let records: BTreeMap<String, ModRecord> = store
+                .list_mods()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(|record| (record.id.clone(), record))
+                .collect();
+            let category_of = |id: &str| records.get(id).and_then(|record| record.category.clone());
+            let ordered = loadorder::sort_mod_ids(&profile.mods, category_of);
+            let same_category: Vec<String> = ordered
+                .into_iter()
+                .filter(|id| {
+                    loadorder::category_label(
+                        records
+                            .get(id)
+                            .and_then(|record| record.category.as_deref()),
+                    ) == drag.category
+                })
+                .collect();
+            let reordered =
+                reorder_in_category(&same_category, &drag.mod_id, &target_id, after)
+                    .ok_or_else(|| format!("could not find both mods in '{}'", drag.category))?;
+            let mut iter = reordered.into_iter();
+            for id in &mut profile.mods {
+                let same = records
+                    .get(id)
+                    .map(|record| {
+                        loadorder::category_label(record.category.as_deref()) == drag.category
+                    })
+                    .unwrap_or(false);
+                if same && let Some(next) = iter.next() {
+                    *id = next;
+                }
+            }
+            store
+                .save_profile(&profile)
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "moved '{}' {} '{}' in load order ({})",
+                drag.mod_name,
+                if after { "after" } else { "before" },
+                target_name,
+                drag.category
+            ))
+        })();
+        self.refresh_mods();
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("reorder failed: {error}"),
         };
     }
 
@@ -5918,6 +6130,55 @@ impl App {
             let game_note = self.profiles.get(self.selected_profile).map(|p| p.game.as_str()).unwrap_or("");
             ui.text(&format!("no mods for game '{}' in the store", game_note), mods_panel + 16.0, list_top, 1.05, [0.65, 0.72, 0.80], screen);
         }
+        if let Some(drag) = &self.mod_drag
+            && drag.dragging
+        {
+            if drag.pointer_y >= list_top
+                && drag.pointer_y <= list_top + visible as f32 * mod_row_height
+            {
+                let row = ((drag.pointer_y - list_top) / mod_row_height).floor() as usize;
+                let index = self.mod_scroll + row;
+                if let Some(ModsRow::Mod {
+                    record,
+                    enabled: true,
+                    ..
+                }) = rows_list.get(index)
+                    && record.id != drag.mod_id
+                    && loadorder::category_label(record.category.as_deref()) == drag.category
+                {
+                    let row_top = list_top + row as f32 * mod_row_height;
+                    let after = drag.pointer_y > row_top + mod_row_height * 0.5;
+                    let line_y = if after {
+                        row_top + mod_row_height - 2.0
+                    } else {
+                        row_top
+                    };
+                    ui.rect(
+                        mods_panel + 8.0,
+                        line_y,
+                        state.width - mods_panel - 16.0,
+                        3.0,
+                        [0.55, 0.90, 0.65],
+                        screen,
+                    );
+                }
+            }
+            let ghost = format!("Drag '{}' within {}", drag.mod_name, drag.category);
+            let scale = 0.95f32;
+            let char_w = scale * 12.0 * 0.6;
+            let max_chars = (((state.width - 44.0) / char_w).floor() as usize).max(16);
+            let shown: String = ghost.chars().take(max_chars).collect();
+            let ghost_width = shown.chars().count() as f32 * char_w + 20.0;
+            let gx = (drag.pointer_x + 12.0)
+                .clamp(8.0, (state.width - ghost_width - 8.0).max(8.0));
+            let gy = (drag.pointer_y + 18.0).clamp(
+                8.0,
+                (state.height - 34.0 - 24.0).max(8.0),
+            );
+            ui.rect(gx - 1.0, gy - 1.0, ghost_width + 2.0, 26.0, [0.38, 0.62, 0.46], screen);
+            ui.rect(gx, gy, ghost_width, 24.0, [0.07, 0.11, 0.09], screen);
+            ui.text(&shown, gx + 8.0, gy + 6.0, scale, [0.88, 0.98, 0.90], screen);
+        }
         if self.mods_tooltip_hovering
             && let Some(until) = self.mods_tooltip_until
             && Instant::now() < until
@@ -6331,10 +6592,10 @@ impl App {
                     );
                 }
             }
-            let action_labels = if layout.actions[0].2 < 110.0 {
-                ["Import", "Delete...", "Refresh"]
+            let action_labels = if layout.actions[0].2 < 100.0 {
+                ["Check", "Import", "Delete...", "Refresh"]
             } else {
-                ["Import selected", "Delete selected...", "Refresh"]
+                ["Check (dry-run)", "Import selected", "Delete selected...", "Refresh"]
             };
             for (index, rect) in layout.actions.iter().enumerate() {
                 ui.rect(
@@ -6342,8 +6603,10 @@ impl App {
                     rect.1,
                     rect.2,
                     rect.3,
-                    if index == 1 {
+                    if index == 2 {
                         [0.25, 0.14, 0.14]
+                    } else if index == 0 {
+                        [0.14, 0.24, 0.30]
                     } else {
                         [0.14, 0.19, 0.25]
                     },
@@ -6358,8 +6621,10 @@ impl App {
                     rect.0 + 6.0,
                     rect.1 + 6.0,
                     1.0,
-                    if index == 1 {
+                    if index == 2 {
                         [0.98, 0.78, 0.74]
+                    } else if index == 0 {
+                        [0.78, 0.92, 0.98]
                     } else {
                         [0.90, 0.94, 0.97]
                     },
@@ -7725,6 +7990,7 @@ impl ApplicationHandler for App {
                 && self.import_dialog.is_none()
                 && self.preset_dialog.is_none()
                 && self.fomod_dialog.is_none()
+                && self.mod_drag.is_none()
                 && self.mod_context.is_none()
                 && self.profile_context.is_none()
                 && self.mods_confirm.is_none()
@@ -7786,6 +8052,15 @@ impl App {
                 let previous = self.cursor;
                 self.cursor = position;
                 let cursor_x = position.x as f32;
+                if self.workspace == Workspace::Mods
+                    && let Some(drag) = self.mod_drag.as_mut()
+                {
+                    drag.pointer_x = position.x as f32;
+                    drag.pointer_y = position.y as f32;
+                    if (drag.pointer_y - drag.start_y).abs() > 5.0 {
+                        drag.dragging = true;
+                    }
+                }
                 if self.workspace == Workspace::Mods {
                     if !self.mods_sidebar_pinned {
                         if self.mods_sidebar_peek {
@@ -7845,6 +8120,15 @@ impl App {
                 }
             }
             WindowEvent::MouseInput { state: button_state, button, .. } => {
+                if button_state == ElementState::Released && self.mod_drag.is_some() {
+                    if button == MouseButton::Left {
+                        let st = &*state;
+                        self.finish_mod_drag(st);
+                    } else {
+                        self.mod_drag = None;
+                    }
+                    return;
+                }
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
@@ -8051,18 +8335,32 @@ impl App {
                                 let index = self.mod_scroll + row;
                                 let rows_list = self.mods_display_rows();
                                 match rows_list.get(index) {
-                                    Some(ModsRow::Mod { record, .. }) => {
+                                    Some(ModsRow::Mod { record, enabled, .. }) => {
                                         let mod_id = record.id.clone();
                                         let mod_name = record.name.clone();
+                                        let drag_enabled = *enabled;
+                                        let category = loadorder::category_label(record.category.as_deref()).to_owned();
                                         let panel = self.mods_sidebar_width();
                                         self.selected_mod = Some(mod_id.clone());
                                         if mod_checkbox_hit(x, panel) {
                                             self.toggle_mod(&mod_id);
                                         } else {
                                             self.mods_status = format!(
-                                                "selected mod '{}' ({}) -- click [x] to toggle, right-click for actions",
+                                                "selected mod '{}' ({}) -- click [x] to toggle, drag to reorder, right-click for actions",
                                                 mod_name, mod_id
                                             );
+                                            if drag_enabled {
+                                                self.mods_tooltip_until = None;
+                                                self.mod_drag = Some(ModDragState {
+                                                    mod_id,
+                                                    mod_name,
+                                                    category,
+                                                    start_y: y,
+                                                    pointer_x: x,
+                                                    pointer_y: y,
+                                                    dragging: false,
+                                                });
+                                            }
                                         }
                                     }
                                     Some(ModsRow::Header { category, .. }) => {
@@ -8745,7 +9043,10 @@ impl App {
                     }
                     match &key {
                         Key::Named(NamedKey::Escape) => {
-                            if self.profile_context.is_some() || self.mod_context.is_some() {
+                            if self.mod_drag.is_some() {
+                                self.mod_drag = None;
+                                self.mods_status = "mod drag cancelled".to_owned();
+                            } else if self.profile_context.is_some() || self.mod_context.is_some() {
                                 self.profile_context = None;
                                 self.mod_context = None;
                             } else {
@@ -9603,6 +9904,7 @@ fn main() {
         nexus_usage,
         nexus_user: None,
         mod_context: None,
+        mod_drag: None,
         profile_context: None,
         play_in_progress: None,
         play_result: std::sync::Arc::new(Mutex::new(None)),
@@ -9839,6 +10141,29 @@ mod tests {
             &[("Demo Width", 40.0), ("Demo Lift", 30.0), ("Demo Body Depth", 25.0)],
         )];
         assert_eq!(choose_mannequin_preset(&demo, &demo_presets, Some("Demo Preset"), None), None);
+    }
+
+    #[test]
+    fn reorder_in_category_moves_before_and_after() {
+        let list = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()];
+        assert_eq!(
+            reorder_in_category(&list, "A", "C", false).unwrap(),
+            vec!["B".to_owned(), "A".to_owned(), "C".to_owned()]
+        );
+        assert_eq!(
+            reorder_in_category(&list, "A", "C", true).unwrap(),
+            vec!["B".to_owned(), "C".to_owned(), "A".to_owned()]
+        );
+        assert_eq!(
+            reorder_in_category(&list, "C", "A", false).unwrap(),
+            vec!["C".to_owned(), "A".to_owned(), "B".to_owned()]
+        );
+        assert_eq!(
+            reorder_in_category(&list, "C", "A", true).unwrap(),
+            vec!["A".to_owned(), "C".to_owned(), "B".to_owned()]
+        );
+        assert!(reorder_in_category(&list, "A", "A", true).is_none());
+        assert!(reorder_in_category(&list, "A", "X", true).is_none());
     }
 
     #[test]

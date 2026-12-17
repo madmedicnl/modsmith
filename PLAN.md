@@ -502,8 +502,16 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Fix: `camera_aspect = state.width / state.height` (volle venster, gelijke pixel-schaal x/y), `panel_shift_ndc = sidebar_width / width` (clamped) voor de verschuiving naar het midden van het rechter viewport. `paint_at_cursor`, selectie-outline en box-select gebruiken dezelfde MVP en blijven dus uitgelijnd.
 - Live geverifieerd met CBBE Body + Ess en uitgeklapte zijbalk: verhoudingen kloppen; screenshot gecontroleerd. Docs/PLAN bijgewerkt; tests/clippy groen; GUI PID 123356.
 
+### Fase 4 — resultaten (deel 67: Mods drag-and-drop load order + collectie Check/dry-run)
+- Mods-lijst: drag-and-drop voor ingeschakelde mods binnen dezelfde categorie. `ModDragState` start bij muisindruk op een modregel (niet op `[x]`), activeert na >5px verticale beweging, toont bij het slepen een groene insertielijn vóór/ná de doelmod en een ghost-label; bij loslaten herordent `finish_mod_drag` de same-category volgorde in `profile.mods` via `reorder_in_category` (pure helper met unittest) en slaat het profiel op; ongeldige drop (andere categorie/disabled/buiten lijst) of `Esc` annuleert met statusmelding. `about_to_wait`-tooltip wordt tijdens slepen onderdrukt.
+- Collections-dialoog: knoppenrij uitgebreid naar 4 (`Check (dry-run)`, `Import selected`, `Delete selected...`, `Refresh`, responsief/afgekapt). `Check (dry-run)` start `start_collection_preview`: achtergrondthread roept `collections::inspect_collection` (geen downloads/install) via Nexus-client met game-domein van het geselecteerde profiel; meldt naam/slug/revisie, required/optional mod-bestanden en hoeveel er met Optional aan/uit verwerkt zouden worden. Foutmelding in poll veralgemeend naar `collection task failed`.
+- Help/docs bijgewerkt. Backlog-item genoteerd: **Material swap voor beginners** (eenvoudige GUI voor materiaal-/swap-wissels met previews en 1-klik toepassen, plus headless CLI-equivalent) — gepland na afronden Mods/Studio.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
+
+### Backlog — geplande features
+- **Material swap (beginnersvriendelijk)**: eenvoudige GUI waarmee je materialen/swaps kunt wisselen zonder NIF/plugin-kennis (materiaalbibliotheek/scans, duidelijke previews per slot, 1-klik toepassen op outfit/wapen, automatisch plugin/record of BGSM/Material-swap koppeling waar nodig), met CLI/JSON-equivalent voor agents. Gepland na het afronden van de Mods-workspace en de resterende Studio-taken.
 
 ## 6. Risico's
 
