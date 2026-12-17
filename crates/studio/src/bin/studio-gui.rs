@@ -5,6 +5,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use clap::Parser;
 use glam::{Mat4, Vec3, Vec4};
+use modsmith_core::store::Store;
 use modsmith_studio::assets::AssetResolver;
 use modsmith_studio::dds;
 use modsmith_studio::morph::MorphSession;
@@ -332,6 +333,7 @@ enum MenuAction {
     Open,
     SaveProject,
     SaveProjectAs,
+    BuildMod,
     ExportNif,
     SavePreset,
     SavePresetAs,
@@ -342,10 +344,11 @@ enum MenuAction {
 }
 
 impl MenuAction {
-    const ALL: [MenuAction; 10] = [
+    const ALL: [MenuAction; 11] = [
         MenuAction::Open,
         MenuAction::SaveProject,
         MenuAction::SaveProjectAs,
+        MenuAction::BuildMod,
         MenuAction::ExportNif,
         MenuAction::SavePreset,
         MenuAction::SavePresetAs,
@@ -360,6 +363,7 @@ impl MenuAction {
             MenuAction::Open => "Open...  (Ctrl+O)",
             MenuAction::SaveProject => "Save Project  (Ctrl+S)",
             MenuAction::SaveProjectAs => "Save Project As...  (Ctrl+Shift+S)",
+            MenuAction::BuildMod => "Build Mod...  (Ctrl+B)",
             MenuAction::ExportNif => "Export NIF...  (Ctrl+E)",
             MenuAction::SavePreset => "Save Preset",
             MenuAction::SavePresetAs => "Save Preset As...",
@@ -384,6 +388,89 @@ struct Prompt {
     hint: String,
     value: String,
     action: PromptAction,
+}
+
+struct BuildDialog {
+    selected: usize,
+    mod_name: String,
+    craft_name: String,
+    first_person: String,
+    profile: String,
+    bundle_textures: bool,
+    message: String,
+}
+
+const BUILD_FIELD_COUNT: usize = 7;
+
+impl BuildDialog {
+    fn field_label(index: usize) -> &'static str {
+        match index {
+            0 => "Mod name (store)",
+            1 => "Craftable item name (blank = asset-only mod)",
+            2 => "First-person NIF path (optional; morphed with current preset)",
+            3 => "Profile to enable (optional)",
+            4 => "Bundle textures from texture-dir/BA2",
+            5 => "BUILD MOD",
+            _ => "CANCEL",
+        }
+    }
+}
+
+fn safe_plugin_name(display: &str) -> String {
+    let mut base = String::new();
+    for ch in display.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_') {
+            base.push(ch);
+        } else if !base.ends_with('_') {
+            base.push('_');
+        }
+    }
+    let base = base.trim_matches(|c| c == '.' || c == '_');
+    let base = if base.is_empty() { "CraftedClothing" } else { base };
+    let base: String = base.chars().take(60).collect();
+    format!("{base}.esl")
+}
+
+fn collect_files_recursive(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_recursive(root, &path, out);
+        } else if path.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(
+                rel.components()
+                    .map(|component| component.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            );
+        }
+    }
+}
+
+fn tri_data_relative_path(output_path: &str, output_file: &str) -> String {
+    let base = output_file
+        .trim_end_matches(".nif")
+        .trim_end_matches(".NIF");
+    let normalized = output_path.trim_matches('/').replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let rel_dir = if let Some(rest) = lower.strip_prefix("meshes/") {
+        normalized[normalized.len() - rest.len()..].to_owned()
+    } else if lower == "meshes" {
+        String::new()
+    } else {
+        normalized
+    };
+    let rel = if rel_dir.is_empty() {
+        format!("{base}.tri")
+    } else {
+        format!("{rel_dir}/{base}.tri")
+    };
+    rel.replace('/', "\\")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1145,6 +1232,7 @@ struct App {
     confirm_quit_open: bool,
     controls_open: bool,
     controls_scroll: usize,
+    build_dialog: Option<BuildDialog>,
 }
 
 impl App {
@@ -1506,7 +1594,7 @@ impl App {
             format!("  File menu: click 'File'. Save preset [{}]  Next preset [{}]  Reset sliders [{}]", st.save_preset, st.next_preset, st.reset_sliders),
             format!("  Undo [{}]  Redo [{}]  Toggle mannequin body [{}]  Front view/camera reset [{}]", st.undo, st.redo, st.toggle_body, st.camera_reset),
             format!("  Toggle big/small weights [{}];  Tab cycles modes: Sliders -> Edit -> Weights", st.toggle_variant),
-            "  Ctrl+O Open project, Ctrl+S Save project, Ctrl+Shift+S Save project as, Ctrl+E Export NIF".to_owned(),
+            "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+E Export NIF".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             String::new(),
@@ -1642,6 +1730,290 @@ impl App {
         }
     }
 
+    fn do_build_mod(&self) -> Result<String, String> {
+        let dialog = self
+            .build_dialog
+            .as_ref()
+            .ok_or_else(|| "no build dialog open".to_owned())?;
+        let mod_name = dialog.mod_name.trim().to_owned();
+        if mod_name.is_empty() {
+            return Err("mod name is empty".to_owned());
+        }
+        let craft_name = dialog.craft_name.trim().to_owned();
+        let set = self.session.set().clone();
+        let normalized_output = set.output_path.replace('\\', "/");
+        let output_path = normalized_output.trim_matches('/').to_owned();
+        let path_under_meshes = output_path
+            .get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case("meshes/"))
+            || output_path.eq_ignore_ascii_case("meshes");
+        if !craft_name.is_empty() && !path_under_meshes {
+            return Err(format!(
+                "craftable item requires OutputPath under Meshes/ (got '{}')",
+                set.output_path
+            ));
+        }
+        if let Some(parent) = Path::new(&output_path).components().find(|c| c.as_os_str() == "..") {
+            let _ = parent;
+            return Err(format!("invalid OutputPath '{}'", set.output_path));
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "modsmith-gui-build-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let staged_root = temp_dir.join("staged");
+        std::fs::create_dir_all(&staged_root).map_err(|e| e.to_string())?;
+        let cleanup = |temp: &Path| {
+            let _ = std::fs::remove_dir_all(temp);
+        };
+        let base_nif = temp_dir.join("base.nif");
+        if let Err(error) = self.session.write_base_nif(&base_nif) {
+            cleanup(&temp_dir);
+            return Err(format!("staging edited base NIF failed: {error}"));
+        }
+        let variants: Vec<(bool, String)> = if set.gen_weights {
+            vec![
+                (false, modsmith_studio::morph::output_nif_name_variant(&set, false)),
+                (true, modsmith_studio::morph::output_nif_name_variant(&set, true)),
+            ]
+        } else {
+            vec![(false, modsmith_studio::morph::output_nif_name(&set))]
+        };
+        let output_dir = staged_root.join(&output_path);
+        if let Err(error) = std::fs::create_dir_all(&output_dir) {
+            cleanup(&temp_dir);
+            return Err(error.to_string());
+        }
+        let tri_meta = if set.prevent_morph_file {
+            None
+        } else {
+            Some(tri_data_relative_path(&set.output_path, &set.output_file))
+        };
+        let meshes_big = self.session.morphed_meshes();
+        let meshes_small = if set.gen_weights {
+            Some(self.session.morphed_meshes_small())
+        } else {
+            None
+        };
+        let empty_zaps = BTreeMap::new();
+        let zaps_big = if self.mode == Mode::Edit {
+            empty_zaps.clone()
+        } else {
+            self.session.zapped_indices(false)
+        };
+        let zaps_small = if set.gen_weights {
+            if self.mode == Mode::Edit {
+                empty_zaps.clone()
+            } else {
+                self.session.zapped_indices(true)
+            }
+        } else {
+            empty_zaps.clone()
+        };
+        for (small, filename) in &variants {
+            let dest = output_dir.join(filename);
+            let meshes = if *small {
+                meshes_small.as_ref().expect("small meshes")
+            } else {
+                &meshes_big
+            };
+            let zaps = if *small { &zaps_small } else { &zaps_big };
+            if let Err(error) = modsmith_studio::morph::write_morphed_nif_from_source(
+                &base_nif,
+                meshes,
+                &dest,
+                tri_meta.as_deref(),
+                zaps,
+            ) {
+                cleanup(&temp_dir);
+                return Err(format!("write built NIF failed: {error}"));
+            }
+        }
+        if !set.prevent_morph_file {
+            let tri_name = format!(
+                "{}.tri",
+                set.output_file
+                    .trim_end_matches(".nif")
+                    .trim_end_matches(".NIF")
+            );
+            if let Err(error) = self
+                .session
+                .tri_file_with_zaps(&zaps_big)
+                .write(&output_dir.join(&tri_name))
+            {
+                cleanup(&temp_dir);
+                return Err(format!("write TRI failed: {error}"));
+            }
+        }
+        let mut first_person_model: Option<String> = None;
+        let mut first_person_staged: Option<PathBuf> = None;
+        let fp_input = dialog.first_person.trim();
+        if !fp_input.is_empty() {
+            let fp_source = expand_path(fp_input);
+            if !fp_source.is_file() {
+                cleanup(&temp_dir);
+                return Err(format!("first-person NIF not found: {}", fp_source.display()));
+            }
+            let base_stem = set
+                .output_file
+                .trim_end_matches(".nif")
+                .trim_end_matches(".NIF");
+            let fp_name = format!("{base_stem}_1st.nif");
+            let fp_dest = output_dir.join(&fp_name);
+            if let Err(error) = modsmith_studio::morph::morph_first_person_nif(
+                &self.session,
+                false,
+                &fp_source,
+                &fp_dest,
+            ) {
+                cleanup(&temp_dir);
+                return Err(format!("first-person morph failed: {error}"));
+            }
+            let rel_dir_no_meshes = if output_path.eq_ignore_ascii_case("meshes") {
+                String::new()
+            } else if path_under_meshes {
+                output_path[7..].trim_matches('/').to_owned()
+            } else {
+                String::new()
+            };
+            first_person_model = Some(if rel_dir_no_meshes.is_empty() {
+                fp_name.clone()
+            } else {
+                format!("{rel_dir_no_meshes}/{fp_name}")
+            });
+            first_person_staged = Some(fp_dest);
+        }
+        let mut plugin_filename: Option<String> = None;
+        if !craft_name.is_empty() {
+            let filename = safe_plugin_name(&craft_name);
+            let rel_dir_no_meshes = if output_path.eq_ignore_ascii_case("meshes") {
+                String::new()
+            } else {
+                output_path[7..].trim_matches('/').to_owned()
+            };
+            let first_model = &variants[0].1;
+            let mesh_relative = if rel_dir_no_meshes.is_empty() {
+                first_model.clone()
+            } else {
+                format!("{rel_dir_no_meshes}/{first_model}")
+            };
+            let mut spec = modsmith_studio::plugin::ClothingPluginSpec::new(&craft_name, mesh_relative);
+            spec.first_person_male = first_person_model.clone();
+            spec.light = filename.to_ascii_lowercase().ends_with(".esl");
+            spec.author = Some("ModSmith".to_owned());
+            spec.description = Some("Craftable clothing generated by ModSmith Studio".to_owned());
+            let plugin_path = staged_root.join(&filename);
+            if let Err(error) = modsmith_studio::plugin::write_clothing_plugin(&plugin_path, &spec) {
+                cleanup(&temp_dir);
+                return Err(format!("plugin generation failed: {error}"));
+            }
+            plugin_filename = Some(filename);
+        }
+        if dialog.bundle_textures {
+            let mut search_dirs = self.args.texture_dirs.clone();
+            let mut ancestor = self.project_dir.clone();
+            for _ in 0..4 {
+                search_dirs.push(ancestor.clone());
+                let Some(parent) = ancestor.parent() else {
+                    break;
+                };
+                ancestor = parent.to_path_buf();
+            }
+            let big_nif = output_dir.join(&variants[0].1);
+            let mut sources = vec![big_nif];
+            if let Some(fp) = &first_person_staged {
+                sources.push(fp.clone());
+            }
+            for source in sources {
+                if let Err(error) = modsmith_studio::assets::bundle_nif_textures(
+                    &source,
+                    &staged_root,
+                    &search_dirs,
+                    &self.args.texture_ba2s,
+                ) {
+                    cleanup(&temp_dir);
+                    return Err(format!("texture bundling failed: {error}"));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        collect_files_recursive(&staged_root, &staged_root, &mut files);
+        files.sort();
+        if files.is_empty() {
+            cleanup(&temp_dir);
+            return Err("nothing was built".to_owned());
+        }
+        let zip_path = temp_dir.join("gui-build.zip");
+        let zip_result = (|| -> Result<(), String> {
+            let file = std::fs::File::create(&zip_path).map_err(|e| e.to_string())?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for rel in &files {
+                writer
+                    .start_file(format!("Data/{rel}"), options)
+                    .map_err(|e| e.to_string())?;
+                let mut source = std::fs::File::open(staged_root.join(rel)).map_err(|e| e.to_string())?;
+                std::io::copy(&mut source, &mut writer).map_err(|e| e.to_string())?;
+            }
+            writer.finish().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(error) = zip_result {
+            cleanup(&temp_dir);
+            return Err(format!("zip failed: {error}"));
+        }
+        let store = Store::open_default().map_err(|e| e.to_string())?;
+        let outcome = store
+            .add_archive(&zip_path, Some(&mod_name))
+            .map_err(|e| e.to_string())?;
+        let record = store
+            .set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))
+            .map_err(|e| e.to_string())?;
+        let mut enabled_note = String::new();
+        let profile = dialog.profile.trim();
+        if !profile.is_empty() {
+            if let Err(error) = store.enable_mod(profile, &record.id) {
+                cleanup(&temp_dir);
+                return Err(format!(
+                    "mod {} built, but enabling in profile '{}' failed: {}",
+                    record.id, profile, error
+                ));
+            }
+            enabled_note = format!(", enabled in profile '{profile}'");
+        }
+        cleanup(&temp_dir);
+        Ok(format!(
+            "built mod {} '{}' ({} file(s)){}{}",
+            record.id,
+            record.name,
+            files.len(),
+            plugin_filename
+                .as_ref()
+                .map(|name| format!(", plugin {name}"))
+                .unwrap_or_default(),
+            enabled_note
+        ))
+    }
+
+    fn execute_build_dialog(&mut self) {
+        match self.do_build_mod() {
+            Ok(message) => {
+                self.build_dialog = None;
+                self.status = message;
+            }
+            Err(error) => {
+                if let Some(dialog) = &mut self.build_dialog {
+                    dialog.message = error;
+                }
+            }
+        }
+    }
+
     fn texture_resolver(&self, project_dir: &Path) -> Option<AssetResolver> {
         let mut dirs = self.args.texture_dirs.clone();
         let mut ancestor = project_dir.to_path_buf();
@@ -1719,11 +2091,26 @@ impl App {
         };
     }
 
+    fn open_build_dialog(&mut self) {
+        let set_name = self.session.set().name.clone();
+        self.build_dialog = Some(BuildDialog {
+            selected: 0,
+            mod_name: format!("{set_name} Studio Mod"),
+            craft_name: set_name,
+            first_person: String::new(),
+            profile: String::new(),
+            bundle_textures: true,
+            message: String::new(),
+        });
+        self.menu_open = false;
+    }
+
     fn trigger_menu_action(&mut self, action: MenuAction, state: &mut WindowState) {
         match action {
             MenuAction::Open | MenuAction::SaveProjectAs | MenuAction::ExportNif | MenuAction::SavePresetAs => {
                 self.open_prompt(action);
             }
+            MenuAction::BuildMod => self.open_build_dialog(),
             MenuAction::SaveProject => self.save_project(),
             MenuAction::SavePreset => self.save_preset(None),
             MenuAction::Conform => self.conform_to_mannequin(state),
@@ -2915,6 +3302,92 @@ impl App {
                 screen,
             );
         }
+        if let Some(dialog) = &self.build_dialog {
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            let width = (state.width - 90.0).clamp(440.0, 760.0);
+            let height = 380.0f32;
+            let x = (state.width - width) * 0.5;
+            let y = (state.height - height) * 0.5;
+            ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            ui.text(
+                "Build Mod from current Slider/Edit state",
+                x + 16.0,
+                y + 12.0,
+                1.4,
+                [0.96, 0.96, 0.96],
+                screen,
+            );
+            ui.text(
+                "UP/DOWN FIELD   TYPE TO EDIT   ENTER NEXT/TOGGLE/BUILD   ESC CANCEL",
+                x + 16.0,
+                y + 34.0,
+                0.92,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
+            let row_height = 32.0f32;
+            for index in 0..BUILD_FIELD_COUNT {
+                let row_y = y + 58.0 + index as f32 * row_height;
+                let selected = dialog.selected == index;
+                if selected {
+                    ui.rect(
+                        x + 10.0,
+                        row_y - 2.0,
+                        width - 20.0,
+                        row_height - 3.0,
+                        [0.20, 0.26, 0.34],
+                        screen,
+                    );
+                }
+                let label: String = BuildDialog::field_label(index).chars().take(56).collect();
+                let label_color = if selected { [1.0, 0.92, 0.72] } else { [0.75, 0.82, 0.88] };
+                ui.text(&label, x + 18.0, row_y, 1.0, label_color, screen);
+                if index < 4 {
+                    let value = match index {
+                        0 => dialog.mod_name.clone(),
+                        1 => dialog.craft_name.clone(),
+                        2 => dialog.first_person.clone(),
+                        _ => dialog.profile.clone(),
+                    };
+                    let mut shown: String = value.chars().take(76).collect();
+                    if selected {
+                        shown.push('_');
+                    }
+                    ui.rect(
+                        x + 18.0,
+                        row_y + 12.0,
+                        width - 36.0,
+                        17.0,
+                        [0.055, 0.07, 0.09],
+                        screen,
+                    );
+                    ui.text(&shown, x + 22.0, row_y + 14.0, 0.95, [1.0, 0.94, 0.78], screen);
+                } else if index == 4 {
+                    let state_text = if dialog.bundle_textures { "on" } else { "off" };
+                    ui.text(
+                        &format!("[{}]", if dialog.bundle_textures { "x" } else { " " }),
+                        x + width - 100.0,
+                        row_y,
+                        1.05,
+                        [0.85, 0.92, 0.96],
+                        screen,
+                    );
+                    ui.text(
+                        state_text,
+                        x + width - 66.0,
+                        row_y,
+                        1.05,
+                        [0.85, 0.92, 0.96],
+                        screen,
+                    );
+                }
+            }
+            if !dialog.message.is_empty() {
+                let error_short: String = dialog.message.chars().take(100).collect();
+                ui.text(&error_short, x + 16.0, y + height - 24.0, 0.98, [1.0, 0.55, 0.42], screen);
+            }
+        }
         if self.confirm_quit_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
             let width = (state.width - 100.0).clamp(380.0, 560.0);
@@ -3200,7 +3673,7 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
-                    if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.controls_open {
+                    if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() {
                         return;
                     }
                     if button == MouseButton::Left {
@@ -3389,7 +3862,7 @@ impl App {
                     }
                     return;
                 }
-                if self.prompt.is_some() || self.settings_open || self.confirm_quit_open {
+                if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.build_dialog.is_some() {
                     return;
                 }
                 if self.cursor.x as f32 > PANEL_WIDTH {
@@ -3427,6 +3900,65 @@ impl App {
                         self.status = "quit cancelled".to_owned();
                     } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
                         event_loop.exit();
+                    }
+                    return;
+                }
+                if self.build_dialog.is_some() {
+                    let mut run_build = false;
+                    let mut cancel_build = false;
+                    if let Some(dialog) = &mut self.build_dialog {
+                        match &key {
+                            Key::Named(NamedKey::Escape) => cancel_build = true,
+                            Key::Named(NamedKey::ArrowUp) => {
+                                dialog.selected = dialog.selected.saturating_sub(1);
+                            }
+                            Key::Named(NamedKey::ArrowDown) => {
+                                dialog.selected = (dialog.selected + 1).min(BUILD_FIELD_COUNT - 1);
+                            }
+                            Key::Named(NamedKey::Enter) => match dialog.selected {
+                                0..=3 => dialog.selected += 1,
+                                4 => dialog.bundle_textures = !dialog.bundle_textures,
+                                5 => run_build = true,
+                                6 => cancel_build = true,
+                                _ => {}
+                            },
+                            Key::Named(NamedKey::Backspace) => match dialog.selected {
+                                0 => {
+                                    dialog.mod_name.pop();
+                                }
+                                1 => {
+                                    dialog.craft_name.pop();
+                                }
+                                2 => {
+                                    dialog.first_person.pop();
+                                }
+                                3 => {
+                                    dialog.profile.pop();
+                                }
+                                _ => {}
+                            },
+                            Key::Character(text)
+                                if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                            {
+                                match dialog.selected {
+                                    0 => dialog.mod_name.push_str(text),
+                                    1 => dialog.craft_name.push_str(text),
+                                    2 => dialog.first_person.push_str(text),
+                                    3 => dialog.profile.push_str(text),
+                                    4 if text == " " => {
+                                        dialog.bundle_textures = !dialog.bundle_textures;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if cancel_build {
+                        self.build_dialog = None;
+                        self.status = "build cancelled".to_owned();
+                    } else if run_build {
+                        self.execute_build_dialog();
                     }
                     return;
                 }
@@ -3547,6 +4079,10 @@ impl App {
                             } else {
                                 self.save_project();
                             }
+                            return;
+                        }
+                        "b" => {
+                            self.open_build_dialog();
                             return;
                         }
                         "e" => {
@@ -4207,6 +4743,7 @@ fn main() {
         confirm_quit_open: false,
         controls_open: false,
         controls_scroll: 0,
+        build_dialog: None,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");

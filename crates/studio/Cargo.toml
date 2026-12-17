@@ -25,11 +25,13 @@ png = "0.18"
 roxmltree = "0.20"
 ab_glyph = "0.2"
 ba2 = "3"
+modsmith-core = { path = "../core" }
 esl-writer = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 wgpu = "27"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 winit = "0.30"
 
 [build-dependencies]

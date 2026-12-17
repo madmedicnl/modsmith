@@ -386,6 +386,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Alle lange bedieningsregels onderaan zijn verwijderd; footer toont alleen status of korte hint `F1: CONTROLS / HELP  TAB: MODE  ESC: QUIT`, afgekapt op vensterbreedte.
 - `F1` en `File → Controls / Help... (F1)` openen een responsieve modal (`clamp` op venstermaat) met alle bediening per modus (algemeen/Sliders/Edit/Weights/File), dynamisch gevoed door de ingestelde keybindings en gevoeligheden; scroll met ↑↓/PgUp/PgDn/wiel, sluiten met F1/Esc. Mouse/keyboard-input elders wordt geblokkeerd zolang de popup open is.
 
+### Fase 4 — resultaten (deel 39: Build Mod-dialoog in de GUI)
+- `File → Build Mod... (Ctrl+B)` opent een modale build-dialoog: modnaam, optionele craftnaam (plugin ARMO/ARMA/COBJ bij chemie-station), optioneel first-person NIF-pad (automatisch gemorpht met huidige preset), optioneel profiel om te enablen, en `Bundle textures` toggle. `↑↓` veld, typen bewerkt, Enter volgende/toggle/build, Esc cancel.
+- Buildflow in de GUI hergebruikt de core: schrijft bewerkte basis-NIF (inclusief vertex-deletes) naar temp, bouwt NIF/TRI (+`_1`/`_0` bij GenWeights), first-person NIF, textures via `bundle_nif_textures` (incl. first-person), plugin via `write_clothing_plugin`, zipt alles als `Data/...` en voegt toe aan de store via `Store::open_default()` in categorie `OUTFITS & APPEARANCE`, met optionele `enable_mod`. Studio crate heeft daarvoor `modsmith-core` en `zip` als dependency.
+- Nog niet: batch-build dialoog in de GUI (blijft CLI `studio batch`) en profielkeuze als dropdown (nu tekstveld).
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

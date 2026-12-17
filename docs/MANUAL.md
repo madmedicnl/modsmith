@@ -280,6 +280,7 @@ De GUI heeft nu een bovenbalk met **File** (klik of sneltoets):
 - `Open... (Ctrl+O)` — padprompt voor een BodySlide-map, optioneel `map::setnaam`; sets worden geladen en de huidige sliderwaarden worden waar mogelijk overgenomen.
 - `Save Project (Ctrl+S)` — schrijft de bewerkte basis-NIF terug naar het project (`<naam>.nif`, met `.nif.modsmith.bak`-backup) en wist de dirty-markering (`*` in de titel).
 - `Save Project As... (Ctrl+Shift+S)` — kopieert de projectmap naar een lege/nieuwe map, schrijft de bewerkingen daarin en schakelt over naar de kopie.
+- `Build Mod... (Ctrl+B)` — opent een build-dialoog: modnaam, optionele craft-itemnaam (leeg = alleen asset-mod), optioneel first-person NIF-pad (wordt met de huidige preset gemorpht), optioneel profiel om de mod direct in te enablen, en `Bundle textures` aan/uit (gebruikt `--texture-dir`/`--texture-ba2` + projectmappen). De mod wordt als zip in de store gezet (categorie `OUTFITS & APPEARANCE`), inclusief NIF/TRI, first-person NIF, textures en — als craftnaam is ingevuld — een ESL/ESP met ARMO/ARMA/COBJ-recept bij de chemie-station. `↑`/`↓` kiest een veld, typen bewerkt, `Enter` gaat naar het volgende veld / togglet / bouwt, `Esc` annuleert.
 - `Export NIF... (Ctrl+E)` — exporteert de huidige gemorpte/bewerkte outfit als NIF (zonder paspop); handig voor losse preview of eigen build.
 - `Save Preset` / `Save Preset As...` — slaat de huidige sliderwaarden op in `SliderPresets/<naam>.xml`; `S` in Sliders-modus blijft de snelle preset-save.
 - `Quit` — afsluiten (ook `Esc`/`Q`).
