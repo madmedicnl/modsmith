@@ -124,6 +124,12 @@ pub struct CollectionState {
     pub manifest: CollectionManifest,
     #[serde(default)]
     pub ini_tweaks: Vec<IniTweakFile>,
+    #[serde(default)]
+    pub mod_rule_warnings: Vec<String>,
+    #[serde(default)]
+    pub mod_rule_conflicts: Vec<String>,
+    #[serde(default)]
+    pub plugin_rule_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -209,6 +215,10 @@ pub fn load_collection_state(store: &Store, profile: &str) -> Result<Option<Coll
         ))
     })?;
     Ok(Some(state))
+}
+
+pub fn save_collection_state(store: &Store, state: &CollectionState) -> Result<()> {
+    write_json_atomic(&state_path(store, &state.profile), state)
 }
 
 fn rule_reference_identifiers(value: &serde_json::Value) -> Vec<String> {
@@ -390,16 +400,53 @@ fn stable_topological_sort(
     Ok(ordered)
 }
 
+fn cyclic_mod_ids(ids: &[String], edges: &[(String, String)]) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+    let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
+    for (before, after) in edges {
+        adjacency
+            .entry(before.clone())
+            .or_default()
+            .push(after.clone());
+    }
+    fn reaches(
+        adjacency: &HashMap<String, Vec<String>>,
+        start: &str,
+        current: &str,
+        visited: &mut HashSet<String>,
+    ) -> bool {
+        if let Some(nexts) = adjacency.get(current) {
+            for next in nexts {
+                if next == start {
+                    return true;
+                }
+                if visited.insert(next.clone()) && reaches(adjacency, start, next, visited) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    ids.iter()
+        .filter(|id| {
+            let mut visited = HashSet::new();
+            reaches(&adjacency, id.as_str(), id.as_str(), &mut visited)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Apply a stored collection's `modRules` (`before`/`after` ordering and
-/// `conflicts` warnings) to the profile's mod order. Rules that reference mods
-/// outside the profile, cross-category rules (fixed category order wins), and
-/// unsupported rule types are reported as warnings instead of silently ignored.
+/// `conflicts` warnings) to the profile's mod order. Rules touching a mod that
+/// produced a warning are ignored for that mod while the remaining rules and
+/// the normal load order are still applied.
 pub fn apply_collection_mod_rules(
     store: &Store,
     profile_name: &str,
-    state: &CollectionState,
+    state: &mut CollectionState,
     dry_run: bool,
 ) -> Result<ModRulesReport> {
+    use std::collections::HashSet;
     let mut profile = store.load_profile(profile_name)?;
     let mut records = Vec::new();
     for mod_id in &profile.mods {
@@ -408,7 +455,8 @@ pub fn apply_collection_mod_rules(
         }
     }
     let mut report = ModRulesReport::default();
-    let mut edges: Vec<(String, String)> = Vec::new();
+    let mut ignored_mods: HashSet<String> = HashSet::new();
+    let mut ordering_rules: Vec<(String, String, String)> = Vec::new();
     for rule in &state.manifest.mod_rules {
         let kind = rule
             .get("type")
@@ -431,13 +479,16 @@ pub fn apply_collection_mod_rules(
                 let (Some((source_id, source_name)), Some((reference_id, reference_name))) =
                     (source.clone(), reference.clone())
                 else {
+                    if let Some((id, _)) = source.as_ref().or(reference.as_ref()) {
+                        ignored_mods.insert(id.clone());
+                    }
                     let missing = if source.is_none() {
                         rule_reference_label(source_value)
                     } else {
                         rule_reference_label(reference_value)
                     };
                     report.warnings.push(format!(
-                        "{kind} rule skipped: mod not enabled/installed ({missing})"
+                        "{kind} rule skipped: mod not enabled/installed ({missing}); rules for affected mod(s) ignored, rest applied"
                     ));
                     continue;
                 };
@@ -465,28 +516,33 @@ pub fn apply_collection_mod_rules(
                         .unwrap_or_else(|| crate::loadorder::UNCATEGORIZED.to_owned())
                 };
                 if category_of(&before_id) != category_of(&after_id) {
+                    ignored_mods.insert(source_id.clone());
+                    ignored_mods.insert(reference_id.clone());
                     report.warnings.push(format!(
-                        "cross-category {kind} rule '{before_name}' -> '{after_name}' cannot override the fixed category order ({} -> {})",
+                        "cross-category {kind} rule '{source_name}' / '{reference_name}' cannot override the fixed category order ({} -> {}); rules for these mod(s) ignored, rest applied",
                         category_of(&before_id),
                         category_of(&after_id)
                     ));
                     continue;
                 }
-                edges.push((before_id, after_id));
-                report
-                    .applied
-                    .push(format!("{kind}: '{before_name}' before '{after_name}'"));
+                ordering_rules.push((
+                    before_id,
+                    after_id,
+                    format!("{kind}: '{before_name}' before '{after_name}'"),
+                ));
             }
             "conflicts" => {
                 if let (Some((source_id, source_name)), Some((reference_id, reference_name))) =
                     (source, reference)
                     && !source_id.eq_ignore_ascii_case(&reference_id)
                 {
+                    ignored_mods.insert(source_id);
+                    ignored_mods.insert(reference_id);
                     let message = format!("'{source_name}' conflicts with '{reference_name}'");
                     report.conflicts.push(message.clone());
-                    report
-                        .warnings
-                        .push(format!("collection conflict rule: {message}"));
+                    report.warnings.push(format!(
+                        "collection conflict rule: {message}; ordering rules for these mod(s) ignored, rest applied"
+                    ));
                 }
             }
             "requires" | "recommends" | "provides" => {
@@ -501,19 +557,85 @@ pub fn apply_collection_mod_rules(
             }
         }
     }
-    if !edges.is_empty() {
-        match stable_topological_sort(&profile.mods, &edges) {
-            Ok(ordered) => {
-                if ordered != profile.mods {
-                    report.reordered = true;
-                    if !dry_run {
-                        profile.mods = ordered;
-                        store.save_profile(&profile)?;
+    if !ordering_rules.is_empty() {
+        let mut active: Vec<(String, String, String)> = ordering_rules
+            .iter()
+            .filter(|(before, after, description)| {
+                let keep = !ignored_mods.contains(before) && !ignored_mods.contains(after);
+                if !keep {
+                    report.warnings.push(format!(
+                        "ignored rule touching warned mod: {description}"
+                    ));
+                }
+                keep
+            })
+            .cloned()
+            .collect();
+        let mut edges: Vec<(String, String)> = active
+            .iter()
+            .map(|(before, after, _)| (before.clone(), after.clone()))
+            .collect();
+        let mut ordered = match stable_topological_sort(&profile.mods, &edges) {
+            Ok(order) => Some(order),
+            Err(_) => {
+                let cyclic = cyclic_mod_ids(&profile.mods, &edges);
+                if cyclic.is_empty() {
+                    report
+                        .warnings
+                        .push("modRules contain a cycle; profile order left unchanged".to_owned());
+                    None
+                } else {
+                    report.warnings.push(format!(
+                        "cycle in modRules involving {}; rules for these mod(s) ignored, rest applied",
+                        cyclic.join(", ")
+                    ));
+                    let cyclic_lower: HashSet<String> =
+                        cyclic.iter().map(|id| id.to_ascii_lowercase()).collect();
+                    active.retain(|(before, after, description)| {
+                        let keep = !cyclic_lower.contains(&before.to_ascii_lowercase())
+                            && !cyclic_lower.contains(&after.to_ascii_lowercase());
+                        if !keep {
+                            report.warnings.push(format!(
+                                "ignored cycle rule: {description}"
+                            ));
+                        }
+                        keep
+                    });
+                    edges = active
+                        .iter()
+                        .map(|(before, after, _)| (before.clone(), after.clone()))
+                        .collect();
+                    match stable_topological_sort(&profile.mods, &edges) {
+                        Ok(order) => Some(order),
+                        Err(_) => {
+                            report.warnings.push(
+                                "remaining modRules still contain a cycle; profile order left unchanged"
+                                    .to_owned(),
+                            );
+                            None
+                        }
                     }
                 }
             }
-            Err(error) => report.warnings.push(format!("{error}; profile order left unchanged")),
+        };
+        report.applied = active
+            .iter()
+            .map(|(_, _, description)| description.clone())
+            .collect();
+        if let Some(order) = ordered.take()
+            && order != profile.mods
+        {
+            report.reordered = true;
+            if !dry_run {
+                profile.mods = order;
+                store.save_profile(&profile)?;
+            }
         }
+    }
+    state.mod_rule_warnings = report.warnings.clone();
+    state.mod_rule_conflicts = report.conflicts.clone();
+    if !dry_run {
+        save_collection_state(store, state)?;
     }
     Ok(report)
 }
@@ -975,7 +1097,7 @@ pub fn install_collection(
         }
 
         // Persist the full manifest and INI tweaks for load order and later reference.
-        let state = CollectionState {
+        let mut state = CollectionState {
             profile: profile.name.clone(),
             game: profile.game.clone(),
             domain: domain.clone(),
@@ -987,11 +1109,14 @@ pub fn install_collection(
             installed_at: config::now_unix(),
             manifest: manifest.clone(),
             ini_tweaks,
+            mod_rule_warnings: Vec::new(),
+            mod_rule_conflicts: Vec::new(),
+            plugin_rule_warnings: Vec::new(),
         };
         let path = state_path(store, profile_name);
         write_json_atomic(&path, &state)?;
         report.manifest_path = Some(path.display().to_string());
-        match apply_collection_mod_rules(store, profile_name, &state, false) {
+        match apply_collection_mod_rules(store, profile_name, &mut state, false) {
             Ok(rules) => {
                 report.mod_rules_applied = rules.applied;
                 report.mod_rule_conflicts = rules.conflicts;
@@ -1125,13 +1250,12 @@ mod tests {
                     {"name": "Other Mod", "version": "1", "source": {"type": "nexus", "logicalFilename": "Other Mod"}}
                 ],
                 "modRules": [
-                    {"type": "before", "source": {"logicalFileName": "First Mod"}, "reference": {"logicalFileName": "Second Mod"}},
-                    {"type": "before", "source": {"logicalFileName": "Other Mod"}, "reference": {"logicalFileName": "Second Mod"}}
+                    {"type": "before", "source": {"logicalFileName": "First Mod"}, "reference": {"logicalFileName": "Second Mod"}}
                 ]
             }"#,
         )
         .unwrap();
-        let state = CollectionState {
+        let mut state = CollectionState {
             profile: "main".to_owned(),
             game: "fo4".to_owned(),
             domain: "fallout4".to_owned(),
@@ -1143,11 +1267,14 @@ mod tests {
             installed_at: 0,
             manifest,
             ini_tweaks: Vec::new(),
+            mod_rule_warnings: Vec::new(),
+            mod_rule_conflicts: Vec::new(),
+            plugin_rule_warnings: Vec::new(),
         };
-        let report = apply_collection_mod_rules(&store, "main", &state, false).unwrap();
+        let report = apply_collection_mod_rules(&store, "main", &mut state, false).unwrap();
         assert!(report.reordered);
         assert_eq!(report.applied.len(), 1);
-        assert!(report.warnings.iter().any(|w| w.contains("cross-category")));
+        assert!(report.warnings.is_empty());
         let profile = store.load_profile("main").unwrap();
         assert_eq!(
             profile.mods,
@@ -1157,6 +1284,86 @@ mod tests {
                 "cccccccccccccccc".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn mod_rule_warning_ignores_only_affected_rules_and_applies_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let write_mod = |id: &str, name: &str, category: &str| {
+            let dir = store.mods_dir().join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let record = crate::store::ModRecord {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                source: "test".to_owned(),
+                archive_sha256: String::new(),
+                archive_size: 0,
+                added_at: 0,
+                files: Vec::new(),
+                nexus: None,
+                fomod: None,
+                category: Some(category.to_owned()),
+                deploy_root: None,
+                game: Some("fo4".to_owned()),
+                nexus_category: None,
+            };
+            write_json_atomic(&dir.join("meta.json"), &record).unwrap();
+        };
+        write_mod("aaaaaaaaaaaaaaaa", "First Mod", "VISUALS");
+        write_mod("bbbbbbbbbbbbbbbb", "Second Mod", "VISUALS");
+        write_mod("cccccccccccccccc", "Other Mod", "GAMEPLAY");
+        write_mod("dddddddddddddddd", "Fourth Mod", "VISUALS");
+        let mut profile = store.create_profile("main", "fo4").unwrap();
+        profile.mods = vec![
+            "bbbbbbbbbbbbbbbb".to_owned(),
+            "aaaaaaaaaaaaaaaa".to_owned(),
+            "cccccccccccccccc".to_owned(),
+            "dddddddddddddddd".to_owned(),
+        ];
+        store.save_profile(&profile).unwrap();
+        let manifest: CollectionManifest = serde_json::from_str(
+            r#"{
+                "info": {"name": "Rules", "domainName": "fallout4"},
+                "mods": [
+                    {"name": "First Mod", "version": "1", "source": {"type": "nexus", "logicalFilename": "First Mod"}},
+                    {"name": "Second Mod", "version": "1", "source": {"type": "nexus", "logicalFilename": "Second Mod"}},
+                    {"name": "Other Mod", "version": "1", "source": {"type": "nexus", "logicalFilename": "Other Mod"}},
+                    {"name": "Fourth Mod", "version": "1", "source": {"type": "nexus", "logicalFilename": "Fourth Mod"}}
+                ],
+                "modRules": [
+                    {"type": "before", "source": {"logicalFileName": "First Mod"}, "reference": {"logicalFileName": "Second Mod"}},
+                    {"type": "before", "source": {"logicalFileName": "Other Mod"}, "reference": {"logicalFileName": "Fourth Mod"}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut state = CollectionState {
+            profile: "main".to_owned(),
+            game: "fo4".to_owned(),
+            domain: "fallout4".to_owned(),
+            slug: "rules".to_owned(),
+            name: "Rules".to_owned(),
+            revision: 1,
+            revision_id: 1,
+            collection_id: 1,
+            installed_at: 0,
+            manifest,
+            ini_tweaks: Vec::new(),
+            mod_rule_warnings: Vec::new(),
+            mod_rule_conflicts: Vec::new(),
+            plugin_rule_warnings: Vec::new(),
+        };
+        let report = apply_collection_mod_rules(&store, "main", &mut state, false).unwrap();
+        assert!(report.reordered);
+        assert_eq!(report.applied.len(), 1);
+        assert!(report.warnings.iter().any(|w| w.contains("cross-category")));
+        let profile = store.load_profile("main").unwrap();
+        // The valid First -> Second rule is still applied; only the cross-category
+        // Other -> Fourth rule is ignored.
+        assert_eq!(profile.mods[0], "aaaaaaaaaaaaaaaa");
+        assert_eq!(profile.mods[1], "bbbbbbbbbbbbbbbb");
+        assert_eq!(state.mod_rule_warnings, report.warnings);
     }
 
     #[test]

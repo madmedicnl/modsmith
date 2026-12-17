@@ -1473,12 +1473,19 @@ struct CollectionsLayout {
     optional: (f32, f32, f32, f32),
     install: (f32, f32, f32, f32),
     actions: [(f32, f32, f32, f32); 4],
+    warning_rect: Option<(f32, f32, f32, f32)>,
+    warning_rows: usize,
+    downloads_header_y: f32,
     list_top: f32,
     row_height: f32,
     max_rows: usize,
 }
 
-fn collections_layout(state_width: f32, state_height: f32) -> CollectionsLayout {
+fn collections_layout(
+    state_width: f32,
+    state_height: f32,
+    warning_count: usize,
+) -> CollectionsLayout {
     let width = (state_width - 70.0)
         .clamp(320.0, 860.0)
         .min((state_width - 12.0).max(240.0));
@@ -1513,7 +1520,21 @@ fn collections_layout(state_width: f32, state_height: f32) -> CollectionsLayout 
         (x + 16.0 + 2.0 * (action_width + gap), action_y, action_width, 24.0),
         (x + 16.0 + 3.0 * (action_width + gap), action_y, action_width, 24.0),
     ];
-    let list_top = y + 208.0;
+    let warning_rows = warning_count.min(3);
+    let warning_rect = if warning_count > 0 {
+        Some((
+            x + 16.0,
+            y + 182.0,
+            width - 32.0,
+            20.0 + warning_rows as f32 * 15.0,
+        ))
+    } else {
+        None
+    };
+    let downloads_header_y = warning_rect
+        .map(|rect| rect.1 + rect.3 + 8.0)
+        .unwrap_or(y + 190.0);
+    let list_top = downloads_header_y + 18.0;
     let row_height = 20.0;
     let max_rows = (((y + height - 48.0 - list_top) / row_height)
         .floor()
@@ -1527,6 +1548,9 @@ fn collections_layout(state_width: f32, state_height: f32) -> CollectionsLayout 
         optional,
         install,
         actions,
+        warning_rect,
+        warning_rows,
+        downloads_header_y,
         list_top,
         row_height,
         max_rows,
@@ -5422,6 +5446,30 @@ impl App {
         self.refresh_collections_data();
     }
 
+    fn collection_warning_lines(&self) -> Vec<String> {
+        let Some(state) = &self.collections_state else {
+            return Vec::new();
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for warning in &state.mod_rule_warnings {
+            if !lines.iter().any(|existing| existing == warning) {
+                lines.push(warning.clone());
+            }
+        }
+        for conflict in &state.mod_rule_conflicts {
+            let line = format!("conflict: {conflict}");
+            if !lines.iter().any(|existing| existing.contains(conflict)) {
+                lines.push(line);
+            }
+        }
+        for warning in &state.plugin_rule_warnings {
+            if !lines.iter().any(|existing| existing == warning) {
+                lines.push(warning.clone());
+            }
+        }
+        lines
+    }
+
     fn refresh_collections_data(&mut self) {
         let store = match Store::open_default() {
             Ok(store) => store,
@@ -5654,7 +5702,7 @@ impl App {
         if self.collections_delete_confirm.is_some() {
             return;
         }
-        let layout = collections_layout(state_width, state_height);
+        let layout = collections_layout(state_width, state_height, self.collection_warning_lines().len());
         if x < layout.x
             || x > layout.x + layout.width
             || y < layout.y
@@ -6589,11 +6637,19 @@ impl App {
             let store = Store::open_default().map_err(|e| e.to_string())?;
             let report = core_plugins::sync_plugins(&store, &profile_name, None, None, false)
                 .map_err(|e| e.to_string())?;
-            Ok(format!(
+            let mut message = format!(
                 "plugins synced for '{profile_name}': {} managed plugin(s) -> {}",
                 report.managed.len(),
                 report.plugins_txt
-            ))
+            );
+            if report.plugin_rules_applied > 0 || !report.plugin_rule_warnings.is_empty() {
+                message.push_str(&format!(
+                    "; {} plugin rule(s) applied, {} warning(s)",
+                    report.plugin_rules_applied,
+                    report.plugin_rule_warnings.len()
+                ));
+            }
+            Ok(message)
         })();
         self.refresh_mods();
         self.mods_status = match result {
@@ -8798,14 +8854,28 @@ impl App {
             "Nexus...",
             "Materials...",
         ];
+        let collection_warning_count = self.collection_warning_lines().len();
         for (index, x, y, width, height) in self.mods_button_rects(state.width) {
-            ui.rect(x, y, width, height, [0.14, 0.19, 0.25], screen);
+            let warning_button = index == 7 && collection_warning_count > 0;
+            ui.rect(
+                x,
+                y,
+                width,
+                height,
+                if warning_button {
+                    [0.30, 0.20, 0.08]
+                } else {
+                    [0.14, 0.19, 0.25]
+                },
+                screen,
+            );
             let raw = buttons[index];
             let short = match index {
                 3 if width < 100.0 => "Sync",
                 4 if width < 100.0 => "Add Mod",
                 5 if width < 100.0 => "New Prof",
                 6 if width < 110.0 => if self.settings.mods_group_by_category { "Load Order" } else { "Category" },
+                7 if warning_button && width < 110.0 => "Coll [!]",
                 7 if width < 110.0 => "Collections",
                 8 if width < 100.0 => "Nexus",
                 9 if width < 110.0 => "Materials",
@@ -8814,7 +8884,18 @@ impl App {
             let max_chars = (((width - 10.0) / 6.5).floor() as usize).max(3);
             let label: String = short.chars().take(max_chars).collect();
             let scale = if width < 82.0 { 0.85 } else { 1.05 };
-            ui.text(&label, x + 7.0, y + 5.0, scale, [0.90, 0.94, 0.97], screen);
+            ui.text(
+                &label,
+                x + 7.0,
+                y + 5.0,
+                scale,
+                if warning_button {
+                    [1.0, 0.86, 0.55]
+                } else {
+                    [0.90, 0.94, 0.97]
+                },
+                screen,
+            );
         }
         let mod_row_height = self.mod_row_height();
         let list_top = self.mods_list_top(state.width);
@@ -9149,7 +9230,7 @@ impl App {
             ui.text(&hint_short, x + 16.0, y + 92.0, 1.1, [0.85, 0.90, 0.95], screen);
         }
         if self.collections_open {
-            let layout = collections_layout(state.width, state.height);
+            let layout = collections_layout(state.width, state.height, self.collection_warning_lines().len());
             let x = layout.x;
             let y = layout.y;
             let width = layout.width;
@@ -9328,10 +9409,42 @@ impl App {
                 [0.68, 0.84, 0.72]
             };
             ui.text(&message, x + 16.0, y + 166.0, 0.95, message_color, screen);
+            if let Some((wx, wy, ww, wh)) = layout.warning_rect {
+                let warnings = self.collection_warning_lines();
+                ui.rect(wx, wy, ww, wh, [0.22, 0.14, 0.06], screen);
+                ui.rect(wx, wy, 3.0, wh, [1.0, 0.72, 0.24], screen);
+                let header = format!(
+                    "! COLLECTION WARNINGS ({}) - regels van betrokken mods genegeerd; rest/loadorder toegepast",
+                    warnings.len()
+                );
+                let header: String =
+                    header.chars().take(text_chars(ww - 20.0, 0.92)).collect();
+                ui.text(
+                    &header,
+                    wx + 10.0,
+                    wy + 4.0,
+                    0.92,
+                    [1.0, 0.88, 0.58],
+                    screen,
+                );
+                for (index, warning) in warnings.iter().take(layout.warning_rows).enumerate() {
+                    let line = format!("- {warning}");
+                    let line: String =
+                        line.chars().take(text_chars(ww - 20.0, 0.80)).collect();
+                    ui.text(
+                        &line,
+                        wx + 10.0,
+                        wy + 19.0 + index as f32 * 15.0,
+                        0.80,
+                        [1.0, 0.78, 0.52],
+                        screen,
+                    );
+                }
+            }
             ui.text(
                 "DOWNLOADS (stored under <data>/downloads)",
                 x + 16.0,
-                y + 190.0,
+                layout.downloads_header_y,
                 1.0,
                 [1.0, 0.88, 0.62],
                 screen,
@@ -12454,7 +12567,7 @@ impl App {
                     return;
                 }
                 if self.collections_open {
-                    let layout = collections_layout(state.width, state.height);
+                    let layout = collections_layout(state.width, state.height, self.collection_warning_lines().len());
                     let max_scroll = self
                         .collections_downloads
                         .len()
@@ -12718,7 +12831,7 @@ impl App {
                             self.collections_slug.pop();
                         }
                         Key::Named(NamedKey::ArrowUp) => {
-                            let layout = collections_layout(state.width, state.height);
+                            let layout = collections_layout(state.width, state.height, self.collection_warning_lines().len());
                             let max_scroll = self
                                 .collections_downloads
                                 .len()
@@ -12727,7 +12840,7 @@ impl App {
                                 self.collections_scroll.saturating_sub(1).min(max_scroll);
                         }
                         Key::Named(NamedKey::ArrowDown) => {
-                            let layout = collections_layout(state.width, state.height);
+                            let layout = collections_layout(state.width, state.height, self.collection_warning_lines().len());
                             let max_scroll = self
                                 .collections_downloads
                                 .len()
@@ -14194,17 +14307,23 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
-        let layout = collections_layout(1280.0, 800.0);
+        let layout = collections_layout(1280.0, 800.0, 0);
         assert!(layout.x >= 0.0 && layout.y >= 0.0);
         assert!(layout.x + layout.width <= 1280.0);
         assert!(layout.y + layout.height <= 800.0);
         assert!(layout.max_rows >= 1);
         assert!(hit_rect(layout.install.0 + 1.0, layout.install.1 + 1.0, layout.install));
-        let small = collections_layout(500.0, 360.0);
+        let small = collections_layout(500.0, 360.0, 0);
         assert!(small.x >= 0.0 && small.y >= 0.0);
         assert!(small.x + small.width <= 500.0);
         assert!(small.y + small.height <= 360.0);
         assert!(small.actions[0].0 + small.actions[0].2 <= small.x + small.width);
+        let warned = collections_layout(900.0, 620.0, 2);
+        let rect = warned.warning_rect.expect("warning rect");
+        assert_eq!(warned.warning_rows, 2);
+        assert!(rect.0 >= warned.x && rect.0 + rect.2 <= warned.x + warned.width);
+        assert!(warned.downloads_header_y > rect.1 + rect.3);
+        assert!(warned.list_top > warned.downloads_header_y);
     }
 
     #[test]

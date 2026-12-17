@@ -1456,14 +1456,14 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     Ok(out)
                 }
                 CollectionsCommand::Rules { profile, dry_run } => {
-                    let state = collections::load_collection_state(&store, profile)?
+                    let mut state = collections::load_collection_state(&store, profile)?
                         .ok_or_else(|| {
                             CoreError::NotFound(format!(
                                 "no installed collection state for profile '{profile}'"
                             ))
                         })?;
                     let report =
-                        collections::apply_collection_mod_rules(&store, profile, &state, *dry_run)?;
+                        collections::apply_collection_mod_rules(&store, profile, &mut state, *dry_run)?;
                     let human = format!(
                         "{}collection modRules for profile '{}': {} applied, {} conflict(s), {} warning(s){}{}",
                         if *dry_run { "(dry-run) " } else { "" },
