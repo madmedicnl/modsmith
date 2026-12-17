@@ -419,6 +419,9 @@ struct Args {
     /// Start with the Nexus Download dialog open (Mods workspace)
     #[arg(long)]
     open_nexus: bool,
+    /// Start with the Batch Build dialog open (Studio workspace)
+    #[arg(long)]
+    open_batch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -429,6 +432,7 @@ enum MenuAction {
     SaveProject,
     SaveProjectAs,
     BuildMod,
+    BatchBuild,
     ExportNif,
     LoadPreset,
     SavePreset,
@@ -440,13 +444,14 @@ enum MenuAction {
 }
 
 impl MenuAction {
-    const ALL: [MenuAction; 14] = [
+    const ALL: [MenuAction; 15] = [
         MenuAction::New,
         MenuAction::Open,
         MenuAction::ImportClothing,
         MenuAction::SaveProject,
         MenuAction::SaveProjectAs,
         MenuAction::BuildMod,
+        MenuAction::BatchBuild,
         MenuAction::ExportNif,
         MenuAction::LoadPreset,
         MenuAction::SavePreset,
@@ -465,6 +470,7 @@ impl MenuAction {
             MenuAction::SaveProject => "Save Project  (Ctrl+S)",
             MenuAction::SaveProjectAs => "Save Project As...  (Ctrl+Shift+S)",
             MenuAction::BuildMod => "Build Mod...  (Ctrl+B)",
+            MenuAction::BatchBuild => "Batch Build...  (Ctrl+Shift+B)",
             MenuAction::ExportNif => "Export NIF...  (Ctrl+E)",
             MenuAction::LoadPreset => "Load Preset...  (Ctrl+L)",
             MenuAction::SavePreset => "Save Preset",
@@ -519,6 +525,36 @@ impl BuildDialog {
             4 => "Bundle textures from texture-dir/BA2",
             5 => "BUILD MOD",
             _ => "CANCEL",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BatchDialog {
+    selected: usize,
+    preset: String,
+    filter: String,
+    mod_name: String,
+    output_dir: String,
+    profile: String,
+    conflict: usize,
+    message: String,
+}
+
+const BATCH_FIELD_COUNT: usize = 8;
+const BATCH_CONFLICT_POLICIES: [&str; 4] = ["skip", "first", "last", "error"];
+
+impl BatchDialog {
+    fn field_label(index: usize) -> String {
+        match index {
+            0 => "Preset name (blank = slider defaults)".to_owned(),
+            1 => "Set name filter (blank = all sets)".to_owned(),
+            2 => "Mod name (store; blank = no mod)".to_owned(),
+            3 => "Output dir (optional; Data layout Meshes/...)".to_owned(),
+            4 => "Profile to enable (optional)".to_owned(),
+            5 => "Conflict policy (Enter/Left/Right cycles: skip/first/last/error)".to_owned(),
+            6 => "BUILD BATCH".to_owned(),
+            _ => "CANCEL".to_owned(),
         }
     }
 }
@@ -2207,6 +2243,7 @@ struct App {
     controls_open: bool,
     controls_scroll: usize,
     build_dialog: Option<BuildDialog>,
+    batch_dialog: Option<BatchDialog>,
     workspace: Workspace,
     profiles: Vec<Profile>,
     mods: Vec<ModRecord>,
@@ -2621,7 +2658,7 @@ impl App {
             "  File > Load Preset... (Ctrl+L): pick/filter a preset; on an empty/static mannequin it sets the game/body".to_owned(),
             "    preset, on an outfit project it sets the outfit sliders (Up/Down, Enter Load, Esc cancel);".to_owned(),
             "    Browse... opens a path prompt to import a preset .xml into <project>/SliderPresets (no overwrite).".to_owned(),
-            "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+E Export NIF".to_owned(),
+            "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+Shift+B Batch Build, Ctrl+E Export NIF".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod name selects,".to_owned(),
@@ -3058,6 +3095,217 @@ impl App {
             }
             Err(error) => {
                 if let Some(dialog) = &mut self.build_dialog {
+                    dialog.message = error;
+                }
+            }
+        }
+    }
+
+    fn open_batch_dialog(&mut self) {
+        self.workspace = Workspace::Studio;
+        self.menu_open = false;
+        self.settings_open = false;
+        if !self.project_dir.join("SliderSets").is_dir() {
+            self.status =
+                "batch build needs a BodySlide project directory (File > Open first)".to_owned();
+            return;
+        }
+        let default_preset = self
+            .args
+            .preset
+            .clone()
+            .or_else(|| {
+                self.preset_index
+                    .and_then(|index| self.presets.get(index))
+                    .map(|preset| preset.name.clone())
+            })
+            .or_else(|| {
+                self.mannequin
+                    .as_ref()
+                    .and_then(|mannequin| mannequin.preset_name.clone())
+            })
+            .unwrap_or_default();
+        self.batch_dialog = Some(BatchDialog {
+            selected: 0,
+            preset: default_preset,
+            filter: String::new(),
+            mod_name: "Studio Batch".to_owned(),
+            output_dir: String::new(),
+            profile: String::new(),
+            conflict: 0,
+            message: String::new(),
+        });
+    }
+
+    fn execute_batch_dialog(&mut self) {
+        let Some(dialog) = self.batch_dialog.clone() else {
+            return;
+        };
+        let preset_name = dialog.preset.trim().to_owned();
+        let filter = dialog.filter.trim().to_owned();
+        let mod_name = dialog.mod_name.trim().to_owned();
+        let output_raw = dialog.output_dir.trim().to_owned();
+        let profile_name = dialog.profile.trim().to_owned();
+        let policy = BATCH_CONFLICT_POLICIES[dialog.conflict.min(3)];
+        if mod_name.is_empty() && output_raw.is_empty() {
+            if let Some(dialog) = self.batch_dialog.as_mut() {
+                dialog.message =
+                    "provide a mod name and/or an output directory".to_owned();
+            }
+            return;
+        }
+        if !profile_name.is_empty() && mod_name.is_empty() {
+            if let Some(dialog) = self.batch_dialog.as_mut() {
+                dialog.message =
+                    "enabling a profile requires a mod name (packaged store mod)".to_owned();
+            }
+            return;
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "modsmith-gui-batch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let result = (|| -> Result<(String, bool), String> {
+            std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+            let mut preset_files = Vec::new();
+            if !preset_name.is_empty() {
+                let Some(found) = self
+                    .presets
+                    .iter()
+                    .find(|preset| preset.name.eq_ignore_ascii_case(&preset_name))
+                else {
+                    return Err(format!(
+                        "preset '{}' not found in loaded presets (use File > Load Preset... or leave blank for defaults)",
+                        preset_name
+                    ));
+                };
+                let preset_path = temp_dir.join("batch-preset.xml");
+                slider::write_presets_file(&preset_path, std::slice::from_ref(found))
+                    .map_err(|error| error.to_string())?;
+                preset_files.push(preset_path);
+            }
+            let build_root = if output_raw.is_empty() {
+                temp_dir.join("out")
+            } else {
+                expand_path(&output_raw)
+            };
+            std::fs::create_dir_all(&build_root).map_err(|error| error.to_string())?;
+            let report = modsmith_studio::batch::batch_build(
+                &self.project_dir,
+                (!preset_name.is_empty()).then_some(preset_name.as_str()),
+                &preset_files,
+                &[],
+                (!filter.is_empty()).then_some(filter.as_str()),
+                &[],
+                &[],
+                policy,
+                &build_root,
+            )
+            .map_err(|error| error.to_string())?;
+            if report.files.is_empty() {
+                return Err(format!(
+                    "batch built 0/{} set(s): {} skipped, {} failed, {} conflict group(s); try conflict policy 'first'/'last' or set filter",
+                    report.selected,
+                    report.skipped,
+                    report.failed,
+                    report.conflicts.len()
+                ));
+            }
+            let mut installed_note = String::new();
+            let mut installed_mod = false;
+            if !mod_name.is_empty() {
+                let zip_path = temp_dir.join("batch.zip");
+                let file = std::fs::File::create(&zip_path).map_err(|error| error.to_string())?;
+                let mut writer = zip::ZipWriter::new(file);
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                for rel in &report.files {
+                    writer
+                        .start_file(format!("Data/{rel}"), options)
+                        .map_err(|error| error.to_string())?;
+                    let source_path = build_root.join(rel);
+                    let mut source =
+                        std::fs::File::open(&source_path).map_err(|error| error.to_string())?;
+                    std::io::copy(&mut source, &mut writer).map_err(|error| error.to_string())?;
+                }
+                writer.finish().map_err(|error| error.to_string())?;
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                let outcome = store
+                    .add_archive(&zip_path, Some(&mod_name))
+                    .map_err(|error| error.to_string())?;
+                let record = store
+                    .set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))
+                    .map_err(|error| error.to_string())?;
+                if !profile_name.is_empty() {
+                    let profile = store
+                        .load_profile(&profile_name)
+                        .map_err(|error| error.to_string())?;
+                    if !matches!(profile.game.as_str(), "fo4" | "cp2077") {
+                        return Err(format!(
+                            "profile '{}' has unsupported game '{}' for batch build",
+                            profile_name, profile.game
+                        ));
+                    }
+                    store
+                        .enable_mod(&profile_name, &record.id)
+                        .map_err(|error| error.to_string())?;
+                    installed_note = format!(
+                        ", installed mod {} '{}' ({} file(s)), enabled in '{}'",
+                        record.id,
+                        record.name,
+                        record.files.len(),
+                        profile_name
+                    );
+                } else {
+                    installed_note = format!(
+                        ", installed mod {} '{}' ({} file(s))",
+                        record.id,
+                        record.name,
+                        record.files.len()
+                    );
+                }
+                installed_mod = true;
+            }
+            let output_note = if output_raw.is_empty() {
+                String::new()
+            } else {
+                format!(", output {}", build_root.display())
+            };
+            Ok((
+                format!(
+                    "batch built {}/{} set(s) with preset {}: {} file(s), {} skipped, {} failed, {} conflict group(s){}{}",
+                    report.built,
+                    report.selected,
+                    if preset_name.is_empty() {
+                        "(defaults)"
+                    } else {
+                        preset_name.as_str()
+                    },
+                    report.files.len(),
+                    report.skipped,
+                    report.failed,
+                    report.conflicts.len(),
+                    installed_note,
+                    output_note
+                ),
+                installed_mod,
+            ))
+        })();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        match result {
+            Ok((message, installed_mod)) => {
+                self.batch_dialog = None;
+                if installed_mod {
+                    self.refresh_mods();
+                }
+                self.status = message;
+            }
+            Err(error) => {
+                if let Some(dialog) = self.batch_dialog.as_mut() {
                     dialog.message = error;
                 }
             }
@@ -5442,6 +5690,7 @@ impl App {
                 self.open_prompt(action);
             }
             MenuAction::BuildMod => self.open_build_dialog(),
+            MenuAction::BatchBuild => self.open_batch_dialog(),
             MenuAction::SaveProject => self.save_project(),
             MenuAction::SavePreset => self.save_preset(None),
             MenuAction::Conform => {
@@ -8117,6 +8366,96 @@ impl App {
                 screen,
             );
         }
+        if let Some(dialog) = &self.batch_dialog {
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            let width = (state.width - 80.0).clamp(440.0, 800.0);
+            let height = 390.0f32;
+            let x = (state.width - width) * 0.5;
+            let y = (state.height - height) * 0.5;
+            ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            ui.text(
+                "Batch Build (all/filtered BodySlide sets in project)",
+                x + 16.0,
+                y + 12.0,
+                1.35,
+                [0.96, 0.96, 0.96],
+                screen,
+            );
+            ui.text(
+                "UP/DOWN FIELD   TYPE TO EDIT   ENTER NEXT/CYCLE/BUILD   LEFT/RIGHT CYCLE POLICY   ESC CANCEL",
+                x + 16.0,
+                y + 34.0,
+                0.86,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
+            let row_height = 29.0f32;
+            for index in 0..BATCH_FIELD_COUNT {
+                let row_y = y + 54.0 + index as f32 * row_height;
+                let selected = dialog.selected == index;
+                if selected {
+                    ui.rect(
+                        x + 10.0,
+                        row_y - 2.0,
+                        width - 20.0,
+                        row_height - 3.0,
+                        [0.20, 0.26, 0.34],
+                        screen,
+                    );
+                }
+                let label: String = BatchDialog::field_label(index).chars().take(72).collect();
+                let label_color = if selected {
+                    [1.0, 0.92, 0.72]
+                } else {
+                    [0.75, 0.82, 0.88]
+                };
+                ui.text(&label, x + 18.0, row_y, 0.95, label_color, screen);
+                if index < 5 {
+                    let value = match index {
+                        0 => dialog.preset.clone(),
+                        1 => dialog.filter.clone(),
+                        2 => dialog.mod_name.clone(),
+                        3 => dialog.output_dir.clone(),
+                        _ => dialog.profile.clone(),
+                    };
+                    let mut shown: String = value.chars().take(82).collect();
+                    if selected {
+                        shown.push('_');
+                    }
+                    ui.rect(
+                        x + 18.0,
+                        row_y + 11.0,
+                        width - 36.0,
+                        16.0,
+                        [0.055, 0.07, 0.09],
+                        screen,
+                    );
+                    ui.text(&shown, x + 22.0, row_y + 12.5, 0.92, [1.0, 0.94, 0.78], screen);
+                } else if index == 5 {
+                    let policy = BATCH_CONFLICT_POLICIES[dialog.conflict.min(3)];
+                    ui.text(
+                        &format!("policy: {policy}"),
+                        x + width - 150.0,
+                        row_y,
+                        1.0,
+                        [0.78, 0.94, 0.86],
+                        screen,
+                    );
+                }
+            }
+            if !dialog.message.is_empty() {
+                let error_short: String = dialog.message.chars().take(118).collect();
+                ui.text(
+                    &error_short,
+                    x + 16.0,
+                    y + height - 24.0,
+                    0.95,
+                    [1.0, 0.62, 0.48],
+                    screen,
+                );
+            }
+        }
         if let Some(dialog) = &self.build_dialog {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
             let width = (state.width - 90.0).clamp(440.0, 760.0);
@@ -8700,6 +9039,10 @@ impl ApplicationHandler for App {
             self.args.open_nexus = false;
             self.open_nexus_dialog();
         }
+        if self.args.open_batch {
+            self.args.open_batch = false;
+            self.open_batch_dialog();
+        }
         self.state = Some(state);
     }
 
@@ -8896,7 +9239,7 @@ impl App {
                         }
                         return;
                     }
-                    if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() {
+                    if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() || self.batch_dialog.is_some() {
                         return;
                     }
                     if button == MouseButton::Left {
@@ -9358,7 +9701,7 @@ impl App {
                     }
                     return;
                 }
-                if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.build_dialog.is_some() {
+                if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.build_dialog.is_some() || self.batch_dialog.is_some() {
                     return;
                 }
                 if self.workspace == Workspace::Mods {
@@ -9590,6 +9933,76 @@ impl App {
                             self.collections_slug.push_str(text);
                         }
                         _ => {}
+                    }
+                    return;
+                }
+                if self.batch_dialog.is_some() {
+                    let mut run_build = false;
+                    let mut cancel_build = false;
+                    if let Some(dialog) = &mut self.batch_dialog {
+                        match &key {
+                            Key::Named(NamedKey::Escape) => cancel_build = true,
+                            Key::Named(NamedKey::ArrowUp) => {
+                                dialog.selected = dialog.selected.saturating_sub(1);
+                            }
+                            Key::Named(NamedKey::ArrowDown) => {
+                                dialog.selected =
+                                    (dialog.selected + 1).min(BATCH_FIELD_COUNT - 1);
+                            }
+                            Key::Named(NamedKey::Enter) => match dialog.selected {
+                                0..=4 => dialog.selected += 1,
+                                5 => dialog.conflict = (dialog.conflict + 1) % 4,
+                                6 => run_build = true,
+                                7 => cancel_build = true,
+                                _ => {}
+                            },
+                            Key::Named(NamedKey::ArrowLeft) if dialog.selected == 5 => {
+                                dialog.conflict = (dialog.conflict + 3) % 4;
+                            }
+                            Key::Named(NamedKey::ArrowRight) if dialog.selected == 5 => {
+                                dialog.conflict = (dialog.conflict + 1) % 4;
+                            }
+                            Key::Named(NamedKey::Backspace) => match dialog.selected {
+                                0 => {
+                                    dialog.preset.pop();
+                                }
+                                1 => {
+                                    dialog.filter.pop();
+                                }
+                                2 => {
+                                    dialog.mod_name.pop();
+                                }
+                                3 => {
+                                    dialog.output_dir.pop();
+                                }
+                                4 => {
+                                    dialog.profile.pop();
+                                }
+                                _ => {}
+                            },
+                            Key::Character(text)
+                                if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                            {
+                                match dialog.selected {
+                                    0 => dialog.preset.push_str(text),
+                                    1 => dialog.filter.push_str(text),
+                                    2 => dialog.mod_name.push_str(text),
+                                    3 => dialog.output_dir.push_str(text),
+                                    4 => dialog.profile.push_str(text),
+                                    5 if text == " " => {
+                                        dialog.conflict = (dialog.conflict + 1) % 4;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if cancel_build {
+                        self.batch_dialog = None;
+                        self.status = "batch build cancelled".to_owned();
+                    } else if run_build {
+                        self.execute_batch_dialog();
                     }
                     return;
                 }
@@ -9828,7 +10241,11 @@ impl App {
                             return;
                         }
                         "b" => {
-                            self.open_build_dialog();
+                            if self.modifiers.shift_key() {
+                                self.open_batch_dialog();
+                            } else {
+                                self.open_build_dialog();
+                            }
                             return;
                         }
                         "+" | "=" if self.workspace == Workspace::Mods => {
@@ -10740,6 +11157,7 @@ fn main() {
         controls_open: false,
         controls_scroll: 0,
         build_dialog: None,
+        batch_dialog: None,
         workspace: start_workspace,
         profiles: Vec::new(),
         mods: Vec::new(),
@@ -11061,6 +11479,16 @@ mod tests {
             &[("Demo Width", 40.0), ("Demo Lift", 30.0), ("Demo Body Depth", 25.0)],
         )];
         assert_eq!(choose_mannequin_preset(&demo, &demo_presets, Some("Demo Preset"), None), None);
+    }
+
+    #[test]
+    fn batch_dialog_policies_and_labels() {
+        assert_eq!(BATCH_CONFLICT_POLICIES, ["skip", "first", "last", "error"]);
+        assert_eq!(BATCH_FIELD_COUNT, 8);
+        assert!(BatchDialog::field_label(0).contains("Preset"));
+        assert!(BatchDialog::field_label(3).contains("Output"));
+        assert_eq!(BatchDialog::field_label(6), "BUILD BATCH");
+        assert_eq!(BatchDialog::field_label(7), "CANCEL");
     }
 
     #[test]
