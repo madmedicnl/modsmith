@@ -599,6 +599,7 @@ struct MaterialSlotUi {
     normalized_material: Option<String>,
     swatch: Vec<[u8; 3]>,
     replacement: Option<usize>,
+    replacement_preview: Option<usize>,
 }
 
 struct MaterialSwapDialog {
@@ -607,6 +608,7 @@ struct MaterialSwapDialog {
     mesh_path: String,
     mod_base_name: String,
     category: String,
+    studio_target: bool,
     slots: Vec<MaterialSlotUi>,
     selected_slot: usize,
     slot_scroll: usize,
@@ -621,6 +623,10 @@ struct MaterialSwapDialog {
     message: String,
     resolver: Option<AssetResolver>,
     library_swatches: HashMap<String, Vec<[u8; 3]>>,
+    preview_meshes: Vec<Mesh>,
+    preview_extra_textures: Vec<LoadedTexture>,
+    preview_texture_cache: HashMap<String, Option<usize>>,
+    shape_original_textures: HashMap<String, usize>,
 }
 
 const MATERIAL_ROW_H: f32 = 48.0;
@@ -628,6 +634,7 @@ const MATERIAL_ROW_H: f32 = 48.0;
 struct MaterialDialogLayout {
     x: f32,
     width: f32,
+    preview_rect: (f32, f32, f32, f32),
     slots_rect: (f32, f32, f32, f32),
     filter_rect: (f32, f32, f32, f32),
     library_rect: (f32, f32, f32, f32),
@@ -641,17 +648,33 @@ struct MaterialDialogLayout {
 fn material_dialog_layout(state_width: f32, state_height: f32) -> MaterialDialogLayout {
     let x = 14.0;
     let width = (state_width - 28.0).max(300.0);
-    let content_top = MENU_HEIGHT + 62.0;
-    let footer_h = 70.0;
-    let content_h = (state_height - content_top - footer_h - 6.0).max(70.0);
     let gap = 10.0;
-    let left_w = ((width - gap) * 0.44).max(150.0);
+    let left_w = ((width - gap) * 0.42).max(170.0);
     let right_w = (width - gap - left_w).max(150.0);
     let left_x = x;
     let right_x = left_x + left_w + gap;
-    let slots_rect = (left_x, content_top + 22.0, left_w, (content_h - 22.0).max(40.0));
-    let filter_rect = (right_x, content_top + 22.0, right_w, 24.0);
-    let library_rect = (right_x, content_top + 52.0, right_w, (content_h - 52.0).max(40.0));
+    let content_top = MENU_HEIGHT + 66.0;
+    let content_bottom = (state_height - 58.0).max(content_top + 100.0);
+    let available = (content_bottom - content_top).max(100.0);
+    let preview_h = (available * 0.52)
+        .clamp(110.0, 340.0)
+        .min((available - 104.0).max(80.0));
+    let preview_rect = (left_x, content_top, left_w, preview_h);
+    let slots_header_y = content_top + preview_h + 10.0;
+    let slots_top = slots_header_y + 19.0;
+    let slots_rect = (
+        left_x,
+        slots_top,
+        left_w,
+        (content_bottom - slots_top).max(48.0),
+    );
+    let filter_rect = (right_x, content_top, right_w, 24.0);
+    let library_rect = (
+        right_x,
+        content_top + 30.0,
+        right_w,
+        (content_bottom - (content_top + 30.0)).max(48.0),
+    );
     let slots_rows = ((slots_rect.3 / MATERIAL_ROW_H).floor().max(1.0)) as usize;
     let library_rows = ((library_rect.3 / MATERIAL_ROW_H).floor().max(1.0)) as usize;
     let button_y = state_height - 40.0;
@@ -664,6 +687,7 @@ fn material_dialog_layout(state_width: f32, state_height: f32) -> MaterialDialog
     MaterialDialogLayout {
         x,
         width,
+        preview_rect,
         slots_rect,
         filter_rect,
         library_rect,
@@ -738,6 +762,95 @@ fn draw_material_swatch(
             screen,
         );
     }
+}
+
+#[derive(Clone, Copy)]
+enum PreviewTexRef {
+    Base(usize),
+    Extra(usize),
+}
+
+struct PreviewDrawRange {
+    first_index: u32,
+    index_count: u32,
+    texture: Option<PreviewTexRef>,
+}
+
+struct MaterialPreviewRender {
+    mvp: Mat4,
+    model: Mat4,
+    ranges: Vec<PreviewDrawRange>,
+    rect: (f32, f32, f32, f32),
+}
+
+struct MaterialPreviewData {
+    vertices: Vec<MeshVertex>,
+    indices: Vec<u32>,
+    ranges: Vec<PreviewDrawRange>,
+    center: Vec3,
+    radius: f32,
+}
+
+fn load_material_preview_texture(
+    entry: &materials::MaterialEntry,
+    resolver: &AssetResolver,
+) -> Option<LoadedTexture> {
+    let diffuse = entry.diffuse.as_ref()?;
+    let bytes = resolver.read(diffuse).ok()??;
+    let (width, height, rgba) = dds::decode_dds(&bytes).ok()?;
+    let has_alpha = texture_has_cutout_alpha(&rgba);
+    let normal = entry
+        .normal
+        .as_ref()
+        .and_then(|path| load_aux_texture(resolver, path));
+    let specular = entry
+        .specular
+        .as_ref()
+        .and_then(|path| load_aux_texture(resolver, path));
+    Some(LoadedTexture {
+        width,
+        height,
+        rgba,
+        has_alpha,
+        normal,
+        specular,
+    })
+}
+
+fn load_nif_preview_texture(
+    paths: &[String],
+    resolver: &AssetResolver,
+) -> Option<LoadedTexture> {
+    let lower = |path: &&String| path.to_ascii_lowercase();
+    let diffuse = paths
+        .iter()
+        .find(|path| lower(path).ends_with("_d.dds"))
+        .or_else(|| {
+            paths.iter().find(|path| {
+                let low = lower(path);
+                !low.ends_with("_n.dds") && !low.ends_with("_s.dds")
+            })
+        })
+        .or_else(|| paths.first())?;
+    let bytes = resolver.read(diffuse).ok()??;
+    let (width, height, rgba) = dds::decode_dds(&bytes).ok()?;
+    let has_alpha = texture_has_cutout_alpha(&rgba);
+    let normal = paths
+        .iter()
+        .find(|path| path.to_ascii_lowercase().ends_with("_n.dds"))
+        .and_then(|path| load_aux_texture(resolver, path));
+    let specular = paths
+        .iter()
+        .find(|path| path.to_ascii_lowercase().ends_with("_s.dds"))
+        .and_then(|path| load_aux_texture(resolver, path));
+    Some(LoadedTexture {
+        width,
+        height,
+        rgba,
+        has_alpha,
+        normal,
+        specular,
+    })
 }
 
 fn collect_nifs_ci(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
@@ -1897,6 +2010,8 @@ impl<'a> UiBuilder<'a> {
 struct GpuMesh {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
+    bind_group_layout: wgpu::BindGroupLayout,
+    preview_sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -2561,6 +2676,8 @@ fn create_gpu(
         mesh: GpuMesh {
             pipeline: mesh_pipeline,
             bind_group,
+            bind_group_layout,
+            preview_sampler,
             uniform_buffer,
             vertex_buffer,
             index_buffer,
@@ -2661,6 +2778,14 @@ struct WindowState {
     height: f32,
     rendered_frames: u32,
     draw_ranges: Vec<MeshDrawRange>,
+    preview_vertex_buffer: wgpu::Buffer,
+    preview_index_buffer: wgpu::Buffer,
+    preview_vertex_capacity: usize,
+    preview_index_capacity: usize,
+    preview_uploaded_revision: u64,
+    preview_texture_bind_groups: Vec<wgpu::BindGroup>,
+    _preview_texture_objects: Vec<wgpu::Texture>,
+    _preview_texture_views: Vec<wgpu::TextureView>,
 }
 
 struct Mannequin {
@@ -2745,6 +2870,7 @@ struct App {
     build_dialog: Option<BuildDialog>,
     batch_dialog: Option<BatchDialog>,
     material_dialog: Option<MaterialSwapDialog>,
+    material_preview_revision: u64,
     workspace: Workspace,
     profiles: Vec<Profile>,
     mods: Vec<ModRecord>,
@@ -3185,10 +3311,10 @@ impl App {
             "    preset, on an outfit project it sets the outfit sliders (Up/Down, Enter Load, Esc cancel);".to_owned(),
             "    Browse... opens a path prompt to import a preset .xml into <project>/SliderPresets (no overwrite).".to_owned(),
             "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+Shift+B Batch Build, Ctrl+M Material Swap, Ctrl+E Export NIF".to_owned(),
-            "  Materials tab: pick a slot (1), filter/pick a .bgsm/.bgem material (2); click = assign + swatch preview,".to_owned(),
+            "  Materials tab: pick a slot (1), filter/pick a .bgsm/.bgem material (2); click = assign + live 3D preview,".to_owned(),
             "    Enter on APPLY & INSTALL packages swapped NIF + material + textures as a new mod; Esc/CLEAR clears assignments.".to_owned(),
             "    Open it from Studio File > Material Swap... (Ctrl+M), or select a mod in Mods and click Materials...;".to_owned(),
-            "    the swap runs in its own tab and does not change the Studio preview.".to_owned(),
+            "    the swap runs in its own tab with its own preview and does not change the Studio preview.".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures, alpha cutout)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod name selects,".to_owned(),
@@ -3862,7 +3988,7 @@ impl App {
         self.menu_open = false;
         self.settings_open = false;
         self.ensure_profiles_loaded();
-        let target: Option<(PathBuf, String, String, String, String)> = (|| {
+        let target: Option<(PathBuf, String, String, String, String, bool)> = (|| {
             if opened_from_mods
                 && let Some(mod_id) = self.selected_mod.clone()
             {
@@ -3883,6 +4009,7 @@ impl App {
                         format!("Mod: {} ({})", record.name, mesh_path),
                         record.name,
                         category,
+                        false,
                     ));
                 }
             }
@@ -3913,11 +4040,12 @@ impl App {
                     format!("Studio: {} ({} shape(s))", set.name, set.shapes.len()),
                     set.name.clone(),
                     "OUTFITS & APPEARANCE".to_owned(),
+                    true,
                 ));
             }
             None
         })();
-        let Some((target_nif, mesh_path, target_label, mod_base_name, category)) = target else {
+        let Some((target_nif, mesh_path, target_label, mod_base_name, category, studio_target)) = target else {
             self.workspace = Workspace::Materials;
             self.material_dialog = None;
             let message = "select an outfit/weapon mod in Mods and click Materials..., or open a Studio outfit and choose File > Material Swap...";
@@ -3996,7 +4124,33 @@ impl App {
                 normalized_material: raw.normalized_material.clone(),
                 swatch,
                 replacement: None,
+                replacement_preview: None,
             });
+        }
+        let mut preview_meshes: Vec<Mesh> = Vec::new();
+        let mut preview_extra_textures: Vec<LoadedTexture> = Vec::new();
+        let mut shape_original_textures: HashMap<String, usize> = HashMap::new();
+        if !studio_target {
+            if let Ok(nif) = NifFile::open(&target_nif) {
+                for index in 0..nif.shape_count() {
+                    if let Ok(mesh) = nif.shape_mesh(index) {
+                        preview_meshes.push(mesh);
+                    }
+                }
+            }
+            if let Some(resolver) = resolver.as_ref() {
+                for raw in &raw_slots {
+                    let key = raw.shape.to_ascii_lowercase();
+                    if shape_original_textures.contains_key(&key) {
+                        continue;
+                    }
+                    if let Some(texture) = load_nif_preview_texture(&raw.texture_paths, resolver) {
+                        let index = preview_extra_textures.len();
+                        preview_extra_textures.push(texture);
+                        shape_original_textures.insert(key, index);
+                    }
+                }
+            }
         }
         let selected_profile = self.profiles.get(self.selected_profile);
         let install_profile = selected_profile
@@ -4014,6 +4168,7 @@ impl App {
             mesh_path,
             mod_base_name,
             category,
+            studio_target,
             slots,
             selected_slot: 0,
             slot_scroll: 0,
@@ -4028,32 +4183,79 @@ impl App {
             message: String::new(),
             resolver,
             library_swatches: HashMap::new(),
+            preview_meshes,
+            preview_extra_textures,
+            preview_texture_cache: HashMap::new(),
+            shape_original_textures,
         };
         refresh_material_filter(&mut dialog);
         if dialog.library.is_empty() {
             dialog.message = "No .bgsm/.bgem materials found (add --material-root <mod/Data dir>)".to_owned();
         }
         self.material_dialog = Some(dialog);
+        self.material_preview_revision = self.material_preview_revision.wrapping_add(1).max(1);
         self.workspace = Workspace::Materials;
         true
     }
 
     fn assign_material_to_selected_slot(&mut self, library_index: usize) {
-        if let Some(dialog) = self.material_dialog.as_mut()
-            && let Some(slot) = dialog.slots.get_mut(dialog.selected_slot)
-        {
-            slot.replacement = Some(library_index);
-            dialog.message.clear();
+        let mut need_load: Option<(materials::MaterialEntry, String)> = None;
+        let mut selected_slot = 0usize;
+        if let Some(dialog) = self.material_dialog.as_mut() {
+            selected_slot = dialog.selected_slot;
+            let Some(entry) = dialog.library.get(library_index).cloned() else {
+                return;
+            };
+            let key = format!("{}|{}", entry.data_path, entry.source_label);
+            let cached_preview = dialog.preview_texture_cache.get(&key).copied();
+            if cached_preview.is_none() {
+                need_load = Some((entry, key));
+            }
+            if let Some(slot) = dialog.slots.get_mut(dialog.selected_slot) {
+                slot.replacement = Some(library_index);
+                slot.replacement_preview = cached_preview.flatten();
+                dialog.message.clear();
+            }
         }
+        if let Some((entry, key)) = need_load {
+            let loaded = self
+                .material_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.resolver.as_ref())
+                .and_then(|resolver| load_material_preview_texture(&entry, resolver));
+            if let Some(dialog) = self.material_dialog.as_mut() {
+                let index = match loaded {
+                    Some(texture) => {
+                        let index = dialog.preview_extra_textures.len();
+                        dialog.preview_extra_textures.push(texture);
+                        Some(index)
+                    }
+                    None => None,
+                };
+                dialog.preview_texture_cache.insert(key, index);
+                if let Some(slot) = dialog.slots.get_mut(selected_slot) {
+                    slot.replacement_preview = index;
+                }
+                if index.is_none() && dialog.message.is_empty() {
+                    dialog.message = format!(
+                        "preview texture for '{}' unavailable (BC7/missing); swatch shown",
+                        entry.name
+                    );
+                }
+            }
+        }
+        self.material_preview_revision = self.material_preview_revision.wrapping_add(1).max(1);
     }
 
     fn clear_material_assignments(&mut self) {
         if let Some(dialog) = self.material_dialog.as_mut() {
             for slot in &mut dialog.slots {
                 slot.replacement = None;
+                slot.replacement_preview = None;
             }
             dialog.message = "material swap assignments cleared".to_owned();
         }
+        self.material_preview_revision = self.material_preview_revision.wrapping_add(1).max(1);
     }
 
     fn ensure_material_dialog_swatches(&mut self, state: &WindowState) {
@@ -4111,6 +4313,222 @@ impl App {
                 dialog.library_swatches.insert(key, grid);
             }
         }
+    }
+
+    fn build_material_preview_data(&self) -> Option<MaterialPreviewData> {
+        let dialog = self.material_dialog.as_ref()?;
+        let mut replacements: HashMap<String, usize> = HashMap::new();
+        for slot in &dialog.slots {
+            if let Some(extra_index) = slot.replacement_preview {
+                for shape in &slot.shapes {
+                    replacements.insert(shape.to_ascii_lowercase(), extra_index);
+                }
+            }
+        }
+        let outfit_meshes = if dialog.studio_target {
+            self.current_meshes()
+        } else {
+            Vec::new()
+        };
+        let mannequin_meshes = if dialog.studio_target {
+            self.mannequin_meshes(true)
+        } else {
+            Vec::new()
+        };
+        let groups: Vec<(&[Mesh], &HashMap<String, usize>, bool)> = if dialog.studio_target {
+            vec![
+                (outfit_meshes.as_slice(), &self.shape_textures, false),
+                (mannequin_meshes.as_slice(), &self.mannequin_textures, false),
+            ]
+        } else {
+            vec![(
+                dialog.preview_meshes.as_slice(),
+                &dialog.shape_original_textures,
+                true,
+            )]
+        };
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut ranges = Vec::new();
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for (meshes, base_map, base_extra) in groups {
+            for mesh in meshes {
+                let shape_key = mesh.name.to_ascii_lowercase();
+                let texture_ref = if let Some(&extra_index) = replacements.get(&shape_key) {
+                    Some(PreviewTexRef::Extra(extra_index))
+                } else {
+                    base_map.get(&shape_key).copied().map(|index| {
+                        if base_extra {
+                            PreviewTexRef::Extra(index)
+                        } else {
+                            PreviewTexRef::Base(index)
+                        }
+                    })
+                };
+                let has_alpha = match texture_ref {
+                    Some(PreviewTexRef::Base(index)) => self
+                        .textures
+                        .get(index)
+                        .is_some_and(|texture| texture.has_alpha),
+                    Some(PreviewTexRef::Extra(index)) => dialog
+                        .preview_extra_textures
+                        .get(index)
+                        .is_some_and(|texture| texture.has_alpha),
+                    None => false,
+                };
+                let has_uv = mesh.uvs.len() == mesh.positions.len();
+                let use_texture = self.show_textures && texture_ref.is_some() && has_uv;
+                let base_index = vertices.len() as u32;
+                let first_index = indices.len() as u32;
+                for (vertex_index, position) in mesh.positions.iter().enumerate() {
+                    let normal = mesh
+                        .normals
+                        .get(vertex_index)
+                        .copied()
+                        .unwrap_or([0.0, 0.0, 1.0]);
+                    let uv = if has_uv {
+                        mesh.uvs[vertex_index]
+                    } else {
+                        [0.0, 0.0]
+                    };
+                    vertices.push(MeshVertex {
+                        position: *position,
+                        normal,
+                        weight: 0.0,
+                        uv,
+                        textured: if use_texture {
+                            if self.alpha_cutout && has_alpha {
+                                2.0
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            0.0
+                        },
+                    });
+                    let point = Vec3::from(*position);
+                    min = min.min(point);
+                    max = max.max(point);
+                }
+                indices.extend(mesh.indices.iter().map(|index| index + base_index));
+                if !mesh.indices.is_empty() {
+                    ranges.push(PreviewDrawRange {
+                        first_index,
+                        index_count: mesh.indices.len() as u32,
+                        texture: if use_texture { texture_ref } else { None },
+                    });
+                }
+            }
+        }
+        if vertices.is_empty() || indices.is_empty() || !min.is_finite() || !max.is_finite() {
+            return None;
+        }
+        let center = (min + max) * 0.5;
+        let radius = ((max - min).length() * 0.5).max(1e-3);
+        Some(MaterialPreviewData {
+            vertices,
+            indices,
+            ranges,
+            center,
+            radius,
+        })
+    }
+
+    fn prepare_material_preview(&mut self, state: &mut WindowState) -> Option<MaterialPreviewRender> {
+        if self.workspace != Workspace::Materials {
+            return None;
+        }
+        let layout = material_dialog_layout(state.width, state.height);
+        let preview_data = self.build_material_preview_data()?;
+        let MaterialPreviewData {
+            vertices,
+            indices,
+            ranges,
+            center,
+            radius,
+        } = preview_data;
+        let revision = self.material_preview_revision;
+        if revision != state.preview_uploaded_revision {
+            if vertices.len() > state.preview_vertex_capacity {
+                let capacity = (vertices.len() * 2).max(65536);
+                state.preview_vertex_buffer = state.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("material preview vertices"),
+                    size: (capacity * std::mem::size_of::<MeshVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                state.preview_vertex_capacity = capacity;
+            }
+            if indices.len() > state.preview_index_capacity {
+                let capacity = (indices.len() * 2).max(262144);
+                state.preview_index_buffer = state.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("material preview indices"),
+                    size: (capacity * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                state.preview_index_capacity = capacity;
+            }
+            state
+                .gpu
+                .queue
+                .write_buffer(&state.preview_vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+            state
+                .gpu
+                .queue
+                .write_buffer(&state.preview_index_buffer, 0, bytemuck::cast_slice(&indices));
+            let mut built = Vec::new();
+            if let Some(dialog) = self.material_dialog.as_ref() {
+                for loaded in &dialog.preview_extra_textures {
+                    let (texture, view, group) = create_texture_bind_group(
+                        &state.gpu.device,
+                        &state.gpu.queue,
+                        &state.gpu.mesh.bind_group_layout,
+                        &state.gpu.mesh.uniform_buffer,
+                        &state.gpu.mesh.preview_sampler,
+                        Some(loaded),
+                    );
+                    built.push((texture, view, group));
+                }
+            }
+            state.preview_texture_bind_groups.clear();
+            state._preview_texture_objects.clear();
+            state._preview_texture_views.clear();
+            for (texture, view, group) in built {
+                state._preview_texture_objects.push(texture);
+                state._preview_texture_views.push(view);
+                state.preview_texture_bind_groups.push(group);
+            }
+            state.preview_uploaded_revision = revision;
+        }
+        let model = Mat4::from_scale(Vec3::splat(1.0 / radius))
+            * Mat4::from_rotation_y(std::f32::consts::PI - 0.32)
+            * Mat4::from_rotation_x(0.10)
+            * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+            * Mat4::from_translation(-center);
+        let (rx, ry, rw, rh) = layout.preview_rect;
+        let aspect = (rw / rh.max(1.0)).max(0.1);
+        let eye = Vec3::new(0.0, 0.0, 2.6);
+        let look = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+        let projection = Mat4::perspective_rh(45f32.to_radians(), aspect, 0.05, 40.0);
+        let center_x = 2.0 * (rx + rw * 0.5) / state.width.max(1.0) - 1.0;
+        let center_y = 1.0 - 2.0 * (ry + rh * 0.5) / state.height.max(1.0);
+        let scale_x = rw / state.width.max(1.0);
+        let scale_y = rh / state.height.max(1.0);
+        let remap = Mat4::from_cols(
+            Vec4::new(scale_x, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, scale_y, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 1.0, 0.0),
+            Vec4::new(center_x, center_y, 0.0, 1.0),
+        );
+        let mvp = remap * projection * look * model;
+        Some(MaterialPreviewRender {
+            mvp,
+            model,
+            ranges,
+            rect: layout.preview_rect,
+        })
     }
 
     fn apply_material_dialog(&mut self, _state: &mut WindowState) {
@@ -4275,9 +4693,11 @@ impl App {
                 if let Some(dialog) = self.material_dialog.as_mut() {
                     for slot in &mut dialog.slots {
                         slot.replacement = None;
+                        slot.replacement_preview = None;
                     }
                     dialog.message = message.clone();
                 }
+                self.material_preview_revision = self.material_preview_revision.wrapping_add(1).max(1);
                 if refresh {
                     self.refresh_mods();
                 }
@@ -7267,6 +7687,10 @@ impl App {
         );
         state.gpu = gpu;
         state.draw_ranges = ranges;
+        state.preview_uploaded_revision = 0;
+        state.preview_texture_bind_groups.clear();
+        state._preview_texture_objects.clear();
+        state._preview_texture_views.clear();
         self.apply_values_from_session(state);
     }
 
@@ -9319,7 +9743,22 @@ impl App {
         state: &WindowState,
         screen: (f32, f32),
     ) {
-        ui.rect(0.0, 0.0, state.width, state.height, [0.04, 0.05, 0.07], screen);
+        let layout = material_dialog_layout(state.width, state.height);
+        let bg = [0.04, 0.05, 0.07];
+        if self.material_dialog.is_some() {
+            let (px, py, pw, ph) = layout.preview_rect;
+            ui.rect(0.0, 0.0, state.width, py, bg, screen);
+            ui.rect(0.0, py + ph, state.width, (state.height - (py + ph)).max(0.0), bg, screen);
+            ui.rect(0.0, py, px, ph, bg, screen);
+            ui.rect(px + pw, py, (state.width - (px + pw)).max(0.0), ph, bg, screen);
+            let border = [0.36, 0.43, 0.52];
+            ui.rect(px - 1.0, py - 1.0, pw + 2.0, 1.0, border, screen);
+            ui.rect(px - 1.0, py + ph, pw + 2.0, 1.0, border, screen);
+            ui.rect(px - 1.0, py, 1.0, ph, border, screen);
+            ui.rect(px + pw, py, 1.0, ph, border, screen);
+        } else {
+            ui.rect(0.0, 0.0, state.width, state.height, bg, screen);
+        }
         self.draw_topbar(ui, state, screen, "Pick slot + material", "");
         ui.text(
             "Materials",
@@ -9330,7 +9769,7 @@ impl App {
             screen,
         );
         let fit = |text: &str, width: f32, scale: f32| -> String {
-            let max_chars = ((width / (scale * 6.3)).floor() as usize).max(4);
+            let max_chars = ((width / (scale * 7.5)).floor() as usize).max(4);
             text.chars().take(max_chars).collect()
         };
         let Some(dialog) = &self.material_dialog else {
@@ -9366,7 +9805,6 @@ impl App {
             }
             return;
         };
-        let layout = material_dialog_layout(state.width, state.height);
         let header = format!("Material Swap - {}", dialog.target_label);
         ui.text(
             &fit(&header, layout.width, 1.15),
@@ -9396,6 +9834,21 @@ impl App {
             },
             screen,
         );
+        let (px, py, pw, ph) = layout.preview_rect;
+        let preview_label = if dialog.studio_target {
+            "LIVE 3D PREVIEW - Studio outfit + mannequin"
+        } else {
+            "LIVE 3D PREVIEW - target NIF"
+        };
+        ui.text(
+            &fit(preview_label, pw, 0.90),
+            px,
+            py - 19.0,
+            0.90,
+            [0.94, 0.86, 0.58],
+            screen,
+        );
+        let _ = ph;
 
         let (sx, sy, sw, sh) = layout.slots_rect;
         let slots_header = format!("1. SLOT ({}) - choose part to recolour", dialog.slots.len());
@@ -9474,7 +9927,7 @@ impl App {
 
         let (fx, fy, fw, fh) = layout.filter_rect;
         let lib_header = format!(
-            "2. MATERIALS ({} shown / {}) - click = assign + swatch preview",
+            "2. MATERIALS ({} / {}) - click = assign + preview",
             dialog.filtered.len(),
             dialog.library.len()
         );
@@ -9607,6 +10060,26 @@ impl App {
             );
         }
 
+        let assigned_count = dialog
+            .slots
+            .iter()
+            .filter(|slot| slot.replacement.is_some())
+            .count();
+        let summary = format!(
+            "New mod: '{}'  |  category: {}  |  slots: {}/{} assigned",
+            dialog.mod_base_name,
+            dialog.category,
+            assigned_count,
+            dialog.slots.len()
+        );
+        ui.text(
+            &fit(&summary, layout.width, 0.84),
+            layout.x,
+            state.height - 55.0,
+            0.84,
+            [0.62, 0.72, 0.82],
+            screen,
+        );
         let (tx, ty, tw, th) = layout.toggle_rect;
         ui.rect(
             tx,
@@ -10935,8 +11408,12 @@ impl App {
 
     fn render(&mut self, state: &mut WindowState) {
         self.ensure_material_dialog_swatches(state);
-        let mvp = self.compute_mvp(state);
-        let model = self.compute_model();
+        let preview = self.prepare_material_preview(state);
+        let (mvp, model) = if let Some(preview) = &preview {
+            (preview.mvp, preview.model)
+        } else {
+            (self.compute_mvp(state), self.compute_model())
+        };
         let uniforms = Uniforms { mvp: mvp.to_cols_array_2d(), model: model.to_cols_array_2d() };
         state.gpu.queue.write_buffer(&state.gpu.mesh.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         let ui_vertices = self.build_ui(state);
@@ -10978,23 +11455,70 @@ impl App {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&state.gpu.mesh.pipeline);
-            pass.set_vertex_buffer(0, state.gpu.mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(state.gpu.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            if state.draw_ranges.is_empty() {
-                pass.set_bind_group(0, &state.gpu.mesh.bind_group, &[]);
-                pass.draw_indexed(0..state.gpu.mesh.index_count, 0, 0..1);
+            if self.workspace == Workspace::Materials {
+                if let Some(preview) = &preview {
+                    let (rx, ry, rw, rh) = preview.rect;
+                    let x0 = rx.max(0.0).round() as u32;
+                    let y0 = ry.max(0.0).round() as u32;
+                    let x1 = ((rx + rw).min(state.width)).max(0.0).round() as u32;
+                    let y1 = ((ry + rh).min(state.height)).max(0.0).round() as u32;
+                    let scissor_w = x1.saturating_sub(x0).min(state.config.width.saturating_sub(x0));
+                    let scissor_h = y1.saturating_sub(y0).min(state.config.height.saturating_sub(y0));
+                    if scissor_w > 0 && scissor_h > 0 {
+                        pass.set_scissor_rect(x0, y0, scissor_w, scissor_h);
+                        pass.set_vertex_buffer(0, state.preview_vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            state.preview_index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        for range in &preview.ranges {
+                            let bind_group = match range.texture {
+                                None => &state.gpu.mesh.bind_group,
+                                Some(PreviewTexRef::Base(index)) => state
+                                    .gpu
+                                    .mesh
+                                    .texture_bind_groups
+                                    .get(index)
+                                    .unwrap_or(&state.gpu.mesh.bind_group),
+                                Some(PreviewTexRef::Extra(index)) => state
+                                    .preview_texture_bind_groups
+                                    .get(index)
+                                    .unwrap_or(&state.gpu.mesh.bind_group),
+                            };
+                            pass.set_bind_group(0, bind_group, &[]);
+                            pass.draw_indexed(
+                                range.first_index..range.first_index + range.index_count,
+                                0,
+                                0..1,
+                            );
+                        }
+                        pass.set_scissor_rect(
+                            0,
+                            0,
+                            state.config.width,
+                            state.config.height,
+                        );
+                    }
+                }
             } else {
-                for range in &state.draw_ranges {
-                    let bind_group = range
-                        .texture
-                        .and_then(|index| state.gpu.mesh.texture_bind_groups.get(index))
-                        .unwrap_or(&state.gpu.mesh.bind_group);
-                    pass.set_bind_group(0, bind_group, &[]);
-                    pass.draw_indexed(
-                        range.first_index..range.first_index + range.index_count,
-                        0,
-                        0..1,
-                    );
+                pass.set_vertex_buffer(0, state.gpu.mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(state.gpu.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                if state.draw_ranges.is_empty() {
+                    pass.set_bind_group(0, &state.gpu.mesh.bind_group, &[]);
+                    pass.draw_indexed(0..state.gpu.mesh.index_count, 0, 0..1);
+                } else {
+                    for range in &state.draw_ranges {
+                        let bind_group = range
+                            .texture
+                            .and_then(|index| state.gpu.mesh.texture_bind_groups.get(index))
+                            .unwrap_or(&state.gpu.mesh.bind_group);
+                        pass.set_bind_group(0, bind_group, &[]);
+                        pass.draw_indexed(
+                            range.first_index..range.first_index + range.index_count,
+                            0,
+                            0..1,
+                        );
+                    }
                 }
             }
             pass.set_pipeline(&state.gpu.ui.pipeline);
@@ -11091,6 +11615,20 @@ impl ApplicationHandler for App {
         let depth = depth_texture(&gpu.device, config.width, config.height);
         let width = config.width as f32;
         let height = config.height as f32;
+        let preview_vertex_capacity = 65536usize;
+        let preview_index_capacity = 262144usize;
+        let preview_vertex_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material preview vertices"),
+            size: (preview_vertex_capacity * std::mem::size_of::<MeshVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let preview_index_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material preview indices"),
+            size: (preview_index_capacity * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let mut state = WindowState {
             surface,
             window,
@@ -11101,6 +11639,14 @@ impl ApplicationHandler for App {
             height,
             rendered_frames: 0,
             draw_ranges: initial_ranges,
+            preview_vertex_buffer,
+            preview_index_buffer,
+            preview_vertex_capacity,
+            preview_index_capacity,
+            preview_uploaded_revision: 0,
+            preview_texture_bind_groups: Vec::new(),
+            _preview_texture_objects: Vec::new(),
+            _preview_texture_views: Vec::new(),
         };
         self.apply_values_from_session(&mut state);
         if self.args.new_empty {
@@ -13485,6 +14031,7 @@ fn main() {
         build_dialog: None,
         batch_dialog: None,
         material_dialog: None,
+        material_preview_revision: 0,
         workspace: start_workspace,
         profiles: Vec::new(),
         mods: Vec::new(),
@@ -13834,12 +14381,14 @@ mod tests {
             assert!(layout.x >= 0.0 && layout.width > 0.0);
             assert!(layout.x + layout.width <= width + 0.01);
             assert!(layout.slots_rows >= 1 && layout.library_rows >= 1);
-            assert!(
-                layout.slots_rect.0 + layout.slots_rect.2
-                    <= layout.filter_rect.0 + 0.01
-            );
+            assert!(layout.slots_rect.0 + layout.slots_rect.2 <= layout.filter_rect.0 + 0.01);
             assert!(layout.slots_rect.1 + layout.slots_rect.3 <= height);
             assert!(layout.library_rect.1 + layout.library_rect.3 <= height);
+            assert!(layout.preview_rect.0 >= 0.0 && layout.preview_rect.1 >= 30.0);
+            assert!(layout.preview_rect.0 + layout.preview_rect.2 <= width + 0.01);
+            assert!(layout.preview_rect.1 + layout.preview_rect.3 <= height);
+            assert!(layout.slots_rect.1 >= layout.preview_rect.1 + layout.preview_rect.3);
+            assert!(layout.filter_rect.0 >= layout.preview_rect.0 + layout.preview_rect.2);
             assert!(layout.apply_rect.0 >= layout.toggle_rect.0 + layout.toggle_rect.2 - 0.01);
             assert!(layout.cancel_rect.0 + layout.cancel_rect.2 <= layout.x + layout.width);
             assert!(layout.apply_rect.1 + layout.apply_rect.3 <= height);
