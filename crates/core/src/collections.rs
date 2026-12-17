@@ -88,6 +88,12 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ModOrderEdge {
+    pub before: String,
+    pub after: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CollectionManifest {
     #[serde(default)]
@@ -130,6 +136,10 @@ pub struct CollectionState {
     pub mod_rule_conflicts: Vec<String>,
     #[serde(default)]
     pub plugin_rule_warnings: Vec<String>,
+    /// Resolved collection `modRules` precedence edges (hard load-order
+    /// constraints; category order is only used for unconstrained mods).
+    #[serde(default)]
+    pub mod_order_edges: Vec<ModOrderEdge>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -219,6 +229,20 @@ pub fn load_collection_state(store: &Store, profile: &str) -> Result<Option<Coll
 
 pub fn save_collection_state(store: &Store, state: &CollectionState) -> Result<()> {
     write_json_atomic(&state_path(store, &state.profile), state)
+}
+
+/// Resolved modRules precedence edges from the collection installed in this
+/// profile, as `(before_mod_id, after_mod_id)` pairs.
+pub fn load_mod_order_edges(store: &Store, profile_name: &str) -> Result<Vec<(String, String)>> {
+    Ok(load_collection_state(store, profile_name)?
+        .map(|state| {
+            state
+                .mod_order_edges
+                .into_iter()
+                .map(|edge| (edge.before, edge.after))
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 fn rule_reference_identifiers(value: &serde_json::Value) -> Vec<String> {
@@ -457,6 +481,7 @@ pub fn apply_collection_mod_rules(
     let mut report = ModRulesReport::default();
     let mut ignored_mods: HashSet<String> = HashSet::new();
     let mut ordering_rules: Vec<(String, String, String)> = Vec::new();
+    let mut active_edges_for_state: Vec<(String, String)> = Vec::new();
     for rule in &state.manifest.mod_rules {
         let kind = rule
             .get("type")
@@ -507,24 +532,9 @@ pub fn apply_collection_mod_rules(
                         source_name.clone(),
                     )
                 };
-                let category_of = |id: &str| {
-                    records
-                        .iter()
-                        .find(|record| record.id == id)
-                        .and_then(|record| record.category.as_deref())
-                        .map(|category| crate::loadorder::category_label(Some(category)).to_owned())
-                        .unwrap_or_else(|| crate::loadorder::UNCATEGORIZED.to_owned())
-                };
-                if category_of(&before_id) != category_of(&after_id) {
-                    ignored_mods.insert(source_id.clone());
-                    ignored_mods.insert(reference_id.clone());
-                    report.warnings.push(format!(
-                        "cross-category {kind} rule '{source_name}' / '{reference_name}' cannot override the fixed category order ({} -> {}); rules for these mod(s) ignored, rest applied",
-                        category_of(&before_id),
-                        category_of(&after_id)
-                    ));
-                    continue;
-                }
+                // Category is administrative only: modRules load-order edges
+                // are hard constraints across categories (rules first, then
+                // category for unconstrained mods, then existing order).
                 ordering_rules.push((
                     before_id,
                     after_id,
@@ -618,6 +628,10 @@ pub fn apply_collection_mod_rules(
                 }
             }
         };
+        active_edges_for_state = active
+            .iter()
+            .map(|(before, after, _)| (before.clone(), after.clone()))
+            .collect();
         report.applied = active
             .iter()
             .map(|(_, _, description)| description.clone())
@@ -634,6 +648,10 @@ pub fn apply_collection_mod_rules(
     }
     state.mod_rule_warnings = report.warnings.clone();
     state.mod_rule_conflicts = report.conflicts.clone();
+    state.mod_order_edges = active_edges_for_state
+        .into_iter()
+        .map(|(before, after)| ModOrderEdge { before, after })
+        .collect();
     if !dry_run {
         save_collection_state(store, state)?;
     }
@@ -1112,6 +1130,7 @@ pub fn install_collection(
             mod_rule_warnings: Vec::new(),
             mod_rule_conflicts: Vec::new(),
             plugin_rule_warnings: Vec::new(),
+            mod_order_edges: Vec::new(),
         };
         let path = state_path(store, profile_name);
         write_json_atomic(&path, &state)?;
@@ -1270,6 +1289,7 @@ mod tests {
             mod_rule_warnings: Vec::new(),
             mod_rule_conflicts: Vec::new(),
             plugin_rule_warnings: Vec::new(),
+            mod_order_edges: Vec::new(),
         };
         let report = apply_collection_mod_rules(&store, "main", &mut state, false).unwrap();
         assert!(report.reordered);
@@ -1333,7 +1353,7 @@ mod tests {
                 ],
                 "modRules": [
                     {"type": "before", "source": {"logicalFileName": "First Mod"}, "reference": {"logicalFileName": "Second Mod"}},
-                    {"type": "before", "source": {"logicalFileName": "Other Mod"}, "reference": {"logicalFileName": "Fourth Mod"}}
+                    {"type": "conflicts", "source": {"logicalFileName": "Other Mod"}, "reference": {"logicalFileName": "Fourth Mod"}}
                 ]
             }"#,
         )
@@ -1353,17 +1373,104 @@ mod tests {
             mod_rule_warnings: Vec::new(),
             mod_rule_conflicts: Vec::new(),
             plugin_rule_warnings: Vec::new(),
+            mod_order_edges: Vec::new(),
         };
         let report = apply_collection_mod_rules(&store, "main", &mut state, false).unwrap();
         assert!(report.reordered);
         assert_eq!(report.applied.len(), 1);
-        assert!(report.warnings.iter().any(|w| w.contains("cross-category")));
+        assert!(report.warnings.iter().any(|w| w.contains("conflict")));
         let profile = store.load_profile("main").unwrap();
-        // The valid First -> Second rule is still applied; only the cross-category
-        // Other -> Fourth rule is ignored.
+        // The valid First -> Second rule is still applied; only the warned
+        // Other/Fourth conflict is isolated.
         assert_eq!(profile.mods[0], "aaaaaaaaaaaaaaaa");
         assert_eq!(profile.mods[1], "bbbbbbbbbbbbbbbb");
         assert_eq!(state.mod_rule_warnings, report.warnings);
+        assert_eq!(
+            state.mod_order_edges,
+            vec![ModOrderEdge {
+                before: "aaaaaaaaaaaaaaaa".to_owned(),
+                after: "bbbbbbbbbbbbbbbb".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn cross_category_mod_rules_are_hard_load_order_edges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let write_mod = |id: &str, name: &str, category: &str| {
+            let dir = store.mods_dir().join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let record = crate::store::ModRecord {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                source: "test".to_owned(),
+                archive_sha256: String::new(),
+                archive_size: 0,
+                added_at: 0,
+                files: Vec::new(),
+                nexus: None,
+                fomod: None,
+                category: Some(category.to_owned()),
+                deploy_root: None,
+                game: Some("fo4".to_owned()),
+                nexus_category: None,
+            };
+            write_json_atomic(&dir.join("meta.json"), &record).unwrap();
+        };
+        write_mod("aaaaaaaaaaaaaaaa", "Gameplay Mod", "GAMEPLAY");
+        write_mod("bbbbbbbbbbbbbbbb", "Visual Mod", "VISUALS");
+        let mut profile = store.create_profile("main", "fo4").unwrap();
+        profile.mods = vec!["aaaaaaaaaaaaaaaa".to_owned(), "bbbbbbbbbbbbbbbb".to_owned()];
+        store.save_profile(&profile).unwrap();
+        let manifest: CollectionManifest = serde_json::from_str(
+            r#"{
+                "info": {"name": "Rules", "domainName": "fallout4"},
+                "mods": [
+                    {"name": "Gameplay Mod", "version": "1", "source": {"type": "nexus", "logicalFilename": "Gameplay Mod"}},
+                    {"name": "Visual Mod", "version": "1", "source": {"type": "nexus", "logicalFilename": "Visual Mod"}}
+                ],
+                "modRules": [
+                    {"type": "after", "source": {"logicalFileName": "Gameplay Mod"}, "reference": {"logicalFileName": "Visual Mod"}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut state = CollectionState {
+            profile: "main".to_owned(),
+            game: "fo4".to_owned(),
+            domain: "fallout4".to_owned(),
+            slug: "rules".to_owned(),
+            name: "Rules".to_owned(),
+            revision: 1,
+            revision_id: 1,
+            collection_id: 1,
+            installed_at: 0,
+            manifest,
+            ini_tweaks: Vec::new(),
+            mod_rule_warnings: Vec::new(),
+            mod_rule_conflicts: Vec::new(),
+            plugin_rule_warnings: Vec::new(),
+            mod_order_edges: Vec::new(),
+        };
+        let report = apply_collection_mod_rules(&store, "main", &mut state, false).unwrap();
+        // Gameplay Mod after Visual Mod: rule overrides category order.
+        assert_eq!(report.applied.len(), 1);
+        assert!(report.warnings.is_empty());
+        assert_eq!(
+            state.mod_order_edges,
+            vec![ModOrderEdge {
+                before: "bbbbbbbbbbbbbbbb".to_owned(),
+                after: "aaaaaaaaaaaaaaaa".to_owned()
+            }]
+        );
+        let categories = [("aaaaaaaaaaaaaaaa", Some("GAMEPLAY")), ("bbbbbbbbbbbbbbbb", Some("VISUALS"))];
+        let sorted = crate::loadorder::sort_mod_ids_with_edges(
+            &profile.mods,
+            |id| categories.iter().find(|(candidate, _)| *candidate == id).and_then(|(_, c)| c.map(str::to_owned)),
+            &[("bbbbbbbbbbbbbbbb".to_owned(), "aaaaaaaaaaaaaaaa".to_owned())],
+        );
+        assert_eq!(sorted, vec!["bbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaa"]);
     }
 
     #[test]

@@ -2908,6 +2908,7 @@ struct App {
     mods_tooltip_until: Option<Instant>,
     mods_tooltip_hovering: bool,
     mods_loaded: bool,
+    mod_order_edges: Vec<(String, String)>,
     mods_confirm: Option<ModsConfirm>,
     mods_sidebar_pinned: bool,
     mods_sidebar_peek: bool,
@@ -5496,6 +5497,17 @@ impl App {
             self.collections_selected_download =
                 Some(index.min(self.collections_downloads.len() - 1));
         }
+        self.mod_order_edges = self
+            .collections_state
+            .as_ref()
+            .map(|state| {
+                state
+                    .mod_order_edges
+                    .iter()
+                    .map(|edge| (edge.before.clone(), edge.after.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(error) = state_error {
             self.collections_message = error;
         }
@@ -6148,6 +6160,18 @@ impl App {
                 self.mods_status = format!("store unavailable: {error}");
             }
         }
+        self.refresh_mod_order_edges();
+    }
+
+    fn refresh_mod_order_edges(&mut self) {
+        self.mod_order_edges = self
+            .mods_profile_name()
+            .and_then(|profile| {
+                Store::open_default()
+                    .ok()
+                    .and_then(|store| collections::load_mod_order_edges(&store, &profile).ok())
+            })
+            .unwrap_or_default();
     }
 
     fn category_collapsed(&self, category: &str) -> bool {
@@ -6269,9 +6293,11 @@ impl App {
             .filter(|record| self.mod_matches_search(record))
             .map(|record| (record.id.clone(), record.clone()))
             .collect();
-        let ordered_ids = loadorder::sort_mod_ids(&enabled_ids, |id| {
-            records.get(id).and_then(|record| record.category.clone())
-        });
+        let ordered_ids = loadorder::sort_mod_ids_with_edges(
+            &enabled_ids,
+            |id| records.get(id).and_then(|record| record.category.clone()),
+            &self.mod_order_edges,
+        );
         let mut enabled: Vec<(ModRecord, usize)> = Vec::new();
         let mut number = 0usize;
         for id in ordered_ids {
@@ -6409,9 +6435,13 @@ impl App {
             let category = records
                 .get(mod_id)
                 .map(|record| loadorder::category_label(record.category.as_deref()).to_owned());
-            let ordered = loadorder::sort_mod_ids(&profile.mods, |id| {
-                records.get(id).and_then(|record| record.category.clone())
-            });
+            let edges = collections::load_mod_order_edges(&store, &profile_name)
+                .map_err(|error| error.to_string())?;
+            let ordered = loadorder::sort_mod_ids_with_edges(
+                &profile.mods,
+                |id| records.get(id).and_then(|record| record.category.clone()),
+                &edges,
+            );
             let same_category: Vec<String> = ordered
                 .into_iter()
                 .filter(|id| {
@@ -6511,7 +6541,9 @@ impl App {
                 .map(|record| (record.id.clone(), record))
                 .collect();
             let category_of = |id: &str| records.get(id).and_then(|record| record.category.clone());
-            let ordered = loadorder::sort_mod_ids(&profile.mods, category_of);
+            let edges = collections::load_mod_order_edges(&store, &profile_name)
+                .map_err(|error| error.to_string())?;
+            let ordered = loadorder::sort_mod_ids_with_edges(&profile.mods, category_of, &edges);
             let same_category: Vec<String> = ordered
                 .into_iter()
                 .filter(|id| {
@@ -12180,6 +12212,7 @@ impl App {
                                         self.selected_mod = None;
                                         self.mod_scroll = 0;
                                         self.remember_selected_profile();
+                                        self.refresh_mod_order_edges();
                                     }
                                 }
                             } else if let Some(button) = self
@@ -14198,6 +14231,7 @@ fn main() {
         mods_tooltip_until: None,
         mods_tooltip_hovering: false,
         mods_loaded: false,
+        mod_order_edges: Vec::new(),
         mods_confirm: None,
         mods_sidebar_pinned: true,
         mods_sidebar_peek: false,

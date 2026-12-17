@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::collections;
 use crate::config;
 use crate::error::{Error, Result};
 use crate::games;
@@ -457,9 +458,12 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     for mod_id in &profile.mods {
         records.insert(mod_id.clone(), store.load_mod(mod_id)?);
     }
-    let ordered_ids = loadorder::sort_mod_ids(&profile.mods, |id| {
-        records.get(id).and_then(|record| record.category.clone())
-    });
+    let mod_order_edges = collections::load_mod_order_edges(store, profile_name)?;
+    let ordered_ids = loadorder::sort_mod_ids_with_edges(
+        &profile.mods,
+        |id| records.get(id).and_then(|record| record.category.clone()),
+        &mod_order_edges,
+    );
     let load_order: Vec<LoadOrderEntry> = ordered_ids
         .iter()
         .enumerate()

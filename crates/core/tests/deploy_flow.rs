@@ -753,6 +753,7 @@ fn plugins_sync_honours_collection_plugin_order_and_enabled_flags() {
         mod_rule_warnings: Vec::new(),
         mod_rule_conflicts: Vec::new(),
         plugin_rule_warnings: Vec::new(),
+        mod_order_edges: Vec::new(),
     };
     let state_path = modsmith_core::collections::state_path(&f.store, "main");
     std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();

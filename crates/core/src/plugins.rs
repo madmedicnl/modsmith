@@ -188,12 +188,27 @@ pub fn sync_plugins(
                 .push(entry.target.clone());
         }
     }
-    let mut ordered_mods = loadorder::sort_mod_ids(&profile.mods, |id| {
-        store
-            .load_mod(id)
-            .ok()
-            .and_then(|record| record.category)
-    });
+    let mut collection_state = collections::load_collection_state(store, &profile.name)?;
+    let mod_order_edges: Vec<(String, String)> = collection_state
+        .as_ref()
+        .map(|state| {
+            state
+                .mod_order_edges
+                .iter()
+                .map(|edge| (edge.before.clone(), edge.after.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ordered_mods = loadorder::sort_mod_ids_with_edges(
+        &profile.mods,
+        |id| {
+            store
+                .load_mod(id)
+                .ok()
+                .and_then(|record| record.category)
+        },
+        &mod_order_edges,
+    );
     // Only mods that still own a deployed plugin matter.
     ordered_mods.retain(|id| entries_by_mod.contains_key(id));
 
@@ -215,7 +230,6 @@ pub fn sync_plugins(
     // Honour the explicit plugin order and enabled flags from the installed
     // collection manifest; plugins it does not mention stay enabled and keep the
     // category order, appended after the collection's listed plugins.
-    let mut collection_state = collections::load_collection_state(store, &profile.name)?;
     let collection_plugins = collection_state
         .as_ref()
         .map(|state| state.manifest.plugins.clone())

@@ -142,6 +142,110 @@ where
     entries.into_iter().map(|(_, _, id)| id).collect()
 }
 
+/// Sort enabled mod ids by collection `modRules` edges first (hard
+/// precedence constraints, regardless of category), then category rank, then
+/// the existing enable order. If a malformed cycle is encountered its edges
+/// are ignored while the remaining edges and category order are still applied.
+pub fn sort_mod_ids_with_edges<F>(
+    mod_ids: &[String],
+    category_of: F,
+    edges: &[(String, String)],
+) -> Vec<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+    use std::cmp::Reverse;
+
+    if edges.is_empty() {
+        return sort_mod_ids(mod_ids, category_of);
+    }
+    let index_of: HashMap<&str, usize> = mod_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect();
+    let ranks: Vec<usize> = mod_ids
+        .iter()
+        .map(|id| category_rank(category_of(id).as_deref()))
+        .collect();
+    let mut active_edges: BTreeSet<(usize, usize)> = edges
+        .iter()
+        .filter_map(|(before, after)| {
+            let a = *index_of.get(before.as_str())?;
+            let b = *index_of.get(after.as_str())?;
+            (a != b).then_some((a, b))
+        })
+        .collect();
+    let mut result: Option<Vec<String>> = None;
+    for _ in 0..=mod_ids.len() {
+        let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); mod_ids.len()];
+        let mut indegree = vec![0usize; mod_ids.len()];
+        for &(before, after) in &active_edges {
+            adjacency[before].push(after);
+            indegree[after] += 1;
+        }
+        let mut ready: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+        for (index, degree) in indegree.iter().enumerate() {
+            if *degree == 0 {
+                ready.push(Reverse((ranks[index], index)));
+            }
+        }
+        let mut order = Vec::with_capacity(mod_ids.len());
+        while let Some(Reverse((_, index))) = ready.pop() {
+            order.push(index);
+            for &next in &adjacency[index] {
+                indegree[next] -= 1;
+                if indegree[next] == 0 {
+                    ready.push(Reverse((ranks[next], next)));
+                }
+            }
+        }
+        if order.len() == mod_ids.len() {
+            result = Some(order.into_iter().map(|index| mod_ids[index].clone()).collect());
+            break;
+        }
+        // Find nodes participating in a cycle and drop only their edges.
+        let reaches = |start: usize, current: usize, visited: &mut HashSet<usize>| -> bool {
+            fn walk(
+                adjacency: &[Vec<usize>],
+                start: usize,
+                current: usize,
+                visited: &mut HashSet<usize>,
+            ) -> bool {
+                for &next in &adjacency[current] {
+                    if next == start {
+                        return true;
+                    }
+                    if visited.insert(next) && walk(adjacency, start, next, visited) {
+                        return true;
+                    }
+                }
+                false
+            }
+            walk(&adjacency, start, current, visited)
+        };
+        let cyclic: HashSet<usize> = (0..mod_ids.len())
+            .filter(|&index| {
+                let mut visited = HashSet::new();
+                reaches(index, index, &mut visited)
+            })
+            .collect();
+        if cyclic.is_empty() {
+            break;
+        }
+        let before_len = active_edges.len();
+        active_edges.retain(|(a, b)| !cyclic.contains(a) && !cyclic.contains(b));
+        if active_edges.len() == before_len {
+            break;
+        }
+        if active_edges.is_empty() {
+            return sort_mod_ids(mod_ids, category_of);
+        }
+    }
+    result.unwrap_or_else(|| sort_mod_ids(mod_ids, category_of))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +301,41 @@ mod tests {
         });
         // uncategorized first, then FOUNDATION, UI/HUD, GAMEPLAY (enable order), PATCHES, OVERWRITE
         assert_eq!(sorted, vec!["d", "b", "f", "a", "e", "g", "c"]);
+    }
+
+    #[test]
+    fn mod_rule_edges_override_category_order_and_keep_category_for_rest() {
+        let cats = [
+            ("a", Some("GAMEPLAY")),
+            ("b", Some("VISUALS")),
+            ("c", Some("FOUNDATION")),
+            ("d", Some("GAMEPLAY")),
+        ];
+        let ids: Vec<String> = cats.iter().map(|(id, _)| (*id).to_owned()).collect();
+        let category_of = |id: &str| {
+            cats.iter()
+                .find(|(candidate, _)| *candidate == id)
+                .and_then(|(_, c)| c.map(str::to_owned))
+        };
+        // b (VISUALS) must load before a (GAMEPLAY), overriding the category rank.
+        let edges = vec![("b".to_owned(), "a".to_owned())];
+        let sorted = sort_mod_ids_with_edges(&ids, category_of, &edges);
+        // c is free -> FOUNDATION first; b is free -> VISUALS next; then a,
+        // then d (both GAMEPLAY, original order a before d).
+        assert_eq!(sorted, vec!["c", "b", "a", "d"]);
+        // Cyclic edges are ignored locally; valid edges still apply.
+        let edges = vec![
+            ("a".to_owned(), "d".to_owned()),
+            ("d".to_owned(), "a".to_owned()),
+            ("b".to_owned(), "c".to_owned()),
+        ];
+        let sorted = sort_mod_ids_with_edges(&ids, category_of, &edges);
+        let positions: std::collections::HashMap<&str, usize> = sorted
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), index))
+            .collect();
+        assert!(positions["b"] < positions["c"]);
+        assert_eq!(sorted.len(), ids.len());
     }
 }

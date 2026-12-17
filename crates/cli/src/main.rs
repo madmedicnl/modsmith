@@ -1302,9 +1302,13 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     for mod_id in &profile.mods {
                         records.insert(mod_id.clone(), store.load_mod(mod_id)?);
                     }
-                    let ordered = modsmith_core::loadorder::sort_mod_ids(&profile.mods, |id| {
-                        records.get(id).and_then(|r| r.category.clone())
-                    });
+                    let mod_order_edges =
+                        modsmith_core::collections::load_mod_order_edges(&store, &profile.name)?;
+                    let ordered = modsmith_core::loadorder::sort_mod_ids_with_edges(
+                        &profile.mods,
+                        |id| records.get(id).and_then(|r| r.category.clone()),
+                        &mod_order_edges,
+                    );
                     let entries: Vec<modsmith_core::loadorder::LoadOrderEntry> = ordered
                         .iter()
                         .enumerate()

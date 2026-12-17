@@ -360,10 +360,12 @@ impl Store {
             return Ok(record);
         }
         record.nexus_category = Some(trimmed.to_owned());
-        if record.category.is_none()
-            && let Some(mapped) = crate::loadorder::category_from_nexus(trimmed)
-        {
-            record.category = Some(mapped.to_owned());
+        if record.category.is_none() {
+            record.category = Some(
+                crate::loadorder::category_from_nexus(trimmed)
+                    .unwrap_or(crate::loadorder::UNCATEGORIZED)
+                    .to_owned(),
+            );
         }
         write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
         Ok(record)
@@ -434,7 +436,7 @@ impl Store {
                     {
                         record.category = Some(mapped.to_owned());
                     } else if had_nexus_category && crate::loadorder::category_from_nexus(category).is_none() {
-                        record.category = None;
+                        record.category = Some(crate::loadorder::UNCATEGORIZED.to_owned());
                     }
                 }
             }
