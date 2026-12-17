@@ -609,6 +609,7 @@ struct MaterialSwapDialog {
     mod_base_name: String,
     category: String,
     studio_target: bool,
+    extra_targets: Vec<materials::MaterialSwapTarget>,
     slots: Vec<MaterialSlotUi>,
     selected_slot: usize,
     slot_scroll: usize,
@@ -4045,7 +4046,7 @@ impl App {
             }
             None
         })();
-        let Some((target_nif, mesh_path, target_label, mod_base_name, category, studio_target)) = target else {
+        let Some((target_nif, mesh_path, mut target_label, mod_base_name, category, studio_target)) = target else {
             self.workspace = Workspace::Materials;
             self.material_dialog = None;
             let message = "select an outfit/weapon mod in Mods and click Materials..., or open a Studio outfit and choose File > Material Swap...";
@@ -4152,6 +4153,18 @@ impl App {
                 }
             }
         }
+        let extra_targets = if studio_target {
+            Vec::new()
+        } else {
+            let material_paths: Vec<String> = raw_slots
+                .iter()
+                .filter_map(|slot| slot.normalized_material.clone())
+                .collect();
+            materials::find_material_sibling_nifs(&target_nif, &mesh_path, &material_paths)
+        };
+        if !extra_targets.is_empty() {
+            target_label.push_str(&format!(" + {} sibling NIF(s)", extra_targets.len()));
+        }
         let selected_profile = self.profiles.get(self.selected_profile);
         let install_profile = selected_profile
             .filter(|profile| profile.game == "fo4")
@@ -4169,6 +4182,7 @@ impl App {
             mod_base_name,
             category,
             studio_target,
+            extra_targets,
             slots,
             selected_slot: 0,
             slot_scroll: 0,
@@ -4601,10 +4615,14 @@ impl App {
             ));
             std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
             let zip_path = temp_dir.join("material-swap.zip");
-            let build = materials::build_material_swap_zip(
+            let mut targets = vec![materials::MaterialSwapTarget {
+                source_nif: dialog.target_nif.clone(),
+                mesh_path: dialog.mesh_path.clone(),
+            }];
+            targets.extend(dialog.extra_targets.iter().cloned());
+            let build = materials::build_material_swap_zip_multi(
                 &zip_path,
-                &dialog.target_nif,
-                &dialog.mesh_path,
+                &targets,
                 &assignments,
                 &entries,
                 resolver,
@@ -4676,11 +4694,13 @@ impl App {
                     build.missing_textures.len()
                 )
             };
+            let swapped_shapes: usize = build.swaps.iter().map(|swap| swap.swapped.len()).sum();
             let message = format!(
-                "material swap: installed mod {} '{}' ({} shape(s), {} material(s), {} texture(s){}){}",
+                "material swap: installed mod {} '{}' ({} NIF(s), {} shape(s), {} material(s), {} texture(s){}){}",
                 record.id,
                 record.name,
-                build.swap.swapped.len(),
+                build.mesh_paths.len(),
+                swapped_shapes,
                 build.materials.len(),
                 build.textures.len(),
                 missing_note,
@@ -5582,6 +5602,17 @@ impl App {
                         "; {} collection setting file(s) applied: {}",
                         report.ini_tweaks_applied.len(),
                         targets.join(", ")
+                    ));
+                }
+                if !report.mod_rules_applied.is_empty()
+                    || !report.mod_rule_conflicts.is_empty()
+                    || !report.mod_rule_warnings.is_empty()
+                {
+                    message.push_str(&format!(
+                        "; modRules: {} applied, {} conflict(s), {} warning(s)",
+                        report.mod_rules_applied.len(),
+                        report.mod_rule_conflicts.len(),
+                        report.mod_rule_warnings.len()
                     ));
                 }
                 if let Some(first) = report.errors.first() {
@@ -9173,12 +9204,22 @@ impl App {
                 } else {
                     format!("{}d", age_secs / 86_400)
                 };
+                let mod_rule_count = collection.manifest.mod_rules.len();
+                let plugin_rule_count = collection
+                    .manifest
+                    .plugin_rules
+                    .as_ref()
+                    .and_then(|rules| rules.get("plugins").and_then(|v| v.as_array()))
+                    .map(|items| items.len())
+                    .unwrap_or(0);
                 let line2 = format!(
-                    "profile '{}' | domain {} | installed {} ago | {} | {} INI tweak(s)",
+                    "profile '{}' | domain {} | installed {} ago | {} | {} modRule(s), {} pluginRule(s), {} INI tweak(s)",
                     collection.profile,
                     collection.domain,
                     age,
                     collection.slug,
+                    mod_rule_count,
+                    plugin_rule_count,
                     collection.ini_tweaks.len()
                 );
                 let line2: String = line2.chars().take(text_chars(width - 32.0, 0.95)).collect();

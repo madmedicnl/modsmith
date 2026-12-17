@@ -71,6 +71,10 @@ pub struct PluginsSyncReport {
     pub user_content_written: bool,
     #[serde(default)]
     pub cc_plugins: Vec<String>,
+    #[serde(default)]
+    pub plugin_rules_applied: usize,
+    #[serde(default)]
+    pub plugin_rule_warnings: Vec<String>,
 }
 
 /// Fallout 4 reads and rewrites `Plugins.txt` (capital P) in the prefix. Linux is
@@ -211,8 +215,10 @@ pub fn sync_plugins(
     // Honour the explicit plugin order and enabled flags from the installed
     // collection manifest; plugins it does not mention stay enabled and keep the
     // category order, appended after the collection's listed plugins.
-    let collection_plugins = collections::load_collection_state(store, &profile.name)?
-        .map(|state| state.manifest.plugins)
+    let collection_state = collections::load_collection_state(store, &profile.name)?;
+    let collection_plugins = collection_state
+        .as_ref()
+        .map(|state| state.manifest.plugins.clone())
         .unwrap_or_default();
     let mut ordered: Vec<ManagedPlugin> = Vec::new();
     for listed in &collection_plugins {
@@ -226,7 +232,30 @@ pub fn sync_plugins(
         }
     }
     ordered.extend(managed);
-    let managed = ordered;
+    let mut managed = ordered;
+    let mut plugin_rules_applied = 0usize;
+    let mut plugin_rule_warnings = Vec::new();
+    if let Some(state) = &collection_state {
+        let exclude_rules = state
+            .manifest
+            .collection_config
+            .as_ref()
+            .and_then(|config| config.get("excludePluginRules"))
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if let Some(rules) = &state.manifest.plugin_rules {
+            if exclude_rules {
+                plugin_rule_warnings.push(
+                    "collection pluginRules skipped (collectionConfig.excludePluginRules=true)"
+                        .to_owned(),
+                );
+            } else {
+                let (applied, warnings) = apply_plugin_rules(&mut managed, rules);
+                plugin_rules_applied = applied;
+                plugin_rule_warnings = warnings;
+            }
+        }
+    }
     let managed_names: std::collections::BTreeSet<String> = managed
         .iter()
         .map(|p| p.name.to_ascii_lowercase())
@@ -306,6 +335,8 @@ pub fn sync_plugins(
         user_content_path: None,
         user_content_written: false,
         cc_plugins: Vec::new(),
+        plugin_rules_applied,
+        plugin_rule_warnings,
     };
     let user_content_path = sync_user_downloaded_content(
         &prefix,
@@ -334,6 +365,205 @@ pub fn sync_plugins(
         report.user_content_written = user_content_path.is_file();
     }
     Ok(report)
+}
+
+fn plugin_rule_array_names(value: &serde_json::Value) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut has_condition = false;
+    match value {
+        serde_json::Value::String(name) => {
+            if !name.trim().is_empty() {
+                names.push(name.trim().to_owned());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                let (mut item_names, conditioned) = plugin_rule_array_names(item);
+                names.append(&mut item_names);
+                has_condition |= conditioned;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.get("condition").is_some() {
+                has_condition = true;
+            }
+            if let Some(name) = map.get("name").and_then(|value| value.as_str())
+                && !name.trim().is_empty()
+            {
+                names.push(name.trim().to_owned());
+            }
+        }
+        _ => {}
+    }
+    (names, has_condition)
+}
+
+/// Apply collection `pluginRules` (LOOT-style userlist) to the managed plugin
+/// order: per-plugin `after`/`req`/`requires` edges and group `after` edges.
+/// The base order is kept whenever rules do not force a change. Cycles and
+/// unsupported `inc`/`incompatible` entries become warnings and never fail sync.
+pub fn apply_plugin_rules(
+    managed: &mut Vec<ManagedPlugin>,
+    rules: &serde_json::Value,
+) -> (usize, Vec<String>) {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    let mut warnings = Vec::new();
+    let mut index_of: HashMap<String, usize> = HashMap::new();
+    for (index, plugin) in managed.iter().enumerate() {
+        index_of.insert(plugin.name.trim().to_ascii_lowercase(), index);
+    }
+    let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut plugin_groups: HashMap<usize, String> = HashMap::new();
+    let mut rule_edges = 0usize;
+
+    if let Some(entries) = rules.get("plugins").and_then(|value| value.as_array()) {
+        for entry in entries {
+            let Some(name) = entry.get("name").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let Some(&plugin_index) = index_of.get(&name.trim().to_ascii_lowercase()) else {
+                continue;
+            };
+            if let Some(group) = entry.get("group").and_then(|value| value.as_str()) {
+                let group = group.trim().to_ascii_lowercase();
+                if !group.is_empty() {
+                    plugin_groups.insert(plugin_index, group);
+                }
+            }
+            for key in ["after", "req", "requires"] {
+                if let Some(value) = entry.get(key) {
+                    let (names, conditioned) = plugin_rule_array_names(value);
+                    if conditioned {
+                        warnings.push(format!(
+                            "plugin rule for '{name}' has a condition; applied unconditionally"
+                        ));
+                    }
+                    for target in names {
+                        if let Some(&before_index) = index_of.get(&target.to_ascii_lowercase())
+                            && before_index != plugin_index
+                        {
+                            rule_edges += 1;
+                            edges.insert((before_index, plugin_index));
+                        }
+                    }
+                }
+            }
+            for key in ["inc", "incompatible"] {
+                if let Some(value) = entry.get(key)
+                    && !matches!(value, serde_json::Value::Null)
+                {
+                    warnings.push(format!(
+                        "plugin rule for '{name}' has '{key}' (incompatibility); not enforced, informational"
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut group_after: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(entries) = rules.get("groups").and_then(|value| value.as_array()) {
+        for entry in entries {
+            let Some(name) = entry.get("name").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let Some(after) = entry.get("after") else {
+                continue;
+            };
+            let (targets, conditioned) = plugin_rule_array_names(after);
+            if conditioned {
+                warnings.push(format!(
+                    "group rule for '{name}' has a condition; applied unconditionally"
+                ));
+            }
+            if !targets.is_empty() {
+                group_after.insert(
+                    name.trim().to_ascii_lowercase(),
+                    targets
+                        .into_iter()
+                        .map(|target| target.trim().to_ascii_lowercase())
+                        .collect(),
+                );
+            }
+        }
+    }
+    let mut group_members: HashMap<String, Vec<usize>> = HashMap::new();
+    for (&plugin_index, group) in &plugin_groups {
+        group_members.entry(group.clone()).or_default().push(plugin_index);
+    }
+    // Expand groups transitively (G after H means every H member before every G member).
+    let group_names: Vec<String> = group_after.keys().cloned().collect();
+    for group in group_names {
+        let mut ancestors = HashSet::new();
+        let mut stack = vec![group.clone()];
+        while let Some(current) = stack.pop() {
+            if let Some(parents) = group_after.get(&current) {
+                for parent in parents {
+                    if ancestors.insert(parent.clone()) {
+                        stack.push(parent.clone());
+                    }
+                }
+            }
+        }
+        if ancestors.contains(&group) {
+            warnings.push(format!(
+                "plugin group rule cycle involving '{group}'; cyclic edges ignored"
+            ));
+            ancestors.remove(&group);
+        }
+        let Some(members) = group_members.get(&group) else {
+            continue;
+        };
+        for ancestor in ancestors {
+            if let Some(parent_members) = group_members.get(&ancestor) {
+                for &before_index in parent_members {
+                    for &after_index in members {
+                        if before_index != after_index {
+                            rule_edges += 1;
+                            edges.insert((before_index, after_index));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if rule_edges == 0 || edges.is_empty() {
+        return (rule_edges, warnings);
+    }
+    let count = managed.len();
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut indegree = vec![0usize; count];
+    for &(before, after) in &edges {
+        adjacency[before].push(after);
+        indegree[after] += 1;
+    }
+    let mut ready: std::collections::BinaryHeap<std::cmp::Reverse<usize>> =
+        std::collections::BinaryHeap::new();
+    for (index, degree) in indegree.iter().enumerate() {
+        if *degree == 0 {
+            ready.push(std::cmp::Reverse(index));
+        }
+    }
+    let mut order = Vec::with_capacity(count);
+    while let Some(std::cmp::Reverse(index)) = ready.pop() {
+        order.push(index);
+        for &next in &adjacency[index] {
+            indegree[next] -= 1;
+            if indegree[next] == 0 {
+                ready.push(std::cmp::Reverse(next));
+            }
+        }
+    }
+    if order.len() != count {
+        warnings.push(
+            "pluginRules contain a cycle; plugin order left unchanged".to_owned(),
+        );
+        return (rule_edges, warnings);
+    }
+    let original = managed.clone();
+    *managed = order.into_iter().map(|index| original[index].clone()).collect();
+    (rule_edges, warnings)
 }
 
 /// Keep `UserDownloadedContent.txt` consistent with the deployed content:
@@ -419,7 +649,76 @@ fn sync_user_downloaded_content(
 
 #[cfg(test)]
 mod tests {
-    use super::is_cc_plugin_name;
+    use super::*;
+    use serde_json::json;
+
+    fn managed(names: &[&str]) -> Vec<ManagedPlugin> {
+        names
+            .iter()
+            .map(|name| ManagedPlugin {
+                name: (*name).to_owned(),
+                mod_id: "0000000000000001".to_owned(),
+                category: "FRAMEWORKS".to_owned(),
+                enabled: true,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plugin_rules_reorder_after_and_groups_stably() {
+        let mut plugins = managed(&["a.esp", "b.esp", "c.esp", "d.esp"]);
+        let rules = json!({
+            "plugins": [
+                {"name": "d.esp", "after": ["b.esp"]},
+                {"name": "c.esp", "group": "late"}
+            ],
+            "groups": [
+                {"name": "late", "after": ["early"]}
+            ]
+        });
+        // No early group members, so only d after b applies.
+        let (applied, warnings) = apply_plugin_rules(&mut plugins, &rules);
+        assert_eq!(applied, 1);
+        assert!(warnings.is_empty());
+        assert_eq!(
+            plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["a.esp", "b.esp", "c.esp", "d.esp"]
+        );
+        let mut plugins = managed(&["a.esp", "b.esp", "c.esp", "d.esp"]);
+        let rules = json!({
+            "plugins": [
+                {"name": "a.esp", "group": "late"},
+                {"name": "d.esp", "group": "early"},
+                {"name": "b.esp", "after": [{"name": "c.esp"}]}
+            ],
+            "groups": [{"name": "late", "after": ["early"]}]
+        });
+        let (applied, warnings) = apply_plugin_rules(&mut plugins, &rules);
+        assert_eq!(applied, 2);
+        assert!(warnings.is_empty());
+        let names: Vec<&str> = plugins.iter().map(|p| p.name.as_str()).collect();
+        // d (early) before a (late), and c before b; stable for unrelated.
+        assert!(names.iter().position(|n| *n == "d.esp") < names.iter().position(|n| *n == "a.esp"));
+        assert!(names.iter().position(|n| *n == "c.esp") < names.iter().position(|n| *n == "b.esp"));
+    }
+
+    #[test]
+    fn plugin_rule_cycle_and_incompatible_warn_without_failing() {
+        let mut plugins = managed(&["a.esp", "b.esp"]);
+        let rules = json!({
+            "plugins": [
+                {"name": "a.esp", "after": ["b.esp"], "incompatible": ["x.esp"]},
+                {"name": "b.esp", "after": ["a.esp"]}
+            ]
+        });
+        let (_, warnings) = apply_plugin_rules(&mut plugins, &rules);
+        assert!(warnings.iter().any(|w| w.contains("cycle")));
+        assert!(warnings.iter().any(|w| w.contains("informational")));
+        assert_eq!(
+            plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["a.esp", "b.esp"]
+        );
+    }
 
     #[test]
     fn distinguishes_cc_content_from_cc_prefixed_mods() {

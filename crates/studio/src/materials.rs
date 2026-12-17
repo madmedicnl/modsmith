@@ -86,11 +86,22 @@ pub struct MaterialBundleReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaterialSwapBuildReport {
     pub mesh_path: String,
+    #[serde(default)]
+    pub mesh_paths: Vec<String>,
     pub files: Vec<String>,
+    /// Primary (first) NIF swap report, kept for backwards-compatible JSON.
     pub swap: NifSwapReport,
+    #[serde(default)]
+    pub swaps: Vec<NifSwapReport>,
     pub materials: Vec<String>,
     pub textures: Vec<String>,
     pub missing_textures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialSwapTarget {
+    pub source_nif: PathBuf,
+    pub mesh_path: String,
 }
 
 fn find_child_ci(dir: &Path, wanted: &str) -> Option<PathBuf> {
@@ -608,6 +619,88 @@ pub fn inspect_nif_materials(path: &Path) -> Result<Vec<MaterialSlot>, StudioErr
     Ok(slots)
 }
 
+/// Find NIFs in the same folder as `main_nif` that reference at least one of
+/// `material_paths` (e.g. an outfit's `_1st.nif` or a first-person body), and
+/// return them as extra swap targets with the same Data-relative mesh folder.
+pub fn find_material_sibling_nifs(
+    main_nif: &Path,
+    main_mesh_path: &str,
+    material_paths: &[String],
+) -> Vec<MaterialSwapTarget> {
+    let wanted: HashSet<String> = material_paths
+        .iter()
+        .filter_map(|path| normalize_material_data_path(path))
+        .map(|path| path.to_ascii_lowercase())
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let Some(parent) = main_nif.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let Ok(main_mesh_path) = normalize_mesh_path(main_mesh_path) else {
+        return Vec::new();
+    };
+    let mesh_dir = main_mesh_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.to_owned())
+        .unwrap_or_default();
+    let main_name = main_nif
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+            if name == main_name || !name.ends_with(".nif") {
+                return None;
+            }
+            Some(path)
+        })
+        .collect();
+    candidates.sort_by_key(|path| path.to_string_lossy().to_ascii_lowercase());
+    let mut targets = Vec::new();
+    for candidate in candidates {
+        let Ok(slots) = inspect_nif_materials(&candidate) else {
+            continue;
+        };
+        let matches = slots.iter().any(|slot| {
+            slot.normalized_material
+                .as_deref()
+                .is_some_and(|material| wanted.contains(&material.to_ascii_lowercase()))
+        });
+        if !matches {
+            continue;
+        }
+        let Some(file_name) = candidate.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let rel = if mesh_dir.is_empty() {
+            file_name
+        } else {
+            format!("{mesh_dir}/{file_name}")
+        };
+        if let Ok(mesh_path) = normalize_mesh_path(&rel) {
+            targets.push(MaterialSwapTarget {
+                source_nif: candidate,
+                mesh_path,
+            });
+        }
+        if targets.len() >= 8 {
+            break;
+        }
+    }
+    targets
+}
+
 fn assignment_matches(assignment: &MaterialAssignment, shape: &str, raw: &str, normalized: Option<&str>) -> bool {
     if assignment.select.trim() == "*" {
         return true;
@@ -850,7 +943,7 @@ pub fn normalize_mesh_path(path: &str) -> Result<String, StudioError> {
     }
 }
 
-/// Build a Data-layout zip for a static material swap: the modified NIF,
+/// Build a Data-layout zip for a static material swap: the modified NIF(s),
 /// replacement material file(s), and (unless disabled) their textures.
 pub fn build_material_swap_zip(
     zip_path: &Path,
@@ -861,7 +954,34 @@ pub fn build_material_swap_zip(
     resolver: &AssetResolver,
     bundle_textures: bool,
 ) -> Result<MaterialSwapBuildReport, StudioError> {
-    let mesh_path = normalize_mesh_path(mesh_path)?;
+    build_material_swap_zip_multi(
+        zip_path,
+        &[MaterialSwapTarget {
+            source_nif: source_nif.to_path_buf(),
+            mesh_path: mesh_path.to_owned(),
+        }],
+        assignments,
+        entries,
+        resolver,
+        bundle_textures,
+    )
+}
+
+/// Multi-NIF variant of [`build_material_swap_zip`], used to swap e.g. an outfit
+/// and its first-person sibling NIFs in one mod.
+pub fn build_material_swap_zip_multi(
+    zip_path: &Path,
+    targets: &[MaterialSwapTarget],
+    assignments: &[MaterialAssignment],
+    entries: &[MaterialEntry],
+    resolver: &AssetResolver,
+    bundle_textures: bool,
+) -> Result<MaterialSwapBuildReport, StudioError> {
+    if targets.is_empty() {
+        return Err(StudioError::Invalid(
+            "no target NIFs provided for material swap".to_owned(),
+        ));
+    }
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -871,17 +991,63 @@ pub fn build_material_swap_zip(
         std::process::id()
     ));
     std::fs::create_dir_all(&temp_dir)?;
-    let temp_nif = temp_dir.join("swapped.nif");
-    let swap = match write_swapped_nif(source_nif, &temp_nif, assignments) {
-        Ok(mut report) => {
-            report.output = format!("Data/{mesh_path}");
-            report
+    let mut normalized_targets: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let mut seen_mesh_paths = HashSet::new();
+    for (index, target) in targets.iter().enumerate() {
+        let mesh_path = normalize_mesh_path(&target.mesh_path)?;
+        if !seen_mesh_paths.insert(mesh_path.to_ascii_lowercase()) {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            return Err(StudioError::Invalid(format!(
+                "duplicate mesh path in material swap target: {mesh_path}"
+            )));
         }
-        Err(error) => {
+        let temp_nif = temp_dir.join(format!("swapped-{index}.nif"));
+        if let Err(error) = write_swapped_nif(&target.source_nif, &temp_nif, assignments) {
             let _ = std::fs::remove_dir_all(&temp_dir);
             return Err(error);
         }
-    };
+        normalized_targets.push((mesh_path, temp_nif, target.source_nif.clone()));
+    }
+    // Build per-NIF swap reports from the rewritten temp NIFs.
+    let mut swaps: Vec<NifSwapReport> = Vec::new();
+    for (mesh_path, temp_nif, source) in &normalized_targets {
+        let info_slots = inspect_nif_materials(temp_nif)?;
+        let mut swapped_shapes = Vec::new();
+        for slot in info_slots {
+            let normalized = slot.normalized_material.clone();
+            let Some(assignment) = assignments.iter().find(|assignment| {
+                assignment_matches(assignment, &slot.shape, &slot.material, normalized.as_deref())
+            }) else {
+                continue;
+            };
+            let new_material = nif_material_path(&assignment.replacement)?;
+            swapped_shapes.push(SwappedShape {
+                shape: slot.shape,
+                original_material: slot.material,
+                original_normalized: normalized,
+                new_material,
+            });
+        }
+        let mut unmatched = Vec::new();
+        for assignment in assignments {
+            if !swapped_shapes.iter().any(|shape| {
+                assignment_matches(
+                    assignment,
+                    &shape.shape,
+                    &shape.original_material,
+                    shape.original_normalized.as_deref(),
+                )
+            }) {
+                unmatched.push(assignment.select.clone());
+            }
+        }
+        swaps.push(NifSwapReport {
+            source: source.display().to_string(),
+            output: format!("Data/{mesh_path}"),
+            swapped: swapped_shapes,
+            unmatched,
+        });
+    }
     let mut files = Vec::new();
     let mut materials = Vec::new();
     let mut textures = Vec::new();
@@ -891,7 +1057,10 @@ pub fn build_material_swap_zip(
         let mut writer = zip::ZipWriter::new(file);
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
-        let mut add_bytes = |writer: &mut zip::ZipWriter<std::fs::File>, rel: &str, bytes: &[u8]| -> Result<(), StudioError> {
+        let mut add_bytes = |writer: &mut zip::ZipWriter<std::fs::File>,
+                             rel: &str,
+                             bytes: &[u8]|
+         -> Result<(), StudioError> {
             writer
                 .start_file(format!("Data/{rel}"), options)
                 .map_err(|error| StudioError::Io(format!("zip entry {rel}: {error}")))?;
@@ -899,8 +1068,10 @@ pub fn build_material_swap_zip(
             files.push(rel.to_owned());
             Ok(())
         };
-        let swapped_bytes = std::fs::read(&temp_nif)?;
-        add_bytes(&mut writer, &mesh_path, &swapped_bytes)?;
+        for (mesh_path, temp_nif, _) in &normalized_targets {
+            let swapped_bytes = std::fs::read(temp_nif)?;
+            add_bytes(&mut writer, mesh_path, &swapped_bytes)?;
+        }
         let mut seen_materials = HashSet::new();
         let mut seen_textures = HashSet::new();
         for entry in entries {
@@ -919,8 +1090,9 @@ pub fn build_material_swap_zip(
                     }
                     match resolver.read(texture)? {
                         Some(bytes) => {
-                            let rel = normalize_texture_path(texture)
-                                .ok_or_else(|| StudioError::Invalid("invalid texture path".to_owned()))?;
+                            let rel = normalize_texture_path(texture).ok_or_else(|| {
+                                StudioError::Invalid("invalid texture path".to_owned())
+                            })?;
                             add_bytes(&mut writer, &rel, &bytes)?;
                             textures.push(rel);
                         }
@@ -940,10 +1112,24 @@ pub fn build_material_swap_zip(
     textures.sort();
     missing_textures.sort();
     files.sort();
+    let mesh_paths: Vec<String> = normalized_targets
+        .iter()
+        .map(|(mesh_path, _, _)| mesh_path.clone())
+        .collect();
+    let mesh_path = mesh_paths
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "Meshes/Outfit.nif".to_owned());
+    let swap = swaps
+        .first()
+        .cloned()
+        .ok_or_else(|| StudioError::Invalid("material swap produced no NIF report".to_owned()))?;
     Ok(MaterialSwapBuildReport {
         mesh_path,
+        mesh_paths,
         files,
         swap,
+        swaps,
         materials,
         textures,
         missing_textures,

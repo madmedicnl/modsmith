@@ -163,8 +163,22 @@ pub struct CollectionInstallReport {
     /// has no in-game settings menu.
     pub fomod_defaulted: Vec<FomodNotice>,
     pub ini_tweaks_applied: Vec<IniApplied>,
+    #[serde(default)]
+    pub mod_rules_applied: Vec<String>,
+    #[serde(default)]
+    pub mod_rule_conflicts: Vec<String>,
+    #[serde(default)]
+    pub mod_rule_warnings: Vec<String>,
     pub complete: bool,
     pub manifest_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ModRulesReport {
+    pub applied: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub warnings: Vec<String>,
+    pub reordered: bool,
 }
 
 pub fn inspect_collection(
@@ -195,6 +209,313 @@ pub fn load_collection_state(store: &Store, profile: &str) -> Result<Option<Coll
         ))
     })?;
     Ok(Some(state))
+}
+
+fn rule_reference_identifiers(value: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && !out.contains(&trimmed) {
+            out.push(trimmed);
+        }
+    };
+    if let Some(text) = value.as_str() {
+        push(text);
+    }
+    for key in [
+        "fileExpression",
+        "logicalFileName",
+        "idHint",
+        "name",
+        "fileMD5",
+        "md5",
+    ] {
+        if let Some(text) = value.get(key).and_then(|v| v.as_str()) {
+            push(text);
+        }
+    }
+    out
+}
+
+fn rule_reference_label(reference: &serde_json::Value) -> String {
+    for key in ["logicalFileName", "fileExpression", "idHint", "name", "fileMD5"] {
+        if let Some(text) = reference.get(key).and_then(|value| value.as_str())
+            && !text.trim().is_empty()
+        {
+            return text.trim().to_owned();
+        }
+    }
+    reference
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("(unknown reference)")
+        .to_owned()
+}
+
+fn reference_matches_manifest_item(reference: &serde_json::Value, item: &CollectionMod) -> bool {
+    if let Some(md5) = reference
+        .get("fileMD5")
+        .or_else(|| reference.get("md5"))
+        .and_then(|v| v.as_str())
+        && item
+            .source
+            .md5
+            .as_deref()
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(md5.trim()))
+    {
+        return true;
+    }
+    let refs = rule_reference_identifiers(reference);
+    if refs.is_empty() {
+        return false;
+    }
+    let mut ids: Vec<String> = vec![item.name.trim().to_ascii_lowercase()];
+    if let Some(value) = &item.source.logical_filename {
+        let lower = value.trim().to_ascii_lowercase();
+        if !lower.is_empty() && !ids.contains(&lower) {
+            ids.push(lower);
+        }
+    }
+    if let Some(value) = &item.source.file_expression {
+        let lower = value.trim().to_ascii_lowercase();
+        if !lower.is_empty() && !ids.contains(&lower) {
+            ids.push(lower);
+        }
+    }
+    for reference_id in &refs {
+        for candidate in &ids {
+            if reference_id == candidate {
+                return true;
+            }
+            // Vortex idHints look like "<logical name>-<modId>-<version>-<timestamp>".
+            if reference_id
+                .strip_prefix(candidate.as_str())
+                .is_some_and(|rest| rest.starts_with('-'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_rule_mod(
+    reference: &serde_json::Value,
+    manifest: &CollectionManifest,
+    records: &[crate::store::ModRecord],
+) -> Option<(String, String)> {
+    // Prefer an item from this collection; match the imported record by name.
+    for item in &manifest.mods {
+        if reference_matches_manifest_item(reference, item)
+            && let Some(record) = records
+                .iter()
+                .find(|record| record.name.eq_ignore_ascii_case(item.name.trim()))
+        {
+            return Some((record.id.clone(), record.name.clone()));
+        }
+    }
+    // External rule: match enabled profile records by name/filename/ID.
+    let refs = rule_reference_identifiers(reference);
+    for record in records {
+        let mut ids = vec![record.name.trim().to_ascii_lowercase(), record.id.to_ascii_lowercase()];
+        if let Some(nexus) = &record.nexus {
+            if let Some(file_name) = &nexus.file_name {
+                ids.push(file_name.trim().to_ascii_lowercase());
+            }
+            ids.push(format!("{}-{}", nexus.mod_id, nexus.file_id));
+        }
+        if refs.iter().any(|wanted| {
+            ids.iter().any(|candidate| {
+                wanted == candidate
+                    || wanted
+                        .strip_prefix(candidate.as_str())
+                        .is_some_and(|rest| rest.starts_with('-'))
+            })
+        }) {
+            return Some((record.id.clone(), record.name.clone()));
+        }
+    }
+    None
+}
+
+fn stable_topological_sort(
+    mod_ids: &[String],
+    edges: &[(String, String)],
+) -> std::result::Result<Vec<String>, String> {
+    if edges.is_empty() {
+        return Ok(mod_ids.to_vec());
+    }
+    let mut index_of: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (index, id) in mod_ids.iter().enumerate() {
+        index_of.insert(id.as_str(), index);
+    }
+    let mut unique_edges: std::collections::BTreeSet<(usize, usize)> =
+        std::collections::BTreeSet::new();
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); mod_ids.len()];
+    let mut indegree = vec![0usize; mod_ids.len()];
+    for (before, after) in edges {
+        let (Some(&a), Some(&b)) = (index_of.get(before.as_str()), index_of.get(after.as_str()))
+        else {
+            continue;
+        };
+        if a == b {
+            continue;
+        }
+        if unique_edges.insert((a, b)) {
+            adjacency[a].push(b);
+            indegree[b] += 1;
+        }
+    }
+    let mut ready: std::collections::BinaryHeap<std::cmp::Reverse<usize>> =
+        std::collections::BinaryHeap::new();
+    for (index, degree) in indegree.iter().enumerate() {
+        if *degree == 0 {
+            ready.push(std::cmp::Reverse(index));
+        }
+    }
+    let mut ordered = Vec::with_capacity(mod_ids.len());
+    while let Some(std::cmp::Reverse(index)) = ready.pop() {
+        ordered.push(mod_ids[index].clone());
+        for &next in &adjacency[index] {
+            indegree[next] -= 1;
+            if indegree[next] == 0 {
+                ready.push(std::cmp::Reverse(next));
+            }
+        }
+    }
+    if ordered.len() != mod_ids.len() {
+        return Err("modRules contain a cycle".to_owned());
+    }
+    Ok(ordered)
+}
+
+/// Apply a stored collection's `modRules` (`before`/`after` ordering and
+/// `conflicts` warnings) to the profile's mod order. Rules that reference mods
+/// outside the profile, cross-category rules (fixed category order wins), and
+/// unsupported rule types are reported as warnings instead of silently ignored.
+pub fn apply_collection_mod_rules(
+    store: &Store,
+    profile_name: &str,
+    state: &CollectionState,
+    dry_run: bool,
+) -> Result<ModRulesReport> {
+    let mut profile = store.load_profile(profile_name)?;
+    let mut records = Vec::new();
+    for mod_id in &profile.mods {
+        if let Ok(record) = store.load_mod(mod_id) {
+            records.push(record);
+        }
+    }
+    let mut report = ModRulesReport::default();
+    let mut edges: Vec<(String, String)> = Vec::new();
+    for rule in &state.manifest.mod_rules {
+        let kind = rule
+            .get("type")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let source_value = rule.get("source");
+        let reference_value = rule.get("reference");
+        let (Some(source_value), Some(reference_value)) = (source_value, reference_value) else {
+            report
+                .warnings
+                .push(format!("modRule without source/reference ignored: {rule}"));
+            continue;
+        };
+        let source = resolve_rule_mod(source_value, &state.manifest, &records);
+        let reference = resolve_rule_mod(reference_value, &state.manifest, &records);
+        match kind.as_str() {
+            "before" | "after" => {
+                let (Some((source_id, source_name)), Some((reference_id, reference_name))) =
+                    (source.clone(), reference.clone())
+                else {
+                    let missing = if source.is_none() {
+                        rule_reference_label(source_value)
+                    } else {
+                        rule_reference_label(reference_value)
+                    };
+                    report.warnings.push(format!(
+                        "{kind} rule skipped: mod not enabled/installed ({missing})"
+                    ));
+                    continue;
+                };
+                let (before_id, before_name, after_id, after_name) = if kind == "before" {
+                    (
+                        source_id.clone(),
+                        source_name.clone(),
+                        reference_id.clone(),
+                        reference_name.clone(),
+                    )
+                } else {
+                    (
+                        reference_id.clone(),
+                        reference_name.clone(),
+                        source_id.clone(),
+                        source_name.clone(),
+                    )
+                };
+                let category_of = |id: &str| {
+                    records
+                        .iter()
+                        .find(|record| record.id == id)
+                        .and_then(|record| record.category.as_deref())
+                        .map(|category| crate::loadorder::category_label(Some(category)).to_owned())
+                        .unwrap_or_else(|| crate::loadorder::UNCATEGORIZED.to_owned())
+                };
+                if category_of(&before_id) != category_of(&after_id) {
+                    report.warnings.push(format!(
+                        "cross-category {kind} rule '{before_name}' -> '{after_name}' cannot override the fixed category order ({} -> {})",
+                        category_of(&before_id),
+                        category_of(&after_id)
+                    ));
+                    continue;
+                }
+                edges.push((before_id, after_id));
+                report
+                    .applied
+                    .push(format!("{kind}: '{before_name}' before '{after_name}'"));
+            }
+            "conflicts" => {
+                if let (Some((source_id, source_name)), Some((reference_id, reference_name))) =
+                    (source, reference)
+                    && !source_id.eq_ignore_ascii_case(&reference_id)
+                {
+                    let message = format!("'{source_name}' conflicts with '{reference_name}'");
+                    report.conflicts.push(message.clone());
+                    report
+                        .warnings
+                        .push(format!("collection conflict rule: {message}"));
+                }
+            }
+            "requires" | "recommends" | "provides" => {
+                report
+                    .warnings
+                    .push(format!("modRule type '{kind}' is stored but not enforced"));
+            }
+            other => {
+                report
+                    .warnings
+                    .push(format!("unsupported modRule type '{other}' ignored"));
+            }
+        }
+    }
+    if !edges.is_empty() {
+        match stable_topological_sort(&profile.mods, &edges) {
+            Ok(ordered) => {
+                if ordered != profile.mods {
+                    report.reordered = true;
+                    if !dry_run {
+                        profile.mods = ordered;
+                        store.save_profile(&profile)?;
+                    }
+                }
+            }
+            Err(error) => report.warnings.push(format!("{error}; profile order left unchanged")),
+        }
+    }
+    Ok(report)
 }
 
 fn find_manifest(dir: &Path) -> Option<PathBuf> {
@@ -670,6 +991,16 @@ pub fn install_collection(
         let path = state_path(store, profile_name);
         write_json_atomic(&path, &state)?;
         report.manifest_path = Some(path.display().to_string());
+        match apply_collection_mod_rules(store, profile_name, &state, false) {
+            Ok(rules) => {
+                report.mod_rules_applied = rules.applied;
+                report.mod_rule_conflicts = rules.conflicts;
+                report.mod_rule_warnings = rules.warnings;
+            }
+            Err(error) => report
+                .errors
+                .push(format!("applying collection modRules failed: {error}")),
+        }
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&extract_dir);
@@ -727,5 +1058,177 @@ mod tests {
         assert!(!manifest.plugins[1].enabled);
         assert_eq!(manifest.mod_rules.len(), 1);
         assert_eq!(manifest.fb_load_orders.len(), 1);
+    }
+
+    #[test]
+    fn stable_toposort_orders_rules_and_detects_cycles() {
+        let ids: Vec<String> = ["a", "b", "c", "d"].into_iter().map(str::to_owned).collect();
+        let ordered = stable_topological_sort(
+            &ids,
+            &[
+                ("c".to_owned(), "a".to_owned()),
+                ("b".to_owned(), "d".to_owned()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ordered, vec!["b", "c", "a", "d"]);
+        assert!(stable_topological_sort(
+            &ids,
+            &[
+                ("a".to_owned(), "b".to_owned()),
+                ("b".to_owned(), "a".to_owned()),
+            ],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn mod_rules_reorder_same_category_profile_mods() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let write_mod = |id: &str, name: &str, category: &str| {
+            let dir = store.mods_dir().join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let record = crate::store::ModRecord {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                source: "test".to_owned(),
+                archive_sha256: String::new(),
+                archive_size: 0,
+                added_at: 0,
+                files: Vec::new(),
+                nexus: None,
+                fomod: None,
+                category: Some(category.to_owned()),
+                deploy_root: None,
+                game: Some("fo4".to_owned()),
+                nexus_category: None,
+            };
+            write_json_atomic(&dir.join("meta.json"), &record).unwrap();
+        };
+        write_mod("aaaaaaaaaaaaaaaa", "First Mod", "VISUALS");
+        write_mod("bbbbbbbbbbbbbbbb", "Second Mod", "VISUALS");
+        write_mod("cccccccccccccccc", "Other Mod", "GAMEPLAY");
+        let mut profile = store.create_profile("main", "fo4").unwrap();
+        profile.mods = vec![
+            "bbbbbbbbbbbbbbbb".to_owned(),
+            "aaaaaaaaaaaaaaaa".to_owned(),
+            "cccccccccccccccc".to_owned(),
+        ];
+        store.save_profile(&profile).unwrap();
+        let manifest: CollectionManifest = serde_json::from_str(
+            r#"{
+                "info": {"name": "Rules", "domainName": "fallout4"},
+                "mods": [
+                    {"name": "First Mod", "version": "1", "source": {"type": "nexus", "logicalFilename": "First Mod"}},
+                    {"name": "Second Mod", "version": "1", "source": {"type": "nexus", "logicalFilename": "Second Mod"}},
+                    {"name": "Other Mod", "version": "1", "source": {"type": "nexus", "logicalFilename": "Other Mod"}}
+                ],
+                "modRules": [
+                    {"type": "before", "source": {"logicalFileName": "First Mod"}, "reference": {"logicalFileName": "Second Mod"}},
+                    {"type": "before", "source": {"logicalFileName": "Other Mod"}, "reference": {"logicalFileName": "Second Mod"}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let state = CollectionState {
+            profile: "main".to_owned(),
+            game: "fo4".to_owned(),
+            domain: "fallout4".to_owned(),
+            slug: "rules".to_owned(),
+            name: "Rules".to_owned(),
+            revision: 1,
+            revision_id: 1,
+            collection_id: 1,
+            installed_at: 0,
+            manifest,
+            ini_tweaks: Vec::new(),
+        };
+        let report = apply_collection_mod_rules(&store, "main", &state, false).unwrap();
+        assert!(report.reordered);
+        assert_eq!(report.applied.len(), 1);
+        assert!(report.warnings.iter().any(|w| w.contains("cross-category")));
+        let profile = store.load_profile("main").unwrap();
+        assert_eq!(
+            profile.mods,
+            vec![
+                "aaaaaaaaaaaaaaaa".to_owned(),
+                "bbbbbbbbbbbbbbbb".to_owned(),
+                "cccccccccccccccc".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn matches_mod_rule_references_by_md5_name_and_idhint() {
+        let manifest: CollectionManifest = serde_json::from_str(
+            r#"{
+                "info": {"name": "Rules", "domainName": "fallout4"},
+                "mods": [
+                    {"name": "ENB Helper for Fallout 4", "version": "1.0.2",
+                     "source": {"type": "nexus", "modId": 56566, "fileId": 268795,
+                                "md5": "bbf65ccae4a6e350a8eb80c361ae702e",
+                                "logicalFilename": "ENB Helper for Fallout 4"}},
+                    {"name": "NAC X Legacy edition", "version": "1.0.0",
+                     "source": {"type": "nexus", "modId": 46722, "fileId": 1,
+                                "logicalFilename": "NAC X Legacy edition"}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let helper = crate::store::ModRecord {
+            id: "aaaaaaaaaaaaaaaa".to_owned(),
+            name: "ENB Helper for Fallout 4".to_owned(),
+            source: "test".to_owned(),
+            archive_sha256: String::new(),
+            archive_size: 0,
+            added_at: 0,
+            files: Vec::new(),
+            nexus: None,
+            fomod: None,
+            category: Some("VISUALS".to_owned()),
+            deploy_root: None,
+            game: Some("fo4".to_owned()),
+            nexus_category: None,
+        };
+        let nac = crate::store::ModRecord {
+            id: "bbbbbbbbbbbbbbbb".to_owned(),
+            name: "NAC X Legacy edition".to_owned(),
+            ..helper.clone()
+        };
+        let records = vec![helper.clone(), nac.clone()];
+        let by_md5 = rule_reference_identifiers(&serde_json::json!({
+            "fileMD5": "bbf65ccae4a6e350a8eb80c361ae702e",
+            "logicalFileName": "ENB Helper for Fallout 4",
+            "versionMatch": "1.0.2"
+        }));
+        assert!(rule_reference_identifiers(&serde_json::json!({"fileMD5": "bbf65ccae4a6e350a8eb80c361ae702e"})).len() == 1);
+        assert!(by_md5.iter().any(|id| id == "bbf65ccae4a6e350a8eb80c361ae702e"));
+        assert_eq!(
+            resolve_rule_mod(
+                &serde_json::json!({"fileMD5": "bbf65ccae4a6e350a8eb80c361ae702e"}),
+                &manifest,
+                &records
+            )
+            .unwrap()
+            .0,
+            helper.id
+        );
+        assert_eq!(
+            resolve_rule_mod(
+                &serde_json::json!({"idHint": "NAC X Legacy edition-46722-1-0-0-1596620706"}),
+                &manifest,
+                &records
+            )
+            .unwrap()
+            .0,
+            nac.id
+        );
+        assert!(resolve_rule_mod(
+            &serde_json::json!({"logicalFileName": "Not Installed"}),
+            &manifest,
+            &records
+        )
+        .is_none());
     }
 }

@@ -498,6 +498,9 @@ enum MaterialsCommand {
         /// Package the swapped NIF + materials + textures as a store mod
         #[arg(long)]
         install_mod: Option<String>,
+        /// Also swap sibling NIFs in the same folder that share a replaced material (e.g. _1st.nif)
+        #[arg(long)]
+        include_siblings: bool,
         /// Enable the installed mod in this profile (implies --install-mod)
         #[arg(long)]
         profile: Option<String>,
@@ -561,6 +564,14 @@ enum CollectionsCommand {
         #[arg(long)]
         prefix_path: Option<PathBuf>,
         /// Show the plan without downloading
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Re-apply stored collection modRules (before/after/conflicts) to a profile
+    Rules {
+        #[arg(long)]
+        profile: String,
+        /// Show the ordering plan without saving the profile
         #[arg(long)]
         dry_run: bool,
     },
@@ -1426,6 +1437,47 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             ));
                         }
                     }
+                    if !report.mod_rules_applied.is_empty()
+                        || !report.mod_rule_conflicts.is_empty()
+                        || !report.mod_rule_warnings.is_empty()
+                    {
+                        human.push_str(&format!(
+                            "\ncollection modRules: {} applied, {} conflict(s), {} warning(s)",
+                            report.mod_rules_applied.len(),
+                            report.mod_rule_conflicts.len(),
+                            report.mod_rule_warnings.len()
+                        ));
+                        for warning in &report.mod_rule_warnings {
+                            human.push_str(&format!("\n  warning: {warning}"));
+                        }
+                    }
+                    let mut out = json_output(&report)?;
+                    out.human = human;
+                    Ok(out)
+                }
+                CollectionsCommand::Rules { profile, dry_run } => {
+                    let state = collections::load_collection_state(&store, profile)?
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "no installed collection state for profile '{profile}'"
+                            ))
+                        })?;
+                    let report =
+                        collections::apply_collection_mod_rules(&store, profile, &state, *dry_run)?;
+                    let human = format!(
+                        "{}collection modRules for profile '{}': {} applied, {} conflict(s), {} warning(s){}{}",
+                        if *dry_run { "(dry-run) " } else { "" },
+                        profile,
+                        report.applied.len(),
+                        report.conflicts.len(),
+                        report.warnings.len(),
+                        if report.reordered { ", mod order updated" } else { "" },
+                        if report.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | {}", report.warnings.join(" | "))
+                        }
+                    );
                     let mut out = json_output(&report)?;
                     out.human = human;
                     Ok(out)
@@ -2950,6 +3002,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     out,
                     mesh_path,
                     install_mod,
+                    include_siblings,
                     profile,
                     category,
                     no_bundle_textures,
@@ -3058,10 +3111,26 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         ));
                         std::fs::create_dir_all(&temp_dir).map_err(CoreError::from)?;
                         let zip_path = temp_dir.join("material-swap.zip");
-                        let report = materials::build_material_swap_zip(
+                        let mut targets = vec![materials::MaterialSwapTarget {
+                            source_nif: nif.clone(),
+                            mesh_path: mesh_path.clone(),
+                        }];
+                        if *include_siblings {
+                            let slots = materials::inspect_nif_materials(nif)
+                                .map_err(|error| CoreError::Other(error.to_string()))?;
+                            let material_paths: Vec<String> = slots
+                                .iter()
+                                .filter_map(|slot| slot.normalized_material.clone())
+                                .collect();
+                            targets.extend(materials::find_material_sibling_nifs(
+                                nif,
+                                &mesh_path,
+                                &material_paths,
+                            ));
+                        }
+                        let report = materials::build_material_swap_zip_multi(
                             &zip_path,
-                            nif,
-                            &mesh_path,
+                            &targets,
                             &assignments,
                             &used_entries,
                             &resolver,
@@ -3255,12 +3324,26 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 prefix_path.as_deref(),
                 *dry_run,
             )?;
+            let rule_note = if report.plugin_rules_applied > 0 || !report.plugin_rule_warnings.is_empty() {
+                format!(
+                    ", {} plugin rule(s) applied{}",
+                    report.plugin_rules_applied,
+                    if report.plugin_rule_warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {} warning(s): {}", report.plugin_rule_warnings.len(), report.plugin_rule_warnings.join(" | "))
+                    }
+                )
+            } else {
+                String::new()
+            };
             let human = format!(
-                "{}plugins.txt {}: {} managed plugin(s), {} preserved line(s){}",
+                "{}plugins.txt {}: {} managed plugin(s), {} preserved line(s){}{}",
                 if report.dry_run { "(dry-run) " } else { "" },
                 report.plugins_txt,
                 report.managed.len(),
                 report.preserved.len(),
+                rule_note,
                 if report.dry_run { "" } else { " written" }
             );
             let mut out = json_output(&report)?;
