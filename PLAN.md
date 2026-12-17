@@ -363,6 +363,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Edit-modus: gewoon muiswiel = nudge op de selectie (`nudge_pixels_per_wheel_notch`, default 1 pixel per klik; omhoog = inflate, omlaag = deflate), Alt+muiswiel = zoom; paneel-scroll en andere modi houden zoom/scroll zoals voorheen.
 - Settings: `File → Settings...` modal (↑↓ rij, Enter rebind-toets, ←→ numerieke waarde, Esc sluit/opslaat); keybindings voor 17 acties (paspop, frontview, variant, undo/redo, preset save/next/reset, edit-tools, select all/clear, nudge +/-) en 4 gevoeligheden (wiel-nudge, rotatiesnelheid, smooth-sterkte, inflate/deflate drag-schaal). JSON-persistentie op `$XDG_CONFIG_HOME/modsmith/studio-gui.json` of `~/.config/modsmith/studio-gui.json`, override met `--settings <pad>`. Serde-roundtrip unittested.
 
+### Fase 4 — resultaten (deel 33: expliciete modus-aanduiding in Sliders)
+- Sliders-paneel toont nu linksboven `SLIDER MODE  <set>  <n>/<totaal>` (analoog aan `EDIT ...` en `WEIGHTS ...`); windowtitel bevat eveneens `— Sliders —`. Duidelijkere scheiding van de drie werkmodi.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

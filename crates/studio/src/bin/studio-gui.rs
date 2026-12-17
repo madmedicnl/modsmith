@@ -2147,7 +2147,7 @@ impl App {
                     ""
                 };
                 format!(
-                    "ModSmith Studio — {} — {}: {:.0}%{}",
+                    "ModSmith Studio — Sliders — {} — {}: {:.0}%{}",
                     self.session.set().name,
                     s.name,
                     self.current_value(self.selected),
@@ -2328,8 +2328,13 @@ impl App {
                 );
             }
         } else {
-            let title = format!("{}  {}/{}", self.session.set().name, self.selected + 1, count);
-            ui.text(&title, 10.0, TITLE_Y, 1.6, [0.95, 0.95, 0.95], screen);
+            let title = format!(
+                "SLIDER MODE  {}  {}/{}",
+                self.session.set().name,
+                self.selected + 1,
+                count
+            );
+            ui.text(&title, 10.0, TITLE_Y, 1.5, [0.95, 0.95, 0.95], screen);
             let variant = if self.session.set().gen_weights {
                 if self.small_mode { " SMALL" } else { " BIG" }
             } else {
