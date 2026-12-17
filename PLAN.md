@@ -318,6 +318,12 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Presets: `preset-save` (base/defaults/values/small-values, conflict zonder `--yes`), `preset-import`, `--preset-file` in build/batch, GUI `S` slaat huidige waarden op onder `--preset-save-name`; presetcompatibiliteit: set-mismatch warning + ontbrekende slidernamen ignored met warning. `load_presets_with_files` valideert extra XML. Live getest: `Essie` opgeslagen vanuit `CBBE Curvy` + override; preset met 3BA-sliders op CBBE geeft 2 warnings voor ontbrekende sliders.
 - Nog niet: automatische batch-first-person per outfit (batch heeft geen per-set bron-NIF; `--first-person-nif` werkt in single build), preset-mapping voor hernoemde sliders, en in-game test van kleding/first-person.
 
+### Fase 4 — resultaten (deel 23: live in-game test kledingplugin)
+- Live in Fallout 4 (`fallout4`-profiel) getest met mod `ModSmith Test Outfit` (`9cf0895dad6f398a`): mashup CBBE Body + Automatron Mechanist, preset `CBBE Curvy` met `Breasts=50`, automatisch gemorphte first-person NIF, plugin `ModSmith_Test_Outfit.esl` (ARMO/ARMA/COBJ/KYWD) met recept bij `WorkbenchChemlab` (4× cloth).
+- Resultaat van Roy: item verschijnt in inventory, recept staat/craft in het chemie-station, first-person en default controls werken. Enige visuele aandachtspunt: lichte clipping bij de heupen.
+- Oorzaak clipping (testopzet, geen recordfout): de mashup bevat zowel de naakte CBBE-body-shape (`CBBE`) als de Mechanist-armor-shape (`MechanistBody:0`) in één outfit-NIF; de body onder de armor beweegt met een andere preset/weights en steekt bij de heupen door de armor. Voor echte outfits: alleen buitenste kleding/outershapes selecteren of verborgen body weg-zappen; het record/deploypad is hiermee in-game bevestigd.
+- De testmod staat nog gedeployed in `fallout4`; uitzetten/opruimen via `profiles disable fallout4 9cf0895dad6f398a` + `deploy` + `plugins sync`.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
