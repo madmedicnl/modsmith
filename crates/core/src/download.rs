@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,13 @@ pub struct ModDownload {
     pub sha256: String,
     pub md5: String,
     pub reused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadEntry {
+    pub path: String,
+    pub relative_path: String,
+    pub bytes: u64,
 }
 
 pub fn map_nexus_error(error: NexusError) -> Error {
@@ -150,4 +157,115 @@ pub fn download_mod_file(
         md5,
         reused,
     })
+}
+
+
+/// List files below `<data>/downloads`, skipping in-progress `.download` temp files.
+pub fn list_downloads(store: &Store) -> Result<Vec<DownloadEntry>> {
+    let root = store.downloads_dir();
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for entry in walkdir::WalkDir::new(&root)
+        .min_depth(1)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".download"))
+        {
+            continue;
+        }
+        let bytes = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let relative_path = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        entries.push(DownloadEntry {
+            path: path.display().to_string(),
+            relative_path,
+            bytes,
+        });
+    }
+    entries.sort_by(|a, b| {
+        a.relative_path
+            .to_ascii_lowercase()
+            .cmp(&b.relative_path.to_ascii_lowercase())
+    });
+    Ok(entries)
+}
+
+/// Delete one downloaded archive, refusing paths outside `<data>/downloads`.
+pub fn delete_download_file(store: &Store, path: &Path) -> Result<()> {
+    let root = store.downloads_dir();
+    let root_canon = std::fs::canonicalize(&root)
+        .map_err(|_| Error::NotFound(format!("downloads directory {}", root.display())))?;
+    let target = std::fs::canonicalize(path)?;
+    if target == root_canon || !target.starts_with(&root_canon) {
+        return Err(Error::Invalid(format!(
+            "refusing to delete outside downloads dir: {}",
+            path.display()
+        )));
+    }
+    if !target.is_file() {
+        return Err(Error::NotFound(format!("download {}", path.display())));
+    }
+    std::fs::remove_file(&target)?;
+    let mut current = target.parent();
+    while let Some(dir) = current {
+        if dir == root_canon.as_path() {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_ok() {
+            current = dir.parent();
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_and_safely_deletes_downloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let nested = store.downloads_dir().join("fallout4").join("123");
+        std::fs::create_dir_all(&nested).unwrap();
+        let archive = nested.join("pack.zip");
+        std::fs::write(&archive, b"abc").unwrap();
+        std::fs::write(nested.join("partial.download"), b"x").unwrap();
+        let entries = list_downloads(&store).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].relative_path, "fallout4/123/pack.zip");
+        assert_eq!(entries[0].bytes, 3);
+
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, b"keep").unwrap();
+        assert!(matches!(
+            delete_download_file(&store, &outside),
+            Err(Error::Invalid(_))
+        ));
+        delete_download_file(&store, &archive).unwrap();
+        assert!(!archive.exists());
+        assert!(nested.join("partial.download").exists());
+        std::fs::remove_file(nested.join("partial.download")).unwrap();
+        let lone = store.downloads_dir().join("fallout4").join("456");
+        std::fs::create_dir_all(&lone).unwrap();
+        std::fs::write(lone.join("two.zip"), b"12").unwrap();
+        delete_download_file(&store, &lone.join("two.zip")).unwrap();
+        assert!(!lone.exists());
+        assert!(list_downloads(&store).unwrap().is_empty());
+    }
 }
