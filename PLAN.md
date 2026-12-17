@@ -516,6 +516,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Oorzaak: `new_empty_outfit()` zette `workspace = Studio`, waardoor onze startcommando's met `--new-empty` (en een eventuele toekomstige launcher) altijd in Studio openden ondanks dat `--start-workspace` default `mods` is. `new_empty_outfit` zet de workspace niet meer; de menu-actie File → New en Ctrl+N zetten zelf Studio, terwijl de startup-flag `--new-empty` de gekozen `--start-workspace` respecteert (default **Mods**). De lege Ess-mannequin staat klaar in Studio zodra je de tab opent.
 - Live geverifieerd: start met CBBE Body + Ess + `--new-empty` toont Mods actief in de topbar (screenshot), log `mannequin preset: Ess`; `--start-workspace studio`, `--open-import`, `--open-preset` schakelen nog steeds naar Studio. Docs/PLAN bijgewerkt; tests/clippy groen; GUI PID 128370.
 
+### Fase 4 — resultaten (deel 70: Mods-weergaveknop duidelijk maken — View: Load Order / View: Category)
+- Verwarring: de knop toonde de huidige stand (`View: Cat` / `View: Order`, bij smal venster `Cat`/`Order`), waardoor niet duidelijk was dat je kon wisselen naar platte laadvolgorde. Knop toont nu de actie/bestemming: `View: Load Order` (bij categoriegroepering) / `View: Category` (bij platte weergave), smal `Load Order` / `Category`; titel boven de lijst blijft de huidige sortering tonen (`sorted by category` / `sorted by load order`). Hover-tooltip noemt de View-knop. Docs bijgewerkt met uitleg dat categorieweergave ook laadvolgorde is (categorieën in vaste laadvolgorde, binnen categorie effectieve `#n`-volgorde).
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

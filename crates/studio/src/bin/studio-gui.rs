@@ -2607,7 +2607,7 @@ impl App {
             "    reorder load order (green drop line, Esc cancels); right-click a mod for actions; hovering the".to_owned(),
             "    mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
             "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus;".to_owned(),
-            "    View: Cat/Order toggles category grouping vs load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
+            "    View: Load Order/Category toggles category grouping vs flat load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
             "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional;".to_owned(),
             "      Check (dry-run) inspects collection without downloading; click a download to select,".to_owned(),
             "      Import selected / Delete selected (confirm), Refresh, wheel scrolls, Esc closes.".to_owned(),
@@ -6478,7 +6478,7 @@ impl App {
             "Sync Plugins",
             "Add Mod...",
             "New Profile...",
-            if self.settings.mods_group_by_category { "View: Cat" } else { "View: Order" },
+            if self.settings.mods_group_by_category { "View: Load Order" } else { "View: Category" },
             "Collections...",
             "Nexus...",
         ];
@@ -6489,7 +6489,7 @@ impl App {
                 3 if width < 100.0 => "Sync",
                 4 if width < 100.0 => "Add Mod",
                 5 if width < 100.0 => "New Prof",
-                6 if width < 96.0 => if self.settings.mods_group_by_category { "Cat" } else { "Order" },
+                6 if width < 110.0 => if self.settings.mods_group_by_category { "Load Order" } else { "Category" },
                 7 if width < 110.0 => "Collections",
                 8 if width < 100.0 => "Nexus",
                 _ => raw,
@@ -6624,7 +6624,7 @@ impl App {
             && Instant::now() < until
         {
             let hint_text = format!(
-                "Click [x] to enable/disable  |  click mod name to select  |  right-click: actions  |  Ctrl +/-: font {:.0}px, Ctrl+0: 14px reset",
+                "Click [x] enable/disable | click name select | drag within category | View button: Load Order/Category | Ctrl +/- font {:.0}px",
                 self.settings.mods_font_px
             );
             let scale = 0.95f32;
