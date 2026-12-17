@@ -39,9 +39,6 @@ const WORKSPACE_TITLE_X: f32 = 212.0;
 const MODS_PANEL_WIDTH: f32 = 300.0;
 const MODS_TOOLBAR_Y: f32 = 78.0;
 const MODS_BUTTON_H: f32 = 24.0;
-const MODS_BUTTON_W: f32 = 118.0;
-const MODS_BUTTON_GAP: f32 = 8.0;
-const MODS_LIST_TOP: f32 = 112.0;
 const MENU_WIDTH: f32 = 240.0;
 const MENU_ITEM_HEIGHT: f32 = 24.0;
 const LAYERS_WIDTH: f32 = 210.0;
@@ -441,6 +438,69 @@ struct Prompt {
     value: String,
     action: PromptAction,
     secret: bool,
+}
+
+fn infer_mod_game(record: &ModRecord) -> Option<&'static str> {
+    if let Some(nexus) = &record.nexus {
+        let game = nexus.game.to_ascii_lowercase();
+        if game.contains("cyberpunk") || game == "cp2077" {
+            return Some("cp2077");
+        }
+        if game.contains("fallout") || game == "fo4" || game == "fallout4" {
+            return Some("fo4");
+        }
+        if game.contains("starfield") {
+            return Some("starfield");
+        }
+    }
+    let mut cp = false;
+    let mut fo4 = false;
+    for file in &record.files {
+        let path = file.path.replace('\\', "/").to_ascii_lowercase();
+        let first = path.split('/').next().unwrap_or("");
+        if matches!(first, "archive" | "bin" | "r6" | "red4ext" | "redmod" | "mods" | "engine" | "tools")
+            || path.ends_with(".archive")
+            || path.ends_with(".redmod")
+            || path.contains("/pc/mod/")
+        {
+            cp = true;
+        }
+        if matches!(
+            first,
+            "data" | "meshes" | "textures" | "scripts" | "interface" | "sound" | "materials" | "f4se" | "vis" | "strings"
+        ) || path.ends_with(".esp")
+            || path.ends_with(".esm")
+            || path.ends_with(".esl")
+            || path.ends_with(".ba2")
+            || path.ends_with(".nif")
+            || path.ends_with(".dds")
+            || path.ends_with(".psc")
+            || path.ends_with(".pex")
+            || path.ends_with(".dll")
+            || path.ends_with(".exe")
+            || path.ends_with(".fuz")
+            || path.ends_with(".xwm")
+            || path.ends_with(".lip")
+            || path.ends_with(".hkx")
+        {
+            fo4 = true;
+        }
+    }
+    if cp {
+        Some("cp2077")
+    } else if fo4 {
+        Some("fo4")
+    } else {
+        None
+    }
+}
+
+fn game_matches(profile_game: &str, mod_game: &str) -> bool {
+    let p = profile_game.to_ascii_lowercase();
+    let m = mod_game.to_ascii_lowercase();
+    (p.starts_with("fo4") || p.starts_with("fallout")) && (m.starts_with("fo4") || m.starts_with("fallout"))
+        || (p.starts_with("cp2077") || p.starts_with("cyberpunk")) && (m.starts_with("cp2077") || m.starts_with("cyberpunk"))
+        || p.starts_with("starfield") && m.starts_with("starfield")
 }
 
 struct BuildDialog {
@@ -2129,9 +2189,20 @@ impl App {
             .get(self.selected_profile)
             .map(|profile| profile.mods.clone())
             .unwrap_or_default();
+        let profile_game = self
+            .profiles
+            .get(self.selected_profile)
+            .map(|profile| profile.game.clone());
         let mut records: BTreeMap<String, ModRecord> = self
             .mods
             .iter()
+            .filter(|record| match &profile_game {
+                Some(game) => match infer_mod_game(record) {
+                    Some(mod_game) => game_matches(game, mod_game),
+                    None => game.starts_with("fo4") || game.starts_with("fallout"),
+                },
+                None => true,
+            })
             .map(|record| (record.id.clone(), record.clone()))
             .collect();
         let ordered = loadorder::sort_mod_ids(&enabled_ids, |id| {
@@ -2846,6 +2917,38 @@ impl App {
         self.status.clear();
     }
 
+    fn mods_button_rects(&self, state_width: f32) -> Vec<(usize, f32, f32, f32, f32)> {
+        let main_x = self.mods_sidebar_width();
+        let available = (state_width - main_x - 16.0).max(80.0);
+        let gap = 6.0f32;
+        let min_width = 86.0f32;
+        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 6);
+        let button_width = ((available - gap * (cols - 1) as f32) / cols as f32).min(118.0);
+        let mut rects = Vec::new();
+        for index in 0..6 {
+            let row = index / cols;
+            let col = index % cols;
+            let x = main_x + 16.0 + col as f32 * (button_width + gap);
+            let y = MODS_TOOLBAR_Y + row as f32 * (MODS_BUTTON_H + 4.0);
+            rects.push((index, x, y, button_width, MODS_BUTTON_H));
+        }
+        rects
+    }
+
+    fn mods_toolbar_rows(&self, state_width: f32) -> usize {
+        let main_x = self.mods_sidebar_width();
+        let available = (state_width - main_x - 16.0).max(80.0);
+        let gap = 6.0f32;
+        let min_width = 86.0f32;
+        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 6);
+        6usize.div_ceil(cols)
+    }
+
+    fn mods_list_top(&self, state_width: f32) -> f32 {
+        let rows = self.mods_toolbar_rows(state_width);
+        MODS_TOOLBAR_Y + rows as f32 * MODS_BUTTON_H + rows.saturating_sub(1) as f32 * 4.0 + 10.0
+    }
+
     fn mods_sidebar_expanded(&self) -> bool {
         self.mods_sidebar_pinned || self.mods_sidebar_peek
     }
@@ -3399,19 +3502,29 @@ impl App {
             screen,
         );
         let buttons = ["Refresh", "Deploy", "Purge", "Sync Plugins", "Add Mod...", "New Profile..."];
-        for (index, label) in buttons.iter().enumerate() {
-            let x = mods_panel + 16.0 + index as f32 * (MODS_BUTTON_W + MODS_BUTTON_GAP);
-            ui.rect(x, MODS_TOOLBAR_Y, MODS_BUTTON_W, MODS_BUTTON_H, [0.14, 0.19, 0.25], screen);
-            ui.text(label, x + 10.0, MODS_TOOLBAR_Y + 5.0, 1.05, [0.90, 0.94, 0.97], screen);
+        for (index, x, y, width, height) in self.mods_button_rects(state.width) {
+            ui.rect(x, y, width, height, [0.14, 0.19, 0.25], screen);
+            let raw = buttons[index];
+            let short = match index {
+                3 if width < 100.0 => "Sync",
+                4 if width < 100.0 => "Add Mod",
+                5 if width < 100.0 => "New Prof",
+                _ => raw,
+            };
+            let max_chars = (((width - 10.0) / 6.5).floor() as usize).max(3);
+            let label: String = short.chars().take(max_chars).collect();
+            let scale = if width < 82.0 { 0.85 } else { 1.05 };
+            ui.text(&label, x + 7.0, y + 5.0, scale, [0.90, 0.94, 0.97], screen);
         }
         let mod_row_height = self.mod_row_height();
-        let visible = ((state.height - MODS_LIST_TOP - 34.0) / mod_row_height).floor().max(1.0) as usize;
+        let list_top = self.mods_list_top(state.width);
+        let visible = ((state.height - list_top - 34.0) / mod_row_height).floor().max(1.0) as usize;
         for row in 0..visible {
             let index = self.mod_scroll + row;
             let Some((record, enabled)) = list.get(index) else {
                 break;
             };
-            let y = MODS_LIST_TOP + row as f32 * mod_row_height;
+            let y = list_top + row as f32 * mod_row_height;
             if (row % 2) == 0 {
                 ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.065, 0.08, 0.105], screen);
             }
@@ -3438,17 +3551,23 @@ impl App {
             ui.text(&meta_short, state.width - 240.0, y + 4.0, detail_scale, [0.55, 0.63, 0.70], screen);
         }
         if list.is_empty() {
-            ui.text("no mods loaded from store", mods_panel + 16.0, MODS_LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
+            let game_note = self.mods_profile_name().and_then(|_| self.profiles.get(self.selected_profile)).map(|p| p.game.as_str()).unwrap_or("");
+            ui.text(&format!("no mods for game '{}' in the store", game_note), mods_panel + 16.0, list_top, 1.05, [0.65, 0.72, 0.80], screen);
         }
         let status = if self.mods_status.is_empty() { "F5: refresh   Tab: Studio   Ctrl+B: Build Mod   F1: controls" } else { self.mods_status.as_str() };
         let usage = self.nexus_usage_text();
-        let usage_short: String = usage.chars().take(58).collect();
-        let reserved = if state.width > 920.0 { 390.0 } else { 0.0 };
+        let stacked = state.width < 720.0;
+        let usage_max = if stacked { 60 } else { (((state.width * 0.48) / 6.8).floor() as usize).max(24) };
+        let usage_short: String = usage.chars().take(usage_max).collect();
+        let reserved = if stacked { 0.0 } else { (usage_short.chars().count() as f32 * 6.9 + 24.0).min(state.width * 0.5) };
         let max_chars = ((state.width - 20.0 - reserved) / 8.0).max(16.0) as usize;
         let status: String = status.chars().take(max_chars).collect();
         ui.text(&status, 10.0, state.height - 22.0, 1.15, [0.65, 0.74, 0.80], screen);
-        if reserved > 0.0 {
-            ui.text(&usage_short, state.width - 380.0, state.height - 22.0, 1.05, [0.58, 0.68, 0.75], screen);
+        if stacked {
+            ui.text(&usage_short, 10.0, state.height - 42.0, 1.0, [0.58, 0.68, 0.75], screen);
+        } else {
+            let usage_w = usage_short.chars().count() as f32 * 6.9;
+            ui.text(&usage_short, (state.width - usage_w - 12.0).max(10.0), state.height - 22.0, 1.05, [0.58, 0.68, 0.75], screen);
         }
         self.draw_menu_popup(ui, state, screen);
         if let Some(confirm) = self.mods_confirm {
@@ -3682,15 +3801,9 @@ impl App {
         } else {
             "F1: CONTROLS / HELP     TAB: MODE     ESC: QUIT".to_owned()
         };
-        let usage = self.nexus_usage_text();
-        let usage_short: String = usage.chars().take(58).collect();
-        let reserved = if state.width > 920.0 { 390.0 } else { 0.0 };
-        let max_footer_chars = ((state.width - 20.0 - reserved) / 8.0).max(16.0) as usize;
+        let max_footer_chars = ((state.width - 20.0) / 8.0).max(16.0) as usize;
         let footer: String = footer.chars().take(max_footer_chars).collect();
         ui.text(&footer, 10.0, state.height - 22.0, 1.15, [0.55, 0.62, 0.68], screen);
-        if reserved > 0.0 {
-            ui.text(&usage_short, state.width - 380.0, state.height - 22.0, 1.05, [0.58, 0.68, 0.75], screen);
-        }
         if self.mode == Mode::Edit
             && !self.edit_selection.is_empty()
             && let Some(mesh) = self.current_edit_mesh()
@@ -4439,7 +4552,6 @@ impl App {
                         if self.mods_confirm.is_some() {
                             return;
                         }
-                        let mods_panel = self.mods_sidebar_width();
                         if button == MouseButton::Left {
                             if self.mods_sidebar_expanded() && x <= MODS_PANEL_WIDTH {
                                 let row = ((y - (LIST_TOP - 8.0)) / self.profile_row_height()).floor();
@@ -4450,46 +4562,47 @@ impl App {
                                         self.mod_scroll = 0;
                                     }
                                 }
-                            } else if (MODS_TOOLBAR_Y..MODS_TOOLBAR_Y + MODS_BUTTON_H).contains(&y) {
-                                let start = mods_panel + 16.0;
-                                let offset = x - start;
-                                if offset >= 0.0 {
-                                    let index = (offset / (MODS_BUTTON_W + MODS_BUTTON_GAP)).floor() as usize;
-                                    match index {
-                                        0 => self.refresh_mods(),
-                                        1 => self.deploy_profile(),
-                                        2 => self.mods_confirm = Some(ModsConfirm::Purge),
-                                        3 => self.sync_plugins_profile(),
-                                        4 => {
-                                            let default = if let Ok(home) = std::env::var("HOME") {
-                                                format!("{home}/Downloads/")
-                                            } else {
-                                                String::new()
-                                            };
-                                            self.prompt = Some(Prompt {
-                                                title: "Install mod archive".to_owned(),
-                                                hint: "Path to .zip / .7z / .rar (FOMOD defaults are applied automatically)".to_owned(),
-                                                value: default,
-                                                action: PromptAction::InstallMod,
-                                                secret: false,
-                                            });
-                                            self.menu_open = false;
-                                        }
-                                        5 => {
-                                            self.prompt = Some(Prompt {
-                                                title: "Create profile".to_owned(),
-                                                hint: "Format: <name> [game]  (game defaults to fo4; e.g. 'mymods fo4')".to_owned(),
-                                                value: "newprofile fo4".to_owned(),
-                                                action: PromptAction::NewProfile,
-                                                secret: false,
-                                            });
-                                            self.menu_open = false;
-                                        }
-                                        _ => {}
+                            } else if let Some(button) = self
+                                .mods_button_rects(state.width)
+                                .into_iter()
+                                .find(|(_, rx, ry, rw, rh)| {
+                                    x >= *rx && x <= *rx + *rw && y >= *ry && y <= *ry + *rh
+                                })
+                            {
+                                match button.0 {
+                                    0 => self.refresh_mods(),
+                                    1 => self.deploy_profile(),
+                                    2 => self.mods_confirm = Some(ModsConfirm::Purge),
+                                    3 => self.sync_plugins_profile(),
+                                    4 => {
+                                        let default = if let Ok(home) = std::env::var("HOME") {
+                                            format!("{home}/Downloads/")
+                                        } else {
+                                            String::new()
+                                        };
+                                        self.prompt = Some(Prompt {
+                                            title: "Install mod archive".to_owned(),
+                                            hint: "Path to .zip / .7z / .rar (FOMOD defaults are applied automatically)".to_owned(),
+                                            value: default,
+                                            action: PromptAction::InstallMod,
+                                            secret: false,
+                                        });
+                                        self.menu_open = false;
                                     }
+                                    5 => {
+                                        self.prompt = Some(Prompt {
+                                            title: "Create profile".to_owned(),
+                                            hint: "Format: <name> [game]  (game defaults to fo4; e.g. 'mymods fo4')".to_owned(),
+                                            value: "newprofile fo4".to_owned(),
+                                            action: PromptAction::NewProfile,
+                                            secret: false,
+                                        });
+                                        self.menu_open = false;
+                                    }
+                                    _ => {}
                                 }
-                            } else if y >= MODS_LIST_TOP {
-                                let row = ((y - MODS_LIST_TOP) / self.mod_row_height()).floor() as usize;
+                            } else if y >= self.mods_list_top(state.width) {
+                                let row = ((y - self.mods_list_top(state.width)) / self.mod_row_height()).floor() as usize;
                                 let index = self.mod_scroll + row;
                                 let list = self.mods_display_list();
                                 if let Some((record, _)) = list.get(index) {
@@ -4674,7 +4787,7 @@ impl App {
                         return;
                     }
                     let list_len = self.mods_display_list().len();
-                    let visible = ((state.height - MODS_LIST_TOP - 34.0) / self.mod_row_height()).floor().max(1.0) as usize;
+                    let visible = ((state.height - self.mods_list_top(state.width) - 34.0) / self.mod_row_height()).floor().max(1.0) as usize;
                     let max_scroll = list_len.saturating_sub(visible);
                     if dy < 0.0 {
                         self.mod_scroll = (self.mod_scroll + 3).min(max_scroll);

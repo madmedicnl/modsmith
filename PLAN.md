@@ -419,6 +419,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Core (`nexus.rs`): `NexusUsage` + persistent `nexus_usage.json` in configdir; `record_usage_headers` leest `X-RL-Hourly/Daily-Limit/Remaining/Reset` bij elke v1- en GraphQL-respons en werkt cache+busy bij; `write_api_key` schrijft naar `<config>/nexus_api_key` met mode 0600 (weigert lege/whitespace/control keys), `clear_api_key` verwijdert; `NexusClient` timeout 15s. Unittest voor header-parsing. Live `nexus status` gevuld: hourly 2000/2000, daily 20000/20000.
 - GUI: Settings-rij `Nexus API key` opent gemaskeerde prompt (`secret`); Enter slaat op, valideert via `validate_user` en meldt naam/Premium; lege Enter verwijdert sleutel; API-key-status (`set (naam)`/`not set`) in Settings. Nexus usage-counter rechtsonder in zowel Mods als Studio (`hourly r/l  daily r/l`, `not connected`, of `key set (no usage yet)`); Mods `F5` herlaadt uit bestand. Controls/help en docs bijgewerkt.
 
+### Fase 4 — resultaten (deel 47: responsieve Mods-knoppen, Nexus-teller alleen Mods, game-filter)
+- Mods-toolbar: `mods_button_rects()` layoutt 6 knoppen responsief (beschikbare breedte, kolommen 1-6, knoppen 86-118px, wrapping naar meerdere rijen); `mods_list_top()` schuift de lijst omlaag; muis-hit-test gebruikt dezelfde rects; knoppen korten labels/afkappen bij smalle breedte. Nexus usage-counter alleen in Mods (niet meer in Studio); bij vensterbreedte <720px stapelt de teller boven de statusregel en de statusregel wordt op resterende breedte afgekapt.
+- Game-filter: `infer_mod_game` classificeert mods via `nexus.game` of bestandslayout (cp2077: archive/bin/r6/red4ext/redmod/.archive; fo4: data/meshes/textures/scripts/plugins/ba2/nif/dds/dll/...); `mods_display_list` filtert op game van geselecteerd profiel (onbekend alleen onder fo4). `cyberpunk2077` toont daardoor geen Fallout-mods meer; lege lijst toont game-specifieke melding.
+- Fix: unused `mods_panel`/constanten verwijderd.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
