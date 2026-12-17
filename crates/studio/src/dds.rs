@@ -151,9 +151,9 @@ fn bc4_block_values(block: &[u8]) -> [u8; 16] {
         bits |= (*b as u64) << (8 * i);
     }
     let mut out = [0u8; 16];
-    for i in 0..16 {
+    for (i, value) in out.iter_mut().enumerate() {
         let idx = ((bits >> (3 * i)) & 7) as usize;
-        out[i] = palette[idx];
+        *value = palette[idx];
     }
     out
 }
