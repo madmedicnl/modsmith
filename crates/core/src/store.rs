@@ -231,6 +231,33 @@ impl Store {
         Ok(())
     }
 
+    /// Delete a mod's content and metadata from the store. Callers are
+    /// responsible for checking that no profile/deploy manifest references it.
+    pub fn remove_mod(&self, mod_id: &str) -> Result<ModRecord> {
+        validate_mod_id(mod_id)?;
+        let record = self.load_mod(mod_id)?;
+        let dir = self.mods_dir().join(mod_id);
+        if dir.is_dir() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        Ok(record)
+    }
+
+    /// Delete a profile JSON file. Callers are responsible for checking that it
+    /// is not deployed and has no active mods (or accepting that consequence).
+    pub fn remove_profile(&self, name: &str) -> Result<Profile> {
+        validate_profile_name(name)?;
+        let profile = self.load_profile(name)?;
+        let path = self.profile_path(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(profile),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(Error::NotFound(format!("profile '{name}'")))
+            }
+            Err(error) => Err(Error::Io(error)),
+        }
+    }
+
     /// Explicitly assign a mod to a game (`fo4`, `cp2077`, `starfield`).
     pub fn set_mod_game(&self, mod_id: &str, game: &str) -> Result<ModRecord> {
         let canonical = canonical_game(game)

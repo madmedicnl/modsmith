@@ -545,9 +545,10 @@ enum Workspace {
     Mods,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum ModsConfirm {
     Purge,
+    RemoveMod(String),
 }
 
 enum ModsRow {
@@ -2129,7 +2130,7 @@ impl App {
     fn mod_context_main_origin(&self, state_width: f32, state_height: f32) -> Option<(f32, f32)> {
         let context = self.mod_context.as_ref()?;
         let x = context.x.clamp(4.0, (state_width - MOD_CONTEXT_W - 4.0).max(4.0));
-        let height = 3.0 * MOD_CONTEXT_ITEM_H + 8.0;
+        let height = 6.0 * MOD_CONTEXT_ITEM_H + 8.0;
         let y = context.y.clamp(4.0, (state_height - height - 4.0).max(4.0));
         Some((x, y))
     }
@@ -2169,7 +2170,7 @@ impl App {
         let mod_id = context.mod_id.clone();
         let submenu = context.category_submenu;
         if let Some((mx, my)) = self.mod_context_main_origin(state_width, state_height) {
-            let height = 3.0 * MOD_CONTEXT_ITEM_H + 8.0;
+            let height = 6.0 * MOD_CONTEXT_ITEM_H + 8.0;
             if x >= mx && x <= mx + MOD_CONTEXT_W && y >= my && y <= my + height {
                 let row = ((y - my - 4.0) / MOD_CONTEXT_ITEM_H).floor() as isize;
                 match row {
@@ -2181,6 +2182,18 @@ impl App {
                         if let Some(context) = &mut self.mod_context {
                             context.category_submenu = true;
                         }
+                    }
+                    3 => {
+                        self.mod_context = None;
+                        self.move_mod_in_display_order(&mod_id, -1);
+                    }
+                    4 => {
+                        self.mod_context = None;
+                        self.move_mod_in_display_order(&mod_id, 1);
+                    }
+                    5 => {
+                        self.mod_context = None;
+                        self.mods_confirm = Some(ModsConfirm::RemoveMod(mod_id));
                     }
                     _ => {}
                 }
@@ -2405,6 +2418,90 @@ impl App {
         self.mods_status = match result {
             Ok(message) => message,
             Err(error) => format!("toggle failed: {error}"),
+        };
+    }
+
+    fn move_mod_in_display_order(&mut self, mod_id: &str, direction: i32) {
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.mods_status = "no profile selected".to_owned();
+            return;
+        };
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            let mut profile = store.load_profile(&profile_name).map_err(|e| e.to_string())?;
+            if !profile.mods.iter().any(|id| id == mod_id) {
+                return Err("enable the mod first to change its load order".to_owned());
+            }
+            let records: BTreeMap<String, ModRecord> = store
+                .list_mods()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|record| (record.id.clone(), record))
+                .collect();
+            let category = records
+                .get(mod_id)
+                .map(|record| loadorder::category_label(record.category.as_deref()).to_owned());
+            let ordered = loadorder::sort_mod_ids(&profile.mods, |id| {
+                records.get(id).and_then(|record| record.category.clone())
+            });
+            let same_category: Vec<String> = ordered
+                .into_iter()
+                .filter(|id| {
+                    records.get(id).map(|record| loadorder::category_label(record.category.as_deref()).to_owned())
+                        == category
+                })
+                .collect();
+            let Some(position) = same_category.iter().position(|id| id == mod_id) else {
+                return Err("mod not found in displayed load order".to_owned());
+            };
+            let target = position as i32 + direction;
+            if target < 0 || target as usize >= same_category.len() {
+                return Err("already at the edge of its category".to_owned());
+            }
+            let neighbor = &same_category[target as usize];
+            let a = profile.mods.iter().position(|id| id == mod_id).unwrap();
+            let b = profile.mods.iter().position(|id| id == neighbor).unwrap();
+            profile.mods.swap(a, b);
+            store.save_profile(&profile).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "moved {mod_id} {} in load order (within '{}')",
+                if direction < 0 { "earlier" } else { "later" },
+                category.unwrap_or_else(|| "UNCATEGORIZED".to_owned())
+            ))
+        })();
+        self.refresh_mods();
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("move failed: {error}"),
+        };
+    }
+
+    fn remove_mod_confirmed(&mut self, mod_id: &str) {
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            for profile in store.list_profiles().map_err(|e| e.to_string())? {
+                if profile.mods.iter().any(|id| id == mod_id) {
+                    return Err(format!(
+                        "mod is enabled in profile '{}'; disable it and deploy that profile first",
+                        profile.name
+                    ));
+                }
+            }
+            for manifest in deploy::list_manifests(&store).map_err(|e| e.to_string())? {
+                if manifest.entries.iter().any(|entry| entry.mod_id == mod_id) {
+                    return Err(format!(
+                        "mod still has deployed files for profile '{}'; deploy/purge that profile first",
+                        manifest.profile
+                    ));
+                }
+            }
+            let record = store.remove_mod(mod_id).map_err(|e| e.to_string())?;
+            Ok(format!("removed mod {} '{}'", record.id, record.name))
+        })();
+        self.refresh_mods();
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("remove failed: {error}"),
         };
     }
 
@@ -3786,7 +3883,7 @@ impl App {
                     .get(self.selected_profile)
                     .is_some_and(|profile| profile.mods.iter().any(|id| id == &mod_id));
                 if let Some((mx, my)) = self.mod_context_main_origin(state.width, state.height) {
-                    let menu_height = 3.0 * MOD_CONTEXT_ITEM_H + 8.0;
+                    let menu_height = 6.0 * MOD_CONTEXT_ITEM_H + 8.0;
                     ui.rect(mx, my, MOD_CONTEXT_W, menu_height, [0.10, 0.12, 0.16], screen);
                     ui.rect(mx, my, MOD_CONTEXT_W, 1.0, [0.34, 0.40, 0.48], screen);
                     let title: String = record.name.chars().take(28).collect();
@@ -3794,6 +3891,9 @@ impl App {
                     let actions = [
                         if enabled { "Disable mod" } else { "Enable mod" },
                         "Set category...  >",
+                        "Move earlier in load order",
+                        "Move later in load order",
+                        "Remove mod from store...",
                     ];
                     for (offset, label) in actions.iter().enumerate() {
                         let row_y = my + 4.0 + (offset + 1) as f32 * MOD_CONTEXT_ITEM_H;
@@ -3843,37 +3943,29 @@ impl App {
             }
         }
         self.draw_menu_popup(ui, state, screen);
-        if let Some(confirm) = self.mods_confirm {
+        if let Some(confirm) = self.mods_confirm.as_ref() {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
             let width = (state.width - 100.0).clamp(380.0, 560.0);
             let height = 140.0;
             let x = (state.width - width) * 0.5;
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.12, 0.14, 0.18], screen);
-            ui.text(
-                match confirm { ModsConfirm::Purge => "Purge deployed files?" },
-                x + 16.0,
-                y + 14.0,
-                1.4,
-                [0.96, 0.96, 0.96],
-                screen,
-            );
-            ui.text(
-                "Deployed files for this profile are removed and backups restored.",
-                x + 16.0,
-                y + 46.0,
-                1.0,
-                [1.0, 0.72, 0.50],
-                screen,
-            );
-            ui.text(
-                "ENTER / Y = PURGE        ESC / N = CANCEL",
-                x + 16.0,
-                y + 92.0,
-                1.1,
-                [0.85, 0.90, 0.95],
-                screen,
-            );
+            let (title, detail, hint) = match confirm {
+                ModsConfirm::Purge => (
+                    "Purge deployed files?".to_owned(),
+                    "Deployed files for this profile are removed and backups restored.".to_owned(),
+                    "ENTER / Y = PURGE        ESC / N = CANCEL",
+                ),
+                ModsConfirm::RemoveMod(mod_id) => (
+                    "Remove mod from the store?".to_owned(),
+                    format!("Deletes {mod_id} from the store; must be disabled and undeployed."),
+                    "ENTER / Y = REMOVE       ESC / N = CANCEL",
+                ),
+            };
+            ui.text(&title, x + 16.0, y + 14.0, 1.4, [0.96, 0.96, 0.96], screen);
+            let detail_short: String = detail.chars().take(76).collect();
+            ui.text(&detail_short, x + 16.0, y + 46.0, 1.0, [1.0, 0.72, 0.50], screen);
+            ui.text(hint, x + 16.0, y + 92.0, 1.1, [0.85, 0.90, 0.95], screen);
         }
         if self.confirm_quit_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
@@ -5379,14 +5471,15 @@ impl App {
                     }
                 }
                 if self.workspace == Workspace::Mods {
-                    if let Some(confirm) = self.mods_confirm {
+                    if let Some(confirm) = self.mods_confirm.clone() {
                         if matches!(&key, Key::Named(NamedKey::Escape)) || key_is(&key, "n") {
                             self.mods_confirm = None;
-                            self.mods_status = "purge cancelled".to_owned();
+                            self.mods_status = "action cancelled".to_owned();
                         } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
                             self.mods_confirm = None;
                             match confirm {
                                 ModsConfirm::Purge => self.purge_profile(),
+                                ModsConfirm::RemoveMod(mod_id) => self.remove_mod_confirmed(&mod_id),
                             }
                         }
                         return;

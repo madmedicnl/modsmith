@@ -444,6 +444,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 53: categorie in-/uitklapstatus persistent)
 - `Settings.collapsed_categories: Vec<String>` (serde default) in `studio-gui.json`; `category_collapsed()`/`toggle_category_collapsed()` gebruiken deze lijst en slaan direct op bij klikken. Herstart laadt dezelfde ingeklapte categorieën. Settings-roundtrip-test uitgebreid.
 
+### Fase 4 — resultaten (deel 54: contextmenu verplaatsen/verwijderen + veilige Store-removal)
+- Core: `Store::remove_mod` (validatie, verwijdert modmap) en `Store::remove_profile` toegevoegd. GUI contextmenu uitgebreid met `Move earlier in load order` / `Move later in load order` (wisselt positie met buur binnen dezelfde categorie in het profiel en meldt fout aan randen/andere categorie) en `Remove mod from store...` (bevestigingsmodal; weigert als mod nog in een profiel is enabled of in een deploy-manifest voorkomt; daarna store-removal + refresh). `ModsConfirm` uitgebreid met `RemoveMod(String)`.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
