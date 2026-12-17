@@ -269,6 +269,34 @@ impl<'a> UiBuilder<'a> {
         }
     }
 
+    /// Draw a thin 2D line segment in screen pixels (used for selection outlines).
+    #[allow(clippy::too_many_arguments)]
+    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 3], screen: (f32, f32)) {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let length = (dx * dx + dy * dy).sqrt();
+        if length < 1e-4 {
+            return;
+        }
+        let nx = -dy / length * thickness * 0.5;
+        let ny = dx / length * thickness * 0.5;
+        let a = Self::ndc(x0 + nx, y0 + ny, screen.0, screen.1);
+        let b = Self::ndc(x1 + nx, y1 + ny, screen.0, screen.1);
+        let c = Self::ndc(x1 - nx, y1 - ny, screen.0, screen.1);
+        let d = Self::ndc(x0 - nx, y0 - ny, screen.0, screen.1);
+        let white = [
+            0.5 / self.font.width as f32,
+            0.5 / self.font.height as f32,
+        ];
+        for pos in [a, b, c, a, c, d] {
+            self.vertices.push(UiVertex {
+                position: pos,
+                color,
+                uv: white,
+            });
+        }
+    }
+
     /// Draw text; `scale` is converted to a pixel size (1.4 ~ 17 px).
     fn text(&mut self, text: &str, x: f32, y: f32, scale: f32, color: [f32; 3], screen: (f32, f32)) {
         let size_px = (scale * 12.0).max(6.0);
@@ -969,14 +997,9 @@ impl App {
             let use_texture = texture.is_some() && has_uv;
             let first_index = indices.len() as u32;
             for (index, (p, n)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
-                let edit_selected = self.mode == Mode::Edit
-                    && mesh.name.eq_ignore_ascii_case(&self.edit_shape)
-                    && self.edit_selection.contains(&(index as u16));
-                let weight = if edit_selected {
-                    // Subtle selection tint: low weight keeps texture/mesh readable
-                    // while still highlighting the selected region.
-                    0.18
-                } else if paint_this {
+                // Selection is drawn as a cyan outline overlay (no face tint), so
+                // the textured surface and clipping stay fully visible while editing.
+                let weight = if paint_this {
                     self.editor
                         .as_ref()
                         .map(|e| e.bone_weight(self.paint_bone as u8, index))
@@ -2034,6 +2057,54 @@ impl App {
             )
         };
         ui.text(&footer, 10.0, state.height - 22.0, 1.2, [0.55, 0.62, 0.68], screen);
+        if self.mode == Mode::Edit
+            && !self.edit_selection.is_empty()
+            && let Some(mesh) = self.current_edit_mesh()
+        {
+            let mvp = self.compute_mvp(state);
+            let mut projected: Vec<Option<(f32, f32)>> = Vec::with_capacity(mesh.positions.len());
+            for position in &mesh.positions {
+                let clip = mvp * glam::Vec4::new(position[0], position[1], position[2], 1.0);
+                if clip.w <= 1e-5 {
+                    projected.push(None);
+                    continue;
+                }
+                let ndc = clip.truncate() / clip.w;
+                let sx = (ndc.x * 0.5 + 0.5) * state.width;
+                let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * state.height;
+                projected.push(Some((sx, sy)));
+            }
+            let selected = |index: u32| self.edit_selection.contains(&(index as u16));
+            let mut boundary_edges: Vec<(u32, u32)> = Vec::new();
+            let mut all_edges: Vec<(u32, u32)> = Vec::new();
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                    if selected(a) != selected(b) {
+                        boundary_edges.push((a, b));
+                    } else if selected(a) && selected(b) {
+                        all_edges.push((a, b));
+                    }
+                }
+            }
+            let edges: &[(u32, u32)] = if boundary_edges.is_empty() {
+                &all_edges
+            } else {
+                &boundary_edges
+            };
+            let outline_color = [0.20, 0.95, 0.90];
+            for &(a, b) in edges.iter().take(6000) {
+                let (Some((ax, ay)), Some((bx, by))) = (
+                    projected.get(a as usize).copied().flatten(),
+                    projected.get(b as usize).copied().flatten(),
+                ) else {
+                    continue;
+                };
+                if ax < PANEL_WIDTH && bx < PANEL_WIDTH {
+                    continue;
+                }
+                ui.line(ax, ay, bx, by, 2.0, outline_color, screen);
+            }
+        }
         if let Some(((x0, y0), (x1, y1))) = self.selection_box {
             let min_x = x0.min(x1);
             let max_x = x0.max(x1);

@@ -348,6 +348,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 28: Deflate-tool en subtiele selectie-highlight)
 - Edit-modus heeft nu een expliciete **Deflate**-tool (toets `4`, `--start-tool deflate`): duwt geselecteerde vertices langs hun normalen naar binnen; Inflate blijft `3`, Smooth is nu `5`. Selectie-highlight gebruikt weight `0.18` i.p.v. `0.85`, zodat de oranje waas de texture/mesh niet meer overheerst. Docs/MANUAL bijgewerkt.
 
+### Fase 4 — resultaten (deel 29: selectie als cyaan randlijn i.p.v. oranje waas)
+- Selectie-tint volledig verwijderd uit het weight-heatmapkanaal; in Edit-modus wordt de selectie nu als 2D-overlay van cyaan randlijnen (grens tussen geselecterde en niet-geselecteerde vertices, of wireframe bij alles-geselecteerd, max 6000 lijnen) geprojecteerd via dezelfde MVP. Hierdoor blijven texture, vorm en clipping volledig zichtbaar tijdens Select/Move/Inflate/Deflate/Smooth; weight-heatmap in Weights-modus is ongewijzigd.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
