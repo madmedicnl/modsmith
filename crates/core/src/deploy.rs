@@ -36,6 +36,24 @@ impl DeployEntry {
     }
 }
 
+/// Manager-generated file tracked in the deploy manifest so purge/deploy can
+/// restore the previous content (e.g. CP2077 `archive/pc/mod/modlist.txt`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GeneratedFile {
+    pub target: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GeneratedFileAction {
+    pub target: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+}
+
 fn key_for(root: &str, target: &str) -> String {
     if root == "game" {
         format!("@game/{target}")
@@ -176,6 +194,8 @@ pub struct DeployManifest {
     pub game: String,
     pub data_dir: String,
     pub entries: Vec<DeployEntry>,
+    #[serde(default)]
+    pub generated_files: Vec<GeneratedFile>,
     pub updated_at: u64,
 }
 
@@ -204,6 +224,11 @@ pub struct OperationReport {
     /// DLLs that were moved out of the game directory with a `.off` extension
     /// because their mod was disabled, removed or purged.
     pub parked_dlls: Vec<ParkedDll>,
+    /// Manager-generated files (e.g. CP2077 archive modlist.txt) created/updated/restored.
+    #[serde(default)]
+    pub generated_files: Vec<GeneratedFileAction>,
+    #[serde(default)]
+    pub load_order_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -389,6 +414,120 @@ struct PlannedFile {
     target: String,
 }
 
+struct PlannedGeneratedFile {
+    target: String,
+    content: Vec<u8>,
+    sha256: String,
+}
+
+fn build_cp2077_modlist(
+    profile: &crate::store::Profile,
+    desired: &BTreeMap<String, PlannedFile>,
+    collection_state: Option<&collections::CollectionState>,
+) -> (Option<PlannedGeneratedFile>, Vec<String>) {
+    let mut warnings: Vec<String> = collection_state
+        .map(|state| state.load_order_warnings.clone())
+        .unwrap_or_default();
+    if profile.game != "cp2077" {
+        return (None, warnings);
+    }
+    let mod_ships_modlist = desired.values().any(|planned| {
+        planned.root == "data" && planned.target.eq_ignore_ascii_case("archive/pc/mod/modlist.txt")
+    });
+    if mod_ships_modlist {
+        warnings.push(
+            "archive/pc/mod/modlist.txt is shipped by an enabled mod; generated collection archive order was not written"
+                .to_owned(),
+        );
+        return (None, warnings);
+    }
+    let Some(order) = collection_state.and_then(|state| {
+        state
+            .file_load_orders
+            .iter()
+            .find(|order| order.id.eq_ignore_ascii_case("cyberpunk2077-archive"))
+    }) else {
+        return (None, warnings);
+    };
+    if order.entries.is_empty() {
+        return (None, warnings);
+    }
+    let mut deployed: BTreeMap<String, String> = BTreeMap::new();
+    for planned in desired.values() {
+        if planned.root != "data" {
+            continue;
+        }
+        let target = planned.target.replace('\\', "/");
+        let lower = target.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("archive/pc/mod/") else {
+            continue;
+        };
+        if rest.contains('/') {
+            continue;
+        }
+        let original_name = target.rsplit('/').next().unwrap_or(&target);
+        if original_name.to_ascii_lowercase().ends_with(".archive") {
+            deployed
+                .entry(original_name.to_ascii_lowercase())
+                .or_insert_with(|| original_name.to_owned());
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut missing = 0usize;
+    for entry in &order.entries {
+        if !entry.enabled {
+            continue;
+        }
+        let raw = entry.display_name().trim();
+        let filename = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+        if filename.is_empty() || !filename.to_ascii_lowercase().ends_with(".archive") {
+            continue;
+        }
+        let key = filename.to_ascii_lowercase();
+        let Some(actual) = deployed.get(&key) else {
+            missing += 1;
+            continue;
+        };
+        if seen.insert(key) {
+            lines.push(actual.clone());
+        }
+    }
+    if missing > 0 {
+        warnings.push(format!(
+            "collection archive load order references {} archive(s) not deployed in this profile; omitted from modlist.txt",
+            missing
+        ));
+    }
+    // Archives added by mods after the collection was authored keep the game's
+    // default order (ASCII alphabetical) after the explicitly listed archives.
+    let mut extras: Vec<String> = deployed
+        .iter()
+        .filter(|(key, _)| !seen.contains(*key))
+        .map(|(_, name)| name.clone())
+        .collect();
+    extras.sort();
+    lines.extend(extras);
+    if lines.is_empty() {
+        return (None, warnings);
+    }
+    let mut content = String::new();
+    for line in &lines {
+        content.push_str(line);
+        content.push('\n');
+    }
+    let bytes = content.into_bytes();
+    let sha256 = crate::hash::sha256_bytes(&bytes);
+    (
+        Some(PlannedGeneratedFile {
+            target: "archive/pc/mod/modlist.txt".to_owned(),
+            content: bytes,
+            sha256,
+        }),
+        warnings,
+    )
+}
+
 pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Result<OperationReport> {
     let profile = store.load_profile(profile_name)?;
     if !matches!(profile.game.as_str(), "fo4" | "cp2077") {
@@ -414,7 +553,9 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     let data_dir_str = data_dir.display().to_string();
 
     for other in list_manifests(store)? {
-        if other.profile == profile_name || other.entries.is_empty() {
+        if other.profile == profile_name
+            || (other.entries.is_empty() && other.generated_files.is_empty())
+        {
             continue;
         }
         if let Ok(other_dir) = std::fs::canonicalize(&other.data_dir)
@@ -430,7 +571,7 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
 
     let existing_manifest = load_manifest(store, profile_name)?;
     if let Some(manifest) = &existing_manifest
-        && !manifest.entries.is_empty()
+        && (!manifest.entries.is_empty() || !manifest.generated_files.is_empty())
     {
         let manifest_dir = std::fs::canonicalize(&manifest.data_dir).map_err(|_| {
             Error::Conflict(format!(
@@ -601,6 +742,123 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         }
     }
 
+    let collection_state = collections::load_collection_state(store, profile_name)?;
+    let (planned_modlist, load_order_warnings) =
+        build_cp2077_modlist(&profile, &desired, collection_state.as_ref());
+    let planned_generated: Vec<PlannedGeneratedFile> = planned_modlist.into_iter().collect();
+    let previous_generated: BTreeMap<String, GeneratedFile> = existing_manifest
+        .as_ref()
+        .map(|manifest| {
+            manifest
+                .generated_files
+                .iter()
+                .map(|file| (normalize_key(&file.target), file.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut generated_entries: Vec<GeneratedFile> = Vec::new();
+    let mut generated_actions: Vec<GeneratedFileAction> = Vec::new();
+    let mut generated_writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut generated_backups_to_copy: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut generated_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for planned in planned_generated {
+        let target_path = entry_path(&data_dir, "data", &planned.target);
+        let target_key = normalize_key(&planned.target);
+        generated_targets.insert(target_key.clone());
+        let old = previous_generated.get(&target_key);
+        let mut backup = old.and_then(|entry| entry.backup.clone());
+        let action;
+        let mut need_write = false;
+        match std::fs::symlink_metadata(&target_path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let current = sha256_file(&target_path)?;
+                if current == planned.sha256 {
+                    action = "unchanged";
+                } else if old.is_some_and(|entry| entry.sha256 == current) {
+                    action = "update";
+                    need_write = true;
+                } else {
+                    let has_backup = backup
+                        .as_ref()
+                        .is_some_and(|rel| store.root().join(rel).is_file());
+                    if !has_backup {
+                        let key = format!("generated/{}", normalize_key(&planned.target));
+                        let backup_path = unique_backup_path(store, profile_name, &key);
+                        let rel = backup_path
+                            .strip_prefix(store.root())
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| backup_rel_path(profile_name, &key));
+                        backup = Some(rel);
+                        generated_backups_to_copy.push((target_path.clone(), backup_path));
+                        action = "write+backup";
+                    } else {
+                        action = "update";
+                    }
+                    need_write = true;
+                }
+            }
+            Ok(_) => {
+                return Err(Error::Conflict(format!(
+                    "cannot write generated file {}: target exists and is not a regular file",
+                    target_path.display()
+                )));
+            }
+            Err(_) => {
+                action = "create";
+                need_write = true;
+            }
+        }
+        if need_write {
+            generated_writes.push((target_path, planned.content));
+        }
+        generated_entries.push(GeneratedFile {
+            target: planned.target.clone(),
+            sha256: planned.sha256,
+            backup: backup.clone(),
+        });
+        generated_actions.push(GeneratedFileAction {
+            target: planned.target,
+            action: action.to_owned(),
+            backup,
+        });
+    }
+    let mut stale_generated: Vec<(PathBuf, GeneratedFile, String)> = Vec::new();
+    for old in previous_generated.values() {
+        let key = normalize_key(&old.target);
+        if generated_targets.contains(&key) {
+            continue;
+        }
+        let target_path = entry_path(&data_dir, "data", &old.target);
+        let backup_path = old.backup.as_ref().map(|rel| store.root().join(rel));
+        let current = file_hash_if_regular(&target_path);
+        let action = match &current {
+            Some(hash) if hash == &old.sha256 => {
+                if backup_path.as_ref().is_some_and(|path| path.is_file()) {
+                    "restore_backup"
+                } else {
+                    "remove"
+                }
+            }
+            Some(_) => "skip_modified",
+            None => {
+                if backup_path.as_ref().is_some_and(|path| path.is_file()) {
+                    "restore_backup"
+                } else {
+                    "none"
+                }
+            }
+        };
+        if action == "skip_modified" {
+            skipped_modified.push(format!("generated/{}", old.target));
+        }
+        generated_actions.push(GeneratedFileAction {
+            target: old.target.clone(),
+            action: action.to_owned(),
+            backup: old.backup.clone(),
+        });
+        stale_generated.push((target_path, old.clone(), action.to_owned()));
+    }
+
     let want_hardlink = |planned: &PlannedFile| {
         planned
             .source
@@ -617,6 +875,8 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         files: desired.len(),
         backed_up: new_backups.len(),
         load_order,
+        generated_files: generated_actions.clone(),
+        load_order_warnings: load_order_warnings.clone(),
         ..Default::default()
     };
 
@@ -712,6 +972,45 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
             }
         }
     }
+    for (source_path, backup_path) in &generated_backups_to_copy {
+        if let Some(parent) = backup_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(source_path, backup_path)?;
+    }
+    for (target_path, old, action) in &stale_generated {
+        match action.as_str() {
+            "restore_backup" => {
+                if let Some(backup_rel) = &old.backup {
+                    let backup_path = store.root().join(backup_rel);
+                    if backup_path.is_file() {
+                        if let Some(parent) = target_path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        if target_path.exists() {
+                            std::fs::remove_file(target_path)?;
+                        }
+                        std::fs::copy(&backup_path, target_path)?;
+                        let _ = std::fs::remove_file(&backup_path);
+                    }
+                }
+            }
+            "remove" => {
+                if let Ok(meta) = std::fs::symlink_metadata(target_path)
+                    && meta.file_type().is_file()
+                {
+                    std::fs::remove_file(target_path)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    for (target_path, content) in &generated_writes {
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(target_path, content)?;
+    }
     let mut all_entries = new_entries;
     for kept in stale_keep {
         let key = normalize_key(&kept.key());
@@ -728,6 +1027,7 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         game: profile.game.clone(),
         data_dir: data_dir_str,
         entries: all_entries,
+        generated_files: generated_entries,
         updated_at: config::now_unix(),
     };
     write_json_atomic(&manifest_path(store, profile_name), &manifest)?;
@@ -813,6 +1113,62 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
             remaining.push(entry.clone());
         }
     }
+    for generated in &manifest.generated_files {
+        let target_path = entry_path(&data_dir, "data", &generated.target);
+        let current = file_hash_if_regular(&target_path);
+        let backup_path = generated.backup.as_ref().map(|rel| store.root().join(rel));
+        let action = match &current {
+            Some(hash) if hash == &generated.sha256 => {
+                if backup_path.as_ref().is_some_and(|path| path.is_file()) {
+                    "restore_backup"
+                } else {
+                    "remove"
+                }
+            }
+            Some(_) => "skip_modified",
+            None => {
+                if backup_path.as_ref().is_some_and(|path| path.is_file()) {
+                    "restore_backup"
+                } else {
+                    "none"
+                }
+            }
+        };
+        match action {
+            "restore_backup" => {
+                if !dry_run
+                    && let Some(backup_path) = &backup_path
+                {
+                    if let Some(parent) = target_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    if target_path.exists() {
+                        std::fs::remove_file(&target_path)?;
+                    }
+                    std::fs::copy(backup_path, &target_path)?;
+                    let _ = std::fs::remove_file(backup_path);
+                }
+                report.restored += 1;
+            }
+            "remove" => {
+                if !dry_run && target_path.exists() {
+                    std::fs::remove_file(&target_path)?;
+                }
+                report.removed += 1;
+            }
+            "skip_modified" => {
+                report
+                    .skipped_modified
+                    .push(format!("generated/{}", generated.target));
+            }
+            _ => {}
+        }
+        report.generated_files.push(GeneratedFileAction {
+            target: generated.target.clone(),
+            action: action.to_owned(),
+            backup: generated.backup.clone(),
+        });
+    }
     if !dry_run {
         let path = manifest_path(store, profile_name);
         if remaining.is_empty() {
@@ -822,6 +1178,7 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
         } else {
             let updated = DeployManifest {
                 entries: remaining,
+                generated_files: Vec::new(),
                 updated_at: config::now_unix(),
                 ..manifest
             };

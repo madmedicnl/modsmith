@@ -88,6 +88,31 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CollectionLoadOrderEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, rename = "modId")]
+    pub mod_id: Option<String>,
+}
+
+impl CollectionLoadOrderEntry {
+    pub fn display_name(&self) -> &str {
+        let name = self.name.trim();
+        if name.is_empty() { &self.id } else { name }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct CollectionFileLoadOrder {
+    pub id: String,
+    #[serde(default)]
+    pub entries: Vec<CollectionLoadOrderEntry>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ModOrderEdge {
     pub before: String,
@@ -103,7 +128,7 @@ pub struct CollectionManifest {
     #[serde(default, rename = "modRules")]
     pub mod_rules: Vec<serde_json::Value>,
     #[serde(default, rename = "loadOrder")]
-    pub load_order: Vec<serde_json::Value>,
+    pub load_order: serde_json::Value,
     #[serde(default, rename = "fbLoadOrders")]
     pub fb_load_orders: Vec<serde_json::Value>,
     #[serde(default)]
@@ -140,6 +165,15 @@ pub struct CollectionState {
     /// constraints; category order is only used for unconstrained mods).
     #[serde(default)]
     pub mod_order_edges: Vec<ModOrderEdge>,
+    /// Resolved collection file-based load orders (e.g. `cyberpunk2077-archive`).
+    #[serde(default)]
+    pub file_load_orders: Vec<CollectionFileLoadOrder>,
+    /// Warnings about collection load orders/tools that are stored but not applied.
+    #[serde(default)]
+    pub load_order_warnings: Vec<String>,
+    /// Collection `tools` entries as display names (not executed automatically).
+    #[serde(default)]
+    pub collection_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -185,6 +219,12 @@ pub struct CollectionInstallReport {
     pub mod_rule_conflicts: Vec<String>,
     #[serde(default)]
     pub mod_rule_warnings: Vec<String>,
+    #[serde(default)]
+    pub file_load_orders: Vec<CollectionFileLoadOrder>,
+    #[serde(default)]
+    pub load_order_warnings: Vec<String>,
+    #[serde(default)]
+    pub collection_tools: Vec<String>,
     pub complete: bool,
     pub manifest_path: Option<String>,
 }
@@ -195,6 +235,193 @@ pub struct ModRulesReport {
     pub conflicts: Vec<String>,
     pub warnings: Vec<String>,
     pub reordered: bool,
+}
+
+fn parse_load_order_entries(value: Option<&serde_json::Value>) -> Vec<CollectionLoadOrderEntry> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    if let Some(array) = value.as_array() {
+        for item in array {
+            let Some(object) = item.as_object() else {
+                continue;
+            };
+            let id = object
+                .get("id")
+                .or_else(|| object.get("name"))
+                .or_else(|| object.get("file"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let Some(id) = id else {
+                continue;
+            };
+            let name = object
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or(id)
+                .to_owned();
+            let enabled = object
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let mod_id = object.get("modId").map(|v| match v {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            });
+            entries.push(CollectionLoadOrderEntry {
+                id: id.to_owned(),
+                name,
+                enabled,
+                mod_id,
+            });
+        }
+    } else if let Some(object) = value.as_object() {
+        // Some games/versions encode loadOrder as { "<mod/file id>": {pos, enabled} }.
+        let mut keyed: Vec<(i64, CollectionLoadOrderEntry)> = object
+            .iter()
+            .filter_map(|(key, info)| {
+                let id = info
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(key)
+                    .trim()
+                    .to_owned();
+                if id.is_empty() {
+                    return None;
+                }
+                let name = info
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&id)
+                    .to_owned();
+                let enabled = info
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let position = info.get("pos").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
+                Some((
+                    position,
+                    CollectionLoadOrderEntry {
+                        id,
+                        name,
+                        enabled,
+                        mod_id: None,
+                    },
+                ))
+            })
+            .collect();
+        keyed.sort_by_key(|(position, _)| *position);
+        entries.extend(keyed.into_iter().map(|(_, entry)| entry));
+    }
+    entries
+}
+
+fn collection_tool_names(tools: &[serde_json::Value]) -> Vec<String> {
+    let mut names = Vec::new();
+    for (index, tool) in tools.iter().enumerate() {
+        let name = if let Some(text) = tool.as_str() {
+            text.trim().to_owned()
+        } else if let Some(object) = tool.as_object() {
+            ["name", "title", "label", "executable", "path"]
+                .iter()
+                .find_map(|key| {
+                    object
+                        .get(*key)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| format!("tool #{}", index + 1))
+        } else {
+            format!("tool #{}", index + 1)
+        };
+        if !name.is_empty() && !names.iter().any(|existing: &String| existing == &name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Resolve collection `loadOrder`/`fbLoadOrders` into file-based load orders
+/// that ModSmith can persist and apply. Currently `cyberpunk2077-archive`
+/// (written to `archive/pc/mod/modlist.txt` at deploy) is supported; other
+/// non-empty orders are stored but reported as warnings instead of aborting.
+pub fn resolve_collection_load_orders(
+    game: &str,
+    manifest: &CollectionManifest,
+) -> (Vec<CollectionFileLoadOrder>, Vec<String>, Vec<String>) {
+    let mut orders: Vec<CollectionFileLoadOrder> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut push_order = |id: String, entries: Vec<CollectionLoadOrderEntry>| {
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(existing) = orders.iter_mut().find(|order| order.id.eq_ignore_ascii_case(&id)) {
+            existing.entries = entries;
+        } else {
+            orders.push(CollectionFileLoadOrder { id, entries });
+        }
+    };
+    let load_entries = parse_load_order_entries(Some(&manifest.load_order));
+    if !load_entries.is_empty() {
+        if game == "cp2077" {
+            push_order("cyberpunk2077-archive".to_owned(), load_entries.clone());
+        } else {
+            warnings.push(format!(
+                "collection loadOrder ({} entries) is stored but not applied for game '{}' (only cp2077 archive order is written automatically)",
+                load_entries.len(),
+                game
+            ));
+            push_order("primary".to_owned(), load_entries);
+        }
+    }
+    for raw in &manifest.fb_load_orders {
+        let Some(object) = raw.as_object() else {
+            continue;
+        };
+        let id = object
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let Some(id) = id else {
+            continue;
+        };
+        let entries = parse_load_order_entries(object.get("entries"));
+        if entries.is_empty() {
+            continue;
+        }
+        if game == "cp2077" && id.eq_ignore_ascii_case("cyberpunk2077-archive") {
+            push_order("cyberpunk2077-archive".to_owned(), entries);
+        } else {
+            let count = entries.len();
+            push_order(id.to_owned(), entries);
+            if id.eq_ignore_ascii_case("cyberpunk2077-redmod") {
+                warnings.push(format!(
+                    "collection file load order '{}' ({} entries) is stored but REDmod ordering is not applied automatically; only cyberpunk2077-archive modlist.txt is generated",
+                    id, count
+                ));
+            } else {
+                warnings.push(format!(
+                    "collection file load order '{}' ({} entries) is stored but not applied for game '{}'",
+                    id, count, game
+                ));
+            }
+        }
+    }
+    let tools = collection_tool_names(&manifest.tools);
+    if !tools.is_empty() {
+        warnings.push(format!(
+            "collection defines {} tool(s) that are not executed automatically: {}",
+            tools.len(),
+            tools.join(", ")
+        ));
+    }
+    (orders, warnings, tools)
 }
 
 pub fn inspect_collection(
@@ -1136,6 +1363,11 @@ pub fn install_collection(
             }
         }
 
+        let (file_load_orders, load_order_warnings, collection_tools) =
+            resolve_collection_load_orders(&profile.game, &manifest);
+        report.file_load_orders = file_load_orders.clone();
+        report.load_order_warnings = load_order_warnings.clone();
+        report.collection_tools = collection_tools.clone();
         // Persist the full manifest and INI tweaks for load order and later reference.
         let mut state = CollectionState {
             profile: profile.name.clone(),
@@ -1153,6 +1385,9 @@ pub fn install_collection(
             mod_rule_conflicts: Vec::new(),
             plugin_rule_warnings: Vec::new(),
             mod_order_edges: Vec::new(),
+            file_load_orders,
+            load_order_warnings,
+            collection_tools,
         };
         let path = state_path(store, profile_name);
         write_json_atomic(&path, &state)?;
@@ -1224,6 +1459,71 @@ mod tests {
         assert!(!manifest.plugins[1].enabled);
         assert_eq!(manifest.mod_rules.len(), 1);
         assert_eq!(manifest.fb_load_orders.len(), 1);
+    }
+
+    #[test]
+    fn resolves_cp2077_file_load_orders_and_settings_warnings() {
+        let manifest: CollectionManifest = serde_json::from_str(
+            r#"{
+                "info": {"name": "CP order", "domainName": "cyberpunk2077"},
+                "mods": [],
+                "loadOrder": [],
+                "fbLoadOrders": [
+                    {"id": "cyberpunk2077-archive", "entries": [
+                        {"id": "b.archive", "name": "b.archive", "enabled": true, "modId": "mod-b"},
+                        {"id": "a.archive", "name": "a.archive", "enabled": false, "modId": "mod-a"}
+                    ]},
+                    {"id": "cyberpunk2077-redmod", "entries": [
+                        {"id": "some-redmod", "name": "some-redmod", "enabled": true}
+                    ]},
+                    {"id": "cyberpunk2077-redmod-empty", "entries": []}
+                ],
+                "tools": [{"name": "Tool A", "path": "tools/a.exe"}, {"name": "Tool A"}]
+            }"#,
+        )
+        .unwrap();
+        let (orders, warnings, tools) = resolve_collection_load_orders("cp2077", &manifest);
+        assert_eq!(orders.len(), 2);
+        let archive = orders
+            .iter()
+            .find(|order| order.id == "cyberpunk2077-archive")
+            .unwrap();
+        assert_eq!(archive.entries.len(), 2);
+        assert_eq!(archive.entries[0].id, "b.archive");
+        assert!(!archive.entries[1].enabled);
+        assert_eq!(tools, vec!["Tool A".to_owned()]);
+        let text = warnings.join("\n");
+        assert!(text.contains("cyberpunk2077-redmod"));
+        assert!(text.contains("Tool A"));
+
+        let legacy: CollectionManifest = serde_json::from_str(
+            r#"{
+                "info": {"name": "Legacy", "domainName": "cyberpunk2077"},
+                "mods": [],
+                "loadOrder": [
+                    {"id": "v.archive", "name": "v.archive", "enabled": true},
+                    {"id": "u.archive", "name": "u.archive", "enabled": true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (orders, warnings, _) = resolve_collection_load_orders("cp2077", &legacy);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].id, "cyberpunk2077-archive");
+        assert_eq!(orders[0].entries[0].id, "v.archive");
+        assert!(warnings.is_empty());
+
+        let keyed: CollectionManifest = serde_json::from_str(
+            r#"{
+                "info": {"name": "Keyed", "domainName": "cp2077"},
+                "mods": [],
+                "loadOrder": {"first.pak": {"enabled": true, "pos": 0}, "second.pak": {"enabled": true, "pos": 1}}
+            }"#,
+        )
+        .unwrap();
+        let (orders, warnings, _) = resolve_collection_load_orders("cp2077", &keyed);
+        assert_eq!(orders[0].entries[0].id, "first.pak");
+        assert!(warnings.is_empty());
     }
 
     #[test]
@@ -1313,6 +1613,9 @@ mod tests {
             mod_rule_conflicts: Vec::new(),
             plugin_rule_warnings: Vec::new(),
             mod_order_edges: Vec::new(),
+            file_load_orders: Vec::new(),
+            load_order_warnings: Vec::new(),
+            collection_tools: Vec::new(),
         };
         let report = apply_collection_mod_rules(&store, "main", &mut state, false).unwrap();
         assert!(report.reordered);
@@ -1398,6 +1701,9 @@ mod tests {
             mod_rule_conflicts: Vec::new(),
             plugin_rule_warnings: Vec::new(),
             mod_order_edges: Vec::new(),
+            file_load_orders: Vec::new(),
+            load_order_warnings: Vec::new(),
+            collection_tools: Vec::new(),
         };
         let report = apply_collection_mod_rules(&store, "main", &mut state, false).unwrap();
         assert!(report.reordered);
@@ -1477,6 +1783,9 @@ mod tests {
             mod_rule_conflicts: Vec::new(),
             plugin_rule_warnings: Vec::new(),
             mod_order_edges: Vec::new(),
+            file_load_orders: Vec::new(),
+            load_order_warnings: Vec::new(),
+            collection_tools: Vec::new(),
         };
         let report = apply_collection_mod_rules(&store, "main", &mut state, false).unwrap();
         // Gameplay Mod after Visual Mod: rule overrides category order.

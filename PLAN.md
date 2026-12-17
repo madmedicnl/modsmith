@@ -604,12 +604,17 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - **GUI**: Materials-tab heeft tweede toggle `Workbench skin` naast profiel-toggle (focus/key/muis/Tab/Space/klik; layout-test); mode schakelt dynamische build; succesmelding toont plugin, item, skin, slot en in-game stappen. Helpregels/docs bijgewerkt.
 - **Docs**: MANUAL 7m uitgebreid (twee modi, plugininhoud, in-game stappen, CLI-flags, eerlijke beperkingen: nieuw craftbaar item i.p.v. override, geen first-person in dynamisch item, niet in-game getest), 7e BC7-tekst bijgewerkt en commando-overzicht; PLAN bijgewerkt; tests/clippy groen.
 
+### Fase 4 — resultaten (deel 90: geavanceerde collecties — file-based load orders + CP2077 modlist.txt)
+- **Collectie-model**: `CollectionManifest.load_order` is nu flexibel (`serde_json::Value`, array of keyed object) en `resolve_collection_load_orders` zet `loadOrder`/`fbLoadOrders` om naar `CollectionLoadOrderEntry`/`CollectionFileLoadOrder` in `CollectionState.file_load_orders`; `load_order_warnings` en `collection_tools` worden bewaard. `cyberpunk2077-archive` en legacy CP2077-`loadOrder` zijn ondersteund; `cyberpunk2077-redmod`/overige non-empty orders en `tools` geven duidelijke warnings zonder install te breken; lege orders (zoals lege `cyberpunk2077-redmod`) geven geen ruis. Echte CP2077-manifesten (`qcikzt` r31) gecontroleerd.
+- **Deploy**: `DeployManifest.generated_files` + `OperationReport.generated_files`/`load_order_warnings`; bij CP2077 schrijft deploy `archive/pc/mod/modlist.txt` (enabled entries die gedeployed zijn eerst in collectievolgorde, overige profielarchieven ASCII erachter; mod-eigen modlist wordt niet overschreven; bestaande modlist wordt geback-upt en bij purge hersteld; dry-run toont actie). Herhaalde deploy is `unchanged`; purge ruimt gegenereerde bestanden op/herstelt backup; verwijderen van order herstelt backup/ruimt op. Unittests voor resolve/warnings/keyed loadOrder en deploy/dry-run/idempotent/purge/restore.
+- **CLI/GUI**: `collections install` JSON bevat `file_load_orders`/`load_order_warnings`/`collection_tools` en human toont ze; GUI-melding toont file load orders/warnings, Collections-warningpaneel bevat `load_order_warnings`, geïnstalleerde-collectieregel toont aantal file load orders. Docs/PLAN bijgewerkt; tests/clippy groen.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
 ### Backlog — geplande features
 - **Material swap**: statische NIF-swap (incl. automatische same-folder sibling-NIF's), Materials-tab met live 3D-preview, BC7-preview en dynamische Workbench skin (`MSWP`/`OMOD`/keywords/recipe, nieuw craftbaar item) zijn afgerond; nog open/optioneel: in-game verificatie van de dynamische plugin, first-person model in het dynamische item en overrides van bestaande ARMO-records (in plaats van nieuw craftbaar item).
-- **Collecties — FO4-kern**: `modRules` (before/after/conflicts) en `pluginRules` (after/groups/exclude) worden toegepast; nog open: `loadOrder`/`fbLoadOrders`/`tools` (vooral CP2077/Starfield) en CP2077/Starfield INI-tweaks.
+- **Collecties**: `modRules`, `pluginRules`, `loadOrder`/`fbLoadOrders` (CP2077 archive `modlist.txt`) en `tools`-rapportage/warnings zijn afgerond; nog open: CP2077/Starfield INI-tweaks, REDmod-volgorde en het uitvoeren van collection-tools. Daarna: Steam Deck-export en import van complete MO2-/Vortex-profielen.
 
 ## 6. Risico's
 

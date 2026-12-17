@@ -5719,6 +5719,11 @@ impl App {
                 lines.push(warning.clone());
             }
         }
+        for warning in &state.load_order_warnings {
+            if !lines.iter().any(|existing| existing == warning) {
+                lines.push(warning.clone());
+            }
+        }
         lines
     }
 
@@ -5931,6 +5936,25 @@ impl App {
                         report.mod_rules_applied.len(),
                         report.mod_rule_conflicts.len(),
                         report.mod_rule_warnings.len()
+                    ));
+                }
+                for order in &report.file_load_orders {
+                    message.push_str(&format!(
+                        "; file load order '{}': {} entries{}",
+                        order.id,
+                        order.entries.len(),
+                        if order.id == "cyberpunk2077-archive" {
+                            " (modlist.txt on deploy)"
+                        } else {
+                            " (not applied)"
+                        }
+                    ));
+                }
+                if !report.load_order_warnings.is_empty() {
+                    message.push_str(&format!(
+                        "; {} load-order warning(s): {}",
+                        report.load_order_warnings.len(),
+                        report.load_order_warnings.join(" | ")
                     ));
                 }
                 Ok(message)
@@ -10245,14 +10269,16 @@ impl App {
                     .and_then(|rules| rules.get("plugins").and_then(|v| v.as_array()))
                     .map(|items| items.len())
                     .unwrap_or(0);
+                let file_load_order_count = collection.file_load_orders.len();
                 let line2 = format!(
-                    "profile '{}' | domain {} | installed {} ago | {} | {} modRule(s), {} pluginRule(s), {} INI tweak(s)",
+                    "profile '{}' | domain {} | installed {} ago | {} | {} modRule(s), {} pluginRule(s), {} file load order(s), {} INI tweak(s)",
                     collection.profile,
                     collection.domain,
                     age,
                     collection.slug,
                     mod_rule_count,
                     plugin_rule_count,
+                    file_load_order_count,
                     collection.ini_tweaks.len()
                 );
                 let line2: String = line2.chars().take(text_chars(width - 32.0, 0.95)).collect();

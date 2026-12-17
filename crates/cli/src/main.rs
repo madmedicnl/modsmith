@@ -1807,6 +1807,29 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             human.push_str(&format!("\n  warning: {warning}"));
                         }
                     }
+                    if !report.file_load_orders.is_empty() {
+                        for order in &report.file_load_orders {
+                            human.push_str(&format!(
+                                "\ncollection file load order '{}': {} entries{}",
+                                order.id,
+                                order.entries.len(),
+                                if order.id == "cyberpunk2077-archive" {
+                                    " (written to archive/pc/mod/modlist.txt on deploy)"
+                                } else {
+                                    " (stored, not applied automatically)"
+                                }
+                            ));
+                        }
+                    }
+                    if !report.collection_tools.is_empty() {
+                        human.push_str(&format!(
+                            "\ncollection tools (not run automatically): {}",
+                            report.collection_tools.join(", ")
+                        ));
+                    }
+                    for warning in &report.load_order_warnings {
+                        human.push_str(&format!("\n  load-order warning: {warning}"));
+                    }
                     let mut out = json_output(&report)?;
                     out.human = human;
                     Ok(out)

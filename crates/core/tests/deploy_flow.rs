@@ -754,6 +754,9 @@ fn plugins_sync_honours_collection_plugin_order_and_enabled_flags() {
         mod_rule_conflicts: Vec::new(),
         plugin_rule_warnings: Vec::new(),
         mod_order_edges: Vec::new(),
+        file_load_orders: Vec::new(),
+        load_order_warnings: Vec::new(),
+        collection_tools: Vec::new(),
     };
     let state_path = modsmith_core::collections::state_path(&f.store, "main");
     std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
@@ -1017,4 +1020,179 @@ fn locally_modified_tracked_file_does_not_block_redeploy_when_mod_unchanged() {
     let err = deploy(&f.store, "main", opts(&f.game)).unwrap_err();
     assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
     assert_eq!(std::fs::read(&mem).unwrap(), b"runtime state");
+}
+
+#[test]
+fn cp2077_collection_archive_load_order_writes_and_restores_modlist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("store")).unwrap();
+    let game = tmp.path().join("Cyberpunk 2077");
+    std::fs::create_dir_all(game.join("archive/pc/mod")).unwrap();
+    std::fs::create_dir_all(game.join("bin/x64")).unwrap();
+    std::fs::write(game.join("bin/x64/Cyberpunk2077.exe"), b"exe").unwrap();
+    let archive = tmp.path().join("cpmod.zip");
+    make_zip(
+        &archive,
+        &[
+            ("archive/pc/mod/b.archive", b"b"),
+            ("archive/pc/mod/a.archive", b"a"),
+            ("archive/pc/mod/c.archive", b"c"),
+        ],
+    );
+    let record = store.add_archive(&archive, Some("CP Order")).unwrap().record;
+    store.create_profile("cp", "cp2077").unwrap();
+    store.enable_mod("cp", &record.id).unwrap();
+    let original_modlist = game.join("archive/pc/mod/modlist.txt");
+    std::fs::write(&original_modlist, b"old.archive\n").unwrap();
+
+    let manifest = modsmith_core::collections::CollectionManifest {
+        fb_load_orders: vec![serde_json::json!({
+            "id": "cyberpunk2077-archive",
+            "entries": [
+                {"id": "c.archive", "name": "c.archive", "enabled": true},
+                {"id": "b.archive", "name": "b.archive", "enabled": false},
+                {"id": "missing.archive", "name": "missing.archive", "enabled": true}
+            ]
+        })],
+        ..Default::default()
+    };
+    let state = modsmith_core::collections::CollectionState {
+        profile: "cp".to_owned(),
+        game: "cp2077".to_owned(),
+        domain: "cyberpunk2077".to_owned(),
+        slug: "test".to_owned(),
+        name: "Test".to_owned(),
+        revision: 1,
+        revision_id: 1,
+        collection_id: 1,
+        installed_at: 0,
+        manifest,
+        ini_tweaks: Vec::new(),
+        mod_rule_warnings: Vec::new(),
+        mod_rule_conflicts: Vec::new(),
+        plugin_rule_warnings: Vec::new(),
+        mod_order_edges: Vec::new(),
+        file_load_orders: vec![modsmith_core::collections::CollectionFileLoadOrder {
+            id: "cyberpunk2077-archive".to_owned(),
+            entries: vec![
+                modsmith_core::collections::CollectionLoadOrderEntry {
+                    id: "c.archive".to_owned(),
+                    name: "c.archive".to_owned(),
+                    enabled: true,
+                    mod_id: None,
+                },
+                modsmith_core::collections::CollectionLoadOrderEntry {
+                    id: "b.archive".to_owned(),
+                    name: "b.archive".to_owned(),
+                    enabled: false,
+                    mod_id: None,
+                },
+                modsmith_core::collections::CollectionLoadOrderEntry {
+                    id: "missing.archive".to_owned(),
+                    name: "missing.archive".to_owned(),
+                    enabled: true,
+                    mod_id: None,
+                },
+            ],
+        }],
+        load_order_warnings: Vec::new(),
+        collection_tools: Vec::new(),
+    };
+    let state_path = modsmith_core::collections::state_path(&store, "cp");
+    std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let dry = deploy(
+        &store,
+        "cp",
+        DeployOptions {
+            game_path: Some(&game),
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(
+        std::fs::read(&original_modlist).unwrap(),
+        b"old.archive\n"
+    );
+    let action = dry
+        .generated_files
+        .iter()
+        .find(|file| file.target == "archive/pc/mod/modlist.txt")
+        .unwrap();
+    assert_eq!(action.action, "write+backup");
+    assert!(action.backup.is_some());
+    assert!(dry.load_order_warnings.iter().any(|w| w.contains("missing.archive") || w.contains("not deployed")));
+
+    let report = deploy(
+        &store,
+        "cp",
+        DeployOptions {
+            game_path: Some(&game),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.files, 3);
+    // Listed enabled archive first, disabled archive skipped, unlisted archives
+    // appended in ASCII order (a, b), and the original modlist backed up.
+    assert_eq!(
+        std::fs::read_to_string(&original_modlist).unwrap(),
+        "c.archive\na.archive\nb.archive\n"
+    );
+    let manifest = load_manifest(&store, "cp").unwrap().unwrap();
+    assert_eq!(manifest.generated_files.len(), 1);
+    let backup_rel = manifest.generated_files[0].backup.clone().unwrap();
+    assert_eq!(
+        std::fs::read(store.root().join(&backup_rel)).unwrap(),
+        b"old.archive\n"
+    );
+    let second = deploy(
+        &store,
+        "cp",
+        DeployOptions {
+            game_path: Some(&game),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let action = second
+        .generated_files
+        .iter()
+        .find(|file| file.target == "archive/pc/mod/modlist.txt")
+        .unwrap();
+    assert_eq!(action.action, "unchanged");
+
+    purge(&store, "cp", false, true).unwrap();
+    assert_eq!(
+        std::fs::read(&original_modlist).unwrap(),
+        b"old.archive\n"
+    );
+    assert!(!game.join("archive/pc/mod/a.archive").exists());
+    assert!(load_manifest(&store, "cp").unwrap().is_none());
+}
+
+#[test]
+fn cp2077_without_collection_order_leaves_modlist_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("store")).unwrap();
+    let game = tmp.path().join("Cyberpunk 2077");
+    std::fs::create_dir_all(game.join("bin/x64")).unwrap();
+    std::fs::write(game.join("bin/x64/Cyberpunk2077.exe"), b"exe").unwrap();
+    let archive = tmp.path().join("cpmod.zip");
+    make_zip(&archive, &[("archive/pc/mod/test.archive", b"archive")]);
+    let record = store.add_archive(&archive, None).unwrap().record;
+    store.create_profile("cp", "cp2077").unwrap();
+    store.enable_mod("cp", &record.id).unwrap();
+    deploy(
+        &store,
+        "cp",
+        DeployOptions {
+            game_path: Some(&game),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!game.join("archive/pc/mod/modlist.txt").exists());
 }
