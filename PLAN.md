@@ -358,6 +358,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Inflate/Deflate sleepfactor terug van 1.8 naar 1.0 (model-pixel per schermpixel), Smooth-factor 0.5 → 0.25, camerarotatie 0.01 → 0.008 rad/px, undo-stack gecapt op 120 acties. `+`/`-` nudge gebruikt nu exact `one_pixel_step` (2·afstand·tan(22.5°)/hoogte·radius, meeschalend met zoom/radius) = één schermpixel per druk.
 - Edit-modus heeft een klikbare toolknoppenrij (`SEL MOV INF DEF SMO`) boven de shapelijst; shapelijst start op `EDIT_LIST_TOP=106`. Muurklikken op de knoppen kiezen de tool, pijltjes/klik kiezen de shape.
 
+### Fase 4 — resultaten (deel 32: Tab-volgorde, wiel-nudge en instelbare bediening)
+- Tab-cyclus gewijzigd naar Sliders → Edit → Weights → Sliders.
+- Edit-modus: gewoon muiswiel = nudge op de selectie (`nudge_pixels_per_wheel_notch`, default 1 pixel per klik; omhoog = inflate, omlaag = deflate), Alt+muiswiel = zoom; paneel-scroll en andere modi houden zoom/scroll zoals voorheen.
+- Settings: `File → Settings...` modal (↑↓ rij, Enter rebind-toets, ←→ numerieke waarde, Esc sluit/opslaat); keybindings voor 17 acties (paspop, frontview, variant, undo/redo, preset save/next/reset, edit-tools, select all/clear, nudge +/-) en 4 gevoeligheden (wiel-nudge, rotatiesnelheid, smooth-sterkte, inflate/deflate drag-schaal). JSON-persistentie op `$XDG_CONFIG_HOME/modsmith/studio-gui.json` of `~/.config/modsmith/studio-gui.json`, override met `--settings <pad>`. Serde-roundtrip unittested.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

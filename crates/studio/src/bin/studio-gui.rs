@@ -13,6 +13,7 @@ use modsmith_studio::slider;
 use modsmith_studio::font::{FontAtlas, BASE_PX};
 use modsmith_studio::nif::Mesh;
 use modsmith_studio::weights::WeightEditor;
+use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -40,6 +41,228 @@ const WINDOW_BG: [f32; 4] = [0.04, 0.05, 0.07, 1.0];
 /// turn they face the camera straight-on (front view).
 const DEFAULT_YAW: f32 = std::f32::consts::PI;
 const DEFAULT_PITCH: f32 = 0.0;
+
+const ACTION_COUNT: usize = 17;
+const SETTINGS_ACTION_LABELS: [&str; ACTION_COUNT] = [
+    "Toggle mannequin body",
+    "Reset camera to front",
+    "Toggle big/small weights",
+    "Undo (sliders / edit)",
+    "Redo (sliders / edit)",
+    "Save preset (Sliders)",
+    "Next preset (Sliders)",
+    "Reset sliders (Sliders)",
+    "Edit tool: Select",
+    "Edit tool: Move",
+    "Edit tool: Inflate",
+    "Edit tool: Deflate",
+    "Edit tool: Smooth",
+    "Edit: select all",
+    "Edit: clear selection",
+    "Edit: nudge inflate (+/- one pixel)",
+    "Edit: nudge deflate",
+];
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    toggle_body: String,
+    camera_reset: String,
+    toggle_variant: String,
+    undo: String,
+    redo: String,
+    save_preset: String,
+    next_preset: String,
+    reset_sliders: String,
+    tool_select: String,
+    tool_move: String,
+    tool_inflate: String,
+    tool_deflate: String,
+    tool_smooth: String,
+    select_all: String,
+    clear_selection: String,
+    nudge_plus: String,
+    nudge_minus: String,
+    nudge_pixels_per_wheel_notch: f32,
+    rotate_speed: f32,
+    smooth_strength: f32,
+    inflate_drag_scale: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            toggle_body: "b".to_owned(),
+            camera_reset: "f".to_owned(),
+            toggle_variant: "v".to_owned(),
+            undo: "z".to_owned(),
+            redo: "y".to_owned(),
+            save_preset: "s".to_owned(),
+            next_preset: "p".to_owned(),
+            reset_sliders: "r".to_owned(),
+            tool_select: "1".to_owned(),
+            tool_move: "2".to_owned(),
+            tool_inflate: "3".to_owned(),
+            tool_deflate: "4".to_owned(),
+            tool_smooth: "5".to_owned(),
+            select_all: "a".to_owned(),
+            clear_selection: "c".to_owned(),
+            nudge_plus: "+".to_owned(),
+            nudge_minus: "-".to_owned(),
+            nudge_pixels_per_wheel_notch: 1.0,
+            rotate_speed: 0.008,
+            smooth_strength: 0.25,
+            inflate_drag_scale: 1.0,
+        }
+    }
+}
+
+impl Settings {
+    fn load(path: &Path) -> Self {
+        match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    eprintln!("settings {}: {error}; using defaults", path.display());
+                    Settings::default()
+                }
+            },
+            Err(_) => Settings::default(),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, bytes).map_err(|e| e.to_string())
+    }
+
+    fn binding(&self, index: usize) -> &str {
+        match index {
+            0 => &self.toggle_body,
+            1 => &self.camera_reset,
+            2 => &self.toggle_variant,
+            3 => &self.undo,
+            4 => &self.redo,
+            5 => &self.save_preset,
+            6 => &self.next_preset,
+            7 => &self.reset_sliders,
+            8 => &self.tool_select,
+            9 => &self.tool_move,
+            10 => &self.tool_inflate,
+            11 => &self.tool_deflate,
+            12 => &self.tool_smooth,
+            13 => &self.select_all,
+            14 => &self.clear_selection,
+            15 => &self.nudge_plus,
+            _ => &self.nudge_minus,
+        }
+    }
+
+    fn set_binding(&mut self, index: usize, value: String) {
+        match index {
+            0 => self.toggle_body = value,
+            1 => self.camera_reset = value,
+            2 => self.toggle_variant = value,
+            3 => self.undo = value,
+            4 => self.redo = value,
+            5 => self.save_preset = value,
+            6 => self.next_preset = value,
+            7 => self.reset_sliders = value,
+            8 => self.tool_select = value,
+            9 => self.tool_move = value,
+            10 => self.tool_inflate = value,
+            11 => self.tool_deflate = value,
+            12 => self.tool_smooth = value,
+            13 => self.select_all = value,
+            14 => self.clear_selection = value,
+            15 => self.nudge_plus = value,
+            _ => self.nudge_minus = value,
+        }
+    }
+
+    fn row_count() -> usize {
+        ACTION_COUNT + 4
+    }
+
+    fn row_label(index: usize) -> String {
+        if index < ACTION_COUNT {
+            SETTINGS_ACTION_LABELS[index].to_owned()
+        } else {
+            match index - ACTION_COUNT {
+                0 => "Wheel nudge pixels per notch".to_owned(),
+                1 => "Camera rotate speed (rad/px)".to_owned(),
+                2 => "Smooth strength".to_owned(),
+                _ => "Inflate/deflate drag scale".to_owned(),
+            }
+        }
+    }
+
+    fn row_value(&self, index: usize) -> String {
+        if index < ACTION_COUNT {
+            format!("'{}'", self.binding(index))
+        } else {
+            match index - ACTION_COUNT {
+                0 => format!("{:.2}", self.nudge_pixels_per_wheel_notch),
+                1 => format!("{:.4}", self.rotate_speed),
+                2 => format!("{:.2}", self.smooth_strength),
+                _ => format!("{:.2}", self.inflate_drag_scale),
+            }
+        }
+    }
+
+    fn adjust_numeric(&mut self, index: usize, direction: f32) {
+        match index.saturating_sub(ACTION_COUNT) {
+            0 => {
+                self.nudge_pixels_per_wheel_notch =
+                    (self.nudge_pixels_per_wheel_notch + direction * 0.25).clamp(0.05, 10.0);
+            }
+            1 => {
+                self.rotate_speed =
+                    (self.rotate_speed + direction * 0.001).clamp(0.0005, 0.05);
+            }
+            2 => {
+                self.smooth_strength =
+                    (self.smooth_strength + direction * 0.05).clamp(0.01, 1.0);
+            }
+            _ => {
+                self.inflate_drag_scale =
+                    (self.inflate_drag_scale + direction * 0.1).clamp(0.1, 5.0);
+            }
+        }
+    }
+}
+
+fn default_settings_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
+        return PathBuf::from(dir).join("modsmith").join("studio-gui.json");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("modsmith")
+            .join("studio-gui.json");
+    }
+    PathBuf::from("studio-gui.json")
+}
+
+fn ch_is_quit(key: &Key) -> bool {
+    matches!(key, Key::Character(ch) if ch.eq_ignore_ascii_case("q"))
+}
+
+fn key_is(key: &Key, binding: &str) -> bool {
+    match key {
+        Key::Character(ch) => {
+            !binding.is_empty()
+                && (ch.eq_ignore_ascii_case(binding)
+                    || (binding == "+" && ch == "=")
+                    || (binding == "-" && ch == "_"))
+        }
+        _ => false,
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "studio-gui", about = "ModSmith Studio: native Wayland slider preview (BodySlide-compatible)")]
@@ -84,9 +307,12 @@ struct Args {
     /// Start mode: sliders (default), weights or edit
     #[arg(long, default_value = "sliders")]
     start_mode: String,
-    /// Start edit tool: select (default), move, inflate or smooth
+    /// Start edit tool: select (default), move, inflate, deflate or smooth
     #[arg(long, default_value = "select")]
     start_tool: String,
+    /// Settings JSON path (default: $XDG_CONFIG_HOME/modsmith/studio-gui.json)
+    #[arg(long)]
+    settings: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,17 +323,19 @@ enum MenuAction {
     ExportNif,
     SavePreset,
     SavePresetAs,
+    Settings,
     Quit,
 }
 
 impl MenuAction {
-    const ALL: [MenuAction; 7] = [
+    const ALL: [MenuAction; 8] = [
         MenuAction::Open,
         MenuAction::SaveProject,
         MenuAction::SaveProjectAs,
         MenuAction::ExportNif,
         MenuAction::SavePreset,
         MenuAction::SavePresetAs,
+        MenuAction::Settings,
         MenuAction::Quit,
     ];
 
@@ -119,6 +347,7 @@ impl MenuAction {
             MenuAction::ExportNif => "Export NIF...  (Ctrl+E)",
             MenuAction::SavePreset => "Save Preset",
             MenuAction::SavePresetAs => "Save Preset As...",
+            MenuAction::Settings => "Settings...",
             MenuAction::Quit => "Quit",
         }
     }
@@ -884,6 +1113,11 @@ struct App {
     prompt: Option<Prompt>,
     modifiers: winit::keyboard::ModifiersState,
     quit_requested: bool,
+    settings: Settings,
+    settings_path: PathBuf,
+    settings_open: bool,
+    settings_selected: usize,
+    capturing_binding: Option<usize>,
 }
 
 impl App {
@@ -1193,8 +1427,15 @@ impl App {
         }
     }
 
+    fn save_settings(&self) {
+        if let Err(error) = self.settings.save(&self.settings_path) {
+            eprintln!("settings save failed: {error}");
+        }
+    }
+
     fn open_prompt(&mut self, action: MenuAction) {
         self.menu_open = false;
+        self.settings_open = false;
         self.prompt = match action {
             MenuAction::Open => Some(Prompt {
                 title: "Open project directory".to_owned(),
@@ -1251,6 +1492,11 @@ impl App {
             }
             MenuAction::SaveProject => self.save_project(),
             MenuAction::SavePreset => self.save_preset(None),
+            MenuAction::Settings => {
+                self.settings_open = true;
+                self.settings_selected = 0;
+                self.capturing_binding = None;
+            }
             MenuAction::Quit => self.quit_requested = true,
         }
         let _ = state;
@@ -1724,7 +1970,7 @@ impl App {
                 // whether the user drags vertically or horizontally.
                 let drive = if dy.abs() >= dx.abs() { -dy } else { dx };
                 let sign = if self.edit_tool == EditTool::Inflate { 1.0 } else { -1.0 };
-                let amount = sign * drive * world_per_pixel;
+                let amount = sign * drive * world_per_pixel * self.settings.inflate_drag_scale;
                 self.edit_selection
                     .iter()
                     .filter_map(|index| {
@@ -1825,7 +2071,7 @@ impl App {
             }
             let average = sum / count as f32;
             let current = glam::Vec3::from(mesh.positions[i]);
-            let delta = (average - current) * 0.25;
+            let delta = (average - current) * self.settings.smooth_strength;
             if delta.length_squared() > 1e-10 {
                 offsets.push((index, delta));
             }
@@ -2246,6 +2492,82 @@ impl App {
                 screen,
             );
         }
+        if self.settings_open {
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            let width = (state.width - 80.0).clamp(420.0, 720.0);
+            let height = (state.height - 60.0).clamp(320.0, 580.0);
+            let x = (state.width - width) * 0.5;
+            let y = (state.height - height) * 0.5;
+            ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            ui.text(
+                "Settings — controls & feel",
+                x + 16.0,
+                y + 12.0,
+                1.45,
+                [0.96, 0.96, 0.96],
+                screen,
+            );
+            ui.text(
+                "UP/DOWN SELECT   ENTER REBIND KEY   LEFT/RIGHT ADJUST VALUE   ESC CLOSE/SAVE",
+                x + 16.0,
+                y + 34.0,
+                0.95,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
+            let row_height = 20.0f32;
+            let max_rows = ((height - 62.0) / row_height).floor().max(1.0) as usize;
+            let start_row = if self.settings_selected >= max_rows {
+                self.settings_selected + 1 - max_rows
+            } else {
+                0
+            };
+            for row in 0..max_rows {
+                let index = start_row + row;
+                if index >= Settings::row_count() {
+                    break;
+                }
+                let row_y = y + 56.0 + row as f32 * row_height;
+                let selected = index == self.settings_selected;
+                if selected {
+                    ui.rect(
+                        x + 10.0,
+                        row_y - 2.0,
+                        width - 20.0,
+                        row_height - 2.0,
+                        [0.20, 0.26, 0.34],
+                        screen,
+                    );
+                }
+                let label = Settings::row_label(index);
+                let value = if Some(index) == self.capturing_binding {
+                    "press a key... (Esc cancel)".to_owned()
+                } else {
+                    self.settings.row_value(index)
+                };
+                let color = if selected {
+                    [1.0, 0.95, 0.78]
+                } else if index < ACTION_COUNT {
+                    [0.82, 0.86, 0.90]
+                } else {
+                    [0.70, 0.82, 0.88]
+                };
+                let label_short: String = label.chars().take(42).collect();
+                ui.text(&label_short, x + 18.0, row_y, 1.05, color, screen);
+                let value_x = x + width - 195.0;
+                let value_short: String = value.chars().take(24).collect();
+                ui.text(&value_short, value_x, row_y, 1.05, color, screen);
+            }
+            ui.text(
+                &format!("config: {}", self.settings_path.display()),
+                x + 16.0,
+                y + height - 18.0,
+                0.9,
+                [0.50, 0.57, 0.64],
+                screen,
+            );
+        }
         ui.vertices
     }
 
@@ -2464,8 +2786,9 @@ impl App {
                 } else if self.dragging_mesh {
                     let dx = (position.x - previous.x) as f32;
                     let dy = (position.y - previous.y) as f32;
-                    self.yaw += dx * 0.008;
-                    self.pitch = (self.pitch + dy * 0.008).clamp(-1.5, 1.5);
+                    let speed = self.settings.rotate_speed;
+                    self.yaw += dx * speed;
+                    self.pitch = (self.pitch + dy * speed).clamp(-1.5, 1.5);
                 } else if self.dragging_pan {
                     let dx = (position.x - previous.x) as f32;
                     let dy = (position.y - previous.y) as f32;
@@ -2478,7 +2801,7 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
-                    if self.prompt.is_some() {
+                    if self.prompt.is_some() || self.settings_open {
                         return;
                     }
                     if button == MouseButton::Left {
@@ -2628,11 +2951,22 @@ impl App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.prompt.is_some() || self.settings_open {
+                    return;
+                }
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
                 if self.cursor.x as f32 > PANEL_WIDTH {
+                    if self.mode == Mode::Edit && !self.modifiers.alt_key() {
+                        if dy != 0.0 {
+                            let step = self.one_pixel_step(state)
+                                * self.settings.nudge_pixels_per_wheel_notch;
+                            self.nudge_selected(state, dy * step);
+                        }
+                        return;
+                    }
                     let factor = if dy > 0.0 { 1.1 } else if dy < 0.0 { 0.9 } else { 1.0 };
                     self.zoom = (self.zoom * factor).clamp(0.25, 6.0);
                     return;
@@ -2672,6 +3006,62 @@ impl App {
                     }
                     return;
                 }
+                if self.settings_open {
+                    if let Some(index) = self.capturing_binding {
+                        match &key {
+                            Key::Named(NamedKey::Escape) => {
+                                self.capturing_binding = None;
+                            }
+                            Key::Character(text)
+                                if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                            {
+                                let value = text.to_ascii_lowercase();
+                                if !value.is_empty() && value != "q" {
+                                    self.settings.set_binding(index, value);
+                                    self.capturing_binding = None;
+                                    self.save_settings();
+                                }
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.settings_open = false;
+                            self.save_settings();
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            self.settings_selected = self.settings_selected.saturating_sub(1);
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            self.settings_selected = (self.settings_selected + 1)
+                                .min(Settings::row_count() - 1);
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            if self.settings_selected < ACTION_COUNT {
+                                self.capturing_binding = Some(self.settings_selected);
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowLeft) => {
+                            let index = self.settings_selected;
+                            if index >= ACTION_COUNT {
+                                self.settings.adjust_numeric(index, -1.0);
+                                self.save_settings();
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowRight) => {
+                            let index = self.settings_selected;
+                            if index >= ACTION_COUNT {
+                                self.settings.adjust_numeric(index, 1.0);
+                                self.save_settings();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                let plain_keys = !self.modifiers.control_key() && !self.modifiers.alt_key();
                 if self.modifiers.control_key() {
                     let lower = match &key {
                         Key::Character(text) => text.to_ascii_lowercase(),
@@ -2710,11 +3100,11 @@ impl App {
                         }
                         return;
                     }
-                    Key::Character(ch) if ch.eq_ignore_ascii_case("q") => {
+                    Key::Character(_) if plain_keys && ch_is_quit(&key) => {
                         event_loop.exit();
                         return;
                     }
-                    Key::Character(ch) if ch.eq_ignore_ascii_case("f") => {
+                    Key::Character(_) if plain_keys && key_is(&key, &self.settings.camera_reset) => {
                         self.yaw = DEFAULT_YAW;
                         self.pitch = DEFAULT_PITCH;
                         self.pan_x = 0.0;
@@ -2722,7 +3112,7 @@ impl App {
                         self.zoom = 1.0;
                         return;
                     }
-                    Key::Character(ch) if ch.eq_ignore_ascii_case("b") => {
+                    Key::Character(_) if plain_keys && key_is(&key, &self.settings.toggle_body) => {
                         if let Some(mannequin) = &mut self.mannequin {
                             mannequin.visible = !mannequin.visible;
                             self.status = if mannequin.visible {
@@ -2739,7 +3129,7 @@ impl App {
                         self.apply_values_from_session(st);
                         return;
                     }
-                    Key::Character(ch) if ch.eq_ignore_ascii_case("v") => {
+                    Key::Character(_) if plain_keys && key_is(&key, &self.settings.toggle_variant) => {
                         if self.session.set().gen_weights {
                             self.small_mode = !self.small_mode;
                             self.status = if self.small_mode {
@@ -2754,7 +3144,7 @@ impl App {
                         }
                         return;
                     }
-                    Key::Character(ch) if ch.eq_ignore_ascii_case("z") => {
+                    Key::Character(_) if key_is(&key, &self.settings.undo) => {
                         if self.mode == Mode::Edit {
                             self.edit_undo_action(state);
                             return;
@@ -2769,7 +3159,7 @@ impl App {
                         }
                         return;
                     }
-                    Key::Character(ch) if ch.eq_ignore_ascii_case("y") => {
+                    Key::Character(_) if key_is(&key, &self.settings.redo) => {
                         if self.mode == Mode::Edit {
                             self.edit_redo_action(state);
                             return;
@@ -2786,9 +3176,9 @@ impl App {
                     }
                     Key::Named(NamedKey::Tab) => {
                         let next = match self.mode {
-                            Mode::Sliders => Mode::Weights,
-                            Mode::Weights => Mode::Edit,
-                            Mode::Edit => Mode::Sliders,
+                            Mode::Sliders => Mode::Edit,
+                            Mode::Edit => Mode::Weights,
+                            Mode::Weights => Mode::Sliders,
                         };
                         self.switch_mode(next);
                         let st = &*state;
@@ -2883,40 +3273,40 @@ impl App {
                                 self.set_edit_shape(&name);
                             }
                         }
-                        Key::Character(ref ch) if ch == "1" => {
+                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.tool_select) => {
                             self.edit_tool = EditTool::Select;
                             self.status = "tool SELECT (drag a box)".to_owned();
                         }
-                        Key::Character(ref ch) if ch == "2" => {
+                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.tool_move) => {
                             self.edit_tool = EditTool::Move;
                             self.status = "tool MOVE (drag selected vertices)".to_owned();
                         }
-                        Key::Character(ref ch) if ch == "3" => {
+                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.tool_inflate) => {
                             self.edit_tool = EditTool::Inflate;
                             self.status = "tool INFLATE (drag up/right; +/- one-pixel nudge)".to_owned();
                         }
-                        Key::Character(ref ch) if ch == "4" => {
+                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.tool_deflate) => {
                             self.edit_tool = EditTool::Deflate;
                             self.status = "tool DEFLATE (drag up/right; +/- one-pixel nudge)".to_owned();
                         }
-                        Key::Character(ref ch) if ch == "5" => {
+                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.tool_smooth) => {
                             self.edit_tool = EditTool::Smooth;
                             self.status = "tool SMOOTH (click selected region)".to_owned();
                         }
-                        Key::Character(ref ch) if ch == "+" || ch == "=" => {
+                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.nudge_plus) => {
                             let step = self.one_pixel_step(state);
                             self.nudge_selected(state, step);
                         }
-                        Key::Character(ref ch) if ch == "-" || ch == "_" => {
+                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.nudge_minus) => {
                             let step = self.one_pixel_step(state);
                             self.nudge_selected(state, -step);
                         }
-                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("a") => {
+                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.select_all) => {
                             let count = self.current_edit_mesh().map(|mesh| mesh.positions.len()).unwrap_or(0);
                             self.edit_selection = (0..count as u16).collect();
                             self.status = format!("selected all {count} vertices on {}", self.edit_shape);
                         }
-                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("c") => {
+                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.clear_selection) => {
                             self.edit_selection.clear();
                             self.status = "selection cleared".to_owned();
                         }
@@ -2951,7 +3341,7 @@ impl App {
                             let value = (self.current_value(self.selected) + 1.0).clamp(0.0, 100.0);
                             self.set_current_value(self.selected, value);
                         }
-                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("s") => {
+                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.save_preset) => {
                             let (big_values, small_values) = self.session.values_snapshot();
                             let set = self.session.set();
                             let mut values = Vec::new();
@@ -2986,12 +3376,14 @@ impl App {
                                 }
                             }
                         }
-                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("r") => {
+                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.reset_sliders) => {
                             self.push_history();
                             self.session.reset_defaults();
                         }
-                        Key::Character(ref ch)
-                            if ch.eq_ignore_ascii_case("p") && !self.presets.is_empty() =>
+                        Key::Character(_)
+                            if plain_keys
+                                && key_is(&key, &self.settings.next_preset)
+                                && !self.presets.is_empty() =>
                         {
                             let next = match self.preset_index {
                                 Some(i) => (i + 1) % self.presets.len(),
@@ -3278,6 +3670,11 @@ fn main() {
         .weights_out
         .clone()
         .unwrap_or_else(|| PathBuf::from("studio_painted.nif"));
+    let settings_path = args
+        .settings
+        .clone()
+        .unwrap_or_else(default_settings_path);
+    let settings = Settings::load(&settings_path);
     let dir_for_app = dir.clone();
     let event_loop = EventLoop::new().expect("create event loop");
     let mut app = App {
@@ -3329,9 +3726,39 @@ fn main() {
         prompt: None,
         modifiers: winit::keyboard::ModifiersState::empty(),
         quit_requested: false,
+        settings,
+        settings_path,
+        settings_open: false,
+        settings_selected: 0,
+        capturing_binding: None,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_key_matching() {
+        let path = std::env::temp_dir().join(format!(
+            "modsmith-studio-settings-test-{}.json",
+            std::process::id()
+        ));
+        let mut settings = Settings::default();
+        assert_eq!(settings.binding(0), "b");
+        settings.set_binding(0, "m".to_owned());
+        settings.rotate_speed = 0.012;
+        settings.save(&path).unwrap();
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.binding(0), "m");
+        assert!((loaded.rotate_speed - 0.012).abs() < 1e-6);
+        assert!(key_is(&Key::Character("M".into()), "m"));
+        assert!(key_is(&Key::Character("=".into()), "+"));
+        assert!(!key_is(&Key::Character("x".into()), "m"));
+        let _ = std::fs::remove_file(&path);
     }
 }

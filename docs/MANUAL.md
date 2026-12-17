@@ -284,12 +284,13 @@ De GUI heeft nu een bovenbalk met **File** (klik of sneltoets):
 - `Quit` — afsluiten (ook `Esc`/`Q`).
 De padprompt werkt met typen, `Backspace`, `Enter` (OK) en `Esc` (annuleren).
 
-**Modi** (Tab wisselt: Sliders → Weights → Edit):
+**Modi** (Tab wisselt: Sliders → **Edit** → Weights → Sliders):
 - **Edit** is de Outfit-Studio-achtige werkmodus. De linkerpaneellijst toont de shapes van de set; klik of `↑`/`↓` kiest de actieve shape.
 - Tools kunnen met de knoppenrij boven de shapelijst (`SEL MOV INF DEF SMO`) of met `1`-`5` gekozen worden: `1` **Select** (links slepen = rechthoek-selectie; cyaan randlijn-overlay zonder face-tint, zodat texture en clipping zichtbaar blijven), `2` **Move** (1:1 met de cursor in het schermvlak), `3` **Inflate** / `4` **Deflate** (langs de normals; dominante sleepas omhoog/rechts = toolrichting, factor 1.0 = ongeveer één model-pixel per muispixel), `5` **Smooth** (klik past een zachte Laplacian-pass toe, factor 0.25). `+`/`=` en `-`/`_` nudgen de selectie met precies **één schermpixel** per druk (geschaald met zoom/radius; herhaalbaar, met undo). `A` = alles selecteren, `C` = selectie wissen. Tijdens slepen toont de statusregel hoeveel vertices worden bewerkt. Vanaf frontview is inflate langs de normals vooral diepte; draai rechts om het silhouet te zien.
-- `Z`/`Y` zijn undo/redo van bewerkingen; rechts slepen roteert de camera, middelste muisknop pant, wiel zoomt, `F` reset naar frontview, `B` toggelt de paspop.
+- `Z`/`Y` zijn undo/redo van bewerkingen; rechts slepen roteert de camera, middelste muisknop pant, `F` reset naar frontview, `B` toggelt de paspop. In Edit-modus **nudged het gewone muiswiel** de selectie (omhoog = naar buiten, omlaag = naar binnen; aantal pixels per klik instelbaar) en **Alt + muiswiel zoomt** de camera.
 - Bewerkingen worden als basis-offsets op de shapes opgeslagen, zodat sliders/presets en conforming blijven werken; in Edit-modus staan zaps tijdelijk uit zodat vertexindices stabiel blijven. Opslaan gebeurt via File → Save Project (of Ctrl+S); exporteren via Export NIF.
 - Startopties voor agents/smoke-tests: `--start-mode sliders|weights|edit` en `--start-tool select|move|inflate|deflate|smooth`.
+- **Settings**: `File → Settings...` opent een instellingenpaneel (↑/↓ rij kiezen, Enter = toetsenbordbinding opnemen, ←/→ = numerieke waarde aanpassen, Esc = sluiten/opslaan). Alle actietoetsen zijn om te binden (paspop, camera-reset, variant, undo/redo, preset save/next/reset, select/move/inflate/deflate/smooth, select-all/clear, nudge +/-) plus gevoeligheden: wiel-nudge pixels per klik, camerarotatiesnelheid, smooth-sterkte en inflate/deflate drag-schaal. Instellingen worden bewaard in `$XDG_CONFIG_HOME/modsmith/studio-gui.json` (of `~/.config/modsmith/studio-gui.json`), met `--settings <bestand>` te overschrijven; de modusvolgorde met Tab blijft vast (Sliders → Edit → Weights).
 
 ## 8. Commando-overzicht
 
