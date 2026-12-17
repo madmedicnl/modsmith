@@ -336,12 +336,13 @@ enum MenuAction {
     SavePreset,
     SavePresetAs,
     Conform,
+    Controls,
     Settings,
     Quit,
 }
 
 impl MenuAction {
-    const ALL: [MenuAction; 9] = [
+    const ALL: [MenuAction; 10] = [
         MenuAction::Open,
         MenuAction::SaveProject,
         MenuAction::SaveProjectAs,
@@ -349,6 +350,7 @@ impl MenuAction {
         MenuAction::SavePreset,
         MenuAction::SavePresetAs,
         MenuAction::Conform,
+        MenuAction::Controls,
         MenuAction::Settings,
         MenuAction::Quit,
     ];
@@ -362,6 +364,7 @@ impl MenuAction {
             MenuAction::SavePreset => "Save Preset",
             MenuAction::SavePresetAs => "Save Preset As...",
             MenuAction::Conform => "Conform to Mannequin Body",
+            MenuAction::Controls => "Controls / Help...  (F1)",
             MenuAction::Settings => "Settings...",
             MenuAction::Quit => "Quit",
         }
@@ -1140,6 +1143,8 @@ struct App {
     right_press_origin: (f64, f64),
     right_dragged: bool,
     confirm_quit_open: bool,
+    controls_open: bool,
+    controls_scroll: usize,
 }
 
 impl App {
@@ -1494,6 +1499,43 @@ impl App {
         true
     }
 
+    fn controls_lines(&self) -> Vec<String> {
+        let st = &self.settings;
+        vec![
+            "GENERAL".to_owned(),
+            format!("  File menu: click 'File'. Save preset [{}]  Next preset [{}]  Reset sliders [{}]", st.save_preset, st.next_preset, st.reset_sliders),
+            format!("  Undo [{}]  Redo [{}]  Toggle mannequin body [{}]  Front view/camera reset [{}]", st.undo, st.redo, st.toggle_body, st.camera_reset),
+            format!("  Toggle big/small weights [{}];  Tab cycles modes: Sliders -> Edit -> Weights", st.toggle_variant),
+            "  Ctrl+O Open project, Ctrl+S Save project, Ctrl+Shift+S Save project as, Ctrl+E Export NIF".to_owned(),
+            "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
+            "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
+            String::new(),
+            "SLIDERS MODE".to_owned(),
+            "  Up/Down select slider, Left/Right adjust value, click/drag the track".to_owned(),
+            "  Wheel in 3D view: zoom; wheel over left panel: scroll slider list".to_owned(),
+            String::new(),
+            "EDIT MODE".to_owned(),
+            format!("  [{}] Select (drag a box; cyan outline)   [{}] Move (drag selection)", st.tool_select, st.tool_move),
+            format!("  [{}] Inflate (drag up/right)   [{}] Deflate (drag up/right)   [{}] Smooth (click selection)", st.tool_inflate, st.tool_deflate, st.tool_smooth),
+            format!("  Wheel: nudge selection ({} px/notch); Alt+wheel: zoom view", st.nudge_pixels_per_wheel_notch),
+            format!("  Nudge one pixel: [{}] inflate / [{}] deflate   Select all [{}]   Clear selection [{}]", st.nudge_plus, st.nudge_minus, st.select_all, st.clear_selection),
+            "  Delete/Backspace or DEL button: delete selected vertices (not undoable; save project to persist)".to_owned(),
+            "  CONF button or File > Conform to Mannequin Body: add missing body slider data from mannequin".to_owned(),
+            "  Left sidebar: click a shape or Up/Down selects active shape; toolbar buttons mirror 1-5".to_owned(),
+            "  Right drag: rotate camera; middle drag: pan; wheel: nudge; Alt+wheel: zoom; F: front view".to_owned(),
+            String::new(),
+            "WEIGHTS MODE".to_owned(),
+            "  Left drag: paint chosen bone; Right drag: rotate; middle drag: pan; wheel: zoom".to_owned(),
+            "  Up/Down/PgUp/PgDn: choose bone; [ / ]: brush radius; Left/Right: strength; M: add/subtract/set".to_owned(),
+            "  S: save painted weights NIF (see --weights-out)".to_owned(),
+            String::new(),
+            "FILE / TEXT INPUT".to_owned(),
+            "  Type path/name, Backspace deletes, Enter accepts, Esc cancels".to_owned(),
+            "  Settings (File > Settings...): rebind keys with Enter, adjust values with Left/Right".to_owned(),
+            "  F1 toggles this Controls / Help popup; Up/Down/PgUp/PgDn/wheel scroll it".to_owned(),
+        ]
+    }
+
     fn request_quit(&mut self) {
         self.menu_open = false;
         if self.settings.confirm_on_quit {
@@ -1685,6 +1727,10 @@ impl App {
             MenuAction::SaveProject => self.save_project(),
             MenuAction::SavePreset => self.save_preset(None),
             MenuAction::Conform => self.conform_to_mannequin(state),
+            MenuAction::Controls => {
+                self.controls_open = true;
+                self.controls_scroll = 0;
+            }
             MenuAction::Settings => {
                 self.settings_open = true;
                 self.settings_selected = 0;
@@ -2578,19 +2624,12 @@ impl App {
         }
         let footer = if !self.status.is_empty() {
             self.status.clone()
-        } else if self.mode == Mode::Weights {
-            "LEFT PAINT  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  F RESET  B BODY  TAB MODE  ESC QUIT".to_owned()
-        } else if self.mode == Mode::Edit {
-            "LEFT TOOL  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  1-5 TOOLS  +/- INFLATE/DEFLATE  A ALL  C CLEAR  Z/Y UNDO  B BODY  TAB MODE".to_owned()
         } else {
-            format!(
-                "SHOWING {}-{} OF {}  |  LEFT ROTATE  RIGHT PAN  WHEEL ZOOM  F RESET  S SAVE PRESET  B BODY  TAB MODE  ESC QUIT",
-                self.scroll + 1,
-                (self.scroll + visible).min(count),
-                count
-            )
+            "F1: CONTROLS / HELP     TAB: MODE     ESC: QUIT".to_owned()
         };
-        ui.text(&footer, 10.0, state.height - 22.0, 1.2, [0.55, 0.62, 0.68], screen);
+        let max_footer_chars = ((state.width - 20.0) / 8.0).max(16.0) as usize;
+        let footer: String = footer.chars().take(max_footer_chars).collect();
+        ui.text(&footer, 10.0, state.height - 22.0, 1.15, [0.55, 0.62, 0.68], screen);
         if self.mode == Mode::Edit
             && !self.edit_selection.is_empty()
             && let Some(mesh) = self.current_edit_mesh()
@@ -2829,6 +2868,50 @@ impl App {
                 y + height - 18.0,
                 0.9,
                 [0.50, 0.57, 0.64],
+                screen,
+            );
+        }
+        if self.controls_open {
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            let width = (state.width - 70.0).clamp(460.0, 900.0);
+            let height = (state.height - 60.0).clamp(320.0, 680.0);
+            let x = (state.width - width) * 0.5;
+            let y = (state.height - height) * 0.5;
+            ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            ui.text(
+                "Controls / Help  (F1 or Esc closes, Up/Down/PgUp/PgDn/wheel scrolls)",
+                x + 16.0,
+                y + 12.0,
+                1.35,
+                [0.96, 0.96, 0.96],
+                screen,
+            );
+            let lines = self.controls_lines();
+            let row_height = 19.0f32;
+            let max_rows = ((height - 58.0) / row_height).floor().max(1.0) as usize;
+            let max_scroll = lines.len().saturating_sub(max_rows);
+            let scroll = self.controls_scroll.min(max_scroll);
+            for row in 0..max_rows {
+                let index = scroll + row;
+                let Some(line) = lines.get(index) else {
+                    break;
+                };
+                let row_y = y + 46.0 + row as f32 * row_height;
+                let color = if line.chars().all(|ch| ch.is_ascii_uppercase() || ch == ' ' || ch == '/') && !line.is_empty() {
+                    [1.0, 0.88, 0.62]
+                } else {
+                    [0.82, 0.87, 0.92]
+                };
+                let short: String = line.chars().take(104).collect();
+                ui.text(&short, x + 16.0, row_y, 1.0, color, screen);
+            }
+            ui.text(
+                &format!("{}-{} / {}", scroll + 1, (scroll + max_rows).min(lines.len()), lines.len()),
+                x + width - 130.0,
+                y + height - 18.0,
+                0.9,
+                [0.52, 0.60, 0.68],
                 screen,
             );
         }
@@ -3117,7 +3200,7 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
-                    if self.prompt.is_some() || self.settings_open || self.confirm_quit_open {
+                    if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.controls_open {
                         return;
                     }
                     if button == MouseButton::Left {
@@ -3294,13 +3377,21 @@ impl App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.prompt.is_some() || self.settings_open || self.confirm_quit_open {
-                    return;
-                }
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.controls_open {
+                    if dy < 0.0 {
+                        self.controls_scroll = self.controls_scroll.saturating_add(((-dy).ceil() as usize).max(1));
+                    } else if dy > 0.0 {
+                        self.controls_scroll = self.controls_scroll.saturating_sub((dy.ceil() as usize).max(1));
+                    }
+                    return;
+                }
+                if self.prompt.is_some() || self.settings_open || self.confirm_quit_open {
+                    return;
+                }
                 if self.cursor.x as f32 > PANEL_WIDTH {
                     if self.mode == Mode::Edit && !self.modifiers.alt_key() {
                         if dy != 0.0 {
@@ -3336,6 +3427,27 @@ impl App {
                         self.status = "quit cancelled".to_owned();
                     } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
                         event_loop.exit();
+                    }
+                    return;
+                }
+                if self.controls_open {
+                    match &key {
+                        Key::Named(NamedKey::Escape) | Key::Named(NamedKey::F1) => {
+                            self.controls_open = false;
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            self.controls_scroll = self.controls_scroll.saturating_sub(1);
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            self.controls_scroll = self.controls_scroll.saturating_add(1);
+                        }
+                        Key::Named(NamedKey::PageUp) => {
+                            self.controls_scroll = self.controls_scroll.saturating_sub(8);
+                        }
+                        Key::Named(NamedKey::PageDown) => {
+                            self.controls_scroll = self.controls_scroll.saturating_add(8);
+                        }
+                        _ => {}
                     }
                     return;
                 }
@@ -3449,6 +3561,12 @@ impl App {
                     }
                 }
                 match &key {
+                    Key::Named(NamedKey::F1) => {
+                        self.controls_open = true;
+                        self.controls_scroll = 0;
+                        self.menu_open = false;
+                        return;
+                    }
                     Key::Named(NamedKey::Escape) => {
                         if self.menu_open {
                             self.menu_open = false;
@@ -4087,6 +4205,8 @@ fn main() {
         right_press_origin: (0.0, 0.0),
         right_dragged: false,
         confirm_quit_open: false,
+        controls_open: false,
+        controls_scroll: 0,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("event loop failed: {error}");

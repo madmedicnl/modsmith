@@ -382,6 +382,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - GUI Edit-modus: knoppenrij uitgebreid naar `SEL MOV INF DEF SMO DEL CONF`; `Del`/`Backspace` en `DEL` verwijderen de selectie (niet undo-baar, dirty-markering, weight-editor uit tot heropenen); `CONF` en File → Conform to Mannequin Body roepen `conform_set` aan, schrijven `<set>_conform.osd`, werken de OSP bij en herladen het project.
 - Quit-bevestiging: Settings-optie `confirm_on_quit` (default `on`) met eigen rij in het Settings-paneel; `Esc`, `Q`, `Ctrl+Q`, File → Quit en window-close tonen een bevestigingsmodal (`Enter`/`Y` stoppen, `Esc`/`N` annuleren) met waarschuwing bij onopgeslagen mesh-edits. Uitzetten in Settings sluit direct.
 
+### Fase 4 — resultaten (deel 38: F1 Controls/Help-popup i.p.v. lange footer)
+- Alle lange bedieningsregels onderaan zijn verwijderd; footer toont alleen status of korte hint `F1: CONTROLS / HELP  TAB: MODE  ESC: QUIT`, afgekapt op vensterbreedte.
+- `F1` en `File → Controls / Help... (F1)` openen een responsieve modal (`clamp` op venstermaat) met alle bediening per modus (algemeen/Sliders/Edit/Weights/File), dynamisch gevoed door de ingestelde keybindings en gevoeligheden; scroll met ↑↓/PgUp/PgDn/wiel, sluiten met F1/Esc. Mouse/keyboard-input elders wordt geblokkeerd zolang de popup open is.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
