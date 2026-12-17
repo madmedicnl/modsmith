@@ -67,6 +67,7 @@ const WINDOW_BG: [f32; 4] = [0.04, 0.05, 0.07, 1.0];
 const DEFAULT_YAW: f32 = std::f32::consts::PI;
 const DEFAULT_PITCH: f32 = 0.0;
 
+const DIALOG_FONT_SCALE: f32 = 1.18;
 const ACTION_COUNT: usize = 17;
 const SETTINGS_ACTION_LABELS: [&str; ACTION_COUNT] = [
     "Toggle mannequin body",
@@ -422,6 +423,9 @@ struct Args {
     /// Start with the Batch Build dialog open (Studio workspace)
     #[arg(long)]
     open_batch: bool,
+    /// Initial logical window size WxH (default: fits the primary monitor, laptop-friendly)
+    #[arg(long)]
+    window_size: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1418,6 +1422,7 @@ struct Uniforms {
 struct UiBuilder<'a> {
     vertices: Vec<UiVertex>,
     font: &'a FontAtlas,
+    font_scale: f32,
 }
 
 impl<'a> UiBuilder<'a> {
@@ -1425,6 +1430,7 @@ impl<'a> UiBuilder<'a> {
         Self {
             vertices: Vec::with_capacity(65536),
             font,
+            font_scale: 1.0,
         }
     }
 
@@ -1539,7 +1545,7 @@ impl<'a> UiBuilder<'a> {
 
     /// Draw text; `scale` is converted to a pixel size (1.4 ~ 17 px).
     fn text(&mut self, text: &str, x: f32, y: f32, scale: f32, color: [f32; 3], screen: (f32, f32)) {
-        let size_px = (scale * 12.0).max(6.0);
+        let size_px = (scale * self.font_scale * 12.0).max(6.0);
         let factor = size_px / BASE_PX;
         let mut cursor = x;
         for ch in text.chars() {
@@ -2125,6 +2131,18 @@ fn create_gpu(
             buffer: ui_buffer,
             bind_group: ui_bind_group,
         },
+    }
+}
+
+fn parse_window_size(raw: &str) -> Option<(f64, f64)> {
+    let lowered = raw.trim().to_ascii_lowercase();
+    let (width, height) = lowered.split_once('x')?;
+    let width: f64 = width.trim().parse().ok()?;
+    let height: f64 = height.trim().parse().ok()?;
+    if width >= 320.0 && height >= 240.0 {
+        Some((width, height))
+    } else {
+        None
     }
 }
 
@@ -7198,9 +7216,12 @@ impl App {
             }
         }
         self.draw_menu_popup(ui, state, screen);
+        ui.font_scale = DIALOG_FONT_SCALE;
         if let Some(confirm) = self.mods_confirm.as_ref() {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
-            let width = (state.width - 100.0).clamp(380.0, 560.0);
+            let width = (state.width - 100.0)
+                .clamp(380.0, 560.0)
+                .min((state.width - 12.0).max(280.0));
             let height = 140.0;
             let x = (state.width - width) * 0.5;
             let y = (state.height - height) * 0.5;
@@ -7222,10 +7243,21 @@ impl App {
                     "ENTER / Y = DELETE       ESC / N = CANCEL",
                 ),
             };
-            ui.text(&title, x + 16.0, y + 14.0, 1.4, [0.96, 0.96, 0.96], screen);
-            let detail_short: String = detail.chars().take(76).collect();
+            let title_chars = (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(10);
+            let title_short: String = title.chars().take(title_chars).collect();
+            ui.text(&title_short, x + 16.0, y + 14.0, 1.4, [0.96, 0.96, 0.96], screen);
+            let detail_chars = (((width - 32.0) / (1.0 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(10);
+            let detail_short: String = detail.chars().take(detail_chars).collect();
             ui.text(&detail_short, x + 16.0, y + 46.0, 1.0, [1.0, 0.72, 0.50], screen);
-            ui.text(hint, x + 16.0, y + 92.0, 1.1, [0.85, 0.90, 0.95], screen);
+            let hint_chars = (((width - 32.0) / (1.1 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(10);
+            let hint_short: String = hint.chars().take(hint_chars).collect();
+            ui.text(&hint_short, x + 16.0, y + 92.0, 1.1, [0.85, 0.90, 0.95], screen);
         }
         if self.collections_open {
             let layout = collections_layout(state.width, state.height);
@@ -7234,7 +7266,7 @@ impl App {
             let width = layout.width;
             let height = layout.height;
             let text_chars = |pixel_width: f32, scale: f32| -> usize {
-                ((pixel_width / (scale * 6.3)).floor() as usize).max(4)
+                ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
@@ -7510,30 +7542,52 @@ impl App {
             );
             if let Some(path) = &self.collections_delete_confirm {
                 ui.rect(0.0, 0.0, state.width, state.height, [0.02, 0.025, 0.04], screen);
-                let confirm_width = (state.width - 110.0).clamp(360.0, 520.0);
+                let confirm_width = (state.width - 110.0)
+                    .clamp(360.0, 520.0)
+                    .min((state.width - 12.0).max(280.0));
                 let confirm_height = 130.0;
                 let cx = (state.width - confirm_width) * 0.5;
                 let cy = (state.height - confirm_height) * 0.5;
                 ui.rect(cx, cy, confirm_width, confirm_height, [0.12, 0.14, 0.18], screen);
                 ui.rect(cx, cy, confirm_width, 2.0, [0.35, 0.42, 0.50], screen);
+                let title_chars = (((confirm_width - 32.0)
+                    / (1.4 * DIALOG_FONT_SCALE * 6.3))
+                    .floor() as usize)
+                    .max(10);
+                let confirm_title: String = "Delete downloaded archive?"
+                    .chars()
+                    .take(title_chars)
+                    .collect();
                 ui.text(
-                    "Delete downloaded archive?",
+                    &confirm_title,
                     cx + 16.0,
                     cy + 14.0,
                     1.4,
                     [0.96, 0.96, 0.96],
                     screen,
                 );
+                let detail_chars = (((confirm_width - 32.0)
+                    / (1.0 * DIALOG_FONT_SCALE * 6.3))
+                    .floor() as usize)
+                    .max(10);
                 let shown: String = Path::new(path)
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or(path)
                     .chars()
-                    .take(66)
+                    .take(detail_chars)
                     .collect();
                 ui.text(&shown, cx + 16.0, cy + 48.0, 1.0, [1.0, 0.72, 0.50], screen);
+                let hint_chars = (((confirm_width - 32.0)
+                    / (1.05 * DIALOG_FONT_SCALE * 6.3))
+                    .floor() as usize)
+                    .max(10);
+                let hint: String = "ENTER / Y = DELETE      ESC / N = CANCEL"
+                    .chars()
+                    .take(hint_chars)
+                    .collect();
                 ui.text(
-                    "ENTER / Y = DELETE      ESC / N = CANCEL",
+                    &hint,
                     cx + 16.0,
                     cy + 88.0,
                     1.05,
@@ -7549,7 +7603,7 @@ impl App {
             let width = layout.width;
             let height = layout.height;
             let text_chars = |pixel_width: f32, scale: f32| -> usize {
-                ((pixel_width / (scale * 6.3)).floor() as usize).max(4)
+                ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
             let rows = fomod_rows(dialog);
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
@@ -7694,7 +7748,7 @@ impl App {
             let width = layout.width;
             let height = layout.height;
             let text_chars = |pixel_width: f32, scale: f32| -> usize {
-                ((pixel_width / (scale * 6.3)).floor() as usize).max(4)
+                ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
@@ -7801,14 +7855,28 @@ impl App {
         }
         if self.confirm_quit_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
-            let width = (state.width - 100.0).clamp(380.0, 560.0);
+            let width = (state.width - 100.0)
+                .clamp(380.0, 560.0)
+                .min((state.width - 12.0).max(280.0));
             let height = 140.0;
             let x = (state.width - width) * 0.5;
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.12, 0.14, 0.18], screen);
-            ui.text("Quit ModSmith Studio?", x + 16.0, y + 14.0, 1.4, [0.96, 0.96, 0.96], screen);
-            ui.text("ENTER / Y = QUIT        ESC / N = CANCEL", x + 16.0, y + 82.0, 1.1, [0.85, 0.90, 0.95], screen);
+            let title_chars = (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(10);
+            let title: String = "Quit ModSmith Studio?".chars().take(title_chars).collect();
+            ui.text(&title, x + 16.0, y + 14.0, 1.4, [0.96, 0.96, 0.96], screen);
+            let hint_chars = (((width - 32.0) / (1.1 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(10);
+            let hint: String = "ENTER / Y = QUIT        ESC / N = CANCEL"
+                .chars()
+                .take(hint_chars)
+                .collect();
+            ui.text(&hint, x + 16.0, y + 82.0, 1.1, [0.85, 0.90, 0.95], screen);
         }
+        ui.font_scale = 1.0;
     }
 
     fn build_ui(&self, state: &WindowState) -> Vec<UiVertex> {
@@ -8200,69 +8268,84 @@ impl App {
                 ui.text(action.label(), 10.0, y + 5.0, 1.15, [0.92, 0.94, 0.96], screen);
             }
         }
+        ui.font_scale = DIALOG_FONT_SCALE;
         if let Some(prompt) = &self.prompt {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
-            let width = (state.width - 80.0).clamp(360.0, 720.0);
+            let width = (state.width - 80.0)
+                .clamp(360.0, 720.0)
+                .min((state.width - 12.0).max(260.0));
             let x = (state.width - width) * 0.5;
             let y = (state.height * 0.30).max(MENU_HEIGHT + 40.0);
             ui.rect(x, y, width, 128.0, [0.12, 0.14, 0.18], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            ui.text(&prompt.title, x + 16.0, y + 12.0, 1.4, [0.96, 0.96, 0.96], screen);
+            let title_chars = (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(12);
+            let title: String = prompt.title.chars().take(title_chars).collect();
+            ui.text(&title, x + 16.0, y + 12.0, 1.4, [0.96, 0.96, 0.96], screen);
             ui.rect(x + 16.0, y + 40.0, width - 32.0, 30.0, [0.05, 0.06, 0.08], screen);
             let mut text_value = if prompt.secret {
                 "*".repeat(prompt.value.chars().count())
             } else {
                 prompt.value.clone()
             };
-            if text_value.chars().count() > 78 {
+            let value_chars = (((width - 44.0) / (1.3 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(12);
+            if text_value.chars().count() > value_chars {
                 text_value = text_value
                     .chars()
                     .rev()
-                    .take(76)
+                    .take(value_chars.saturating_sub(2))
                     .collect::<String>()
                     .chars()
                     .rev()
                     .collect();
-                text_value = format!("...{text_value}");
+                text_value = format!("..{text_value}");
             }
             text_value.push('_');
             ui.text(&text_value, x + 22.0, y + 48.0, 1.3, [1.0, 0.92, 0.68], screen);
-            ui.text(&prompt.hint, x + 16.0, y + 82.0, 1.0, [0.68, 0.74, 0.80], screen);
+            let hint_chars = (((width - 32.0) / (1.0 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(12);
+            let hint: String = prompt.hint.chars().take(hint_chars).collect();
+            ui.text(&hint, x + 16.0, y + 82.0, 1.0, [0.68, 0.74, 0.80], screen);
             ui.text(
                 "ENTER OK   ESC CANCEL   BACKSPACE",
                 x + 16.0,
                 y + 102.0,
-                1.0,
+                0.95,
                 [0.55, 0.62, 0.68],
                 screen,
             );
         }
         if self.settings_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
-            let width = (state.width - 80.0).clamp(420.0, 720.0);
-            let height = (state.height - 60.0).clamp(320.0, 580.0);
+            let width = (state.width - 80.0)
+                .clamp(420.0, 720.0)
+                .min((state.width - 12.0).max(280.0));
+            let height = (state.height - 60.0)
+                .clamp(320.0, 580.0)
+                .min((state.height - 12.0).max(240.0));
             let x = (state.width - width) * 0.5;
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            ui.text(
-                "Settings — controls & feel",
-                x + 16.0,
-                y + 12.0,
-                1.45,
-                [0.96, 0.96, 0.96],
-                screen,
-            );
-            ui.text(
-                "UP/DOWN SELECT   ENTER REBIND KEY   LEFT/RIGHT ADJUST VALUE   ESC CLOSE/SAVE",
-                x + 16.0,
-                y + 34.0,
-                0.95,
-                [0.65, 0.72, 0.80],
-                screen,
-            );
-            let row_height = 20.0f32;
-            let max_rows = ((height - 62.0) / row_height).floor().max(1.0) as usize;
+            let title_chars = (((width - 32.0) / (1.45 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(12);
+            let title: String = "Settings - controls & feel".chars().take(title_chars).collect();
+            ui.text(&title, x + 16.0, y + 12.0, 1.45, [0.96, 0.96, 0.96], screen);
+            let hint_chars = (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(12);
+            let hint: String = "UP/DOWN SELECT   ENTER REBIND KEY   LEFT/RIGHT ADJUST VALUE   ESC CLOSE/SAVE"
+                .chars()
+                .take(hint_chars)
+                .collect();
+            ui.text(&hint, x + 16.0, y + 34.0, 0.95, [0.65, 0.72, 0.80], screen);
+            let row_height = 22.0f32;
+            let max_rows = ((height - 68.0) / row_height).floor().max(1.0) as usize;
             let start_row = if self.settings_selected >= max_rows {
                 self.settings_selected + 1 - max_rows
             } else {
@@ -8307,16 +8390,28 @@ impl App {
                 } else {
                     [0.70, 0.82, 0.88]
                 };
-                let label_short: String = label.chars().take(42).collect();
+                let label_chars = (((width - 235.0) / (1.05 * DIALOG_FONT_SCALE * 6.3))
+                    .floor() as usize)
+                    .max(10);
+                let label_short: String = label.chars().take(label_chars).collect();
                 ui.text(&label_short, x + 18.0, row_y, 1.05, color, screen);
                 let value_x = x + width - 195.0;
-                let value_short: String = value.chars().take(24).collect();
+                let value_chars = ((180.0 / (1.05 * DIALOG_FONT_SCALE * 6.3)).floor() as usize)
+                    .max(8);
+                let value_short: String = value.chars().take(value_chars).collect();
                 ui.text(&value_short, value_x, row_y, 1.05, color, screen);
             }
+            let path_chars = (((width - 32.0) / (0.9 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(12);
+            let path_text: String = format!("config: {}", self.settings_path.display())
+                .chars()
+                .take(path_chars)
+                .collect();
             ui.text(
-                &format!("config: {}", self.settings_path.display()),
+                &path_text,
                 x + 16.0,
-                y + height - 18.0,
+                y + height - 20.0,
                 0.9,
                 [0.50, 0.57, 0.64],
                 screen,
@@ -8324,23 +8419,27 @@ impl App {
         }
         if self.controls_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
-            let width = (state.width - 70.0).clamp(460.0, 900.0);
-            let height = (state.height - 60.0).clamp(320.0, 680.0);
+            let width = (state.width - 70.0)
+                .clamp(460.0, 900.0)
+                .min((state.width - 12.0).max(280.0));
+            let height = (state.height - 60.0)
+                .clamp(320.0, 680.0)
+                .min((state.height - 12.0).max(220.0));
             let x = (state.width - width) * 0.5;
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            ui.text(
-                "Controls / Help  (F1 or Esc closes, Up/Down/PgUp/PgDn/wheel scrolls)",
-                x + 16.0,
-                y + 12.0,
-                1.35,
-                [0.96, 0.96, 0.96],
-                screen,
-            );
+            let title_chars = (((width - 32.0) / (1.35 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(12);
+            let title: String = "Controls / Help  (F1 or Esc closes, Up/Down/PgUp/PgDn/wheel scrolls)"
+                .chars()
+                .take(title_chars)
+                .collect();
+            ui.text(&title, x + 16.0, y + 12.0, 1.35, [0.96, 0.96, 0.96], screen);
             let lines = self.controls_lines();
-            let row_height = 19.0f32;
-            let max_rows = ((height - 58.0) / row_height).floor().max(1.0) as usize;
+            let row_height = 21.0f32;
+            let max_rows = ((height - 70.0) / row_height).floor().max(1.0) as usize;
             let max_scroll = lines.len().saturating_sub(max_rows);
             let scroll = self.controls_scroll.min(max_scroll);
             for row in 0..max_rows {
@@ -8354,7 +8453,10 @@ impl App {
                 } else {
                     [0.82, 0.87, 0.92]
                 };
-                let short: String = line.chars().take(104).collect();
+                let line_chars = (((width - 40.0) / (1.0 * DIALOG_FONT_SCALE * 6.3)).floor()
+                    as usize)
+                    .max(20);
+                let short: String = line.chars().take(line_chars).collect();
                 ui.text(&short, x + 16.0, row_y, 1.0, color, screen);
             }
             ui.text(
@@ -8368,28 +8470,32 @@ impl App {
         }
         if let Some(dialog) = &self.batch_dialog {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
-            let width = (state.width - 80.0).clamp(440.0, 800.0);
-            let height = 390.0f32;
+            let width = (state.width - 80.0)
+                .clamp(440.0, 800.0)
+                .min((state.width - 12.0).max(300.0));
+            let height = (state.height - 60.0)
+                .clamp(340.0, 430.0)
+                .min((state.height - 12.0).max(280.0));
             let x = (state.width - width) * 0.5;
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            ui.text(
-                "Batch Build (all/filtered BodySlide sets in project)",
-                x + 16.0,
-                y + 12.0,
-                1.35,
-                [0.96, 0.96, 0.96],
-                screen,
-            );
-            ui.text(
-                "UP/DOWN FIELD   TYPE TO EDIT   ENTER NEXT/CYCLE/BUILD   LEFT/RIGHT CYCLE POLICY   ESC CANCEL",
-                x + 16.0,
-                y + 34.0,
-                0.86,
-                [0.65, 0.72, 0.80],
-                screen,
-            );
+            let title_chars = (((width - 32.0) / (1.35 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(12);
+            let title: String = "Batch Build (all/filtered BodySlide sets in project)"
+                .chars()
+                .take(title_chars)
+                .collect();
+            ui.text(&title, x + 16.0, y + 12.0, 1.35, [0.96, 0.96, 0.96], screen);
+            let hint_chars = (((width - 32.0) / (0.86 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(12);
+            let hint: String = "UP/DOWN FIELD   TYPE TO EDIT   ENTER NEXT/CYCLE/BUILD   LEFT/RIGHT CYCLE POLICY   ESC CANCEL"
+                .chars()
+                .take(hint_chars)
+                .collect();
+            ui.text(&hint, x + 16.0, y + 34.0, 0.86, [0.65, 0.72, 0.80], screen);
             let row_height = 29.0f32;
             for index in 0..BATCH_FIELD_COUNT {
                 let row_y = y + 54.0 + index as f32 * row_height;
@@ -8404,7 +8510,15 @@ impl App {
                         screen,
                     );
                 }
-                let label: String = BatchDialog::field_label(index).chars().take(72).collect();
+                let reserved = if index == 5 { 170.0 } else { 24.0 };
+                let label_chars = (((width - reserved)
+                    / (0.95 * DIALOG_FONT_SCALE * 6.3))
+                    .floor() as usize)
+                    .max(10);
+                let label: String = BatchDialog::field_label(index)
+                    .chars()
+                    .take(label_chars)
+                    .collect();
                 let label_color = if selected {
                     [1.0, 0.92, 0.72]
                 } else {
@@ -8419,7 +8533,11 @@ impl App {
                         3 => dialog.output_dir.clone(),
                         _ => dialog.profile.clone(),
                     };
-                    let mut shown: String = value.chars().take(82).collect();
+                    let value_chars = (((width - 44.0)
+                        / (0.92 * DIALOG_FONT_SCALE * 6.3))
+                        .floor() as usize)
+                        .max(10);
+                    let mut shown: String = value.chars().take(value_chars).collect();
                     if selected {
                         shown.push('_');
                     }
@@ -8445,7 +8563,10 @@ impl App {
                 }
             }
             if !dialog.message.is_empty() {
-                let error_short: String = dialog.message.chars().take(118).collect();
+                let error_chars = (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor()
+                    as usize)
+                    .max(12);
+                let error_short: String = dialog.message.chars().take(error_chars).collect();
                 ui.text(
                     &error_short,
                     x + 16.0,
@@ -8458,28 +8579,32 @@ impl App {
         }
         if let Some(dialog) = &self.build_dialog {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
-            let width = (state.width - 90.0).clamp(440.0, 760.0);
-            let height = 380.0f32;
+            let width = (state.width - 90.0)
+                .clamp(440.0, 760.0)
+                .min((state.width - 12.0).max(300.0));
+            let height = (state.height - 60.0)
+                .clamp(340.0, 400.0)
+                .min((state.height - 12.0).max(280.0));
             let x = (state.width - width) * 0.5;
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            ui.text(
-                "Build Mod from current Slider/Edit state",
-                x + 16.0,
-                y + 12.0,
-                1.4,
-                [0.96, 0.96, 0.96],
-                screen,
-            );
-            ui.text(
-                "UP/DOWN FIELD   TYPE TO EDIT   ENTER NEXT/TOGGLE/BUILD   ESC CANCEL",
-                x + 16.0,
-                y + 34.0,
-                0.92,
-                [0.65, 0.72, 0.80],
-                screen,
-            );
+            let title_chars = (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(12);
+            let title: String = "Build Mod from current Slider/Edit state"
+                .chars()
+                .take(title_chars)
+                .collect();
+            ui.text(&title, x + 16.0, y + 12.0, 1.4, [0.96, 0.96, 0.96], screen);
+            let hint_chars = (((width - 32.0) / (0.92 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(12);
+            let hint: String = "UP/DOWN FIELD   TYPE TO EDIT   ENTER NEXT/TOGGLE/BUILD   ESC CANCEL"
+                .chars()
+                .take(hint_chars)
+                .collect();
+            ui.text(&hint, x + 16.0, y + 34.0, 0.92, [0.65, 0.72, 0.80], screen);
             let row_height = 32.0f32;
             for index in 0..BUILD_FIELD_COUNT {
                 let row_y = y + 58.0 + index as f32 * row_height;
@@ -8494,7 +8619,13 @@ impl App {
                         screen,
                     );
                 }
-                let label: String = BuildDialog::field_label(index).chars().take(56).collect();
+                let label_chars = (((width - 36.0) / (1.0 * DIALOG_FONT_SCALE * 6.3)).floor()
+                    as usize)
+                    .max(12);
+                let label: String = BuildDialog::field_label(index)
+                    .chars()
+                    .take(label_chars)
+                    .collect();
                 let label_color = if selected { [1.0, 0.92, 0.72] } else { [0.75, 0.82, 0.88] };
                 ui.text(&label, x + 18.0, row_y, 1.0, label_color, screen);
                 if index < 4 {
@@ -8504,7 +8635,11 @@ impl App {
                         2 => dialog.first_person.clone(),
                         _ => dialog.profile.clone(),
                     };
-                    let mut shown: String = value.chars().take(76).collect();
+                    let value_chars = (((width - 44.0)
+                        / (0.95 * DIALOG_FONT_SCALE * 6.3))
+                        .floor() as usize)
+                        .max(10);
+                    let mut shown: String = value.chars().take(value_chars).collect();
                     if selected {
                         shown.push('_');
                     }
@@ -8538,7 +8673,10 @@ impl App {
                 }
             }
             if !dialog.message.is_empty() {
-                let error_short: String = dialog.message.chars().take(100).collect();
+                let error_chars = (((width - 32.0) / (0.98 * DIALOG_FONT_SCALE * 6.3)).floor()
+                    as usize)
+                    .max(12);
+                let error_short: String = dialog.message.chars().take(error_chars).collect();
                 ui.text(&error_short, x + 16.0, y + height - 24.0, 0.98, [1.0, 0.55, 0.42], screen);
             }
         }
@@ -8549,7 +8687,7 @@ impl App {
             let width = layout.width;
             let height = layout.height;
             let text_chars = |pixel_width: f32, scale: f32| -> usize {
-                ((pixel_width / (scale * 6.3)).floor() as usize).max(4)
+                ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
@@ -8669,7 +8807,7 @@ impl App {
             let width = layout.width;
             let height = layout.height;
             let text_chars = |pixel_width: f32, scale: f32| -> usize {
-                ((pixel_width / (scale * 6.3)).floor() as usize).max(4)
+                ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
             let target_outfit = self.preset_target_is_outfit();
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
@@ -8825,49 +8963,53 @@ impl App {
         }
         if self.confirm_quit_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
-            let width = (state.width - 100.0).clamp(380.0, 560.0);
+            let width = (state.width - 100.0)
+                .clamp(380.0, 560.0)
+                .min((state.width - 12.0).max(280.0));
             let height = 150.0;
             let x = (state.width - width) * 0.5;
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.12, 0.14, 0.18], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            ui.text("Quit ModSmith Studio?", x + 16.0, y + 14.0, 1.45, [0.96, 0.96, 0.96], screen);
+            let title_chars = (((width - 32.0) / (1.45 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(10);
+            let title: String = "Quit ModSmith Studio?".chars().take(title_chars).collect();
+            ui.text(&title, x + 16.0, y + 14.0, 1.45, [0.96, 0.96, 0.96], screen);
+            let detail_chars = (((width - 32.0) / (1.05 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(10);
             if self.edit_dirty {
-                ui.text(
-                    "There are unsaved mesh edits. They will be lost if you quit now.",
-                    x + 16.0,
-                    y + 44.0,
-                    1.05,
-                    [1.0, 0.72, 0.50],
-                    screen,
-                );
+                let detail: String = "There are unsaved mesh edits. They will be lost if you quit now."
+                    .chars()
+                    .take(detail_chars)
+                    .collect();
+                ui.text(&detail, x + 16.0, y + 44.0, 1.05, [1.0, 0.72, 0.50], screen);
             } else {
-                ui.text(
-                    "No unsaved mesh edits (sliders/presets are saved separately).",
-                    x + 16.0,
-                    y + 44.0,
-                    1.05,
-                    [0.72, 0.78, 0.84],
-                    screen,
-                );
+                let detail: String = "No unsaved mesh edits (sliders/presets are saved separately)."
+                    .chars()
+                    .take(detail_chars)
+                    .collect();
+                ui.text(&detail, x + 16.0, y + 44.0, 1.05, [0.72, 0.78, 0.84], screen);
             }
-            ui.text(
-                "ENTER / Y = QUIT        ESC / N = CANCEL",
-                x + 16.0,
-                y + 92.0,
-                1.15,
-                [0.85, 0.90, 0.95],
-                screen,
-            );
-            ui.text(
-                "(you can turn this confirmation off in File -> Settings)",
-                x + 16.0,
-                y + 118.0,
-                0.95,
-                [0.55, 0.62, 0.68],
-                screen,
-            );
+            let hint_chars = (((width - 32.0) / (1.15 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(10);
+            let hint: String = "ENTER / Y = QUIT        ESC / N = CANCEL"
+                .chars()
+                .take(hint_chars)
+                .collect();
+            ui.text(&hint, x + 16.0, y + 92.0, 1.15, [0.85, 0.90, 0.95], screen);
+            let note_chars = (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor()
+                as usize)
+                .max(10);
+            let note: String = "(you can turn this confirmation off in File -> Settings)"
+                .chars()
+                .take(note_chars)
+                .collect();
+            ui.text(&note, x + 16.0, y + 118.0, 0.95, [0.55, 0.62, 0.68], screen);
         }
+        ui.font_scale = 1.0;
         ui.vertices
     }
 
@@ -8953,10 +9095,27 @@ impl ApplicationHandler for App {
         self.sync_mannequin();
         let (logo_width, logo_height, logo_rgba) = load_logo_rgba();
         let window_icon = Icon::from_rgba(logo_rgba, logo_width, logo_height).ok();
+        let initial_size = self
+            .args
+            .window_size
+            .as_deref()
+            .and_then(parse_window_size)
+            .or_else(|| {
+                let monitor = event_loop.primary_monitor()?;
+                let scale = monitor.scale_factor().max(0.5);
+                let physical = monitor.size();
+                let logical_width = physical.width as f64 / scale;
+                let logical_height = physical.height as f64 / scale;
+                Some((
+                    (logical_width * 0.86).clamp(640.0, 1280.0),
+                    (logical_height * 0.86).clamp(480.0, 800.0),
+                ))
+            })
+            .unwrap_or((1060.0, 680.0));
         let attributes = Window::default_attributes()
             .with_title(format!("ModSmith Studio — {}", self.session.set().name))
             .with_window_icon(window_icon)
-            .with_inner_size(LogicalSize::new(1280.0, 800.0));
+            .with_inner_size(LogicalSize::new(initial_size.0, initial_size.1));
         let window = Arc::new(event_loop.create_window(attributes).expect("create window"));
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window.clone()).expect("create wayland surface");
@@ -11512,6 +11671,15 @@ mod tests {
         );
         assert!(reorder_in_category(&list, "A", "A", true).is_none());
         assert!(reorder_in_category(&list, "A", "X", true).is_none());
+    }
+
+    #[test]
+    fn parses_window_size_for_laptop_resolutions() {
+        assert_eq!(parse_window_size("1024x600"), Some((1024.0, 600.0)));
+        assert_eq!(parse_window_size(" 800X480 "), Some((800.0, 480.0)));
+        assert_eq!(parse_window_size("100x100"), None);
+        assert_eq!(parse_window_size("bad"), None);
+        const { assert!(DIALOG_FONT_SCALE >= 1.15) };
     }
 
     #[test]
