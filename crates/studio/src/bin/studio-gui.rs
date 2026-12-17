@@ -133,9 +133,9 @@ impl Default for Settings {
             rotate_speed: 0.008,
             smooth_strength: 0.25,
             inflate_drag_scale: 1.0,
-            mods_font_px: 12.0,
+            mods_font_px: 14.0,
             confirm_on_quit: true,
-            settings_version: Some(2),
+            settings_version: Some(3),
         }
     }
 }
@@ -149,12 +149,14 @@ impl Settings {
                     .is_some_and(|value| value.get("settings_version").is_none());
                 match serde_json::from_slice::<Settings>(&bytes) {
                     Ok(mut settings) => {
-                        // v2: the old 10px default was too small; migrate old configs.
-                        if legacy || settings.settings_version.unwrap_or(0) < 2 {
-                            if (settings.mods_font_px - 10.0).abs() < 0.01 {
-                                settings.mods_font_px = 12.0;
+                        // v3: default font is 14px; migrate old 10/12px defaults.
+                        if legacy || settings.settings_version.unwrap_or(0) < 3 {
+                            if (settings.mods_font_px - 10.0).abs() < 0.01
+                                || (settings.mods_font_px - 12.0).abs() < 0.01
+                            {
+                                settings.mods_font_px = 14.0;
                             }
-                            settings.settings_version = Some(2);
+                            settings.settings_version = Some(3);
                         }
                         settings
                     }
@@ -1658,7 +1660,7 @@ impl App {
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod row to toggle,".to_owned(),
             "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins; F5 refresh, Tab -> Studio.".to_owned(),
-            "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 12px".to_owned(),
+            "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
             String::new(),
             "SLIDERS MODE".to_owned(),
             "  Up/Down select slider, Left/Right adjust value, click/drag the track".to_owned(),
@@ -3178,7 +3180,7 @@ impl App {
         );
         ui.text(
             &format!(
-                "Click a mod row to enable/disable  |  Ctrl +/-: font {:.0}px  Ctrl+0: 12px reset",
+                "Click a mod row to enable/disable  |  Ctrl +/-: font {:.0}px  Ctrl+0: 14px reset",
                 self.settings.mods_font_px
             ),
             MODS_PANEL_WIDTH + 16.0,
@@ -4610,9 +4612,9 @@ impl App {
                             return;
                         }
                         "0" if self.workspace == Workspace::Mods => {
-                            self.settings.mods_font_px = 12.0;
+                            self.settings.mods_font_px = 14.0;
                             self.save_settings();
-                            self.mods_status = "mods font size: 12px (default)".to_owned();
+                            self.mods_status = "mods font size: 14px (default)".to_owned();
                             return;
                         }
                         "e" => {
@@ -5347,12 +5349,12 @@ mod tests {
         let loaded = Settings::load(&path);
         assert_eq!(loaded.binding(0), "m");
         assert!((loaded.rotate_speed - 0.012).abs() < 1e-6);
-        assert_eq!(loaded.mods_font_px, 12.0);
+        assert_eq!(loaded.mods_font_px, 14.0);
         let legacy = r#"{"mods_font_px":10.0}"#;
         std::fs::write(&path, legacy).unwrap();
         let migrated = Settings::load(&path);
-        assert_eq!(migrated.mods_font_px, 12.0);
-        assert_eq!(migrated.settings_version, Some(2));
+        assert_eq!(migrated.mods_font_px, 14.0);
+        assert_eq!(migrated.settings_version, Some(3));
         assert!(key_is(&Key::Character("M".into()), "m"));
         assert!(key_is(&Key::Character("=".into()), "+"));
         assert!(!key_is(&Key::Character("x".into()), "m"));

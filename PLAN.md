@@ -404,6 +404,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Bug: de Mods-workspace-keyhandler stond vóór de Ctrl-sneltoetsen en retourneerde altijd, waardoor Ctrl+O/S/B/E en Ctrl +/-/0 in Mods niet werkten. Ctrl-blok vóór de Mods-keyhandler geplaatst; Ctrl +/-/0 is bewust beperkt tot het Mods-werkblad (Studio-font zoomt niet mee).
 - Standaard lettergrootte voor profielen/mods verhoogd van 10 naar 12 px (meta 10 px, rijhoogte schaalt dynamisch); Ctrl+0 reset naar 12 px. Settings krijgen `settings_version`; bij laden van een oude config (geen versie) met de oude 10px-default wordt die automatisch naar 12 px gemigreerd zonder overige gebruikersinstellingen aan te tasten. Unittest voor legacy-migratie toegevoegd.
 
+### Fase 4 — resultaten (deel 43: standaard Mods-lettergrootte 14 px)
+- Default `mods_font_px` verhoogd naar 14 px (meta 12 px); Ctrl+0 reset naar 14 px. `settings_version` 3; oude configs zonder versie of met oude 10/12px-default worden naar 14 px gemigreerd (14 px expliciet blijft staan). Docs/help/tests bijgewerkt.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
