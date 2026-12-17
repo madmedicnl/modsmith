@@ -5880,7 +5880,7 @@ impl App {
                     None,
                 )
                 .map_err(|e| e.to_string())?;
-                let mut message = format!(
+                let summary = format!(
                     "installed '{}' ({}) r{} into '{}': {} installed, {} reused, {} optional skipped, {} unsupported skipped, {} error(s)",
                     report.name,
                     report.slug,
@@ -5892,6 +5892,13 @@ impl App {
                     report.mods_skipped_unsupported,
                     report.errors.len()
                 );
+                let mut message = if let Some(first_error) = report.errors.first() {
+                    // Put the error first so it remains visible in the single-line
+                    // dialog message instead of being truncated at the end.
+                    format!("ERROR: {first_error} | {summary}")
+                } else {
+                    summary
+                };
                 if !report.fomod_defaulted.is_empty() {
                     message.push_str(&format!(
                         "; {} FOMOD mod(s) used default options",
@@ -5925,9 +5932,6 @@ impl App {
                         report.mod_rule_conflicts.len(),
                         report.mod_rule_warnings.len()
                     ));
-                }
-                if let Some(first) = report.errors.first() {
-                    message.push_str(&format!("; first error: {first}"));
                 }
                 Ok(message)
             })();
