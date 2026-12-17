@@ -426,6 +426,9 @@ struct Args {
     /// Initial logical window size WxH (default: fits the primary monitor, laptop-friendly)
     #[arg(long)]
     window_size: Option<String>,
+    /// Start with alpha cutout enabled for textures that contain transparent pixels
+    #[arg(long)]
+    alpha_cutout: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1398,6 +1401,14 @@ struct LoadedTexture {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    has_alpha: bool,
+}
+
+fn texture_has_cutout_alpha(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] < 128)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1625,7 +1636,11 @@ struct VsOut {
     let light = normalize(vec3<f32>(0.35, 0.65, 1.0));
     let diffuse = max(dot(n, light), 0.0);
     let rim = pow(1.0 - abs(n.z), 2.0);
-    let sampled = textureSample(diffuse_tex, diffuse_sampler, in.uv).rgb;
+    let sampled_rgba = textureSample(diffuse_tex, diffuse_sampler, in.uv);
+    if in.textured > 1.5 && sampled_rgba.a < 0.5 {
+        discard;
+    }
+    let sampled = sampled_rgba.rgb;
     let base = mix(vec3<f32>(0.32, 0.60, 0.70), sampled, step(0.5, in.textured));
     let shaded = base * (0.30 + 0.70 * diffuse) + vec3<f32>(0.95, 0.48, 0.18) * rim * 0.12;
     let w = clamp(in.weight, 0.0, 1.0);
@@ -2295,6 +2310,7 @@ struct App {
     capturing_binding: Option<usize>,
     hidden_shapes: BTreeSet<String>,
     show_textures: bool,
+    alpha_cutout: bool,
     layers_open: bool,
     right_pressed: bool,
     right_press_origin: (f64, f64),
@@ -2466,6 +2482,11 @@ impl App {
                 .copied();
             let has_uv = mesh.uvs.len() == mesh.positions.len();
             let use_texture = self.show_textures && texture.is_some() && has_uv;
+            let alpha_cutout = use_texture
+                && self.alpha_cutout
+                && texture
+                    .and_then(|index| self.textures.get(index))
+                    .is_some_and(|loaded| loaded.has_alpha);
             let first_index = indices.len() as u32;
             for (index, (p, n)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
                 // Selection is drawn as a cyan outline overlay (no face tint), so
@@ -2484,7 +2505,11 @@ impl App {
                     normal: *n,
                     weight,
                     uv,
-                    textured: if use_texture { 1.0 } else { 0.0 },
+                    textured: if use_texture {
+                        if alpha_cutout { 2.0 } else { 1.0 }
+                    } else {
+                        0.0
+                    },
                 });
             }
             indices.extend(mesh.indices.iter().map(|index| index + base));
@@ -2508,6 +2533,11 @@ impl App {
                 .copied();
             let has_uv = mesh.uvs.len() == mesh.positions.len();
             let use_texture = self.show_textures && texture.is_some() && has_uv;
+            let alpha_cutout = use_texture
+                && self.alpha_cutout
+                && texture
+                    .and_then(|index| self.textures.get(index))
+                    .is_some_and(|loaded| loaded.has_alpha);
             let first_index = indices.len() as u32;
             for (index, (p, n)) in mesh.positions.iter().zip(&mesh.normals).enumerate() {
                 let uv = if has_uv { mesh.uvs[index] } else { [0.0, 0.0] };
@@ -2516,7 +2546,11 @@ impl App {
                     normal: *n,
                     weight: 0.0,
                     uv,
-                    textured: if use_texture { 1.0 } else { 0.0 },
+                    textured: if use_texture {
+                        if alpha_cutout { 2.0 } else { 1.0 }
+                    } else {
+                        0.0
+                    },
                 });
             }
             indices.extend(mesh.indices.iter().map(|index| index + base));
@@ -2648,7 +2682,7 @@ impl App {
     }
 
     fn layer_count(&self) -> usize {
-        self.session.set().shapes.len() + usize::from(self.mannequin.is_some()) + 1
+        self.session.set().shapes.len() + usize::from(self.mannequin.is_some()) + 2
     }
 
     fn layers_origin(&self, width: f32) -> (f32, f32) {
@@ -2699,6 +2733,13 @@ impl App {
             } else {
                 "textures OFF (flat shading)".to_owned()
             };
+        } else if row == shape_count + usize::from(self.mannequin.is_some()) + 1 {
+            self.alpha_cutout = !self.alpha_cutout;
+            self.status = if self.alpha_cutout {
+                "alpha cutout ON (transparent texture pixels < 0.5 are discarded)".to_owned()
+            } else {
+                "alpha cutout OFF (textures rendered opaque)".to_owned()
+            };
         } else {
             return false;
         }
@@ -2719,7 +2760,7 @@ impl App {
             "    preset, on an outfit project it sets the outfit sliders (Up/Down, Enter Load, Esc cancel);".to_owned(),
             "    Browse... opens a path prompt to import a preset .xml into <project>/SliderPresets (no overwrite).".to_owned(),
             "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+Shift+B Batch Build, Ctrl+E Export NIF".to_owned(),
-            "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
+            "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures, alpha cutout)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod name selects,".to_owned(),
             "    Ctrl+F searches mods (name/id/category); type filters live, Enter selects first match, Esc clears;".to_owned(),
@@ -8499,6 +8540,16 @@ impl App {
                 if self.show_textures { [0.86, 0.90, 0.94] } else { [0.45, 0.50, 0.55] },
                 screen,
             );
+            row += 1;
+            let row_y = layer_y + LAYERS_HEADER_HEIGHT + row as f32 * LAYER_ROW_HEIGHT;
+            ui.text(
+                &format!("[{}] Alpha cutout", if self.alpha_cutout { "x" } else { " " }),
+                layer_x + 10.0,
+                row_y + 3.0,
+                1.0,
+                if self.alpha_cutout { [0.86, 0.90, 0.94] } else { [0.45, 0.50, 0.55] },
+                screen,
+            );
         }
         if self.menu_open {
             let popup_height = MenuAction::ALL.len() as f32 * MENU_ITEM_HEIGHT;
@@ -11378,11 +11429,13 @@ fn load_textures_from_nif(
         match resolver.read(relative) {
             Ok(Some(bytes)) => match dds::decode_dds(&bytes) {
                 Ok((width, height, rgba)) => {
+                    let has_alpha = texture_has_cutout_alpha(&rgba);
                     let texture_index = textures.len();
                     textures.push(LoadedTexture {
                         width,
                         height,
                         rgba,
+                        has_alpha,
                     });
                     map.insert(shape_name.to_ascii_lowercase(), texture_index);
                 }
@@ -11628,6 +11681,7 @@ fn main() {
     let nexus_key_set = nexus::read_api_key().is_ok();
     let nexus_usage = nexus::cached_nexus_usage();
     let dir_for_app = dir.clone();
+    let start_alpha_cutout = args.alpha_cutout;
     let event_loop = EventLoop::new().expect("create event loop");
     let mut app = App {
         args,
@@ -11692,6 +11746,7 @@ fn main() {
         capturing_binding: None,
         hidden_shapes: BTreeSet::new(),
         show_textures: true,
+        alpha_cutout: start_alpha_cutout,
         layers_open: false,
         right_pressed: false,
         right_press_origin: (0.0, 0.0),
@@ -12057,6 +12112,13 @@ mod tests {
         );
         assert!(reorder_in_category(&list, "A", "A", true).is_none());
         assert!(reorder_in_category(&list, "A", "X", true).is_none());
+    }
+
+    #[test]
+    fn detects_texture_alpha_for_cutout() {
+        assert!(!texture_has_cutout_alpha(&[10, 20, 30, 255, 40, 50, 60, 250]));
+        assert!(texture_has_cutout_alpha(&[10, 20, 30, 255, 40, 50, 60, 127]));
+        assert!(!texture_has_cutout_alpha(&[]));
     }
 
     #[test]

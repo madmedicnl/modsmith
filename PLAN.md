@@ -541,6 +541,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 76: Edit-mode lasso- en brush-selectie + selectie-modifiers)
 - `EditTool` uitgebreid met `Lasso` (toets 6, knop LAS) en `Brush` (toets 7, knop BRU); toolbar heeft nu 9 compacte knoppen (`SEL MOV INF DEF SMO LAS BRU DEL CONF`, 0.82 font). Lasso sleept een polygoon (gele lus + sluitlijn) en selecteert via `point_in_polygon` (unittest) alle geprojecteerde vertices in de lus; Brush sleept een cirkel (`brush_radius`, standaard 40px, `[`/`]` ±5px, cirkel-overlay) en voegt/verwijdert vertices binnen de radius. Box/lasso/brush ondersteunen **Shift** = toevoegen en **Ctrl** = aftrekken (brush: Shift/Ctrl = aftrekken); `selection_box`, lasso- en brush-drag-state netjes gereset bij mode-switch/open/new/release. `projected_mesh_points` hergebruikt de MVP-projectie; `--start-tool lasso|brush` ondersteund; help/docs bijgewerkt; tests/clippy groen.
 
+### Fase 4 — resultaten (deel 77: alpha-cutout preview voor texturen)
+- `LoadedTexture.has_alpha` (pixels met alpha < 128) + mesh-shader ondersteunt cutout: `MeshVertex.textured` wordt 2.0 voor cutout-texturen; fragment-shader discardt samples met `sampled.a < 0.5` wanneer `textured > 1.5`. `App.alpha_cutout` (default uit) schakelt dit in de LAYERS-popup (`[ ] Alpha cutout` na Textures; `layer_count`/`layer_click`/tekenen bijgewerkt) of via `--alpha-cutout`; alleen preview, NIF/textures blijven onaangeroerd. Unit-test voor alpha-detectie; shader-smoke met `--alpha-cutout` exit 0. Docs/help bijgewerkt; normal/specular/BC7 staan nog op de lijst.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
