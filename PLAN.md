@@ -535,6 +535,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - `UiBuilder.font_scale` + `DIALOG_FONT_SCALE = 1.18`: alle modale vensters (ModsConfirm, Collections/Downloads, FOMOD, Nexus, Prompt, Settings, Controls/Help, Batch Build, Build Mod, Import Clothing, Load Preset, quit-confirm) tekenen bodytekst ~14 px i.p.v. ~12 px, met grotere titels/waarden/knoppen. `text_chars`-closures en vaste `.take(N)`-afkappingen zijn dynamisch gemaakt (inclusief Build/Batch/Prompt/Settings/Controls/confirm/Collections-delete-confirm) zodat grotere tekst niet over de randen loopt; dialooghoogtes/breedtes klemmen op de venstermaat (o.a. Build/Batch/Prompt/Settings/Controls/confirm).
 - Laptopvriendelijke startgrootte: zonder `--window-size` kiest `resumed` 86% van de primaire monitor (logisch, via `scale_factor`), geklemd 640×480..1280×800; `--window-size WxH` overschrijft dit (parser + unittest). Screenshots van Batch- en Collections-dialogen op 798 px breed gecontroleerd: groter font leesbaar en binnen het venster; tests/clippy groen.
 
+### Fase 4 — resultaten (deel 75: profielkeuze als Left/Right drop-down in Build Mod en Batch Build)
+- `BuildDialog`-veld 3 en `BatchDialog`-veld 4 zijn nu profiel-dropdowns: `←`/`→` cycled door `<none>` + geladen profielen (`cycle_dialog_profile`), weergave `< profiel >` of `< (none) >`; profielen worden bij openen van de dialogen en bij Studio-start geladen (`ensure_profiles_loaded`). Velden blijven ook typbaar; labels/hints vermelden Left/Right. Help/docs/unittest bijgewerkt.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
