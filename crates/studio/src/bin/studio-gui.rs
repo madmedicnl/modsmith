@@ -25,7 +25,8 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const PANEL_WIDTH: f32 = 340.0;
+const STUDIO_SIDEBAR_WIDTH: f32 = 340.0;
+const SIDEBAR_COLLAPSED_W: f32 = 16.0;
 const ROW_HEIGHT: f32 = 30.0;
 const MENU_HEIGHT: f32 = 26.0;
 const FILE_BUTTON_WIDTH: f32 = 70.0;
@@ -1294,6 +1295,10 @@ struct App {
     mods_status: String,
     mods_loaded: bool,
     mods_confirm: Option<ModsConfirm>,
+    mods_sidebar_pinned: bool,
+    mods_sidebar_peek: bool,
+    studio_sidebar_pinned: bool,
+    studio_sidebar_peek: bool,
 }
 
 impl App {
@@ -1529,12 +1534,12 @@ impl App {
 
     fn compute_mvp(&self, state: &WindowState) -> Mat4 {
         let model = self.compute_model();
-        let camera_aspect = (state.width - PANEL_WIDTH).max(1.0) / state.height.max(1.0);
+        let camera_aspect = (state.width - self.studio_sidebar_width()).max(1.0) / state.height.max(1.0);
         let eye = Vec3::new(0.0, 0.0, 2.6 / self.zoom);
         let look = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
         let view = Mat4::from_translation(Vec3::new(-self.pan_x, -self.pan_y, 0.0)) * look;
         let projection = Mat4::perspective_rh(45f32.to_radians(), camera_aspect, 0.05, 40.0);
-        let panel_ndc = (PANEL_WIDTH / state.width) * 2.0;
+        let panel_ndc = (self.studio_sidebar_width() / state.width) * 2.0;
         let offset = Mat4::from_translation(Vec3::new(panel_ndc * 0.5, 0.0, 0.0));
         offset * projection * view * model
     }
@@ -1563,7 +1568,7 @@ impl App {
             let ndc = clip.truncate() / clip.w;
             let sx = (ndc.x * 0.5 + 0.5) * state.width;
             let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * state.height;
-            if sx < PANEL_WIDTH {
+            if sx < self.studio_sidebar_width() {
                 continue;
             }
             let dx = sx - cursor_x;
@@ -1661,6 +1666,8 @@ impl App {
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod row to toggle,".to_owned(),
             "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins; F5 refresh, Tab -> Studio.".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
+            "  Sidebar pin: click 'P' in the top-right corner of the sidebar to pin/unpin it;".to_owned(),
+            "    unpinned collapses to a thin left bar — hover the left edge to peek (default pinned).".to_owned(),
             String::new(),
             "SLIDERS MODE".to_owned(),
             "  Up/Down select slider, Left/Right adjust value, click/drag the track".to_owned(),
@@ -2703,6 +2710,42 @@ impl App {
         self.status.clear();
     }
 
+    fn mods_sidebar_expanded(&self) -> bool {
+        self.mods_sidebar_pinned || self.mods_sidebar_peek
+    }
+
+    fn mods_sidebar_width(&self) -> f32 {
+        if self.mods_sidebar_expanded() {
+            MODS_PANEL_WIDTH
+        } else {
+            SIDEBAR_COLLAPSED_W
+        }
+    }
+
+    fn studio_sidebar_expanded(&self) -> bool {
+        self.studio_sidebar_pinned || self.studio_sidebar_peek
+    }
+
+    fn studio_sidebar_width(&self) -> f32 {
+        if self.studio_sidebar_expanded() {
+            STUDIO_SIDEBAR_WIDTH
+        } else {
+            SIDEBAR_COLLAPSED_W
+        }
+    }
+
+    fn sidebar_pin_hit(&self, x: f32, y: f32) -> bool {
+        let (panel_width, expanded) = if self.workspace == Workspace::Mods {
+            (MODS_PANEL_WIDTH, self.mods_sidebar_expanded())
+        } else {
+            (STUDIO_SIDEBAR_WIDTH, self.studio_sidebar_expanded())
+        };
+        expanded
+            && x >= panel_width - 30.0
+            && x <= panel_width - 6.0
+            && (TITLE_Y - 4.0..=TITLE_Y + 20.0).contains(&y)
+    }
+
     fn mod_row_height(&self) -> f32 {
         (self.settings.mods_font_px + 14.0).max(24.0)
     }
@@ -2974,7 +3017,7 @@ impl App {
             let ndc = clip.truncate() / clip.w;
             let sx = (ndc.x * 0.5 + 0.5) * state.width;
             let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * state.height;
-            if sx >= PANEL_WIDTH
+            if sx >= self.studio_sidebar_width()
                 && sx >= min_x
                 && sx <= max_x
                 && sy >= min_y
@@ -3142,37 +3185,45 @@ impl App {
             [0.85, 0.90, 0.94],
             screen,
         );
-        // Left profile panel
-        ui.rect(0.0, MENU_HEIGHT, MODS_PANEL_WIDTH, state.height - MENU_HEIGHT, [0.07, 0.085, 0.11], screen);
-        ui.rect(MODS_PANEL_WIDTH - 2.0, MENU_HEIGHT, 2.0, state.height - MENU_HEIGHT, [0.22, 0.26, 0.32], screen);
-        ui.text("PROFILES", 10.0, TITLE_Y, 1.45, [0.95, 0.95, 0.95], screen);
-        ui.text("Click a profile to inspect/toggle mods", 10.0, SUBTITLE_Y, 1.0, [0.65, 0.72, 0.80], screen);
+        let mods_panel = self.mods_sidebar_width();
+        let mods_expanded = self.mods_sidebar_expanded();
+        // Left profile panel (pinned or hover-peeking)
+        ui.rect(0.0, MENU_HEIGHT, mods_panel, state.height - MENU_HEIGHT, [0.07, 0.085, 0.11], screen);
+        ui.rect(mods_panel - 2.0, MENU_HEIGHT, 2.0, state.height - MENU_HEIGHT, [0.22, 0.26, 0.32], screen);
         let profile_row_height = self.profile_row_height();
         let font_scale = self.mods_font_scale();
         let detail_scale = ((self.settings.mods_font_px - 2.0).max(7.0)) / 12.0;
-        for (index, profile) in self.profiles.iter().enumerate() {
-            let y = LIST_TOP - 8.0 + index as f32 * profile_row_height;
-            if y + profile_row_height > state.height - 32.0 {
-                break;
+        if mods_expanded {
+            ui.text("PROFILES", 10.0, TITLE_Y, 1.45, [0.95, 0.95, 0.95], screen);
+            ui.text("Click a profile to inspect/toggle mods", 10.0, SUBTITLE_Y, 1.0, [0.65, 0.72, 0.80], screen);
+            for (index, profile) in self.profiles.iter().enumerate() {
+                let y = LIST_TOP - 8.0 + index as f32 * profile_row_height;
+                if y + profile_row_height > state.height - 32.0 {
+                    break;
+                }
+                let selected = index == self.selected_profile;
+                if selected {
+                    ui.rect(4.0, y, MODS_PANEL_WIDTH - 12.0, profile_row_height - 3.0, [0.20, 0.26, 0.34], screen);
+                }
+                let label: String = profile.name.chars().take(24).collect();
+                ui.text(&label, 10.0, y + 2.0, font_scale, if selected { [1.0, 0.94, 0.74] } else { [0.82, 0.87, 0.92] }, screen);
+                let detail = format!("{}  ({} mod(s))", profile.game, profile.mods.len());
+                ui.text(&detail, 10.0, y + 2.0 + self.settings.mods_font_px + 1.0, detail_scale, [0.58, 0.66, 0.74], screen);
             }
-            let selected = index == self.selected_profile;
-            if selected {
-                ui.rect(4.0, y, MODS_PANEL_WIDTH - 12.0, profile_row_height - 3.0, [0.20, 0.26, 0.34], screen);
+            if self.profiles.is_empty() {
+                ui.text("no profiles in store", 10.0, LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
             }
-            let label: String = profile.name.chars().take(28).collect();
-            ui.text(&label, 10.0, y + 2.0, font_scale, if selected { [1.0, 0.94, 0.74] } else { [0.82, 0.87, 0.92] }, screen);
-            let detail = format!("{}  ({} mod(s))", profile.game, profile.mods.len());
-            ui.text(&detail, 10.0, y + 2.0 + self.settings.mods_font_px + 1.0, detail_scale, [0.58, 0.66, 0.74], screen);
-        }
-        if self.profiles.is_empty() {
-            ui.text("no profiles in store", 10.0, LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
+            ui.rect(MODS_PANEL_WIDTH - 28.0, TITLE_Y - 3.0, 22.0, 19.0, if self.mods_sidebar_pinned { [0.26, 0.34, 0.42] } else { [0.14, 0.16, 0.20] }, screen);
+            ui.text("P", MODS_PANEL_WIDTH - 21.0, TITLE_Y + 1.0, 1.0, if self.mods_sidebar_pinned { [1.0, 0.90, 0.55] } else { [0.70, 0.75, 0.80] }, screen);
+        } else {
+            ui.rect(0.0, TITLE_Y, 6.0, 46.0, [0.20, 0.26, 0.33], screen);
         }
         // Main toolbar + mods list
         let list = self.mods_display_list();
         let profile_name = self.mods_profile_name().unwrap_or_else(|| "(no profile)".to_owned());
         ui.text(
             &format!("MODS — profile '{}' ({} mod(s))", profile_name, list.len()),
-            MODS_PANEL_WIDTH + 16.0,
+            mods_panel + 16.0,
             TITLE_Y,
             1.45,
             [0.95, 0.95, 0.95],
@@ -3183,7 +3234,7 @@ impl App {
                 "Click a mod row to enable/disable  |  Ctrl +/-: font {:.0}px  Ctrl+0: 14px reset",
                 self.settings.mods_font_px
             ),
-            MODS_PANEL_WIDTH + 16.0,
+            mods_panel + 16.0,
             SUBTITLE_Y,
             1.0,
             [0.65, 0.72, 0.80],
@@ -3191,7 +3242,7 @@ impl App {
         );
         let buttons = ["Refresh", "Deploy", "Purge", "Sync Plugins"];
         for (index, label) in buttons.iter().enumerate() {
-            let x = MODS_PANEL_WIDTH + 16.0 + index as f32 * (MODS_BUTTON_W + MODS_BUTTON_GAP);
+            let x = mods_panel + 16.0 + index as f32 * (MODS_BUTTON_W + MODS_BUTTON_GAP);
             ui.rect(x, MODS_TOOLBAR_Y, MODS_BUTTON_W, MODS_BUTTON_H, [0.14, 0.19, 0.25], screen);
             ui.text(label, x + 10.0, MODS_TOOLBAR_Y + 5.0, 1.05, [0.90, 0.94, 0.97], screen);
         }
@@ -3204,21 +3255,21 @@ impl App {
             };
             let y = MODS_LIST_TOP + row as f32 * mod_row_height;
             if (row % 2) == 0 {
-                ui.rect(MODS_PANEL_WIDTH + 8.0, y - 1.0, state.width - MODS_PANEL_WIDTH - 16.0, mod_row_height - 2.0, [0.065, 0.08, 0.105], screen);
+                ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.065, 0.08, 0.105], screen);
             }
             ui.text(
                 &format!("[{}]", if *enabled { "x" } else { " " }),
-                MODS_PANEL_WIDTH + 14.0,
+                mods_panel + 14.0,
                 y + 3.0,
                 font_scale,
                 if *enabled { [0.60, 0.92, 0.65] } else { [0.48, 0.53, 0.58] },
                 screen,
             );
-            let max_name_chars = (((state.width - MODS_PANEL_WIDTH - 330.0).max(120.0)) / (self.settings.mods_font_px * 0.62)).max(12.0) as usize;
+            let max_name_chars = (((state.width - mods_panel - 330.0).max(120.0)) / (self.settings.mods_font_px * 0.62)).max(12.0) as usize;
             let name: String = record.name.chars().take(max_name_chars).collect();
             ui.text(
                 &name,
-                MODS_PANEL_WIDTH + 46.0,
+                mods_panel + 46.0,
                 y + 3.0,
                 font_scale,
                 if *enabled { [0.92, 0.95, 0.97] } else { [0.62, 0.67, 0.72] },
@@ -3229,7 +3280,7 @@ impl App {
             ui.text(&meta_short, state.width - 240.0, y + 4.0, detail_scale, [0.55, 0.63, 0.70], screen);
         }
         if list.is_empty() {
-            ui.text("no mods loaded from store", MODS_PANEL_WIDTH + 16.0, MODS_LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
+            ui.text("no mods loaded from store", mods_panel + 16.0, MODS_LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
         }
         let status = if self.mods_status.is_empty() { "F5: refresh   Tab: Studio   Ctrl+B: Build Mod   F1: controls" } else { self.mods_status.as_str() };
         let max_chars = ((state.width - 20.0) / 8.0).max(16.0) as usize;
@@ -3290,8 +3341,8 @@ impl App {
         let count = self.session.slider_count();
         let list_top = if self.mode == Mode::Edit { EDIT_LIST_TOP } else { LIST_TOP };
         let visible = ((state.height - list_top - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
-        ui.rect(0.0, 0.0, PANEL_WIDTH, state.height, [0.07, 0.08, 0.10], screen);
-        ui.rect(PANEL_WIDTH - 2.0, 0.0, 2.0, state.height, [0.22, 0.26, 0.32], screen);
+        ui.rect(0.0, 0.0, self.studio_sidebar_width(), state.height, [0.07, 0.08, 0.10], screen);
+        ui.rect(self.studio_sidebar_width() - 2.0, 0.0, 2.0, state.height, [0.22, 0.26, 0.32], screen);
         ui.rect(0.0, 0.0, state.width, MENU_HEIGHT, [0.075, 0.085, 0.11], screen);
         ui.rect(0.0, MENU_HEIGHT - 1.0, state.width, 1.0, [0.22, 0.26, 0.32], screen);
         self.draw_topbar(&mut ui, state, screen, "RMB: hide layers", "RMB: layers");
@@ -3311,6 +3362,8 @@ impl App {
             [0.72, 0.78, 0.84],
             screen,
         );
+        let sidebar_expanded = self.studio_sidebar_expanded();
+        if sidebar_expanded {
         if self.mode == Mode::Edit {
             let shapes = &self.session.set().shapes;
             let title = format!(
@@ -3337,7 +3390,7 @@ impl App {
             ];
             let pad = 4.0f32;
             let gap = 3.0f32;
-            let button_width = (PANEL_WIDTH - pad * 2.0 - gap * 6.0) / 7.0;
+            let button_width = (STUDIO_SIDEBAR_WIDTH - pad * 2.0 - gap * 6.0) / 7.0;
             for (index, (tool, label)) in tools.iter().enumerate() {
                 let x = pad + index as f32 * (button_width + gap);
                 let active = tool.is_some_and(|tool| self.edit_tool == tool);
@@ -3366,7 +3419,7 @@ impl App {
                 let y = list_top + row as f32 * ROW_HEIGHT;
                 let selected = shapes[index].name.eq_ignore_ascii_case(&self.edit_shape);
                 if selected {
-                    ui.rect(4.0, y - 2.0, PANEL_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.20, 0.17, 0.12], screen);
+                    ui.rect(4.0, y - 2.0, STUDIO_SIDEBAR_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.20, 0.17, 0.12], screen);
                 }
                 let label: String = shapes[index].name.chars().take(30).collect();
                 ui.text(
@@ -3396,7 +3449,7 @@ impl App {
                 }
                 let y = LIST_TOP + row as f32 * ROW_HEIGHT;
                 if index == self.paint_bone {
-                    ui.rect(4.0, y - 2.0, PANEL_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.24, 0.14, 0.12], screen);
+                    ui.rect(4.0, y - 2.0, STUDIO_SIDEBAR_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.24, 0.14, 0.12], screen);
                 }
                 let label: String = bones[index].chars().take(30).collect();
                 ui.text(
@@ -3435,7 +3488,7 @@ impl App {
                 let slider = &self.session.set().sliders[index];
                 let selected = index == self.selected;
                 if selected {
-                    ui.rect(4.0, y - 2.0, PANEL_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.16, 0.20, 0.26], screen);
+                    ui.rect(4.0, y - 2.0, STUDIO_SIDEBAR_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.16, 0.20, 0.26], screen);
                 }
                 let label: String = slider.name.chars().take(22).collect();
                 let label_color = if slider.zap {
@@ -3453,6 +3506,12 @@ impl App {
                 ui.rect(TRACK_LEFT, track_y, fill, 6.0, [0.25, 0.75, 0.85], screen);
                 ui.rect(TRACK_LEFT + fill - 2.0, track_y - 3.0, 4.0, 12.0, [1.0, 0.85, 0.35], screen);
             }
+        }
+            let pin_active = self.studio_sidebar_pinned;
+            ui.rect(STUDIO_SIDEBAR_WIDTH - 28.0, TITLE_Y - 3.0, 22.0, 19.0, if pin_active { [0.26, 0.34, 0.42] } else { [0.14, 0.16, 0.20] }, screen);
+            ui.text("P", STUDIO_SIDEBAR_WIDTH - 21.0, TITLE_Y + 1.0, 1.0, if pin_active { [1.0, 0.90, 0.55] } else { [0.70, 0.75, 0.80] }, screen);
+        } else {
+            ui.rect(0.0, TITLE_Y, 6.0, 46.0, [0.20, 0.26, 0.33], screen);
         }
         let footer = if !self.status.is_empty() {
             self.status.clone()
@@ -3504,7 +3563,7 @@ impl App {
                 ) else {
                     continue;
                 };
-                if ax < PANEL_WIDTH && bx < PANEL_WIDTH {
+                if ax < self.studio_sidebar_width() && bx < self.studio_sidebar_width() {
                     continue;
                 }
                 ui.line(ax, ay, bx, by, 2.0, outline_color, screen);
@@ -4075,6 +4134,26 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 let previous = self.cursor;
                 self.cursor = position;
+                let cursor_x = position.x as f32;
+                if self.workspace == Workspace::Mods {
+                    if !self.mods_sidebar_pinned {
+                        if self.mods_sidebar_peek {
+                            if cursor_x > MODS_PANEL_WIDTH {
+                                self.mods_sidebar_peek = false;
+                            }
+                        } else if cursor_x <= SIDEBAR_COLLAPSED_W {
+                            self.mods_sidebar_peek = true;
+                        }
+                    }
+                } else if !self.studio_sidebar_pinned {
+                    if self.studio_sidebar_peek {
+                        if cursor_x > STUDIO_SIDEBAR_WIDTH {
+                            self.studio_sidebar_peek = false;
+                        }
+                    } else if cursor_x <= SIDEBAR_COLLAPSED_W {
+                        self.studio_sidebar_peek = true;
+                    }
+                }
                 if self.right_pressed {
                     let dx = position.x - self.right_press_origin.0;
                     let dy = position.y - self.right_press_origin.1;
@@ -4153,12 +4232,33 @@ impl App {
                     } else if self.menu_open {
                         self.menu_open = false;
                     }
+                    if button == MouseButton::Left && self.sidebar_pin_hit(x, y) {
+                        if self.workspace == Workspace::Mods {
+                            self.mods_sidebar_pinned = !self.mods_sidebar_pinned;
+                            self.mods_sidebar_peek = false;
+                            self.mods_status = if self.mods_sidebar_pinned {
+                                "profiles sidebar pinned open".to_owned()
+                            } else {
+                                "profiles sidebar unpinned (hover left edge to open)".to_owned()
+                            };
+                        } else {
+                            self.studio_sidebar_pinned = !self.studio_sidebar_pinned;
+                            self.studio_sidebar_peek = false;
+                            self.status = if self.studio_sidebar_pinned {
+                                "studio sidebar pinned open".to_owned()
+                            } else {
+                                "studio sidebar unpinned (hover left edge to open)".to_owned()
+                            };
+                        }
+                        return;
+                    }
                     if self.workspace == Workspace::Mods {
                         if self.mods_confirm.is_some() {
                             return;
                         }
+                        let mods_panel = self.mods_sidebar_width();
                         if button == MouseButton::Left {
-                            if x <= MODS_PANEL_WIDTH {
+                            if self.mods_sidebar_expanded() && x <= MODS_PANEL_WIDTH {
                                 let row = ((y - (LIST_TOP - 8.0)) / self.profile_row_height()).floor();
                                 if y >= LIST_TOP - 8.0 && row >= 0.0 {
                                     let index = row as usize;
@@ -4168,7 +4268,7 @@ impl App {
                                     }
                                 }
                             } else if (MODS_TOOLBAR_Y..MODS_TOOLBAR_Y + MODS_BUTTON_H).contains(&y) {
-                                let start = MODS_PANEL_WIDTH + 16.0;
+                                let start = mods_panel + 16.0;
                                 let offset = x - start;
                                 if offset >= 0.0 {
                                     let index = (offset / (MODS_BUTTON_W + MODS_BUTTON_GAP)).floor() as usize;
@@ -4202,7 +4302,7 @@ impl App {
                         self.apply_values_from_session(state);
                         return;
                     }
-                    if button == MouseButton::Right && x > PANEL_WIDTH {
+                    if button == MouseButton::Right && x > self.studio_sidebar_width() {
                         self.right_pressed = true;
                         self.right_press_origin = (self.cursor.x, self.cursor.y);
                         self.right_dragged = false;
@@ -4218,8 +4318,8 @@ impl App {
                             ];
                             let pad = 4.0f32;
                             let gap = 3.0f32;
-                            let button_width = (PANEL_WIDTH - pad * 2.0 - gap * 6.0) / 7.0;
-                            if x <= PANEL_WIDTH
+                            let button_width = (self.studio_sidebar_width() - pad * 2.0 - gap * 6.0) / 7.0;
+                            if x <= self.studio_sidebar_width()
                                 && (EDIT_TOOLS_Y..EDIT_TOOLS_Y + EDIT_TOOL_HEIGHT).contains(&y)
                             {
                                 let index = (((x - pad) / (button_width + gap)).floor() as usize)
@@ -4232,7 +4332,7 @@ impl App {
                                 } else {
                                     self.conform_to_mannequin(state);
                                 }
-                            } else if x <= PANEL_WIDTH && y >= EDIT_LIST_TOP {
+                            } else if x <= self.studio_sidebar_width() && y >= EDIT_LIST_TOP {
                                 let row = ((y - EDIT_LIST_TOP) / ROW_HEIGHT).floor() as usize;
                                 let shape_index = self.scroll + row;
                                 if let Some(shape) = self.session.set().shapes.get(shape_index) {
@@ -4241,7 +4341,7 @@ impl App {
                                     let st = &mut *state;
                                     self.apply_values_from_session(st);
                                 }
-                            } else if x > PANEL_WIDTH {
+                            } else if x > self.studio_sidebar_width() {
                                 match self.edit_tool {
                                     EditTool::Select => {
                                         self.dragging_select = true;
@@ -4258,14 +4358,14 @@ impl App {
                                     EditTool::Smooth => self.apply_smooth_tool(state),
                                 }
                             }
-                        } else if button == MouseButton::Right && x > PANEL_WIDTH {
+                        } else if button == MouseButton::Right && x > self.studio_sidebar_width() {
                             self.dragging_mesh = true;
-                        } else if button == MouseButton::Middle && x > PANEL_WIDTH {
+                        } else if button == MouseButton::Middle && x > self.studio_sidebar_width() {
                             self.dragging_pan = true;
                         }
                     } else if self.mode == Mode::Weights {
                         if button == MouseButton::Left {
-                            if x <= PANEL_WIDTH && y >= LIST_TOP {
+                            if x <= self.studio_sidebar_width() && y >= LIST_TOP {
                                 let row = ((y - LIST_TOP) / ROW_HEIGHT).floor() as usize;
                                 let index = self.scroll + row;
                                 let bone_count = self
@@ -4278,20 +4378,20 @@ impl App {
                                     let st = &mut *state;
                                     self.apply_values_from_session(st);
                                 }
-                            } else if x > PANEL_WIDTH {
+                            } else if x > self.studio_sidebar_width() {
                                 self.dragging_paint = true;
                                 self.paint_at_cursor(state);
                             }
-                        } else if button == MouseButton::Right && x > PANEL_WIDTH {
+                        } else if button == MouseButton::Right && x > self.studio_sidebar_width() {
                             self.dragging_mesh = true;
-                        } else if button == MouseButton::Middle && x > PANEL_WIDTH {
+                        } else if button == MouseButton::Middle && x > self.studio_sidebar_width() {
                             self.dragging_pan = true;
                         }
                     } else if (button == MouseButton::Middle || button == MouseButton::Right)
-                        && x > PANEL_WIDTH
+                        && x > self.studio_sidebar_width()
                     {
                         self.dragging_pan = true;
-                    } else if button == MouseButton::Left && x <= PANEL_WIDTH && y >= LIST_TOP {
+                    } else if button == MouseButton::Left && x <= self.studio_sidebar_width() && y >= LIST_TOP {
                         let row = ((y - LIST_TOP) / ROW_HEIGHT).floor() as usize;
                         let index = self.scroll + row;
                         if index < self.session.slider_count() {
@@ -4305,13 +4405,13 @@ impl App {
                             let st = &mut *state;
                             self.apply_values_from_session(st);
                         }
-                    } else if button == MouseButton::Left && x > PANEL_WIDTH {
+                    } else if button == MouseButton::Left && x > self.studio_sidebar_width() {
                         self.dragging_mesh = true;
                     }
                 } else {
                     if button == MouseButton::Right && self.right_pressed {
                         let toggle = !self.right_dragged
-                            && self.cursor.x as f32 > PANEL_WIDTH;
+                            && self.cursor.x as f32 > self.studio_sidebar_width();
                         self.right_pressed = false;
                         self.right_dragged = false;
                         if toggle {
@@ -4375,7 +4475,7 @@ impl App {
                     }
                     return;
                 }
-                if self.cursor.x as f32 > PANEL_WIDTH {
+                if self.cursor.x as f32 > self.studio_sidebar_width() {
                     if self.mode == Mode::Edit && !self.modifiers.alt_key() {
                         if dy != 0.0 {
                             let step = self.one_pixel_step(state)
@@ -5321,6 +5421,10 @@ fn main() {
         mods_status: String::new(),
         mods_loaded: false,
         mods_confirm: None,
+        mods_sidebar_pinned: true,
+        mods_sidebar_peek: false,
+        studio_sidebar_pinned: true,
+        studio_sidebar_peek: false,
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();

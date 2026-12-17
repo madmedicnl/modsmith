@@ -407,6 +407,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 43: standaard Mods-lettergrootte 14 px)
 - Default `mods_font_px` verhoogd naar 14 px (meta 12 px); Ctrl+0 reset naar 14 px. `settings_version` 3; oude configs zonder versie of met oude 10/12px-default worden naar 14 px gemigreerd (14 px expliciet blijft staan). Docs/help/tests bijgewerkt.
 
+### Fase 4 — resultaten (deel 44: inklapbare/pinbare zijbalken in Mods en Studio)
+- Beide werkbladen hebben een pin-knop (`P`) rechtsboven in de zijbalk; default `pinned = true`. Losgepind (`pinned=false`) klapt de zijbalk in tot `SIDEBAR_COLLAPSED_W=16px`-strook; hover over de linkerrand zet `peek=true` en laat de zijbalk (en in Mods de modlijst) weer volledig verschijnen; muis voorbij de paneelbreedte klapt weer in. Pin-klik togglet en reset peek; statusregel meldt pinned/unpinned.
+- Studio: paneelbreedte, viewport-aspect/MVP, paint-/selectie-hit-tests, toolbuttons, slider/weights/edit-lijsten en pin-hit gebruiken nu dynamische `studio_sidebar_width()`; inhoud wordt alleen getekend wanneer expanded, anders een subtiele randstrook. Mods: dynamische `mods_sidebar_width()` voor profielpaneel, toolbar- en lijstposities, plus collapsed strook; pin-/profiel-hitboxes respecteren expanded state. Controls/help en docs bijgewerkt.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
