@@ -281,6 +281,415 @@ fn decode_bc3(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
+// BC7 partition sets and endpoint interpolation follow the BC7 specification
+// (see bcdec by Sergii Kudlai, MIT/Unlicense, for the reference table layout).
+const BC7_PARTITION_SETS_2: [[u8; 16]; 64] = [
+    [128,   0,   1,   1,   0,   0,   1,   1,   0,   0,   1,   1,   0,   0,   1, 129],
+    [128,   0,   0,   1,   0,   0,   0,   1,   0,   0,   0,   1,   0,   0,   0, 129],
+    [128,   1,   1,   1,   0,   1,   1,   1,   0,   1,   1,   1,   0,   1,   1, 129],
+    [128,   0,   0,   1,   0,   0,   1,   1,   0,   0,   1,   1,   0,   1,   1, 129],
+    [128,   0,   0,   0,   0,   0,   0,   1,   0,   0,   0,   1,   0,   0,   1, 129],
+    [128,   0,   1,   1,   0,   1,   1,   1,   0,   1,   1,   1,   1,   1,   1, 129],
+    [128,   0,   0,   1,   0,   0,   1,   1,   0,   1,   1,   1,   1,   1,   1, 129],
+    [128,   0,   0,   0,   0,   0,   0,   1,   0,   0,   1,   1,   0,   1,   1, 129],
+    [128,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,   0,   0,   1, 129],
+    [128,   0,   1,   1,   0,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1, 129],
+    [128,   0,   0,   0,   0,   0,   0,   1,   0,   1,   1,   1,   1,   1,   1, 129],
+    [128,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,   0,   1,   1, 129],
+    [128,   0,   0,   1,   0,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1, 129],
+    [128,   0,   0,   0,   0,   0,   0,   0,   1,   1,   1,   1,   1,   1,   1, 129],
+    [128,   0,   0,   0,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1, 129],
+    [128,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,   1,   1, 129],
+    [128,   0,   0,   0,   1,   0,   0,   0,   1,   1,   1,   0,   1,   1,   1, 129],
+    [128,   1, 129,   1,   0,   0,   0,   1,   0,   0,   0,   0,   0,   0,   0,   0],
+    [128,   0,   0,   0,   0,   0,   0,   0, 129,   0,   0,   0,   1,   1,   1,   0],
+    [128,   1, 129,   1,   0,   0,   1,   1,   0,   0,   0,   1,   0,   0,   0,   0],
+    [128,   0, 129,   1,   0,   0,   0,   1,   0,   0,   0,   0,   0,   0,   0,   0],
+    [128,   0,   0,   0,   1,   0,   0,   0, 129,   1,   0,   0,   1,   1,   1,   0],
+    [128,   0,   0,   0,   0,   0,   0,   0, 129,   0,   0,   0,   1,   1,   0,   0],
+    [128,   1,   1,   1,   0,   0,   1,   1,   0,   0,   1,   1,   0,   0,   0, 129],
+    [128,   0, 129,   1,   0,   0,   0,   1,   0,   0,   0,   1,   0,   0,   0,   0],
+    [128,   0,   0,   0,   1,   0,   0,   0, 129,   0,   0,   0,   1,   1,   0,   0],
+    [128,   1, 129,   0,   0,   1,   1,   0,   0,   1,   1,   0,   0,   1,   1,   0],
+    [128,   0, 129,   1,   0,   1,   1,   0,   0,   1,   1,   0,   1,   1,   0,   0],
+    [128,   0,   0,   1,   0,   1,   1,   1, 129,   1,   1,   0,   1,   0,   0,   0],
+    [128,   0,   0,   0,   1,   1,   1,   1, 129,   1,   1,   1,   0,   0,   0,   0],
+    [128,   1, 129,   1,   0,   0,   0,   1,   1,   0,   0,   0,   1,   1,   1,   0],
+    [128,   0, 129,   1,   1,   0,   0,   1,   1,   0,   0,   1,   1,   1,   0,   0],
+    [128,   1,   0,   1,   0,   1,   0,   1,   0,   1,   0,   1,   0,   1,   0, 129],
+    [128,   0,   0,   0,   1,   1,   1,   1,   0,   0,   0,   0,   1,   1,   1, 129],
+    [128,   1,   0,   1,   1,   0, 129,   0,   0,   1,   0,   1,   1,   0,   1,   0],
+    [128,   0,   1,   1,   0,   0,   1,   1, 129,   1,   0,   0,   1,   1,   0,   0],
+    [128,   0, 129,   1,   1,   1,   0,   0,   0,   0,   1,   1,   1,   1,   0,   0],
+    [128,   1,   0,   1,   0,   1,   0,   1, 129,   0,   1,   0,   1,   0,   1,   0],
+    [128,   1,   1,   0,   1,   0,   0,   1,   0,   1,   1,   0,   1,   0,   0, 129],
+    [128,   1,   0,   1,   1,   0,   1,   0,   1,   0,   1,   0,   0,   1,   0, 129],
+    [128,   1, 129,   1,   0,   0,   1,   1,   1,   1,   0,   0,   1,   1,   1,   0],
+    [128,   0,   0,   1,   0,   0,   1,   1, 129,   1,   0,   0,   1,   0,   0,   0],
+    [128,   0, 129,   1,   0,   0,   1,   0,   0,   1,   0,   0,   1,   1,   0,   0],
+    [128,   0, 129,   1,   1,   0,   1,   1,   1,   1,   0,   1,   1,   1,   0,   0],
+    [128,   1, 129,   0,   1,   0,   0,   1,   1,   0,   0,   1,   0,   1,   1,   0],
+    [128,   0,   1,   1,   1,   1,   0,   0,   1,   1,   0,   0,   0,   0,   1, 129],
+    [128,   1,   1,   0,   0,   1,   1,   0,   1,   0,   0,   1,   1,   0,   0, 129],
+    [128,   0,   0,   0,   0,   1, 129,   0,   0,   1,   1,   0,   0,   0,   0,   0],
+    [128,   1,   0,   0,   1,   1, 129,   0,   0,   1,   0,   0,   0,   0,   0,   0],
+    [128,   0, 129,   0,   0,   1,   1,   1,   0,   0,   1,   0,   0,   0,   0,   0],
+    [128,   0,   0,   0,   0,   0, 129,   0,   0,   1,   1,   1,   0,   0,   1,   0],
+    [128,   0,   0,   0,   0,   1,   0,   0, 129,   1,   1,   0,   0,   1,   0,   0],
+    [128,   1,   1,   0,   1,   1,   0,   0,   1,   0,   0,   1,   0,   0,   1, 129],
+    [128,   0,   1,   1,   0,   1,   1,   0,   1,   1,   0,   0,   1,   0,   0, 129],
+    [128,   1, 129,   0,   0,   0,   1,   1,   1,   0,   0,   1,   1,   1,   0,   0],
+    [128,   0, 129,   1,   1,   0,   0,   1,   1,   1,   0,   0,   0,   1,   1,   0],
+    [128,   1,   1,   0,   1,   1,   0,   0,   1,   1,   0,   0,   1,   0,   0, 129],
+    [128,   1,   1,   0,   0,   0,   1,   1,   0,   0,   1,   1,   1,   0,   0, 129],
+    [128,   1,   1,   1,   1,   1,   1,   0,   1,   0,   0,   0,   0,   0,   0, 129],
+    [128,   0,   0,   1,   1,   0,   0,   0,   1,   1,   1,   0,   0,   1,   1, 129],
+    [128,   0,   0,   0,   1,   1,   1,   1,   0,   0,   1,   1,   0,   0,   1, 129],
+    [128,   0, 129,   1,   0,   0,   1,   1,   1,   1,   1,   1,   0,   0,   0,   0],
+    [128,   0, 129,   0,   0,   0,   1,   0,   1,   1,   1,   0,   1,   1,   1,   0],
+    [128,   1,   0,   0,   0,   1,   0,   0,   0,   1,   1,   1,   0,   1,   1, 129],
+];
+
+const BC7_PARTITION_SETS_3: [[u8; 16]; 64] = [
+    [128,   0,   1, 129,   0,   0,   1,   1,   0,   2,   2,   1,   2,   2,   2, 130],
+    [128,   0,   0, 129,   0,   0,   1,   1, 130,   2,   1,   1,   2,   2,   2,   1],
+    [128,   0,   0,   0,   2,   0,   0,   1, 130,   2,   1,   1,   2,   2,   1, 129],
+    [128,   2,   2, 130,   0,   0,   2,   2,   0,   0,   1,   1,   0,   1,   1, 129],
+    [128,   0,   0,   0,   0,   0,   0,   0, 129,   1,   2,   2,   1,   1,   2, 130],
+    [128,   0,   1, 129,   0,   0,   1,   1,   0,   0,   2,   2,   0,   0,   2, 130],
+    [128,   0,   2, 130,   0,   0,   2,   2,   1,   1,   1,   1,   1,   1,   1, 129],
+    [128,   0,   1,   1,   0,   0,   1,   1, 130,   2,   1,   1,   2,   2,   1, 129],
+    [128,   0,   0,   0,   0,   0,   0,   0, 129,   1,   1,   1,   2,   2,   2, 130],
+    [128,   0,   0,   0,   1,   1,   1,   1, 129,   1,   1,   1,   2,   2,   2, 130],
+    [128,   0,   0,   0,   1,   1, 129,   1,   2,   2,   2,   2,   2,   2,   2, 130],
+    [128,   0,   1,   2,   0,   0, 129,   2,   0,   0,   1,   2,   0,   0,   1, 130],
+    [128,   1,   1,   2,   0,   1, 129,   2,   0,   1,   1,   2,   0,   1,   1, 130],
+    [128,   1,   2,   2,   0, 129,   2,   2,   0,   1,   2,   2,   0,   1,   2, 130],
+    [128,   0,   1, 129,   0,   1,   1,   2,   1,   1,   2,   2,   1,   2,   2, 130],
+    [128,   0,   1, 129,   2,   0,   0,   1, 130,   2,   0,   0,   2,   2,   2,   0],
+    [128,   0,   0, 129,   0,   0,   1,   1,   0,   1,   1,   2,   1,   1,   2, 130],
+    [128,   1,   1, 129,   0,   0,   1,   1, 130,   0,   0,   1,   2,   2,   0,   0],
+    [128,   0,   0,   0,   1,   1,   2,   2, 129,   1,   2,   2,   1,   1,   2, 130],
+    [128,   0,   2, 130,   0,   0,   2,   2,   0,   0,   2,   2,   1,   1,   1, 129],
+    [128,   1,   1, 129,   0,   1,   1,   1,   0,   2,   2,   2,   0,   2,   2, 130],
+    [128,   0,   0, 129,   0,   0,   0,   1, 130,   2,   2,   1,   2,   2,   2,   1],
+    [128,   0,   0,   0,   0,   0, 129,   1,   0,   1,   2,   2,   0,   1,   2, 130],
+    [128,   0,   0,   0,   1,   1,   0,   0, 130,   2, 129,   0,   2,   2,   1,   0],
+    [128,   1,   2, 130,   0, 129,   2,   2,   0,   0,   1,   1,   0,   0,   0,   0],
+    [128,   0,   1,   2,   0,   0,   1,   2, 129,   1,   2,   2,   2,   2,   2, 130],
+    [128,   1,   1,   0,   1,   2, 130,   1, 129,   2,   2,   1,   0,   1,   1,   0],
+    [128,   0,   0,   0,   0,   1, 129,   0,   1,   2, 130,   1,   1,   2,   2,   1],
+    [128,   0,   2,   2,   1,   1,   0,   2, 129,   1,   0,   2,   0,   0,   2, 130],
+    [128,   1,   1,   0,   0, 129,   1,   0,   2,   0,   0,   2,   2,   2,   2, 130],
+    [128,   0,   1,   1,   0,   1,   2,   2,   0,   1, 130,   2,   0,   0,   1, 129],
+    [128,   0,   0,   0,   2,   0,   0,   0, 130,   2,   1,   1,   2,   2,   2, 129],
+    [128,   0,   0,   0,   0,   0,   0,   2, 129,   1,   2,   2,   1,   2,   2, 130],
+    [128,   2,   2, 130,   0,   0,   2,   2,   0,   0,   1,   2,   0,   0,   1, 129],
+    [128,   0,   1, 129,   0,   0,   1,   2,   0,   0,   2,   2,   0,   2,   2, 130],
+    [128,   1,   2,   0,   0, 129,   2,   0,   0,   1, 130,   0,   0,   1,   2,   0],
+    [128,   0,   0,   0,   1,   1, 129,   1,   2,   2, 130,   2,   0,   0,   0,   0],
+    [128,   1,   2,   0,   1,   2,   0,   1, 130,   0, 129,   2,   0,   1,   2,   0],
+    [128,   1,   2,   0,   2,   0,   1,   2, 129, 130,   0,   1,   0,   1,   2,   0],
+    [128,   0,   1,   1,   2,   2,   0,   0,   1,   1, 130,   2,   0,   0,   1, 129],
+    [128,   0,   1,   1,   1,   1, 130,   2,   2,   2,   0,   0,   0,   0,   1, 129],
+    [128,   1,   0, 129,   0,   1,   0,   1,   2,   2,   2,   2,   2,   2,   2, 130],
+    [128,   0,   0,   0,   0,   0,   0,   0, 130,   1,   2,   1,   2,   1,   2, 129],
+    [128,   0,   2,   2,   1, 129,   2,   2,   0,   0,   2,   2,   1,   1,   2, 130],
+    [128,   0,   2, 130,   0,   0,   1,   1,   0,   0,   2,   2,   0,   0,   1, 129],
+    [128,   2,   2,   0,   1,   2, 130,   1,   0,   2,   2,   0,   1,   2,   2, 129],
+    [128,   1,   0,   1,   2,   2, 130,   2,   2,   2,   2,   2,   0,   1,   0, 129],
+    [128,   0,   0,   0,   2,   1,   2,   1, 130,   1,   2,   1,   2,   1,   2, 129],
+    [128,   1,   0, 129,   0,   1,   0,   1,   0,   1,   0,   1,   2,   2,   2, 130],
+    [128,   2,   2, 130,   0,   1,   1,   1,   0,   2,   2,   2,   0,   1,   1, 129],
+    [128,   0,   0,   2,   1, 129,   1,   2,   0,   0,   0,   2,   1,   1,   1, 130],
+    [128,   0,   0,   0,   2, 129,   1,   2,   2,   1,   1,   2,   2,   1,   1, 130],
+    [128,   2,   2,   2,   0, 129,   1,   1,   0,   1,   1,   1,   0,   2,   2, 130],
+    [128,   0,   0,   2,   1,   1,   1,   2, 129,   1,   1,   2,   0,   0,   0, 130],
+    [128,   1,   1,   0,   0, 129,   1,   0,   0,   1,   1,   0,   2,   2,   2, 130],
+    [128,   0,   0,   0,   0,   0,   0,   0,   2,   1, 129,   2,   2,   1,   1, 130],
+    [128,   1,   1,   0,   0, 129,   1,   0,   2,   2,   2,   2,   2,   2,   2, 130],
+    [128,   0,   2,   2,   0,   0,   1,   1,   0,   0, 129,   1,   0,   0,   2, 130],
+    [128,   0,   2,   2,   1,   1,   2,   2, 129,   1,   2,   2,   0,   0,   2, 130],
+    [128,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   2, 129,   1, 130],
+    [128,   0,   0, 130,   0,   0,   0,   1,   0,   0,   0,   2,   0,   0,   0, 129],
+    [128,   2,   2,   2,   1,   2,   2,   2,   0,   2,   2,   2, 129,   2,   2, 130],
+    [128,   1,   0, 129,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2,   2, 130],
+    [128,   1,   1, 129,   2,   0,   1,   1, 130,   2,   0,   1,   2,   2,   2,   0],
+];
+
+const BC7_WEIGHT2: [u32; 4] = [0, 21, 43, 64];
+const BC7_WEIGHT3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
+const BC7_WEIGHT4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+
+fn bc7_read_bits(bits: &mut u128, count: u32) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let mask = if count >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << count) - 1
+    };
+    let value = (*bits & mask) as u32;
+    *bits >>= count;
+    value
+}
+
+fn bc7_read_bit(bits: &mut u128) -> u32 {
+    let value = (*bits & 1) as u32;
+    *bits >>= 1;
+    value
+}
+
+fn bc7_expand(value: u32, precision: u32) -> u8 {
+    let shifted = value << (8 - precision);
+    let replicated = shifted | (shifted >> precision);
+    (replicated & 0xFF) as u8
+}
+
+fn bc7_interpolate(a: u8, b: u8, weights: &[u32], index: usize) -> u8 {
+    let weight = weights[index] as i32;
+    ((a as i32 * (64 - weight) + b as i32 * weight + 32) >> 6) as u8
+}
+
+fn decode_bc7_block(block: &[u8; 16]) -> [[u8; 4]; 16] {
+    let mut out = [[0u8; 4]; 16];
+    let mut bits = u128::from_le_bytes(*block);
+    let mut mode = 0u32;
+    while mode < 8 && bc7_read_bit(&mut bits) == 0 {
+        mode += 1;
+    }
+    if mode >= 8 {
+        return out;
+    }
+    let partition = if matches!(mode, 0 | 1 | 2 | 3 | 7) {
+        bc7_read_bits(&mut bits, if mode == 0 { 4 } else { 6 }) as usize
+    } else {
+        0
+    };
+    let num_partitions = match mode {
+        0 | 2 => 3usize,
+        1 | 3 | 7 => 2usize,
+        _ => 1usize,
+    };
+    let (rotation, index_selection) = if mode == 4 || mode == 5 {
+        let rotation = bc7_read_bits(&mut bits, 2);
+        let index_selection = if mode == 4 { bc7_read_bit(&mut bits) } else { 0 };
+        (rotation, index_selection)
+    } else {
+        (0, 0)
+    };
+    let rgb_bits = [4u32, 6, 5, 7, 5, 7, 7, 5][mode as usize];
+    let alpha_bits = [0u32, 0, 0, 0, 6, 8, 7, 5][mode as usize];
+    let has_pbits = matches!(mode, 0 | 1 | 3 | 6 | 7);
+    let num_endpoints = num_partitions * 2;
+    let mut endpoints = [[0u32; 4]; 6];
+    // BC7 stores endpoint components channel-major (all R values, then G, ...).
+    for channel in 0..3 {
+        for endpoint in endpoints.iter_mut().take(num_endpoints) {
+            endpoint[channel] = bc7_read_bits(&mut bits, rgb_bits);
+        }
+    }
+    if alpha_bits > 0 {
+        for endpoint in endpoints.iter_mut().take(num_endpoints) {
+            endpoint[3] = bc7_read_bits(&mut bits, alpha_bits);
+        }
+    }
+    if has_pbits {
+        for endpoint in endpoints.iter_mut().take(num_endpoints) {
+            for channel in endpoint.iter_mut() {
+                *channel <<= 1;
+            }
+        }
+        if mode == 1 {
+            let pbit0 = bc7_read_bit(&mut bits);
+            let pbit1 = bc7_read_bit(&mut bits);
+            for channel in 0..3 {
+                endpoints[0][channel] |= pbit0;
+                endpoints[1][channel] |= pbit0;
+                endpoints[2][channel] |= pbit1;
+                endpoints[3][channel] |= pbit1;
+            }
+        } else {
+            for endpoint in endpoints.iter_mut().take(num_endpoints) {
+                let pbit = bc7_read_bit(&mut bits);
+                for channel in endpoint.iter_mut() {
+                    *channel |= pbit;
+                }
+            }
+        }
+    }
+    let rgb_precision = rgb_bits + u32::from(has_pbits);
+    let alpha_precision = alpha_bits + u32::from(has_pbits);
+    for endpoint in endpoints.iter_mut().take(num_endpoints) {
+        for channel in &mut endpoint[..3] {
+            *channel = bc7_expand(*channel, rgb_precision) as u32;
+        }
+        endpoint[3] = if alpha_bits == 0 {
+            255
+        } else {
+            bc7_expand(endpoint[3], alpha_precision) as u32
+        };
+    }
+    let index_bits = match mode {
+        0 | 1 => 3u32,
+        6 => 4u32,
+        _ => 2u32,
+    };
+    let index_bits2 = match mode {
+        4 => 3u32,
+        5 => 2u32,
+        _ => 0u32,
+    };
+    let weights: &[u32] = match index_bits {
+        3 => &BC7_WEIGHT3,
+        4 => &BC7_WEIGHT4,
+        _ => &BC7_WEIGHT2,
+    };
+    let weights2: &[u32] = if index_bits2 == 2 {
+        &BC7_WEIGHT2
+    } else {
+        &BC7_WEIGHT3
+    };
+    let partition_value = |x: usize, y: usize| -> u8 {
+        if num_partitions == 1 {
+            if x == 0 && y == 0 { 128 } else { 0 }
+        } else {
+            let table = if num_partitions == 2 {
+                &BC7_PARTITION_SETS_2[partition.min(63)]
+            } else {
+                &BC7_PARTITION_SETS_3[partition.min(63)]
+            };
+            table[y * 4 + x]
+        }
+    };
+    let mut indices = [0u8; 16];
+    for y in 0..4 {
+        for x in 0..4 {
+            let part = partition_value(x, y);
+            let bits_to_read = if part & 0x80 != 0 {
+                index_bits - 1
+            } else {
+                index_bits
+            };
+            indices[y * 4 + x] = bc7_read_bits(&mut bits, bits_to_read) as u8;
+        }
+    }
+    for y in 0..4 {
+        for x in 0..4 {
+            let part = partition_value(x, y);
+            let subset = (part & 0x03) as usize;
+            let index = indices[y * 4 + x] as usize;
+            let ep0 = subset * 2;
+            let ep1 = ep0 + 1;
+            let mut rgba = if index_bits2 == 0 {
+                [
+                    bc7_interpolate(
+                        endpoints[ep0][0] as u8,
+                        endpoints[ep1][0] as u8,
+                        weights,
+                        index,
+                    ),
+                    bc7_interpolate(
+                        endpoints[ep0][1] as u8,
+                        endpoints[ep1][1] as u8,
+                        weights,
+                        index,
+                    ),
+                    bc7_interpolate(
+                        endpoints[ep0][2] as u8,
+                        endpoints[ep1][2] as u8,
+                        weights,
+                        index,
+                    ),
+                    bc7_interpolate(
+                        endpoints[ep0][3] as u8,
+                        endpoints[ep1][3] as u8,
+                        weights,
+                        index,
+                    ),
+                ]
+            } else {
+                let bits_for_alpha = if x == 0 && y == 0 {
+                    index_bits2 - 1
+                } else {
+                    index_bits2
+                };
+                let index2 = bc7_read_bits(&mut bits, bits_for_alpha) as usize;
+                let (color_weights, color_index, alpha_weights, alpha_index) =
+                    if index_selection == 0 {
+                        (weights, index, weights2, index2)
+                    } else {
+                        (weights2, index2, weights, index)
+                    };
+                [
+                    bc7_interpolate(
+                        endpoints[ep0][0] as u8,
+                        endpoints[ep1][0] as u8,
+                        color_weights,
+                        color_index,
+                    ),
+                    bc7_interpolate(
+                        endpoints[ep0][1] as u8,
+                        endpoints[ep1][1] as u8,
+                        color_weights,
+                        color_index,
+                    ),
+                    bc7_interpolate(
+                        endpoints[ep0][2] as u8,
+                        endpoints[ep1][2] as u8,
+                        color_weights,
+                        color_index,
+                    ),
+                    bc7_interpolate(
+                        endpoints[ep0][3] as u8,
+                        endpoints[ep1][3] as u8,
+                        alpha_weights,
+                        alpha_index,
+                    ),
+                ]
+            };
+            match rotation {
+                1 => rgba.swap(0, 3),
+                2 => rgba.swap(1, 3),
+                3 => rgba.swap(2, 3),
+                _ => {}
+            }
+            out[y * 4 + x] = rgba;
+        }
+    }
+    out
+}
+
+fn decode_bc7(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
+    let blocks_x = width.div_ceil(4);
+    let blocks_y = height.div_ceil(4);
+    let need = blocks_x * blocks_y * 16;
+    if data.len() < need {
+        return Err("truncated BC7 data".to_owned());
+    }
+    let mut out = vec![0u8; width * height * 4];
+    for by in 0..blocks_y {
+        for bx in 0..blocks_x {
+            let offset = (by * blocks_x + bx) * 16;
+            let block: [u8; 16] = data[offset..offset + 16].try_into().unwrap();
+            let pixels = decode_bc7_block(&block);
+            for py in 0..4 {
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    let y = by * 4 + py;
+                    if x >= width || y >= height {
+                        continue;
+                    }
+                    let pixel = pixels[py * 4 + px];
+                    put_pixel(&mut out, width, x, y, pixel);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn mask_component(value: u32, mask: u32) -> u8 {
     if mask == 0 {
         return 255;
@@ -351,6 +760,7 @@ pub fn decode_dds(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
             74 | 75 => b"BC2 ",
             80 | 81 => b"BC4 ",
             83 | 84 => b"BC5 ",
+            98 | 99 => b"BC7 ",
             _ => return Err(format!("unsupported DX10 DDS format {dxgi}")),
         };
         (mapped, 148usize)
@@ -367,6 +777,7 @@ pub fn decode_dds(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         b"BC3 " => decode_bc3(data, width, height)?,
         b"BC4 " | b"ATI1" => decode_bc4(data, width, height)?,
         b"BC5 " | b"BC5U" | b"ATI2" => decode_bc5(data, width, height)?,
+        b"BC7 " => decode_bc7(data, width, height)?,
         _ => {
             if pf_flags & 0x4 != 0 {
                 return Err(format!(
@@ -457,8 +868,83 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_fourcc() {
-        let mut bytes = dds_header(4, 4, b"BC7 ", 0, 0, 0, 0);
+        let mut bytes = dds_header(4, 4, b"BC6H", 0, 0, 0, 0);
         bytes.extend_from_slice(&[0u8; 16]);
         assert!(decode_dds(&bytes).is_err());
+    }
+
+    fn dx10_header(width: u32, height: u32, dxgi: u32) -> Vec<u8> {
+        let mut bytes = dds_header(width, height, b"DX10", 0, 0, 0, 0);
+        let mut dx10 = vec![0u8; 20];
+        dx10[0..4].copy_from_slice(&dxgi.to_le_bytes());
+        dx10[4..8].copy_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&dx10);
+        bytes
+    }
+
+    fn bc7_mode6_solid_white_block() -> [u8; 16] {
+        let mut data = [0u8; 16];
+        let mut bit_pos = 0usize;
+        let mut write_bits = |value: u32, count: u32| {
+            for bit in 0..count {
+                if (value >> bit) & 1 != 0 {
+                    data[bit_pos / 8] |= 1 << (bit_pos % 8);
+                }
+                bit_pos += 1;
+            }
+        };
+        write_bits(0b1000000, 7); // mode 6
+        for _ in 0..3 {
+            write_bits(127, 7); // endpoint 0 RGB white
+            write_bits(0, 7); // endpoint 1 RGB black
+        }
+        write_bits(127, 7); // endpoint 0 alpha
+        write_bits(0, 7); // endpoint 1 alpha
+        write_bits(1, 1); // endpoint 0 p-bit
+        write_bits(0, 1); // endpoint 1 p-bit
+        write_bits(0, 3); // anchor pixel (0,0) has 3 index bits
+        for _ in 1..16 {
+            write_bits(0, 4); // remaining pixels pick endpoint 0
+        }
+        data
+    }
+
+    #[test]
+    fn decodes_bc7_mode6_dx10_block() {
+        let mut bytes = dx10_header(4, 4, 98);
+        bytes.extend_from_slice(&bc7_mode6_solid_white_block());
+        let (w, h, rgba) = decode_dds(&bytes).unwrap();
+        assert_eq!((w, h), (4, 4));
+        for pixel in rgba.as_chunks::<4>().0 {
+            assert_eq!(pixel, &[255, 255, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn decodes_real_bc7_dds_if_available() {
+        // Optional smoke test against an installed local BC7 texture.
+        let Some(home) = std::env::var("HOME").ok() else {
+            return;
+        };
+        let candidates = [
+            format!(
+                "{home}/Games/mod-organizer-2-fallout4-2026-11/mods/Transfer Settlements - Shareable Settlement Blueprints/textures/TransferSettlements/Effects/Gradients/PurpleHighlightGrad.dds"
+            ),
+            format!(
+                "{home}/Games/mod-organizer-2-fallout4-2026-11/mods/Transfer Settlements - Shareable Settlement Blueprints/textures/TransferSettlements/Effects/BlueprintGrid01Tile.dds"
+            ),
+        ];
+        let Some(path) = candidates
+            .iter()
+            .map(std::path::PathBuf::from)
+            .find(|path| path.is_file())
+        else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let (width, height, rgba) = decode_dds(&bytes).unwrap();
+        assert!(width > 0 && height > 0);
+        assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        assert!(rgba.iter().any(|byte| *byte != 0));
     }
 }

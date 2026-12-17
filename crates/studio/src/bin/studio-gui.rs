@@ -650,6 +650,7 @@ enum MaterialFocus {
     Filter,
     Library,
     InstallToggle,
+    WorkbenchToggle,
     Apply,
     Cancel,
 }
@@ -683,6 +684,7 @@ struct MaterialSwapDialog {
     focus: MaterialFocus,
     install_profile: Option<String>,
     enable_in_profile: bool,
+    workbench_mode: bool,
     message: String,
     resolver: Option<AssetResolver>,
     library_swatches: HashMap<String, Vec<[u8; 3]>>,
@@ -704,6 +706,7 @@ struct MaterialDialogLayout {
     slots_rows: usize,
     library_rows: usize,
     toggle_rect: (f32, f32, f32, f32),
+    workbench_rect: (f32, f32, f32, f32),
     apply_rect: (f32, f32, f32, f32),
     cancel_rect: (f32, f32, f32, f32),
 }
@@ -745,8 +748,9 @@ fn material_dialog_layout(state_width: f32, state_height: f32) -> MaterialDialog
     let apply_w = 164.0;
     let cancel_rect = (x + width - cancel_w, button_y, cancel_w, 26.0);
     let apply_rect = (cancel_rect.0 - 8.0 - apply_w, button_y, apply_w, 26.0);
-    let toggle_w = (apply_rect.0 - x - 8.0).clamp(80.0, 360.0);
-    let toggle_rect = (x, button_y, toggle_w, 26.0);
+    let half_w = ((apply_rect.0 - x - 16.0) / 2.0).max(60.0);
+    let toggle_rect = (x, button_y, half_w, 26.0);
+    let workbench_rect = (x + half_w + 8.0, button_y, (half_w - 8.0).max(56.0), 26.0);
     MaterialDialogLayout {
         x,
         width,
@@ -757,6 +761,7 @@ fn material_dialog_layout(state_width: f32, state_height: f32) -> MaterialDialog
         slots_rows,
         library_rows,
         toggle_rect,
+        workbench_rect,
         apply_rect,
         cancel_rect,
     }
@@ -3471,7 +3476,8 @@ impl App {
             "  Ctrl+Shift+C Convert to Body: 84 CBBE sliders -> CBBE Body Physics/3BBB (exact + normalized + --map aliases),".to_owned(),
             "    warnings for skipped/unmapped sliders, or Conform current outfit to target body; Fusion Girl/Atomic Girl not supported.".to_owned(),
             "  Materials tab: pick a slot (1), filter/pick a .bgsm/.bgem material (2); click = assign + live 3D preview,".to_owned(),
-            "    Enter on APPLY & INSTALL packages swapped NIF + material + textures as a new mod; Esc/CLEAR clears assignments.".to_owned(),
+            "    toggle Workbench skin for a dynamic MSWP/OMOD plugin + craftable item (Armor Workbench slot) instead of static NIF rewrite;".to_owned(),
+            "    Enter on APPLY & INSTALL packages swapped NIF / MSWP plugin + material + textures as a new mod; Esc/CLEAR clears assignments.".to_owned(),
             "    Open it from Studio File > Material Swap... (Ctrl+M), or select a mod in Mods and click Materials...;".to_owned(),
             "    the swap runs in its own tab with its own preview and does not change the Studio preview.".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures, alpha cutout)".to_owned(),
@@ -4352,6 +4358,7 @@ impl App {
             focus: MaterialFocus::Slots,
             enable_in_profile: install_profile.is_some(),
             install_profile,
+            workbench_mode: false,
             message: String::new(),
             resolver,
             library_swatches: HashMap::new(),
@@ -4410,7 +4417,7 @@ impl App {
                 }
                 if index.is_none() && dialog.message.is_empty() {
                     dialog.message = format!(
-                        "preview texture for '{}' unavailable (BC7/missing); swatch shown",
+                        "preview texture for '{}' unavailable (missing/unsupported); swatch shown",
                         entry.name
                     );
                 }
@@ -4751,15 +4758,20 @@ impl App {
                 .map(|entry| entry.name.clone())
                 .unwrap_or_else(|| "Material".to_owned());
             let base = dialog.mod_base_name.trim();
+            let workbench_mode = dialog.workbench_mode;
             let mut mod_name = if base.is_empty() {
-                format!("{first_name} Swap")
+                format!("{first_name} {}", if workbench_mode { "Workbench Skin" } else { "Swap" })
             } else {
                 format!("{base} - {first_name}")
             };
             if entries.len() > 1 {
                 mod_name.push_str(&format!(" +{}", entries.len() - 1));
             }
-            mod_name.push_str(" Swap");
+            if workbench_mode {
+                mod_name.push_str(" Workbench Skin");
+            } else {
+                mod_name.push_str(" Swap");
+            }
             if mod_name.chars().count() > 80 {
                 mod_name = mod_name.chars().take(80).collect();
             }
@@ -4773,27 +4785,58 @@ impl App {
             ));
             std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
             let zip_path = temp_dir.join("material-swap.zip");
-            let mut targets = vec![materials::MaterialSwapTarget {
-                source_nif: dialog.target_nif.clone(),
-                mesh_path: dialog.mesh_path.clone(),
-            }];
-            targets.extend(dialog.extra_targets.iter().cloned());
-            let build = materials::build_material_swap_zip_multi(
-                &zip_path,
-                &targets,
-                &assignments,
-                &entries,
-                resolver,
-                true,
-            )
-            .map_err(|error| error.to_string());
-            let build = match build {
-                Ok(build) => build,
-                Err(error) => {
-                    let _ = std::fs::remove_dir_all(&temp_dir);
-                    return Err(error);
+            let mut workbench_build: Option<materials::WorkbenchSwapBuildReport> = None;
+            let mut static_build: Option<materials::MaterialSwapBuildReport> = None;
+            if workbench_mode {
+                let item_name = if base.is_empty() {
+                    format!("{first_name} Workbench Outfit")
+                } else {
+                    format!("{base} ({first_name})")
+                };
+                let item_name: String = item_name.chars().take(64).collect();
+                let skin_name: String = first_name.chars().take(64).collect();
+                let mut spec = materials::WorkbenchSwapSpec::new(item_name.clone(), skin_name.clone());
+                spec.attach_point_label = "Appearance".to_owned();
+                spec.description = Some(format!(
+                    "Dynamic Workbench material-swap skin for {first_name}"
+                ));
+                match materials::build_material_swap_workbench_zip(
+                    &zip_path,
+                    &dialog.target_nif,
+                    &dialog.mesh_path,
+                    &assignments,
+                    &entries,
+                    resolver,
+                    true,
+                    &spec,
+                ) {
+                    Ok(build) => workbench_build = Some(build),
+                    Err(error) => {
+                        let _ = std::fs::remove_dir_all(&temp_dir);
+                        return Err(error.to_string());
+                    }
                 }
-            };
+            } else {
+                let mut targets = vec![materials::MaterialSwapTarget {
+                    source_nif: dialog.target_nif.clone(),
+                    mesh_path: dialog.mesh_path.clone(),
+                }];
+                targets.extend(dialog.extra_targets.iter().cloned());
+                match materials::build_material_swap_zip_multi(
+                    &zip_path,
+                    &targets,
+                    &assignments,
+                    &entries,
+                    resolver,
+                    true,
+                ) {
+                    Ok(build) => static_build = Some(build),
+                    Err(error) => {
+                        let _ = std::fs::remove_dir_all(&temp_dir);
+                        return Err(error.to_string());
+                    }
+                }
+            }
             let store = match Store::open_default() {
                 Ok(store) => store,
                 Err(error) => {
@@ -4844,26 +4887,53 @@ impl App {
                 enabled_note = format!(", enabled in '{profile_name}'");
             }
             let _ = std::fs::remove_dir_all(&temp_dir);
-            let missing_note = if build.missing_textures.is_empty() {
-                String::new()
-            } else {
+            let message = if let Some(build) = workbench_build {
+                let missing_note = if build.missing_textures.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; {} texture(s) missing (not bundled)",
+                        build.missing_textures.len()
+                    )
+                };
+                let skin = build.plugin.workbench_skin.as_ref();
                 format!(
-                    "; {} texture(s) missing (not bundled)",
-                    build.missing_textures.len()
+                    "workbench skin: installed mod {} '{}' (plugin {}, {} substitution(s), {} material(s), {} texture(s){}){}; craft '{}' at a chemistry station, then apply '{}' at the Armor Workbench (slot '{}'); keep the source NIF mod enabled",
+                    record.id,
+                    record.name,
+                    build.plugin_file,
+                    build.substitutions.len(),
+                    build.materials.len(),
+                    build.textures.len(),
+                    missing_note,
+                    enabled_note,
+                    build.plugin.full_name,
+                    skin.map(|skin| skin.skin_name.as_str()).unwrap_or("Skin"),
+                    skin.map(|skin| skin.attach_point_label.as_str()).unwrap_or("Appearance")
+                )
+            } else {
+                let build = static_build.ok_or_else(|| "material swap produced no build report".to_owned())?;
+                let missing_note = if build.missing_textures.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; {} texture(s) missing (not bundled)",
+                        build.missing_textures.len()
+                    )
+                };
+                let swapped_shapes: usize = build.swaps.iter().map(|swap| swap.swapped.len()).sum();
+                format!(
+                    "material swap: installed mod {} '{}' ({} NIF(s), {} shape(s), {} material(s), {} texture(s){}){}",
+                    record.id,
+                    record.name,
+                    build.mesh_paths.len(),
+                    swapped_shapes,
+                    build.materials.len(),
+                    build.textures.len(),
+                    missing_note,
+                    enabled_note
                 )
             };
-            let swapped_shapes: usize = build.swaps.iter().map(|swap| swap.swapped.len()).sum();
-            let message = format!(
-                "material swap: installed mod {} '{}' ({} NIF(s), {} shape(s), {} material(s), {} texture(s){}){}",
-                record.id,
-                record.name,
-                build.mesh_paths.len(),
-                swapped_shapes,
-                build.materials.len(),
-                build.textures.len(),
-                missing_note,
-                enabled_note
-            );
             Ok((message, true))
         })();
         match result {
@@ -4932,6 +5002,9 @@ impl App {
                     dialog.enable_in_profile = !dialog.enable_in_profile;
                 }
                 dialog.focus = MaterialFocus::InstallToggle;
+            } else if in_rect(layout.workbench_rect) {
+                dialog.workbench_mode = !dialog.workbench_mode;
+                dialog.focus = MaterialFocus::WorkbenchToggle;
             } else if in_rect(layout.apply_rect) {
                 dialog.focus = MaterialFocus::Apply;
                 apply = true;
@@ -4960,7 +5033,8 @@ impl App {
                 MaterialFocus::Slots => MaterialFocus::Filter,
                 MaterialFocus::Filter => MaterialFocus::Library,
                 MaterialFocus::Library => MaterialFocus::InstallToggle,
-                MaterialFocus::InstallToggle => MaterialFocus::Apply,
+                MaterialFocus::InstallToggle => MaterialFocus::WorkbenchToggle,
+                MaterialFocus::WorkbenchToggle => MaterialFocus::Apply,
                 MaterialFocus::Apply => MaterialFocus::Cancel,
                 MaterialFocus::Cancel => MaterialFocus::Slots,
             };
@@ -4983,6 +5057,9 @@ impl App {
                             dialog.enable_in_profile = !dialog.enable_in_profile;
                         }
                     }
+                    MaterialFocus::WorkbenchToggle => {
+                        dialog.workbench_mode = !dialog.workbench_mode;
+                    }
                     MaterialFocus::Apply => apply = true,
                     MaterialFocus::Cancel => cancel = true,
                 },
@@ -5004,7 +5081,10 @@ impl App {
                             dialog.library_scroll = position;
                         }
                     }
-                    MaterialFocus::InstallToggle | MaterialFocus::Apply | MaterialFocus::Cancel => {
+                    MaterialFocus::InstallToggle
+                    | MaterialFocus::WorkbenchToggle
+                    | MaterialFocus::Apply
+                    | MaterialFocus::Cancel => {
                         dialog.focus = next_focus(dialog.focus);
                     }
                     _ => {}
@@ -5029,14 +5109,19 @@ impl App {
                             dialog.library_scroll = position + 1 - layout.library_rows;
                         }
                     }
-                    MaterialFocus::InstallToggle | MaterialFocus::Apply | MaterialFocus::Cancel => {
+                    MaterialFocus::InstallToggle
+                    | MaterialFocus::WorkbenchToggle
+                    | MaterialFocus::Apply
+                    | MaterialFocus::Cancel => {
                         dialog.focus = next_focus(dialog.focus);
                     }
                     _ => {}
                 },
                 Key::Named(NamedKey::ArrowLeft) => match dialog.focus {
                     MaterialFocus::Library => dialog.focus = MaterialFocus::Slots,
-                    MaterialFocus::InstallToggle => dialog.focus = next_focus(dialog.focus),
+                    MaterialFocus::InstallToggle | MaterialFocus::WorkbenchToggle => {
+                        dialog.focus = next_focus(dialog.focus)
+                    }
                     MaterialFocus::Apply | MaterialFocus::Cancel => {
                         dialog.focus = next_focus(dialog.focus);
                     }
@@ -5044,7 +5129,9 @@ impl App {
                 },
                 Key::Named(NamedKey::ArrowRight) => match dialog.focus {
                     MaterialFocus::Slots => dialog.focus = MaterialFocus::Library,
-                    MaterialFocus::InstallToggle => dialog.focus = next_focus(dialog.focus),
+                    MaterialFocus::InstallToggle | MaterialFocus::WorkbenchToggle => {
+                        dialog.focus = next_focus(dialog.focus)
+                    }
                     MaterialFocus::Apply | MaterialFocus::Cancel => {
                         dialog.focus = next_focus(dialog.focus);
                     }
@@ -5055,22 +5142,25 @@ impl App {
                     refresh_material_filter(dialog);
                     dialog.message.clear();
                 }
-                Key::Named(NamedKey::Space)
-                    if dialog.focus == MaterialFocus::InstallToggle
-                        && dialog.install_profile.is_some() =>
-                {
-                    dialog.enable_in_profile = !dialog.enable_in_profile;
+                Key::Named(NamedKey::Space) if dialog.focus == MaterialFocus::InstallToggle => {
+                    if dialog.install_profile.is_some() {
+                        dialog.enable_in_profile = !dialog.enable_in_profile;
+                    }
+                }
+                Key::Named(NamedKey::Space) if dialog.focus == MaterialFocus::WorkbenchToggle => {
+                    dialog.workbench_mode = !dialog.workbench_mode;
                 }
                 Key::Character(text) if plain => {
                     if dialog.focus == MaterialFocus::Filter {
                         dialog.filter.push_str(text);
                         refresh_material_filter(dialog);
                         dialog.message.clear();
-                    } else if dialog.focus == MaterialFocus::InstallToggle
-                        && text == " "
-                        && dialog.install_profile.is_some()
-                    {
-                        dialog.enable_in_profile = !dialog.enable_in_profile;
+                    } else if dialog.focus == MaterialFocus::InstallToggle && text == " " {
+                        if dialog.install_profile.is_some() {
+                            dialog.enable_in_profile = !dialog.enable_in_profile;
+                        }
+                    } else if dialog.focus == MaterialFocus::WorkbenchToggle && text == " " {
+                        dialog.workbench_mode = !dialog.workbench_mode;
                     }
                 }
                 _ => {}
@@ -11167,18 +11257,24 @@ impl App {
             .iter()
             .filter(|slot| slot.replacement.is_some())
             .count();
+        let mode_text = if dialog.workbench_mode {
+            "workbench skin (MSWP/OMOD plugin)"
+        } else {
+            "static NIF swap"
+        };
         let summary = format!(
-            "New mod: '{}'  |  category: {}  |  slots: {}/{} assigned",
+            "New mod: '{}'  |  {}  |  category: {}  |  slots: {}/{} assigned",
             dialog.mod_base_name,
+            mode_text,
             dialog.category,
             assigned_count,
             dialog.slots.len()
         );
         ui.text(
-            &fit(&summary, layout.width, 0.84),
+            &fit(&summary, layout.width, 0.82),
             layout.x,
             state.height - 55.0,
-            0.84,
+            0.82,
             [0.62, 0.72, 0.82],
             screen,
         );
@@ -11198,17 +11294,49 @@ impl App {
             screen,
         );
         let toggle_text = match (&dialog.install_profile, dialog.enable_in_profile) {
-            (Some(profile), true) => format!("[x] Install & enable in profile: {profile}"),
-            (Some(profile), false) => format!("[ ] Install mod only (do not enable in {profile})"),
-            (None, _) => "Install mod only (no FO4 profile to enable)".to_owned(),
+            (Some(profile), true) => format!("[x] Enable in {profile}"),
+            (Some(profile), false) => format!("[ ] Install only (not in {profile})"),
+            (None, _) => "Install only (no FO4 profile)".to_owned(),
         };
         ui.text(
-            &fit(&toggle_text, tw - 14.0, 0.86),
+            &fit(&toggle_text, tw - 14.0, 0.82),
             tx + 7.0,
             ty + 6.0,
-            0.86,
+            0.82,
             if dialog.enable_in_profile {
                 [0.76, 0.94, 0.80]
+            } else {
+                [0.66, 0.72, 0.78]
+            },
+            screen,
+        );
+        let (wx, wy, ww, wh) = layout.workbench_rect;
+        ui.rect(
+            wx,
+            wy,
+            ww,
+            wh,
+            if dialog.focus == MaterialFocus::WorkbenchToggle {
+                [0.24, 0.30, 0.30]
+            } else if dialog.workbench_mode {
+                [0.20, 0.30, 0.18]
+            } else {
+                [0.11, 0.13, 0.17]
+            },
+            screen,
+        );
+        let workbench_text = if dialog.workbench_mode {
+            "[x] Workbench skin"
+        } else {
+            "[ ] Static NIF / Workbench skin"
+        };
+        ui.text(
+            &fit(workbench_text, ww - 14.0, 0.82),
+            wx + 7.0,
+            wy + 6.0,
+            0.82,
+            if dialog.workbench_mode {
+                [0.86, 0.92, 0.62]
             } else {
                 [0.66, 0.72, 0.78]
             },
@@ -15966,7 +16094,8 @@ mod tests {
             assert!(layout.preview_rect.1 + layout.preview_rect.3 <= height);
             assert!(layout.slots_rect.1 >= layout.preview_rect.1 + layout.preview_rect.3);
             assert!(layout.filter_rect.0 >= layout.preview_rect.0 + layout.preview_rect.2);
-            assert!(layout.apply_rect.0 >= layout.toggle_rect.0 + layout.toggle_rect.2 - 0.01);
+            assert!(layout.workbench_rect.0 >= layout.toggle_rect.0 + layout.toggle_rect.2 - 0.01);
+            assert!(layout.apply_rect.0 >= layout.workbench_rect.0 + layout.workbench_rect.2 - 0.01);
             assert!(layout.cancel_rect.0 + layout.cancel_rect.2 <= layout.x + layout.width);
             assert!(layout.apply_rect.1 + layout.apply_rect.3 <= height);
         }

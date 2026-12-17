@@ -390,6 +390,29 @@ pub fn normalize_armor_model_path(input: &str) -> Result<String, StudioError> {
     Ok(normalized.replace('/', "\\"))
 }
 
+fn normalize_material_swap_path(raw: &str) -> Result<String, StudioError> {
+    let normalized = crate::materials::normalize_material_data_path(raw)
+        .ok_or_else(|| StudioError::Invalid(format!("invalid material path '{raw}'")))?;
+    let relative = normalized
+        .strip_prefix("Materials/")
+        .unwrap_or(normalized.as_str())
+        .trim_matches('/');
+    if relative.is_empty()
+        || relative.split('/').any(|part| part == ".." || part == "." || part.is_empty())
+    {
+        return Err(StudioError::Invalid(format!(
+            "invalid material swap path '{raw}'"
+        )));
+    }
+    let lower = relative.to_ascii_lowercase();
+    if !(lower.ends_with(".bgsm") || lower.ends_with(".bgem")) {
+        return Err(StudioError::Invalid(format!(
+            "material swap paths must end with .bgsm or .bgem: {raw}"
+        )));
+    }
+    Ok(relative.replace('/', "\\"))
+}
+
 fn sanitize_editor_fragment(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.chars() {
@@ -437,6 +460,43 @@ fn validate_editor_root(editor_id: &str) -> Result<String, StudioError> {
     Ok(editor_id.to_owned())
 }
 
+/// One material substitution in an `MSWP` record. Paths are Data-relative
+/// (with or without a leading `Materials/` segment).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialSwapSubstitution {
+    pub original: String,
+    pub replacement: String,
+}
+
+/// Optional dynamic Workbench skin data: adds an `MSWP`, an armor `OMOD`
+/// (`pwMaterialSwaps` ADD), attach-point / mod-association keywords and a
+/// workbench recipe for the OMOD. The item's base NIF is left untouched; the
+/// swap is applied at the Armor Workbench.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchSkinSpec {
+    /// Display name of the workbench modification (OMOD FULL).
+    pub skin_name: String,
+    /// Attach-point label/category shown at the Armor Workbench.
+    pub attach_point_label: String,
+    pub substitutions: Vec<MaterialSwapSubstitution>,
+    /// Optional Armor Workbench recipe components; empty = free appearance slot.
+    #[serde(default)]
+    pub recipe_components: Vec<RecipeComponent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchSkinReport {
+    pub skin_name: String,
+    pub attach_point_label: String,
+    pub attach_point_keyword_form_id: u32,
+    pub mod_association_keyword_form_id: u32,
+    pub mswp_form_id: u32,
+    pub omod_form_id: u32,
+    pub omod_recipe_form_id: u32,
+    pub substitutions: Vec<MaterialSwapSubstitution>,
+    pub components: Vec<RecipeComponent>,
+}
+
 /// Specification for a standalone Fallout 4 craftable clothing plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClothingPluginSpec {
@@ -466,6 +526,9 @@ pub struct ClothingPluginSpec {
     pub light: bool,
     pub author: Option<String>,
     pub description: Option<String>,
+    /// Optional dynamic Armor Workbench material-swap slot (MSWP/OMOD plugin records).
+    #[serde(default)]
+    pub workbench_skin: Option<WorkbenchSkinSpec>,
 }
 
 impl ClothingPluginSpec {
@@ -485,6 +548,7 @@ impl ClothingPluginSpec {
             light: true,
             author: Some("ModSmith".to_owned()),
             description: None,
+            workbench_skin: None,
         }
     }
 }
@@ -512,6 +576,8 @@ pub struct ClothingPluginReport {
     pub components: Vec<RecipeComponent>,
     pub record_signatures: BTreeMap<String, usize>,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench_skin: Option<WorkbenchSkinReport>,
 }
 
 /// Minimal 20-byte FO4 model texture-data block used by ARMO/ARMA subrecords
@@ -587,12 +653,77 @@ pub fn write_clothing_plugin(
         spec.components.clone()
     };
 
+    // Validate/normalize optional Workbench skin data before writing records.
+    let workbench_prepared: Option<(String, String, Vec<MaterialSwapSubstitution>, Vec<RecipeComponent>)> =
+        if let Some(workbench) = spec.workbench_skin.as_ref() {
+            let skin_name = workbench.skin_name.trim();
+            if skin_name.is_empty() {
+                return Err(StudioError::Invalid(
+                    "workbench skin name is empty".to_owned(),
+                ));
+            }
+            let attach_label = workbench.attach_point_label.trim();
+            let attach_label = if attach_label.is_empty() {
+                "Appearance"
+            } else {
+                attach_label
+            };
+            if workbench.substitutions.is_empty() {
+                return Err(StudioError::Invalid(
+                    "workbench skin needs at least one material substitution".to_owned(),
+                ));
+            }
+            let mut substitutions: Vec<MaterialSwapSubstitution> = Vec::new();
+            for pair in &workbench.substitutions {
+                let original = normalize_material_swap_path(&pair.original)?;
+                let replacement = normalize_material_swap_path(&pair.replacement)?;
+                if original.eq_ignore_ascii_case(&replacement) {
+                    continue;
+                }
+                if !substitutions.iter().any(|existing| {
+                    existing.original.eq_ignore_ascii_case(&original)
+                        && existing.replacement.eq_ignore_ascii_case(&replacement)
+                }) {
+                    substitutions.push(MaterialSwapSubstitution {
+                        original,
+                        replacement,
+                    });
+                }
+            }
+            if substitutions.is_empty() {
+                return Err(StudioError::Invalid(
+                    "workbench skin has no effective material substitutions (original equals replacement)"
+                        .to_owned(),
+                ));
+            }
+            for component in &workbench.recipe_components {
+                if component.count == 0 {
+                    return Err(StudioError::Invalid(
+                        "workbench recipe component count must be at least 1".to_owned(),
+                    ));
+                }
+            }
+            Some((
+                skin_name.to_owned(),
+                attach_label.to_owned(),
+                substitutions,
+                workbench.recipe_components.clone(),
+            ))
+        } else {
+            None
+        };
+
     // Light-master object IDs live in 0x0100_0800..=0x0100_0FFF (one master:
     // Fallout4.esm, own mod index = 1). Regular ESPs use the same own index.
     const FID_CATEGORY: u32 = 0x0100_0800;
     const FID_ARMA: u32 = 0x0100_0801;
     const FID_ARMO: u32 = 0x0100_0802;
     const FID_COBJ: u32 = 0x0100_0803;
+    const FID_MSWP: u32 = 0x0100_0804;
+    const FID_AP_KW: u32 = 0x0100_0805;
+    const FID_MA_KW: u32 = 0x0100_0806;
+    const FID_OMOD: u32 = 0x0100_0807;
+    const FID_OMOD_COBJ: u32 = 0x0100_0808;
     const HUMAN_RACE: u32 = 0x0001_3746;
     const TRANS_ARMOR_TEMPLATE: u32 = 0x0001_9039; // xTranArmor
     const INNR_CLOTHES: u32 = 0x0020_DE44; // dn_Clothes
@@ -623,6 +754,15 @@ pub fn write_clothing_plugin(
         arma = arma.field(&sig, data).field(b"MO5T", fo4_model_extra_data());
     }
 
+    let mut armo_keywords: Vec<u32> = ARMOR_KEYWORDS.to_vec();
+    if workbench_prepared.is_some() {
+        armo_keywords.push(FID_MA_KW);
+    }
+    let armo_attach_keywords: Vec<u32> = if workbench_prepared.is_some() {
+        vec![FID_AP_KW]
+    } else {
+        ATTACH_KEYWORDS.to_vec()
+    };
     let mut armo = Record::new(b"ARMO", FID_ARMO);
     let (sig, data) = zstring_field(b"EDID", &edid_armo, "armor editor ID")?;
     armo = armo.field(&sig, data);
@@ -634,9 +774,9 @@ pub fn write_clothing_plugin(
     armo = armo.field(&sig, data).field(b"MO2T", fo4_model_extra_data());
     armo = armo.field(b"BOD2", spec.slot_mask.to_le_bytes());
     armo = armo.field(b"RNAM", HUMAN_RACE.to_le_bytes());
-    armo = armo.field(b"KSIZ", (ARMOR_KEYWORDS.len() as u32).to_le_bytes());
-    let mut kwda = Vec::with_capacity(ARMOR_KEYWORDS.len() * 4);
-    for keyword in ARMOR_KEYWORDS {
+    armo = armo.field(b"KSIZ", (armo_keywords.len() as u32).to_le_bytes());
+    let mut kwda = Vec::with_capacity(armo_keywords.len() * 4);
+    for keyword in &armo_keywords {
         kwda.extend_from_slice(&keyword.to_le_bytes());
     }
     armo = armo.field(b"KWDA", kwda);
@@ -650,8 +790,8 @@ pub fn write_clothing_plugin(
     item_data.extend_from_slice(&0u32.to_le_bytes());
     armo = armo.field(b"DATA", item_data);
     armo = armo.field(b"FNAM", [0u8; 8]);
-    let mut appr = Vec::with_capacity(ATTACH_KEYWORDS.len() * 4);
-    for keyword in ATTACH_KEYWORDS {
+    let mut appr = Vec::with_capacity(armo_attach_keywords.len() * 4);
+    for keyword in &armo_attach_keywords {
         appr.extend_from_slice(&keyword.to_le_bytes());
     }
     armo = armo.field(b"APPR", appr);
@@ -684,11 +824,104 @@ pub fn write_clothing_plugin(
     let (sig, data) = zstring_field(b"FULL", category_name, "recipe category name")?;
     kywd = kywd.field(&sig, data);
 
+    let mut workbench_groups: Vec<Group> = Vec::new();
+    let mut workbench_report: Option<WorkbenchSkinReport> = None;
+    let mut kywd_group = Group::top(b"KYWD").record(kywd);
+    let mut cobj_group = Group::top(b"COBJ").record(cobj);
+    if let Some((skin_name, attach_label, substitutions, skin_components)) = workbench_prepared {
+        // MSWP: original -> replacement material pairs (paths relative to Data\Materials).
+        let mut mswp = Record::new(b"MSWP", FID_MSWP);
+        let (sig, data) = zstring_field(b"EDID", &format!("{editor_root}_MSWP"), "MSWP editor ID")?;
+        mswp = mswp.field(&sig, data);
+        for pair in &substitutions {
+            let (sig, data) = zstring_field(b"BNAM", &pair.original, "MSWP original material")?;
+            mswp = mswp.field(&sig, data);
+            let (sig, data) = zstring_field(b"SNAM", &pair.replacement, "MSWP replacement material")?;
+            mswp = mswp.field(&sig, data);
+        }
+        let mut kywd_ap = Record::new(b"KYWD", FID_AP_KW);
+        let (sig, data) = zstring_field(b"EDID", &format!("{editor_root}_ap_Skin"), "attach point editor ID")?;
+        kywd_ap = kywd_ap.field(&sig, data);
+        kywd_ap = kywd_ap.field(b"CNAM", [0xFF, 0xFF, 0xFF, 0x00]);
+        kywd_ap = kywd_ap.field(b"TNAM", 2u32.to_le_bytes());
+        let (sig, data) = zstring_field(b"FULL", &attach_label, "attach point label")?;
+        kywd_ap = kywd_ap.field(&sig, data);
+        let mut kywd_ma = Record::new(b"KYWD", FID_MA_KW);
+        let (sig, data) = zstring_field(b"EDID", &format!("{editor_root}_ma_Skin"), "mod association editor ID")?;
+        kywd_ma = kywd_ma.field(&sig, data);
+        kywd_ma = kywd_ma.field(b"CNAM", [0xFF, 0xFF, 0xFF, 0x00]);
+        kywd_ma = kywd_ma.field(b"TNAM", 5u32.to_le_bytes());
+        let (sig, data) = zstring_field(b"FULL", &attach_label, "mod association label")?;
+        kywd_ma = kywd_ma.field(&sig, data);
+        kywd_group = kywd_group.record(kywd_ap).record(kywd_ma);
+
+        let mut omod = Record::new(b"OMOD", FID_OMOD);
+        let (sig, data) = zstring_field(b"EDID", &format!("{editor_root}_Skin_OMOD"), "OMOD editor ID")?;
+        omod = omod.field(&sig, data);
+        let (sig, data) = zstring_field(b"FULL", &skin_name, "skin name")?;
+        omod = omod.field(&sig, data);
+        let (sig, data) = zstring_field(b"DESC", "", "skin description")?;
+        omod = omod.field(&sig, data);
+        let mut omod_data: Vec<u8> = Vec::with_capacity(52);
+        omod_data.extend_from_slice(&0u32.to_le_bytes()); // include count
+        omod_data.extend_from_slice(&1u32.to_le_bytes()); // property count
+        omod_data.extend_from_slice(&0u16.to_le_bytes()); // unknown bools
+        omod_data.extend_from_slice(b"ARMO"); // target form type
+        omod_data.push(0); // max rank
+        omod_data.push(0); // level tier scaled offset
+        omod_data.extend_from_slice(&FID_AP_KW.to_le_bytes()); // attach point
+        omod_data.extend_from_slice(&0u32.to_le_bytes()); // attach parent slots count
+        omod_data.extend_from_slice(&0u32.to_le_bytes()); // items count
+        // Property: ValueType FormID,Int (4), Function ADD (2), Armor MaterialSwaps (13)
+        omod_data.push(4);
+        omod_data.extend_from_slice(&[0, 0, 0]);
+        omod_data.push(2);
+        omod_data.extend_from_slice(&[0, 0, 0]);
+        omod_data.extend_from_slice(&13u16.to_le_bytes());
+        omod_data.extend_from_slice(&[0, 0]);
+        omod_data.extend_from_slice(&FID_MSWP.to_le_bytes()); // Value 1: MSWP FormID
+        omod_data.extend_from_slice(&0u32.to_le_bytes()); // Value 2: unused
+        omod_data.extend_from_slice(&0.0f32.to_le_bytes()); // Step
+        omod = omod.field(b"DATA", omod_data);
+        omod = omod.field(b"MNAM", FID_MA_KW.to_le_bytes());
+
+        let mut cobj_omod = Record::new(b"COBJ", FID_OMOD_COBJ);
+        let (sig, data) = zstring_field(b"EDID", &format!("{editor_root}_Skin_Recipe"), "skin recipe editor ID")?;
+        cobj_omod = cobj_omod.field(&sig, data);
+        if !skin_components.is_empty() {
+            let mut fvpa = Vec::with_capacity(skin_components.len() * 8);
+            for component in &skin_components {
+                fvpa.extend_from_slice(&component.form_id.to_le_bytes());
+                fvpa.extend_from_slice(&component.count.to_le_bytes());
+            }
+            cobj_omod = cobj_omod.field(b"FVPA", fvpa);
+        }
+        cobj_omod = cobj_omod.field(b"DESC", [0u8]);
+        cobj_omod = cobj_omod.field(b"CNAM", FID_OMOD.to_le_bytes());
+        cobj_omod = cobj_omod.field(b"INTV", 1u32.to_le_bytes());
+        cobj_group = cobj_group.record(cobj_omod);
+
+        workbench_groups.push(Group::top(b"MSWP").record(mswp));
+        workbench_groups.push(Group::top(b"OMOD").record(omod));
+        workbench_report = Some(WorkbenchSkinReport {
+            skin_name,
+            attach_point_label: attach_label,
+            attach_point_keyword_form_id: FID_AP_KW,
+            mod_association_keyword_form_id: FID_MA_KW,
+            mswp_form_id: FID_MSWP,
+            omod_form_id: FID_OMOD,
+            omod_recipe_form_id: FID_OMOD_COBJ,
+            substitutions,
+            components: skin_components,
+        });
+    }
+
+    let next_object_id = if workbench_report.is_some() { 0x080B } else { 0x0806 };
     let mut plugin = Plugin::new(Game::Fallout4)
         .light(spec.light)
         .master_flag(spec.light)
         .master("Fallout4.esm")
-        .next_object_id(0x0806);
+        .next_object_id(next_object_id);
     if let Some(author) = &spec.author {
         plugin = plugin.author(author);
     }
@@ -696,10 +929,13 @@ pub fn write_clothing_plugin(
         plugin = plugin.description(description);
     }
     plugin = plugin
-        .group(Group::top(b"KYWD").record(kywd))
+        .group(kywd_group)
         .group(Group::top(b"ARMO").record(armo))
         .group(Group::top(b"ARMA").record(arma))
-        .group(Group::top(b"COBJ").record(cobj));
+        .group(cobj_group);
+    for group in workbench_groups {
+        plugin = plugin.group(group);
+    }
     let bytes = plugin
         .to_bytes()
         .map_err(|e| StudioError::Invalid(format!("clothing plugin write failed: {e}")))?;
@@ -729,6 +965,7 @@ pub fn write_clothing_plugin(
         components,
         record_signatures: info.record_signatures,
         warnings,
+        workbench_skin: workbench_report,
     };
     Ok(report)
 }
@@ -849,6 +1086,102 @@ mod tests {
     fn clothing_plugin_rejects_unencodable_name() {
         let tmp = std::env::temp_dir().join(format!("modsmith-clothing-bad-{}.esl", std::process::id()));
         let spec = ClothingPluginSpec::new("Bad 😀 Name", "Armor/X.nif");
+        assert!(write_clothing_plugin(&tmp, &spec).is_err());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn workbench_skin_plugin_has_mswp_omod_keywords_and_recipe() {
+        let tmp = std::env::temp_dir().join(format!(
+            "modsmith-workbench-skin-test-{}.esl",
+            std::process::id()
+        ));
+        let mut spec = ClothingPluginSpec::new("Workbench Outfit", "Armor/Workbench/outfit.nif");
+        spec.workbench_skin = Some(WorkbenchSkinSpec {
+            skin_name: "Adonis Skin".to_owned(),
+            attach_point_label: "Appearance".to_owned(),
+            substitutions: vec![MaterialSwapSubstitution {
+                original: "Materials/Armor/Base.bgsm".to_owned(),
+                replacement: "Materials/Armor/Adonis.bgsm".to_owned(),
+            }],
+            recipe_components: Vec::new(),
+        });
+        let report = write_clothing_plugin(&tmp, &spec).unwrap();
+        assert_eq!(report.record_signatures.get("KYWD"), Some(&3));
+        assert_eq!(report.record_signatures.get("COBJ"), Some(&2));
+        assert_eq!(report.record_signatures.get("MSWP"), Some(&1));
+        assert_eq!(report.record_signatures.get("OMOD"), Some(&1));
+        let workbench = report.workbench_skin.as_ref().unwrap();
+        assert_eq!(workbench.skin_name, "Adonis Skin");
+        assert_eq!(workbench.substitutions[0].original, r"Armor\Base.bgsm");
+        assert_eq!(workbench.substitutions[0].replacement, r"Armor\Adonis.bgsm");
+
+        let mswp = dump_plugin_records(&tmp, "MSWP", 1).unwrap();
+        assert_eq!(
+            mswp[0]
+                .fields
+                .iter()
+                .find(|f| f.signature == "BNAM")
+                .and_then(|f| f.text.as_deref()),
+            Some(r"Armor\Base.bgsm")
+        );
+        assert_eq!(
+            mswp[0]
+                .fields
+                .iter()
+                .find(|f| f.signature == "SNAM")
+                .and_then(|f| f.text.as_deref()),
+            Some(r"Armor\Adonis.bgsm")
+        );
+
+        let omod = dump_plugin_records(&tmp, "OMOD", 1).unwrap();
+        assert!(omod[0].fields.iter().any(|f| f.signature == "DATA"));
+        let mnam = omod[0].fields.iter().find(|f| f.signature == "MNAM").unwrap();
+        assert_eq!(mnam.hex, "06 08 00 01");
+        let data = omod[0].fields.iter().find(|f| f.signature == "DATA").unwrap();
+        assert_eq!(data.size, 52);
+        assert_eq!(
+            data.hex,
+            "00 00 00 00 01 00 00 00 00 00 41 52 4d 4f 00 00 05 08 00 01 00 00 00 00 00 00 00 00 04 00 00 00"
+        );
+
+        let armos = dump_plugin_records(&tmp, "ARMO", 1).unwrap();
+        let fields = &armos[0].fields;
+        let kwda = fields.iter().find(|f| f.signature == "KWDA").unwrap();
+        assert!(kwda.hex.contains("06 08 00 01"));
+        let appr = fields.iter().find(|f| f.signature == "APPR").unwrap();
+        assert_eq!(appr.hex, "05 08 00 01");
+        let recipe = dump_plugin_records(&tmp, "COBJ", 2).unwrap();
+        assert!(recipe.iter().any(|rec| {
+            rec.fields
+                .iter()
+                .find(|f| f.signature == "CNAM")
+                .is_some_and(|f| f.hex == "07 08 00 01")
+        }));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn workbench_skin_rejects_empty_or_identical_substitutions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "modsmith-workbench-bad-{}.esl",
+            std::process::id()
+        ));
+        let mut spec = ClothingPluginSpec::new("Workbench Outfit", "Armor/X.nif");
+        spec.workbench_skin = Some(WorkbenchSkinSpec {
+            skin_name: "Bad".to_owned(),
+            attach_point_label: "Appearance".to_owned(),
+            substitutions: vec![MaterialSwapSubstitution {
+                original: "Materials/Armor/Same.bgsm".to_owned(),
+                replacement: "Armor/Same.bgsm".to_owned(),
+            }],
+            recipe_components: Vec::new(),
+        });
+        assert!(write_clothing_plugin(&tmp, &spec).is_err());
+        spec.workbench_skin.as_mut().unwrap().substitutions[0].replacement =
+            "Materials/Armor/Other.bgsm".to_owned();
+        spec.workbench_skin.as_mut().unwrap().substitutions[0].original =
+            "Materials/Armor/Bad.txt".to_owned();
         assert!(write_clothing_plugin(&tmp, &spec).is_err());
         let _ = std::fs::remove_file(&tmp);
     }

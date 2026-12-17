@@ -522,6 +522,7 @@ enum StudioCommand {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum MaterialsCommand {
     /// Scan material roots for BGSM/BGEM files
     Scan {
@@ -575,6 +576,24 @@ enum MaterialsCommand {
         /// Do not bundle textures referenced by the replacement material
         #[arg(long)]
         no_bundle_textures: bool,
+        /// Build a dynamic Armor Workbench skin mod (MSWP + OMOD plugin + craftable item) instead of rewriting the NIF
+        #[arg(long)]
+        workbench: bool,
+        /// Display name of the craftable workbench-skin item (default: --install-mod name)
+        #[arg(long)]
+        workbench_item: Option<String>,
+        /// Workbench modification display name (default: replacement material name)
+        #[arg(long)]
+        workbench_skin: Option<String>,
+        /// Armor Workbench attach-point / category label (default: Appearance)
+        #[arg(long)]
+        workbench_label: Option<String>,
+        /// Plugin file name for --workbench (e.g. MySkin.esl or MySkin.esp; default ModSmith_<item>.esl)
+        #[arg(long)]
+        workbench_plugin: Option<String>,
+        /// Armor Workbench recipe ingredient <hex-formid>:<count> (repeatable; default free)
+        #[arg(long = "workbench-component")]
+        workbench_components: Vec<String>,
         /// Override Fallout 4 install/Data directory for default roots
         #[arg(long)]
         game_path: Option<PathBuf>,
@@ -3565,6 +3584,12 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     profile,
                     category,
                     no_bundle_textures,
+                    workbench,
+                    workbench_item,
+                    workbench_skin,
+                    workbench_label,
+                    workbench_plugin,
+                    workbench_components,
                     game_path,
                     dry_run,
                     yes,
@@ -3584,6 +3609,32 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     if out.is_none() && install_mod.is_none() {
                         return Err(CoreError::Invalid(
                             "provide --out <file.nif> and/or --install-mod <name>".to_owned(),
+                        )
+                        .into());
+                    }
+                    if *workbench {
+                        if install_mod.is_none() {
+                            return Err(CoreError::Invalid(
+                                "--workbench requires --install-mod <name>".to_owned(),
+                            )
+                            .into());
+                        }
+                        if out.is_some() {
+                            return Err(CoreError::Invalid(
+                                "--workbench does not rewrite a NIF; use static mode or drop --out"
+                                    .to_owned(),
+                            )
+                            .into());
+                        }
+                    } else if workbench_item.is_some()
+                        || workbench_skin.is_some()
+                        || workbench_label.is_some()
+                        || workbench_plugin.is_some()
+                        || !workbench_components.is_empty()
+                    {
+                        return Err(CoreError::Invalid(
+                            "--workbench-item/--workbench-skin/--workbench-label/--workbench-plugin/--workbench-component require --workbench"
+                                .to_owned(),
                         )
                         .into());
                     }
@@ -3648,7 +3699,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             output_nif = Some(out_path.display().to_string());
                         }
                     }
-                    let mut built_zip_report = None;
+                    let mut built_zip_report: Option<serde_json::Value> = None;
+                    let mut workbench_build_report: Option<materials::WorkbenchSwapBuildReport> = None;
                     let mut installed_json = serde_json::Value::Null;
                     if let Some(name) = install_mod {
                         let mesh_path = match mesh_path {
@@ -3687,20 +3739,71 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 &material_paths,
                             ));
                         }
-                        let report = materials::build_material_swap_zip_multi(
-                            &zip_path,
-                            &targets,
-                            &assignments,
-                            &used_entries,
-                            &resolver,
-                            !*no_bundle_textures,
-                        )
-                        .map_err(|error| CoreError::Other(error.to_string()))?;
-                        if swap_report.is_none() {
-                            swap_report = Some(report.swap.clone());
+                        if *workbench {
+                            let item_name = workbench_item
+                                .clone()
+                                .unwrap_or_else(|| name.clone());
+                            let skin_name = workbench_skin
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    used_entries
+                                        .first()
+                                        .map(|entry| entry.name.clone())
+                                        .unwrap_or_else(|| "Workbench Skin".to_owned())
+                                });
+                            let mut spec = materials::WorkbenchSwapSpec::new(
+                                item_name.clone(),
+                                skin_name,
+                            );
+                            spec.attach_point_label = workbench_label
+                                .clone()
+                                .unwrap_or_else(|| "Appearance".to_owned());
+                            spec.plugin_filename = workbench_plugin.clone();
+                            spec.light = workbench_plugin
+                                .as_deref()
+                                .map(|file| !file.to_ascii_lowercase().ends_with(".esp"))
+                                .unwrap_or(true);
+                            spec.components = workbench_components
+                                .iter()
+                                .map(|raw| plugin::parse_recipe_component(raw))
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                            spec.author = Some("ModSmith".to_owned());
+                            spec.description = Some(format!(
+                                "Dynamic Workbench material-swap skin for {item_name}"
+                            ));
+                            let report = materials::build_material_swap_workbench_zip(
+                                &zip_path,
+                                nif,
+                                &mesh_path,
+                                &assignments,
+                                &used_entries,
+                                &resolver,
+                                !*no_bundle_textures,
+                                &spec,
+                            )
+                            .map_err(|error| CoreError::Other(error.to_string()))?;
+                            built_zip_report =
+                                Some(serde_json::to_value(&report).map_err(CoreError::from)?);
+                            workbench_build_report = Some(report);
+                        } else {
+                            let report = materials::build_material_swap_zip_multi(
+                                &zip_path,
+                                &targets,
+                                &assignments,
+                                &used_entries,
+                                &resolver,
+                                !*no_bundle_textures,
+                            )
+                            .map_err(|error| CoreError::Other(error.to_string()))?;
+                            if swap_report.is_none() {
+                                swap_report = Some(report.swap.clone());
+                            }
+                            built_zip_report =
+                                Some(serde_json::to_value(&report).map_err(CoreError::from)?);
                         }
                         if *dry_run {
-                            built_zip_report = Some(report);
+                            // Report already captured above.
                         } else {
                             let store = Store::open_default()?;
                             if let Some(profile_name) = profile {
@@ -3729,7 +3832,6 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 "enabled_in": enabled_in,
                                 "files": record.files.iter().map(|file| file.path.clone()).collect::<Vec<_>>(),
                             });
-                            built_zip_report = Some(report);
                         }
                         let _ = std::fs::remove_dir_all(&temp_dir);
                     }
@@ -3738,20 +3840,44 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     {
                         let _ = out_path;
                     }
-                    let swap_note = swap_report
-                        .as_ref()
-                        .map(|report| {
-                            format!(
-                                "{} shape(s) swapped{}",
-                                report.swapped.len(),
-                                if report.unmatched.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(", unmatched selectors: {}", report.unmatched.join(", "))
-                                }
-                            )
-                        })
-                        .unwrap_or_else(|| "no swap performed".to_owned());
+                    let workbench_note = workbench_build_report.as_ref().map(|report| {
+                        let skin = report
+                            .plugin
+                            .workbench_skin
+                            .as_ref()
+                            .map(|skin| {
+                                format!(
+                                    "item '{}', slot '{}', skin '{}', {} substitution(s)",
+                                    report.plugin.full_name,
+                                    skin.attach_point_label,
+                                    skin.skin_name,
+                                    skin.substitutions.len()
+                                )
+                            })
+                            .unwrap_or_default();
+                        format!(
+                            "workbench skin plugin {} ({skin})",
+                            report.plugin_file
+                        )
+                    });
+                    let swap_note = if let Some(note) = workbench_note {
+                        note
+                    } else {
+                        swap_report
+                            .as_ref()
+                            .map(|report| {
+                                format!(
+                                    "{} shape(s) swapped{}",
+                                    report.swapped.len(),
+                                    if report.unmatched.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(", unmatched selectors: {}", report.unmatched.join(", "))
+                                    }
+                                )
+                            })
+                            .unwrap_or_else(|| "no swap performed".to_owned())
+                    };
                     let human = format!(
                         "{}material swap: {}{}{}",
                         if *dry_run { "(dry-run) " } else { "" },
@@ -3777,6 +3903,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         "swap": swap_report,
                         "output_nif": output_nif,
                         "mod_build": built_zip_report,
+                        "workbench": workbench,
                         "installed_mod": installed_json,
                         "library_size": library.len(),
                     }))?;

@@ -17,6 +17,7 @@ use crate::StudioError;
 use crate::assets::AssetResolver;
 use crate::dds;
 use crate::nif::NifFile;
+use crate::plugin;
 
 /// Root directory that contains a `Materials/` folder (a mod root, game Data
 /// directory, or a loose data folder).
@@ -102,6 +103,62 @@ pub struct MaterialSwapBuildReport {
 pub struct MaterialSwapTarget {
     pub source_nif: PathBuf,
     pub mesh_path: String,
+}
+
+/// Options for a dynamic Workbench skin mod (MSWP + OMOD plugin instead of a
+/// statically rewritten NIF).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchSwapSpec {
+    pub item_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_id: Option<String>,
+    pub skin_name: String,
+    pub attach_point_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_filename: Option<String>,
+    pub light: bool,
+    #[serde(default)]
+    pub components: Vec<plugin::RecipeComponent>,
+    pub category_name: String,
+    pub value: u32,
+    pub weight: f32,
+    pub slot_mask: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl WorkbenchSwapSpec {
+    pub fn new(item_name: impl Into<String>, skin_name: impl Into<String>) -> Self {
+        Self {
+            item_name: item_name.into(),
+            editor_id: None,
+            skin_name: skin_name.into(),
+            attach_point_label: "Appearance".to_owned(),
+            plugin_filename: None,
+            light: true,
+            components: Vec::new(),
+            category_name: "Clothing".to_owned(),
+            value: 50,
+            weight: 1.0,
+            slot_mask: 0x7C8,
+            author: Some("ModSmith".to_owned()),
+            description: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchSwapBuildReport {
+    pub mesh_path: String,
+    pub plugin_file: String,
+    pub plugin: plugin::ClothingPluginReport,
+    pub files: Vec<String>,
+    pub materials: Vec<String>,
+    pub textures: Vec<String>,
+    pub missing_textures: Vec<String>,
+    pub substitutions: Vec<plugin::MaterialSwapSubstitution>,
 }
 
 fn find_child_ci(dir: &Path, wanted: &str) -> Option<PathBuf> {
@@ -835,7 +892,7 @@ pub fn material_swatch(entry: &MaterialEntry, resolver: &AssetResolver) -> Optio
 }
 
 /// Deterministic fallback swatch when the diffuse texture is missing or uses an
-/// unsupported compression format (e.g. BC7).
+/// unsupported compression format.
 pub fn fallback_swatch(seed: &str) -> Vec<[u8; 3]> {
     let mut hash: u32 = 0x811C_9DC5;
     for byte in seed.as_bytes() {
@@ -941,6 +998,241 @@ pub fn normalize_mesh_path(path: &str) -> Result<String, StudioError> {
     } else {
         Ok(format!("Meshes/{safe}"))
     }
+}
+
+/// Derive MSWP material substitutions from the shapes selected by
+/// `assignments` in `nif`. Only shapes with a material already set in the NIF
+/// can participate in a runtime MSWP swap.
+pub fn material_substitutions_for_assignments(
+    nif: &Path,
+    assignments: &[MaterialAssignment],
+) -> Result<Vec<plugin::MaterialSwapSubstitution>, StudioError> {
+    if assignments.is_empty() {
+        return Err(StudioError::Invalid(
+            "no material swap assignments provided".to_owned(),
+        ));
+    }
+    let slots = inspect_nif_materials(nif)?;
+    let mut substitutions: Vec<plugin::MaterialSwapSubstitution> = Vec::new();
+    let mut matched_any = false;
+    for slot in slots {
+        let normalized = slot.normalized_material.as_deref();
+        let Some(assignment) = assignments
+            .iter()
+            .find(|assignment| assignment_matches(assignment, &slot.shape, &slot.material, normalized))
+        else {
+            continue;
+        };
+        matched_any = true;
+        let Some(original) = slot.normalized_material.clone() else {
+            continue;
+        };
+        let replacement = normalize_material_data_path(&assignment.replacement).ok_or_else(|| {
+            StudioError::Invalid(format!(
+                "invalid replacement material path '{}'",
+                assignment.replacement
+            ))
+        })?;
+        if original.eq_ignore_ascii_case(&replacement) {
+            continue;
+        }
+        if !substitutions
+            .iter()
+            .any(|existing| existing.original.eq_ignore_ascii_case(&original))
+        {
+            substitutions.push(plugin::MaterialSwapSubstitution {
+                original,
+                replacement,
+            });
+        }
+    }
+    if !matched_any {
+        return Err(StudioError::Invalid(format!(
+            "no shape in {} matched the material assignment(s)",
+            nif.display()
+        )));
+    }
+    if substitutions.is_empty() {
+        return Err(StudioError::Invalid(format!(
+            "no material-bound shape in {} could be used for an MSWP swap",
+            nif.display()
+        )));
+    }
+    Ok(substitutions)
+}
+
+fn sanitize_plugin_file_stem(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "ModSmith_MaterialSwap".to_owned()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn normalize_plugin_filename(raw: Option<&str>, item_name: &str) -> String {
+    if let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) {
+        let base = raw
+            .trim_end_matches(".esl")
+            .trim_end_matches(".ESL")
+            .trim_end_matches(".esp")
+            .trim_end_matches(".ESP");
+        let stem = sanitize_plugin_file_stem(base);
+        if raw.to_ascii_lowercase().ends_with(".esp") {
+            return format!("{stem}.esp");
+        }
+        return format!("{stem}.esl");
+    }
+    format!("ModSmith_{}.esl", sanitize_plugin_file_stem(item_name))
+}
+
+/// Build a Data-layout zip for a dynamic Armor Workbench material-swap skin:
+/// an `MSWP` + `OMOD` + keywords + recipe plugin, a new craftable ARMO item
+/// referencing the original (unmodified) NIF, plus the replacement material
+/// files and textures. The target NIF itself is NOT copied or rewritten; the
+/// source mod that provides it must remain installed/enabled.
+#[allow(clippy::too_many_arguments)]
+pub fn build_material_swap_workbench_zip(
+    zip_path: &Path,
+    source_nif: &Path,
+    mesh_path: &str,
+    assignments: &[MaterialAssignment],
+    entries: &[MaterialEntry],
+    resolver: &AssetResolver,
+    bundle_textures: bool,
+    options: &WorkbenchSwapSpec,
+) -> Result<WorkbenchSwapBuildReport, StudioError> {
+    let normalized_mesh_path = normalize_mesh_path(mesh_path)?;
+    let substitutions = material_substitutions_for_assignments(source_nif, assignments)?;
+    let plugin_file = normalize_plugin_filename(
+        options.plugin_filename.as_deref(),
+        &options.item_name,
+    );
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "modsmith-material-workbench-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&temp_dir)?;
+    let plugin_temp_path = temp_dir.join(&plugin_file);
+    let mut plugin_spec = plugin::ClothingPluginSpec::new(&options.item_name, &normalized_mesh_path);
+    plugin_spec.editor_id = options.editor_id.clone();
+    plugin_spec.value = options.value;
+    plugin_spec.weight = options.weight;
+    plugin_spec.slot_mask = options.slot_mask;
+    plugin_spec.category_name = options.category_name.clone();
+    plugin_spec.light = options.light && plugin_file.to_ascii_lowercase().ends_with(".esl");
+    plugin_spec.author = options.author.clone();
+    plugin_spec.description = options.description.clone();
+    plugin_spec.workbench_skin = Some(plugin::WorkbenchSkinSpec {
+        skin_name: options.skin_name.clone(),
+        attach_point_label: options.attach_point_label.clone(),
+        substitutions: substitutions
+            .iter()
+            .map(|pair| plugin::MaterialSwapSubstitution {
+                original: pair.original.clone(),
+                replacement: pair.replacement.clone(),
+            })
+            .collect(),
+        recipe_components: options.components.clone(),
+    });
+    let mut plugin_report = match plugin::write_clothing_plugin(&plugin_temp_path, &plugin_spec) {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            return Err(error);
+        }
+    };
+    plugin_report.path = format!("Data/{plugin_file}");
+    let plugin_bytes = match std::fs::read(&plugin_temp_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            return Err(StudioError::Io(error.to_string()));
+        }
+    };
+    let mut files = Vec::new();
+    let mut materials = Vec::new();
+    let mut textures = Vec::new();
+    let mut missing_textures = Vec::new();
+    let zip_result = (|| -> Result<(), StudioError> {
+        let file = std::fs::File::create(zip_path)?;
+        let mut writer = zip::ZipWriter::new(file);
+        let zip_options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut add_bytes = |writer: &mut zip::ZipWriter<std::fs::File>,
+                             rel: &str,
+                             bytes: &[u8]|
+         -> Result<(), StudioError> {
+            writer
+                .start_file(format!("Data/{rel}"), zip_options)
+                .map_err(|error| StudioError::Io(format!("zip entry {rel}: {error}")))?;
+            std::io::Write::write_all(writer, bytes)?;
+            files.push(rel.to_owned());
+            Ok(())
+        };
+        add_bytes(&mut writer, &plugin_file, &plugin_bytes)?;
+        let mut seen_materials = HashSet::new();
+        let mut seen_textures = HashSet::new();
+        for entry in entries {
+            if !seen_materials.insert(entry.data_path.to_ascii_lowercase()) {
+                continue;
+            }
+            let bytes = std::fs::read(&entry.source_path)?;
+            let rel = normalize_material_data_path(&entry.data_path)
+                .ok_or_else(|| StudioError::Invalid("invalid material data path".to_owned()))?;
+            add_bytes(&mut writer, &rel, &bytes)?;
+            materials.push(rel);
+            if bundle_textures {
+                for texture in &entry.textures {
+                    if !seen_textures.insert(texture.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    match resolver.read(texture)? {
+                        Some(bytes) => {
+                            let rel = normalize_texture_path(texture).ok_or_else(|| {
+                                StudioError::Invalid("invalid texture path".to_owned())
+                            })?;
+                            add_bytes(&mut writer, &rel, &bytes)?;
+                            textures.push(rel);
+                        }
+                        None => missing_textures.push(texture.clone()),
+                    }
+                }
+            }
+        }
+        writer
+            .finish()
+            .map_err(|error| StudioError::Io(format!("finish zip: {error}")))?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    zip_result?;
+    materials.sort();
+    textures.sort();
+    missing_textures.sort();
+    files.sort();
+    Ok(WorkbenchSwapBuildReport {
+        mesh_path: normalized_mesh_path,
+        plugin_file,
+        plugin: plugin_report,
+        files,
+        materials,
+        textures,
+        missing_textures,
+        substitutions,
+    })
 }
 
 /// Build a Data-layout zip for a static material swap: the modified NIF(s),
