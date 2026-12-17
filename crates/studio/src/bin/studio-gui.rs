@@ -2336,7 +2336,7 @@ impl App {
                 ""
             };
             let sub = format!(
-                "VALUE {:.0}%{}  UP/DN SEL  LT/RT ADJ  R RESET  P PRESET  Z/Y UNDO/REDO  V VARIANT  TAB WEIGHTS",
+                "VALUE {:.0}%{}  UP/DN SELECT  LT/RT OR DRAG TRACK  TAB EDIT  R RESET  P PRESET",
                 self.current_value(self.selected), variant
             );
             ui.text(&sub, 10.0, SUBTITLE_Y, 1.2, [0.65, 0.72, 0.78], screen);
