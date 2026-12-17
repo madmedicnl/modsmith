@@ -808,6 +808,69 @@ enum ProfilesCommand {
         #[arg(long)]
         prefix_path: Option<PathBuf>,
     },
+    /// Import a complete Mod Organizer 2 profile (mods/, profiles/<name>, plugins/loadorder, INI files)
+    #[command(name = "import-mo2")]
+    ImportMo2 {
+        /// MO2 instance directory (contains mods/ and profiles/) or a profile directory (modlist.txt)
+        instance: PathBuf,
+        /// MO2 profile folder name (default: Default)
+        #[arg(long)]
+        mo2_profile: Option<String>,
+        /// Target ModSmith profile name (default: sanitized MO2 profile name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Game override (fo4, cp2077, starfield); detected from the MO2 instance when omitted
+        #[arg(long)]
+        game: Option<String>,
+        /// Only import enabled mods (default imports disabled mods into the store too)
+        #[arg(long)]
+        enabled_only: bool,
+        /// Show the import plan without copying files or writing a profile
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace an existing target profile and/or differing existing mods
+        #[arg(long)]
+        yes: bool,
+        /// Do not apply the profile's Fallout 4 INI files on this machine
+        #[arg(long)]
+        skip_ini_tweaks: bool,
+        /// Override the Proton/Wine prefix directory for INI tweaks (FO4)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+    },
+    /// Import a Vortex profile from a JSON state export plus its staging folder
+    #[command(name = "import-vortex")]
+    ImportVortex {
+        /// Vortex state.json / state backup JSON, or a Vortex userData directory containing one
+        state: PathBuf,
+        /// Vortex profile name or id (default: the only/default profile)
+        #[arg(long)]
+        vortex_profile: Option<String>,
+        /// Vortex staging/mods folder (default: settings.mods.installPath from the state)
+        #[arg(long)]
+        staging: Option<PathBuf>,
+        /// Target ModSmith profile name (default: sanitized Vortex profile name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Game override (fo4, cp2077, starfield); detected from the Vortex profile when omitted
+        #[arg(long)]
+        game: Option<String>,
+        /// Only import enabled mods (default imports disabled mods into the store too)
+        #[arg(long)]
+        enabled_only: bool,
+        /// Show the import plan without copying files or writing a profile
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace an existing target profile and/or differing existing mods
+        #[arg(long)]
+        yes: bool,
+        /// Do not apply imported Fallout 4 INI tweaks on this machine
+        #[arg(long)]
+        skip_ini_tweaks: bool,
+        /// Override the Proton/Wine prefix directory for INI tweaks (FO4)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+    },
 }
 
 enum AppError {
@@ -886,6 +949,53 @@ type StudioValueMaps = (
     Vec<String>,
 );
 
+
+fn manager_import_human(report: &modsmith_core::migration::ManagerImportReport) -> String {
+    let mut human = format!(
+        "{} profile '{}' -> ModSmith profile '{}' ({}): {} mod(s) available ({} enabled), {} new, {} reused, {} overwritten, {} missing, {} disabled skipped; {} file(s), {:.1} MB",
+        if report.dry_run { "would import" } else { "imported" },
+        report.source_profile,
+        report.profile,
+        report.game,
+        report.mods_total,
+        report.mods_enabled,
+        report.mods_imported,
+        report.mods_reused,
+        report.mods_overwritten,
+        report.mods_skipped_missing,
+        report.mods_skipped_disabled,
+        report.files,
+        report.bytes as f64 / (1024.0 * 1024.0)
+    );
+    if report.profile_replaced {
+        human.push_str(" [profile replaced]");
+    }
+    if report.plugins_ordered > 0 {
+        human.push_str(&format!(
+            "; plugins: {} ordered, {} enabled",
+            report.plugins_ordered, report.plugins_enabled
+        ));
+    }
+    for order in &report.file_load_orders {
+        human.push_str(&format!("; file load order '{order}'"));
+    }
+    if !report.ini_tweaks_applied.is_empty() {
+        let targets: Vec<String> = report
+            .ini_tweaks_applied
+            .iter()
+            .map(|applied| format!("{} ({} key(s))", applied.target_file, applied.keys_set))
+            .collect();
+        human.push_str(&format!(
+            "; {} INI tweak file(s) applied: {}",
+            report.ini_tweaks_applied.len(),
+            targets.join(", ")
+        ));
+    }
+    for warning in &report.warnings {
+        human.push_str(&format!("\n  warning: {warning}"));
+    }
+    human
+}
 
 fn normalize_craft_plugin_name(raw: &str) -> Result<String, AppError> {
     let base = raw.trim();
@@ -1829,6 +1939,81 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     for warning in &report.warnings {
                         human.push_str(&format!("\n  warning: {warning}"));
                     }
+                    if !report.dry_run {
+                        human.push_str(&format!(
+                            "\nnext: modsmith deploy --profile {} (and plugins sync for Fallout 4)",
+                            report.profile
+                        ));
+                    }
+                    let mut output = json_output(&report)?;
+                    output.human = human;
+                    Ok(output)
+                }
+                ProfilesCommand::ImportMo2 {
+                    instance,
+                    mo2_profile,
+                    name,
+                    game,
+                    enabled_only,
+                    dry_run,
+                    yes,
+                    skip_ini_tweaks,
+                    prefix_path,
+                } => {
+                    let report = modsmith_core::migration::import_mo2_profile(
+                        &store,
+                        instance,
+                        &modsmith_core::migration::ManagerImportOptions {
+                            game: game.as_deref(),
+                            name: name.as_deref(),
+                            source_profile: mo2_profile.as_deref(),
+                            overwrite: *yes,
+                            dry_run: *dry_run,
+                            include_disabled: !*enabled_only,
+                            apply_ini_tweaks: !*skip_ini_tweaks,
+                            prefix_path: prefix_path.as_deref(),
+                            staging: None,
+                        },
+                    )?;
+                    let mut human = manager_import_human(&report);
+                    if !report.dry_run {
+                        human.push_str(&format!(
+                            "\nnext: modsmith deploy --profile {} (and plugins sync for Fallout 4)",
+                            report.profile
+                        ));
+                    }
+                    let mut output = json_output(&report)?;
+                    output.human = human;
+                    Ok(output)
+                }
+                ProfilesCommand::ImportVortex {
+                    state,
+                    vortex_profile,
+                    staging,
+                    name,
+                    game,
+                    enabled_only,
+                    dry_run,
+                    yes,
+                    skip_ini_tweaks,
+                    prefix_path,
+                } => {
+                    let report = modsmith_core::migration::import_vortex_profile(
+                        &store,
+                        state,
+                        &modsmith_core::migration::ManagerImportOptions {
+                            game: game.as_deref(),
+                            name: name.as_deref(),
+                            source_profile: vortex_profile.as_deref(),
+                            overwrite: *yes,
+                            dry_run: *dry_run,
+                            include_disabled: !*enabled_only,
+                            apply_ini_tweaks: !*skip_ini_tweaks,
+                            prefix_path: prefix_path.as_deref(),
+                            staging: staging.as_deref(),
+                        },
+                    )?;
+                    let mut human = manager_import_human(&report);
                     if !report.dry_run {
                         human.push_str(&format!(
                             "\nnext: modsmith deploy --profile {} (and plugins sync for Fallout 4)",

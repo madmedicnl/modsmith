@@ -9,6 +9,7 @@ pub mod games;
 pub mod hash;
 pub mod ini;
 pub mod loadorder;
+pub mod migration;
 pub mod nexus;
 pub mod nxm;
 pub mod plugins;

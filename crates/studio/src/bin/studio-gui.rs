@@ -14,6 +14,7 @@ use modsmith_core::download;
 use modsmith_core::fomod::FomodStep;
 use modsmith_core::nexus::{self, NexusClient, NexusUsage};
 use modsmith_core::nxm;
+use modsmith_core::migration::{self, ManagerImportOptions};
 use modsmith_core::portability::{self, ImportProfileOptions};
 use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::AssetResolver;
@@ -1180,6 +1181,14 @@ enum ModsConfirm {
     DeleteProfile(String),
     ExportProfileOverwrite(PathBuf),
     ImportProfileOverwrite(PathBuf),
+    ImportMo2Overwrite {
+        instance: PathBuf,
+        profile: Option<String>,
+    },
+    ImportVortexOverwrite {
+        state: PathBuf,
+        profile: Option<String>,
+    },
 }
 
 enum ModsRow {
@@ -3525,7 +3534,7 @@ impl App {
             "    click the [x] checkbox to enable/disable; drag an enabled mod row up/down within its category to".to_owned(),
             "    reorder load order (green drop line, Esc cancels); right-click a mod for actions; hovering the".to_owned(),
             "    mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
-            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus / Materials / Export / Import; (Export/Import = self-contained profile archive for Steam Deck)".to_owned(),
+            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus / Materials / Export / Import; (Export = ModSmith archive for Steam Deck; Import also accepts mo2:<instance>::<profile> and vortex:<state.json>::<profile>)".to_owned(),
             "    Add Mod on an ambiguous archive opens Select Data folder (multiple candidate roots; Up/Down, Enter installs, Esc cancels);".to_owned(),
             "    CLI: mods roots <archive> lists candidates, mods add <archive> --data-root \"<path>\" picks one.".to_owned(),
             "    View: Load Order/Category toggles category grouping vs flat load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
@@ -6955,8 +6964,8 @@ impl App {
             String::new()
         };
         self.prompt = Some(Prompt {
-            title: "Import ModSmith profile archive".to_owned(),
-            hint: "Path to a profile archive (.zip) exported by ModSmith; existing profile/mods need confirmation".to_owned(),
+            title: "Import profile (ModSmith / MO2 / Vortex)".to_owned(),
+            hint: "ModSmith archive .zip, or mo2:<instance>::<profile> or vortex:<state.json>::<profile>".to_owned(),
             value: default,
             action: PromptAction::ImportProfile,
             secret: false,
@@ -7074,6 +7083,139 @@ impl App {
             self.mods_status = message.clone();
         } else if let Err(error) = result {
             self.mods_status = format!("import failed: {error}");
+        }
+    }
+
+    fn select_profile_after_import(&mut self, imported_name: &str) {
+        if let Some(index) = self
+            .profiles
+            .iter()
+            .position(|profile| profile.name == imported_name)
+        {
+            self.selected_profile = index;
+            self.selected_mod = None;
+            self.mod_scroll = 0;
+            self.remember_selected_profile();
+        }
+    }
+
+    fn manager_import_message(report: &migration::ManagerImportReport) -> String {
+        let mut message = format!(
+            "imported {} profile '{}' into '{}' ({}): {} mod(s), {} enabled, {} new, {} reused, {} overwritten{}",
+            report.source,
+            report.source_profile,
+            report.profile,
+            report.game,
+            report.mods_total,
+            report.mods_enabled,
+            report.mods_imported,
+            report.mods_reused,
+            report.mods_overwritten,
+            if report.plugins_ordered > 0 {
+                format!("; {} plugin(s) ordered", report.plugins_ordered)
+            } else {
+                String::new()
+            }
+        );
+        if !report.file_load_orders.is_empty() {
+            message.push_str(&format!(
+                "; file load order {}",
+                report.file_load_orders.join(",")
+            ));
+        }
+        if !report.warnings.is_empty() {
+            message.push_str(&format!("; warning: {}", report.warnings.join(" | ")));
+        }
+        message.push_str(" -- run Deploy (and Sync Plugins for FO4)");
+        message
+    }
+
+    fn import_mo2_from(&mut self, instance: &Path, source_profile: Option<&str>, overwrite: bool) {
+        let result = (|| -> Result<Option<String>, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            match migration::import_mo2_profile(
+                &store,
+                instance,
+                &ManagerImportOptions {
+                    source_profile,
+                    overwrite,
+                    apply_ini_tweaks: true,
+                    ..Default::default()
+                },
+            ) {
+                Ok(report) => Ok(Some(Self::manager_import_message(&report))),
+                Err(modsmith_core::error::Error::Conflict(message)) if !overwrite => {
+                    self.mods_confirm = Some(ModsConfirm::ImportMo2Overwrite {
+                        instance: instance.to_path_buf(),
+                        profile: source_profile.map(str::to_owned),
+                    });
+                    self.mods_status = format!("{message}; press Y/Enter to overwrite");
+                    Ok(None)
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        })();
+        self.refresh_mods();
+        self.refresh_collections_data();
+        match result {
+            Ok(Some(message)) => {
+                if let Some((_, target)) = message
+                    .split_once("' into '")
+                    .and_then(|(_, rest)| rest.split_once('\''))
+                {
+                    self.select_profile_after_import(target);
+                }
+                self.mods_status = message;
+            }
+            Err(error) => self.mods_status = format!("MO2 import failed: {error}"),
+            Ok(None) => {}
+        }
+    }
+
+    fn import_vortex_from(
+        &mut self,
+        state_path: &Path,
+        source_profile: Option<&str>,
+        overwrite: bool,
+    ) {
+        let result = (|| -> Result<Option<String>, String> {
+            let store = Store::open_default().map_err(|e| e.to_string())?;
+            match migration::import_vortex_profile(
+                &store,
+                state_path,
+                &ManagerImportOptions {
+                    source_profile,
+                    overwrite,
+                    apply_ini_tweaks: true,
+                    ..Default::default()
+                },
+            ) {
+                Ok(report) => Ok(Some(Self::manager_import_message(&report))),
+                Err(modsmith_core::error::Error::Conflict(message)) if !overwrite => {
+                    self.mods_confirm = Some(ModsConfirm::ImportVortexOverwrite {
+                        state: state_path.to_path_buf(),
+                        profile: source_profile.map(str::to_owned),
+                    });
+                    self.mods_status = format!("{message}; press Y/Enter to overwrite");
+                    Ok(None)
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        })();
+        self.refresh_mods();
+        self.refresh_collections_data();
+        match result {
+            Ok(Some(message)) => {
+                if let Some((_, target)) = message
+                    .split_once("' into '")
+                    .and_then(|(_, rest)| rest.split_once('\''))
+                {
+                    self.select_profile_after_import(target);
+                }
+                self.mods_status = message;
+            }
+            Err(error) => self.mods_status = format!("Vortex import failed: {error}"),
+            Ok(None) => {}
         }
     }
 
@@ -8598,8 +8740,30 @@ impl App {
                 self.export_profile_to(&path, false);
             }
             PromptAction::ImportProfile => {
-                let path = expand_path(&value);
-                self.import_profile_from(&path, false);
+                if let Some(rest) = value.strip_prefix("mo2:") {
+                    let (instance, profile) = match rest.split_once("::") {
+                        Some((instance, profile)) => (
+                            instance.trim(),
+                            Some(profile.trim().to_owned()).filter(|p| !p.is_empty()),
+                        ),
+                        None => (rest.trim(), None),
+                    };
+                    let path = expand_path(instance);
+                    self.import_mo2_from(&path, profile.as_deref(), false);
+                } else if let Some(rest) = value.strip_prefix("vortex:") {
+                    let (state, profile) = match rest.split_once("::") {
+                        Some((state, profile)) => (
+                            state.trim(),
+                            Some(profile.trim().to_owned()).filter(|p| !p.is_empty()),
+                        ),
+                        None => (rest.trim(), None),
+                    };
+                    let path = expand_path(state);
+                    self.import_vortex_from(&path, profile.as_deref(), false);
+                } else {
+                    let path = expand_path(&value);
+                    self.import_profile_from(&path, false);
+                }
             }
             PromptAction::SetFo4GamePath => {
                 if value.is_empty() {
@@ -10363,6 +10527,16 @@ impl App {
                 ModsConfirm::ImportProfileOverwrite(path) => (
                     "Replace existing profile/mods?".to_owned(),
                     format!("Import will overwrite conflicting items from: {}", path.display()),
+                    "ENTER / Y = IMPORT       ESC / N = CANCEL",
+                ),
+                ModsConfirm::ImportMo2Overwrite { instance, .. } => (
+                    "Replace existing profile/mods?".to_owned(),
+                    format!("MO2 import will overwrite conflicting items from: {}", instance.display()),
+                    "ENTER / Y = IMPORT       ESC / N = CANCEL",
+                ),
+                ModsConfirm::ImportVortexOverwrite { state, .. } => (
+                    "Replace existing profile/mods?".to_owned(),
+                    format!("Vortex import will overwrite conflicting items from: {}", state.display()),
                     "ENTER / Y = IMPORT       ESC / N = CANCEL",
                 ),
             };
@@ -15144,6 +15318,12 @@ impl App {
                                 }
                                 ModsConfirm::ImportProfileOverwrite(path) => {
                                     self.import_profile_from(&path, true);
+                                }
+                                ModsConfirm::ImportMo2Overwrite { instance, profile } => {
+                                    self.import_mo2_from(&instance, profile.as_deref(), true);
+                                }
+                                ModsConfirm::ImportVortexOverwrite { state, profile } => {
+                                    self.import_vortex_from(&state, profile.as_deref(), true);
                                 }
                             }
                         }

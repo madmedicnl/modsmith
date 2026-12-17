@@ -572,7 +572,7 @@ modsmith --json profiles import ~/fallout4-modsmith.zip [--name steamdeck] [--dr
 
 **GUI**
 
-De Mods-werkbalk heeft nu **Export...** en **Import...** (12 responsieve knoppen). **Export...** opent een padprompt met standaard `~/<profiel>-modsmith.zip`; bestaat het bestand al, dan volgt een bevestigingsdialoog (`Y/Enter` = overschrijven). **Import...** vraagt een archiefpad; bij conflicten met bestaande profielen/mods volgt een bevestigingsdialoog (`Y/Enter` = importeren). Na import worden de profielen/mods/collectiestatus ververst en wordt het geïmporteerde profiel geselecteerd; de statusregel toont aantallen, herstelde collectie, toegepaste INI-tweaks en warnings. Voor agents/screenshots: `--open-profile-export` en `--open-profile-import` openen de bijbehorende prompt direct.
+De Mods-werkbalk heeft nu **Export...** en **Import...** (12 responsieve knoppen). **Export...** opent een padprompt met standaard `~/<profiel>-modsmith.zip`; bestaat het bestand al, dan volgt een bevestigingsdialoog (`Y/Enter` = overschrijven). **Import...** vraagt een archiefpad (of `mo2:<MO2-instance>::<profiel>` / `vortex:<state.json>::<profiel>` voor de MO2-/Vortex-import hieronder); bij conflicten met bestaande profielen/mods volgt een bevestigingsdialoog (`Y/Enter` = importeren). Na import worden de profielen/mods/collectiestatus ververst en wordt het geïmporteerde profiel geselecteerd; de statusregel toont aantallen, herstelde collectie, toegepaste INI-tweaks en warnings. Voor agents/screenshots: `--open-profile-export` en `--open-profile-import` openen de bijbehorende prompt direct.
 
 **Steam Deck-workflow**
 
@@ -585,6 +585,70 @@ De Mods-werkbalk heeft nu **Export...** en **Import...** (12 responsieve knoppen
 - Het archief is een ModSmith-formaat (geen MO2/Vortex-archief); MO2- en Vortex-profielimport volgen als aparte functie.
 - Gamepaden, Proton-prefixpaden, downloads en FOMOD-`raw/`-mappen zitten niet in het archief. Een latere FOMOD-herconfiguratie op de Deck vereist het bronarchief opnieuw; de gekozen/geïnstalleerde inhoud en FOMOD-metadata staan wel in het archief.
 - Animaties/scripts zijn niet uitgevoerd op een fysieke Deck; export/import is lokaal getest met geïsoleerde stores, inclusief mixed-layout mods, collectiestate, INI-tweaks, dry-run, conflicten en rename.
+
+## 7r. Import van complete MO2- en Vortex-profielen
+
+Naast het ModSmith-eigen profielarchief kunnen complete profielen uit **Mod Organizer 2** en **Vortex** worden geïmporteerd. Beide imports zijn headless via CLI (`--json`, `--dry-run`, `--yes`) en via de GUI (**Import...** met een `mo2:`- of `vortex:`-specificatie) beschikbaar.
+
+### Mod Organizer 2
+
+```sh
+# Bekijk eerst het plan zonder bestanden te kopiëren of een profiel te schrijven
+modsmith --json profiles import-mo2 /pad/naar/mo2-fallout4 --dry-run
+
+# Importeer het Default-profiel (enabled + disabled mods) inclusief plugins/loadorder en FO4-INI's
+modsmith --json profiles import-mo2 /pad/naar/mo2-fallout4 --mo2-profile Default \
+    --name fallout4-mo2 [--prefix-path <Proton-prefix>] [--skip-ini-tweaks] [--dry-run] [--yes]
+
+# Alleen ingeschakelde mods kopiëren (sneller, minder schijfruimte)
+modsmith --json profiles import-mo2 /pad/naar/mo2-fallout4 --enabled-only
+
+# Ook een losse MO2-profielmap (met modlist.txt) mag direct als pad worden gegeven
+modsmith --json profiles import-mo2 /pad/naar/mo2-fallout4/profiles/Default --dry-run
+```
+
+- **Wat wordt meegenomen**: alle in `profiles/<naam>/modlist.txt` genoemde mods die in `mods/` bestaan. `+`-mods worden ingeschakeld in `profile.mods`, `-`-mods worden standaard ook in de store geïmporteerd maar niet ingeschakeld (met `--enabled-only` worden ze overgeslagen). MO2's volgorde (boven = hoogste prioriteit) wordt omgezet naar ModSmiths laag→hoog deployvolgorde (`profile.mods`, laatste wint); geïmporteerde mods krijgen bewust categorie `UNCATEGORIZED` zodat de MO2-volgorde exact behouden blijft. `*Unmanaged:`, `*Creation Club:` en `*DLC:`-regels en ontbrekende modmappen worden overgeslagen met een samenvattende warning.
+- **Mod-inhoud**: de map `mods/<naam>` wordt één-op-één naar de store gekopieerd (hashes tijdens het kopiëren berekend; deterministische mod-id op naam+inhoud). `meta.ini` en `fomod/`-mappen worden uitgesloten (MO2 heeft FOMOD-keuzes al toegepast); MO2 RootBuilder `root/`-inhoud wordt samengevoegd met de modroot en dezelfde wrapper/`Data/`/mixed-layout-normalisatie als archiefimport wordt toegepast. Nexus-metadata (`modid`, eerste `fileid`, `installationFile`) wordt uit `meta.ini` overgenomen. Identieke mods worden hergebruikt; afwijkende bestaande mods of een bestaand doelprofiel vereisen `--yes`.
+- **Plugins (FO4)**: `loadorder.txt` (volgorde) en `plugins.txt` (`*` = enabled) worden bewaard in een synthetische collectiestate (`slug: mo2-import`, naam `MO2 profile import: <profiel>`) als `manifest.plugins`; `modsmith plugins sync` gebruikt die als basisvolgorde en enabled/disabled-vlaggen. De GUI toont deze collectiestate ook in Collections; dat is alleen de plugin-/loadorder-drager, geen Nexus-collectie.
+- **INI-instellingen (FO4)**: `fallout4.ini`, `fallout4prefs.ini` en `fallout4custom.ini` uit de MO2-profielmap worden bewaard als `ini_tweaks` en na import toegepast op de Proton-prefix van de doelmachine (`--prefix-path`, of automatisch; `--skip-ini-tweaks` slaat toepassen over; zonder prefix volgt een warning).
+- **Cyberpunk 2077**: de MO2-prioriteitsvolgorde wordt omgezet naar de deployvolgorde en er wordt een `cyberpunk2077-archive` file load order afgeleid met daarin alle `.archive`-bestanden uit ingeschakelde mods, hoogste prioriteit eerst (gelijk aan MO2's bovenste mod die als eerste geladen/winnend bedoeld is). Bij **Deploy** wordt daarmee `archive/pc/mod/modlist.txt` geschreven.
+- **Dry-run**: walkt de modmappen en telt bestanden/bytes, maar kopieert/hasht niets en schrijft niets. Getest op de echte MO2 FO4-instance (258 mods, ~43 GB, 323 plugins) en CP2077-instance (44 mods, 557 bestanden, file load order `cyberpunk2077-archive`).
+
+### Vortex
+
+Vortex 2.x bewaart zijn live state in `state.v2` (een DuckDB-database met de `level_pivot`-extensie); ModSmith leest die database niet rechtstreeks. Importeer daarom een **JSON-state-export** van Vortex: een full state backup (`temp/state_backups_full/*.json`), een support-bundle `state/state.json`, of een via Vortex MCP / `fo4ctl` weggeschreven state-JSON. Je kunt ook een map geven waarin zo'n bestand staat; ModSmith zoekt dan `state.json`, `state/state.json` en de nieuwste `temp/state_backups_full/*.json` (en geeft bij alleen `state.v2` een duidelijke melding).
+
+```sh
+# Bekijk het plan (staging wordt uit settings.mods.installPath gehaald of via --staging)
+modsmith --json profiles import-vortex ~/.config/Vortex --vortex-profile Default --dry-run
+
+# Importeer met expliciete stagingmap (bijv. als de Vortex-paden van Windows verschillen)
+modsmith --json profiles import-vortex /pad/state.json --staging /pad/Vortex/fallout4/mods \
+    --vortex-profile Default --name vortex-fo4 [--game fo4] [--enabled-only] \
+    [--prefix-path <prefix>] [--skip-ini-tweaks] [--dry-run] [--yes]
+```
+
+- **Profielkeuze**: `--vortex-profile` matcht de profielnaam of het profiel-id. Zonder deze optie wordt het enige profiel (of `Default`, eventueel gefilterd op `--game`) gekozen; bij meerdere kandidaten volgt een lijst met beschikbare profielen. De game wordt uit `profile.gameId` afgeleid (`fallout4` → `fo4`, `cyberpunk2077` → `cp2077`, `starfield` → `starfield`) of via `--game` opgegeven.
+- **Mods**: `persistent.mods[gameId]` levert de stagingmap per mod (`installationPath`), naam en Nexus-metadata (`attributes.modId`/`fileId`/`fileName`). Enabled/disabled komt uit `profile.modState[modId].enabled`; collection-installer-entries (`type: collection`) worden overgeslagen. Standaard worden ook disabled mods naar de store gekopieerd (`--enabled-only` slaat ze over). Dezelfde losse-map-normalisatie, RootBuilder-achtige `root/`-merge, metadata-uitsluiting en deterministische mod-id als bij MO2 worden gebruikt.
+- **Volgorde**: ingeschakelde mods komen in de volgorde van `modState`/`mods` in `profile.mods` (laatste wint). Mods met Vortex dependency/conflict-`rules` geven een warning dat die regels niet zijn omgezet; controleer na import de modvolgorde. Voor **CP2077** worden `persistent.loadOrder[profileId]` (of `persistent.loadOrders[profileId]['cyberpunk2077-archive']`) overgenomen als file load order; ontbreekt die, dan wordt de archiefvolgorde afgeleid uit de modvolgorde (hoogste prioriteit eerst, zoals bij MO2).
+- **Plugins (FO4)**: top-level `loadOrder` uit de state (object per plugin met `name`, `enabled`, `loadOrder`) wordt gesorteerd op `loadOrder` en als `manifest.plugins` in de synthetische collectiestate (`slug: vortex-import`) bewaard. Ontbreekt plugin-state in de JSON-export, dan volgt een warning en bepaalt ModSmith de pluginvolgorde bij `plugins sync`.
+- **INI-tweaks**: `INI Tweaks/<naam> [<Target>].ini`-bestanden van ingeschakelde mods die in `enabledINITweaks` staan worden als `ini_tweaks` verzameld en (FO4) op de Proton-prefix toegepast, net als bij MO2.
+- **Dry-run/conflicten**: identiek aan MO2: `--dry-run` toont aantallen/bytes/warnings zonder kopiëren; bestaande doelprofielen of afwijkende bestaande mods vereisen `--yes`.
+
+**GUI**
+
+De knop **Import...** in de Mods-toolbar opent één prompt die drie vormen accepteert:
+
+- een pad naar een ModSmith-profielarchief (`.zip`, zie 7q);
+- `mo2:<MO2-instance-map>::<MO2-profiel>` (het `::<profiel>`-deel mag weg als `Default` of het enige profiel gebruikt wordt);
+- `vortex:<state.json-of-map>::<Vortex-profiel>` (profieldeel mag weg als er één/Default-profiel is).
+
+Bij conflicten verschijnt dezelfde bevestigingsdialoog (`Y/Enter` = overschrijven), daarna worden mods/profielen/collectiestate ververst en wordt het geïmporteerde profiel geselecteerd. De statusregel toont aantallen, plugins/file load orders en warnings.
+
+**Beperkingen (eerlijk)**
+- MO2 FOMOD-keuzes zijn al door MO2 toegepast; de oorspronkelijke MO2-archieven/`raw/`-map worden niet meegenomen. MO2-categorieën worden niet gemapt (alles `UNCATEGORIZED`) om de exacte MO2-prioriteit te bewaren.
+- Vortex live `state.v2` (DuckDB) wordt niet direct gelezen; gebruik een JSON-state-export. Vortex dependency/conflict-`rules` en collection-installer-entries worden niet geïmporteerd (warnings). Vortex profiel-specifieke saves/INI-back-ups buiten de state worden niet meegenomen.
+- Geen deploy of `plugins sync` tijdens import; draai daarna **Deploy** en voor Fallout 4 **Sync Plugins**. Beide imports zijn lokaal getest met synthetische fixtures en dry-runs op de echte MO2-instances; volledige grootschalige MO2/Vortex-import op een schone Steam Deck is nog niet in de praktijk uitgevoerd.
 
 ## 8. Commando-overzicht
 
@@ -605,6 +669,10 @@ modsmith --json profiles enable|disable <profiel> <mod-id>
 modsmith --json profiles order <profiel>
 modsmith --json profiles export <profiel> --out <archief.zip> [--yes]
 modsmith --json profiles import <archief.zip> [--name <nieuw>] [--dry-run] [--yes] [--prefix-path <prefix>] [--skip-ini-tweaks]
+modsmith --json profiles import-mo2 <MO2-instance|profielmap> [--mo2-profile <naam>] [--name <nieuw>] [--game <game>] \
+    [--enabled-only] [--dry-run] [--yes] [--prefix-path <prefix>] [--skip-ini-tweaks]
+modsmith --json profiles import-vortex <state.json|map> [--vortex-profile <naam|id>] [--staging <map>] [--name <nieuw>] \
+    [--game <game>] [--enabled-only] [--dry-run] [--yes] [--prefix-path <prefix>] [--skip-ini-tweaks]
 modsmith --json deploy --profile <profiel> [--dry-run] [--force --yes]
 modsmith --json purge --profile <profiel> [--dry-run] [--yes]
 modsmith --json plugins sync --profile <profiel> [--dry-run]

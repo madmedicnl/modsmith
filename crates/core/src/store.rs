@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1048,6 +1048,199 @@ fn normalize_content_root(extracted: &Path) -> PathBuf {
         dir = child.clone();
     }
     dir
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LooseModFilePlan {
+    pub source: PathBuf,
+    /// Physical path inside the store mod's `root` folder.
+    pub physical: String,
+    /// Deploy target path (relative to the file's deploy root).
+    pub path: String,
+    /// Per-file deploy root override (`None` = profile data root).
+    pub root: Option<String>,
+    pub source_path: Option<String>,
+    pub size: u64,
+}
+
+fn normalized_components(raw: &str) -> Vec<String> {
+    raw.replace('\\', "/")
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Plan importing a loose mod directory (MO2 `mods/<name>` or Vortex staging
+/// folder) into the ModSmith store. Handles `root/` (MO2 RootBuilder) merges,
+/// single wrapper folders, `fomod/` and `meta.ini` exclusions, and mixed
+/// `Data/` + game-root layouts using the same rules as archive imports.
+pub(crate) fn plan_loose_mod_dir(source_dir: &Path, game: &str) -> Result<Vec<LooseModFilePlan>> {
+    if !source_dir.is_dir() {
+        return Err(Error::NotFound(format!(
+            "mod directory not found: {}",
+            source_dir.display()
+        )));
+    }
+    let mut regular: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut rootbuilder: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for entry in WalkDir::new(source_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !is_junk(&name)
+                && !name.eq_ignore_ascii_case("__pycache__")
+                && !name.eq_ignore_ascii_case("fomod")
+        })
+    {
+        let entry = entry.map_err(|e| Error::Other(format!("walking mod directory: {e}")))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(source_dir)
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let parts: Vec<String> = rel
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        if parts.len() == 1 && parts[0].eq_ignore_ascii_case("meta.ini") {
+            continue;
+        }
+        if parts.iter().any(|part| part.eq_ignore_ascii_case("fomod")) {
+            continue;
+        }
+        let rel_str = parts.join("/");
+        if parts[0].eq_ignore_ascii_case("root") && parts.len() > 1 {
+            let stripped = parts[1..].join("/");
+            rootbuilder.insert(stripped, entry.path().to_path_buf());
+        } else {
+            regular.insert(rel_str, entry.path().to_path_buf());
+        }
+    }
+    regular.extend(rootbuilder);
+    if regular.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Strip a single wrapper directory (unless it is Data/ or a known data
+    // folder), mirroring normalize_content_root for archives.
+    loop {
+        let firsts: BTreeSet<&str> = regular
+            .keys()
+            .filter_map(|rel| rel.split('/').next())
+            .collect();
+        if firsts.len() != 1 {
+            break;
+        }
+        let wrapper = *firsts.iter().next().unwrap_or(&"");
+        let lower = wrapper.to_ascii_lowercase();
+        if lower == "data" || DATA_FOLDERS.contains(&lower.as_str()) {
+            break;
+        }
+        if regular.keys().any(|rel| !rel.contains('/')) {
+            break;
+        }
+        let mut stripped: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for (rel, path) in &regular {
+            let rest = rel
+                .split_once('/')
+                .map(|(_, rest)| rest.to_owned())
+                .unwrap_or_default();
+            if !rest.is_empty() {
+                stripped.insert(rest, path.clone());
+            }
+        }
+        if stripped.is_empty() {
+            break;
+        }
+        regular = stripped;
+    }
+    let top_entries: BTreeSet<String> = regular
+        .keys()
+        .filter_map(|rel| rel.split('/').next().map(str::to_ascii_lowercase))
+        .collect();
+    let has_data_dir = regular
+        .keys()
+        .any(|rel| rel.split_once('/').is_some_and(|(first, _)| first.eq_ignore_ascii_case("data")));
+    let mixed = has_data_dir && top_entries.len() > 1;
+    let mut out: Vec<LooseModFilePlan> = Vec::new();
+    for (rel, source) in regular {
+        let parts = normalized_components(&rel);
+        if parts.is_empty() {
+            continue;
+        }
+        let size = std::fs::metadata(&source)?.len();
+        if mixed {
+            let first = parts[0].to_ascii_lowercase();
+            if first == "data" {
+                if parts.len() < 2 {
+                    continue;
+                }
+                let target = parts[1..].join("/");
+                out.push(LooseModFilePlan {
+                    source,
+                    physical: rel.clone(),
+                    path: target,
+                    root: Some("data".to_owned()),
+                    source_path: Some(rel),
+                    size,
+                });
+                continue;
+            }
+            if matches!(first.as_str(), "src" | "docs" | "documentation")
+                || first.starts_with("readme")
+                || first.starts_with("changelog")
+                || first.starts_with("whatsnew")
+                || first.starts_with("f4se_readme")
+                || first.starts_with("f4se_whatsnew")
+                || (parts.len() == 1 && is_top_level_doc(&rel))
+            {
+                continue;
+            }
+            let root_label = if first == "customcontrolmap.txt" {
+                "data"
+            } else {
+                "game"
+            };
+            out.push(LooseModFilePlan {
+                source,
+                physical: rel.clone(),
+                path: rel.clone(),
+                root: Some(root_label.to_owned()),
+                source_path: Some(rel),
+                size,
+            });
+        } else {
+            let mut root = None;
+            if game == "fo4" && parts.len() == 1 {
+                let ext = Path::new(&parts[0])
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(str::to_ascii_lowercase);
+                if matches!(
+                    ext.as_deref(),
+                    Some("dll" | "exe" | "ini" | "xml" | "asi" | "bat" | "cmd")
+                ) {
+                    root = Some("game".to_owned());
+                }
+            }
+            out.push(LooseModFilePlan {
+                source,
+                physical: rel.clone(),
+                path: rel,
+                root,
+                source_path: None,
+                size,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path).then(a.physical.cmp(&b.physical)));
+    Ok(out)
 }
 
 fn relative_path_from_root(root: &Path, path: &Path) -> String {
