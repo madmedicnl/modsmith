@@ -345,6 +345,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - Selectie: links slepen trekt een rechthoek in de viewport; vertices worden via dezelfde MVP geprojecteerd en geselecteerd (rode/oranje highlight via het weight-vertexattribuut), selectiebox wordt als overlay getekend. Move/Inflate werken met gesleepte muis-deltas omgezet via de inverse modelrotatie en scene-radius; Smooth doet één Laplacian-pass over de geselecteerde vertices; alle wijzigingen gaan als basis-offsets naar `MorphSession::add_base_offsets`, zodat sliders/presets er bovenop blijven werken. In Edit-modus staan zaps uit (stabiele indices).
 - Nog niet: vertex/face-delete als GUI-tool, lasso/brush-selectie, conform-knop in de GUI, texture-alpha cutout, en het direct in de GUI bouwen van een mod/plugin (daarvoor blijft `studio build`/`batch` of de CLI).
 
+### Fase 4 — resultaten (deel 28: Deflate-tool en subtiele selectie-highlight)
+- Edit-modus heeft nu een expliciete **Deflate**-tool (toets `4`, `--start-tool deflate`): duwt geselecteerde vertices langs hun normalen naar binnen; Inflate blijft `3`, Smooth is nu `5`. Selectie-highlight gebruikt weight `0.18` i.p.v. `0.85`, zodat de oranje waas de texture/mesh niet meer overheerst. Docs/MANUAL bijgewerkt.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

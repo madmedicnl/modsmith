@@ -148,6 +148,7 @@ enum EditTool {
     Select,
     Move,
     Inflate,
+    Deflate,
     Smooth,
 }
 
@@ -157,6 +158,7 @@ impl EditTool {
             EditTool::Select => "SELECT",
             EditTool::Move => "MOVE",
             EditTool::Inflate => "INFLATE",
+            EditTool::Deflate => "DEFLATE",
             EditTool::Smooth => "SMOOTH",
         }
     }
@@ -971,7 +973,9 @@ impl App {
                     && mesh.name.eq_ignore_ascii_case(&self.edit_shape)
                     && self.edit_selection.contains(&(index as u16));
                 let weight = if edit_selected {
-                    0.85
+                    // Subtle selection tint: low weight keeps texture/mesh readable
+                    // while still highlighting the selected region.
+                    0.18
                 } else if paint_this {
                     self.editor
                         .as_ref()
@@ -1685,8 +1689,12 @@ impl App {
                     .map(|index| (*index, delta))
                     .collect()
             }
-            EditTool::Inflate => {
-                let amount = -dy * world_per_pixel * 0.8;
+            EditTool::Inflate | EditTool::Deflate => {
+                let amount = if self.edit_tool == EditTool::Inflate {
+                    -dy * world_per_pixel * 0.8
+                } else {
+                    dy * world_per_pixel * 0.8
+                };
                 self.edit_selection
                     .iter()
                     .filter_map(|index| {
@@ -1916,7 +1924,7 @@ impl App {
             );
             ui.text(&title, 10.0, TITLE_Y, 1.5, [0.95, 0.95, 0.95], screen);
             let sub = format!(
-                "SEL {} verts  [1]SELECT [2]MOVE [3]INFLATE [4]SMOOTH  A ALL  C CLEAR",
+                "SEL {} verts  [1]SELECT [2]MOVE [3]INFLATE [4]DEFLATE [5]SMOOTH  A ALL  C CLEAR",
                 self.edit_selection.len()
             );
             ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.95, 0.72, 0.58], screen);
@@ -2016,7 +2024,7 @@ impl App {
         } else if self.mode == Mode::Weights {
             "LEFT PAINT  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  F RESET  B BODY  TAB MODE  ESC QUIT".to_owned()
         } else if self.mode == Mode::Edit {
-            "LEFT TOOL  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  1-4 TOOLS  A ALL  C CLEAR  Z/Y UNDO  B BODY  TAB MODE".to_owned()
+            "LEFT TOOL  RIGHT ROTATE  MIDDLE PAN  WHEEL ZOOM  1-5 TOOLS  A ALL  C CLEAR  Z/Y UNDO  B BODY  TAB MODE".to_owned()
         } else {
             format!(
                 "SHOWING {}-{} OF {}  |  LEFT ROTATE  RIGHT PAN  WHEEL ZOOM  F RESET  S SAVE PRESET  B BODY  TAB MODE  ESC QUIT",
@@ -2362,7 +2370,7 @@ impl App {
                                         self.dragging_select = true;
                                         self.selection_box = Some(((x, y), (x, y)));
                                     }
-                                    EditTool::Move | EditTool::Inflate => {
+                                    EditTool::Move | EditTool::Inflate | EditTool::Deflate => {
                                         if self.edit_selection.is_empty() {
                                             self.status = "select vertices first (tool 1: drag a box)".to_owned();
                                         } else {
@@ -2720,6 +2728,10 @@ impl App {
                             self.status = "tool INFLATE (drag up/down on selected vertices)".to_owned();
                         }
                         Key::Character(ref ch) if ch == "4" => {
+                            self.edit_tool = EditTool::Deflate;
+                            self.status = "tool DEFLATE (drag up/down on selected vertices)".to_owned();
+                        }
+                        Key::Character(ref ch) if ch == "5" => {
                             self.edit_tool = EditTool::Smooth;
                             self.status = "tool SMOOTH (click selected region)".to_owned();
                         }
@@ -2979,9 +2991,10 @@ fn main() {
         "select" => EditTool::Select,
         "move" => EditTool::Move,
         "inflate" => EditTool::Inflate,
+        "deflate" => EditTool::Deflate,
         "smooth" => EditTool::Smooth,
         other => {
-            eprintln!("invalid --start-tool '{other}' (use select, move, inflate or smooth)");
+            eprintln!("invalid --start-tool '{other}' (use select, move, inflate, deflate or smooth)");
             std::process::exit(2);
         }
     };

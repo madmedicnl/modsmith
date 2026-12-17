@@ -286,10 +286,10 @@ De padprompt werkt met typen, `Backspace`, `Enter` (OK) en `Esc` (annuleren).
 
 **Modi** (Tab wisselt: Sliders → Weights → Edit):
 - **Edit** is de Outfit-Studio-achtige werkmodus. De linkerpaneellijst toont de shapes van de set; klik of `↑`/`↓` kiest de actieve shape.
-- Tools: `1` **Select** (links slepen = rechthoek-selectie van vertices; geselecteerde vertices lichten rood/oranje op), `2` **Move** (links slepen verplaatst de selectie in het schermvlak), `3` **Inflate** (links omhoog/omlaag duwt de selectie langs de normals), `4` **Smooth** (klik past één Laplacian-smooth-pass toe op de selectie), `A` = alles selecteren, `C` = selectie wissen.
+- Tools: `1` **Select** (links slepen = rechthoek-selectie van vertices; geselecteerde vertices krijgen een subtiele tint zodat de texture zichtbaar blijft), `2` **Move** (links slepen verplaatst de selectie in het schermvlak), `3` **Inflate** (links omhoog/omlaag duwt de selectie langs de normals naar buiten), `4` **Deflate** (links omhoog/omlaag duwt de selectie langs de normals naar binnen), `5` **Smooth** (klik past één Laplacian-smooth-pass toe op de selectie), `A` = alles selecteren, `C` = selectie wissen.
 - `Z`/`Y` zijn undo/redo van bewerkingen; rechts slepen roteert de camera, middelste muisknop pant, wiel zoomt, `F` reset naar frontview, `B` toggelt de paspop.
 - Bewerkingen worden als basis-offsets op de shapes opgeslagen, zodat sliders/presets en conforming blijven werken; in Edit-modus staan zaps tijdelijk uit zodat vertexindices stabiel blijven. Opslaan gebeurt via File → Save Project (of Ctrl+S); exporteren via Export NIF.
-- Startopties voor agents/smoke-tests: `--start-mode sliders|weights|edit` en `--start-tool select|move|inflate|smooth`.
+- Startopties voor agents/smoke-tests: `--start-mode sliders|weights|edit` en `--start-tool select|move|inflate|deflate|smooth`.
 
 ## 8. Commando-overzicht
 
