@@ -435,6 +435,9 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - `category_from_nexus()` in loadorder (token-gebaseerde mapping van Nexus-collection `details.category` → laadvolgorde-categorie; voorkomt substring-valkuilen zoals Miscellaneous→cell); `ModRecord.nexus_category` bewaart bronlabel; `Store::set_nexus_category`; collections-install roept dit aan voor nexus- en bundle-mods; eenmalige migratie `mod_categories_v2` vult bestaande mods uit `state/collections/*.json` (live: 35 Nexus-categorieën, o.a. Bug Fixes→PATCHES & FIXES, Utilities→FRAMEWORKS, UI→UI / HUD, Gameplay→GAMEPLAY, Armour→WEAPONS & ARMOR, Textures→VISUALS, Player Settlement→WORLD CHANGES; Miscellaneous/Performance-fix). `mods add --game` toegevoegd.
 - GUI: rechtermuisklik op een modregel opent contextmenu (`ModContextMenu`): modnaam, Enable/Disable, Set category > submenu met 13 categorieën (actief gemarkeerd), buiten klikken/Esc sluit; `Store::set_category` + refresh; submenu kiest category. Gemporteerd testbestand `~/Downloads/Improved Skin Texture 3.0-9810-3-0.zip` als `Improved Skin Texture` (id 59555d7a8b504bf8, game fo4, UNCATEGORIZED; zip bevat alleen Data/textures, geen metadata-bestand).
 
+### Fase 4 — resultaten (deel 51: laatst actieve profiel onthouden)
+- `Settings.last_profile: Option<String>`; bij profielkeuze (klik in profielenlijst of `New Profile...`) wordt het profiel direct opgeslagen via `remember_selected_profile()`. Bij eerste `refresh_mods` na start wordt `last_profile` (case-insensitive) gekozen; zonder geschiedenis valt hij terug op het profiel met de meeste mods (praktisch fallout4 i.p.v. alfabetisch eerste cyberpunk2077). Documentatie bijgewerkt.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

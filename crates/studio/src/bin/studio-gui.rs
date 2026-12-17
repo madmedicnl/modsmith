@@ -109,6 +109,7 @@ struct Settings {
     mods_font_px: f32,
     mods_group_by_category: bool,
     confirm_on_quit: bool,
+    last_profile: Option<String>,
     settings_version: Option<u32>,
 }
 
@@ -139,6 +140,7 @@ impl Default for Settings {
             mods_font_px: 14.0,
             mods_group_by_category: true,
             confirm_on_quit: true,
+            last_profile: None,
             settings_version: Some(3),
         }
     }
@@ -2207,10 +2209,29 @@ impl App {
     fn refresh_mods(&mut self) {
         self.nexus_key_set = nexus::read_api_key().is_ok();
         self.nexus_usage = nexus::load_nexus_usage().or_else(nexus::cached_nexus_usage);
+        let first_load = !self.mods_loaded;
         match Store::open_default() {
             Ok(store) => {
                 self.profiles = store.list_profiles().unwrap_or_default();
                 self.mods = store.list_mods().unwrap_or_default();
+                if first_load {
+                    if let Some(last) = self.settings.last_profile.as_deref()
+                        && let Some(index) = self
+                            .profiles
+                            .iter()
+                            .position(|profile| profile.name.eq_ignore_ascii_case(last))
+                    {
+                        self.selected_profile = index;
+                    } else if let Some(index) = self
+                        .profiles
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, profile)| profile.mods.len())
+                        .map(|(index, _)| index)
+                    {
+                        self.selected_profile = index;
+                    }
+                }
                 if self.selected_profile >= self.profiles.len() {
                     self.selected_profile = 0;
                 }
@@ -2298,6 +2319,15 @@ impl App {
             }
         }
         rows
+    }
+
+    fn remember_selected_profile(&mut self) {
+        if let Some(name) = self.mods_profile_name()
+            && self.settings.last_profile.as_deref() != Some(name.as_str())
+        {
+            self.settings.last_profile = Some(name);
+            self.save_settings();
+        }
     }
 
     fn mods_profile_name(&self) -> Option<String> {
@@ -2603,6 +2633,7 @@ impl App {
         {
             self.selected_profile = index;
             self.mod_scroll = 0;
+            self.remember_selected_profile();
         }
         self.mods_status = match result {
             Ok(message) => message,
@@ -4784,6 +4815,7 @@ impl App {
                                     if index < self.profiles.len() {
                                         self.selected_profile = index;
                                         self.mod_scroll = 0;
+                                        self.remember_selected_profile();
                                     }
                                 }
                             } else if let Some(button) = self
@@ -6033,6 +6065,7 @@ mod tests {
         assert_eq!(loaded.binding(0), "m");
         assert!((loaded.rotate_speed - 0.012).abs() < 1e-6);
         assert_eq!(loaded.mods_font_px, 14.0);
+        assert_eq!(loaded.last_profile, None);
         let legacy = r#"{"mods_font_px":10.0}"#;
         std::fs::write(&path, legacy).unwrap();
         let migrated = Settings::load(&path);
