@@ -488,6 +488,11 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - File-menu uitgebreid (14 items) met **Load Preset... (Ctrl+L)**; `--open-preset` opent de dialoog direct. `PresetDialog` toont alle geladen presets (`[set] naam (N value(s))`, actieve met `*`), met live filter op naam/set, `↑↓`, `Enter`/Load, `Esc`/Cancel, muisklik/wiel. Bovenaan staat het doel: outfit met sliders of lege/statische mannequin; compatibele presets (set-match of ≥5 gedeelde slidernamen) staan bovenaan en de huidige doelpreset is voorgeselecteerd.
 - `apply_preset_index`: outfitproject -> undo-baar defaults resetten + presetwaarden toepassen + `sync_mannequin`; leeg/statisch project -> preset op mannequin toepassen (defaults resetten, waarden toepassen, snapshot `preset_name`/`preset_big`/`preset_small` bijwerken zodat File → New hem onthoudt). Status meldt toegepaste/onbekende waarden en set-verschil; veilige fout als geen mannequin/outfit. Help/docs + filter/layout-unittest toegevoegd.
 
+### Fase 4 — resultaten (deel 64: Browse...-knop in Load Preset voor preset-XML-import)
+- `Load Preset`-dialoog heeft nu drie knoppen `[Browse...] [Load] [Cancel]` (responsief gelijke breedte). `Browse...` sluit de picker en opent de bestaande padprompt (`PromptAction::ImportPreset`, default `~/Downloads/`), hint voor BodySlide-preset-XML.
+- `import_preset_file`: valideert bestand + `slider::parse_presets` (minstens één `<Preset>`), kopieert naar `<project>/SliderPresets/` met botsingsveilige naam via `unique_preset_destination` (`_2`, `_3`, ...; nooit overschrijven; bestand in dezelfde map wordt niet gekopieerd), herlaadt en merget presets (project + startup/body + huidige), heropent de presetkiezer met de eerste geïmporteerde preset geselecteerd en scroll naar de juiste rij; melding in dialoog/status. Fouten bij import worden in de heropende dialoog + status getoond. `Esc` in de padprompt annuleert.
+- Help/docs/PLAN bijgewerkt; unittests uitgebreid (drie-knoppen-layout + `unique_preset_destination`), visuele check van de dialoog met Browse-knop.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

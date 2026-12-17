@@ -476,6 +476,7 @@ enum PromptAction {
     SaveProjectAs,
     ExportNif,
     SavePresetAs,
+    ImportPreset,
     InstallMod,
     NewProfile,
     SetNexusKey,
@@ -758,6 +759,21 @@ fn refresh_preset_filter(dialog: &mut PresetDialog, presets: &[slider::Preset]) 
     dialog.scroll = 0;
 }
 
+fn unique_preset_destination(dest_dir: &Path, base_name: &str) -> PathBuf {
+    let stem = if base_name.to_ascii_lowercase().ends_with(".xml") {
+        &base_name[..base_name.len() - 4]
+    } else {
+        base_name
+    };
+    let mut dest = dest_dir.join(base_name);
+    let mut counter = 2usize;
+    while dest.exists() {
+        dest = dest_dir.join(format!("{stem}_{counter}.xml"));
+        counter += 1;
+    }
+    dest
+}
+
 struct PresetLayout {
     x: f32,
     y: f32,
@@ -767,6 +783,7 @@ struct PresetLayout {
     list_top: f32,
     row_height: f32,
     max_rows: usize,
+    browse: (f32, f32, f32, f32),
     load: (f32, f32, f32, f32),
     cancel: (f32, f32, f32, f32),
 }
@@ -787,8 +804,21 @@ fn preset_layout(state_width: f32, state_height: f32) -> PresetLayout {
         .floor()
         .max(1.0)) as usize;
     let button_y = y + height - 40.0;
-    let cancel = (x + width - 16.0 - 78.0, button_y, 78.0, 24.0);
-    let load = (cancel.0 - 8.0 - 92.0, button_y, 92.0, 24.0);
+    let gap = 8.0;
+    let button_width = ((width - 32.0 - 2.0 * gap) / 3.0).max(60.0);
+    let browse = (x + 16.0, button_y, button_width, 24.0);
+    let load = (
+        x + 16.0 + button_width + gap,
+        button_y,
+        button_width,
+        24.0,
+    );
+    let cancel = (
+        x + 16.0 + 2.0 * (button_width + gap),
+        button_y,
+        button_width,
+        24.0,
+    );
     PresetLayout {
         x,
         y,
@@ -798,6 +828,7 @@ fn preset_layout(state_width: f32, state_height: f32) -> PresetLayout {
         list_top,
         row_height,
         max_rows,
+        browse,
         load,
         cancel,
     }
@@ -2385,7 +2416,8 @@ impl App {
             "  File > New = empty mannequin (Ctrl+N); Import Clothing... from installed mods or a .nif path (Ctrl+I)".to_owned(),
             "  Empty mannequin starts with the game/body preview preset (auto; override with --mannequin-preset NAME or none)".to_owned(),
             "  File > Load Preset... (Ctrl+L): pick/filter a preset; on an empty/static mannequin it sets the game/body".to_owned(),
-            "    preset, on an outfit project it sets the outfit sliders (Up/Down, Enter Load, Esc cancel).".to_owned(),
+            "    preset, on an outfit project it sets the outfit sliders (Up/Down, Enter Load, Esc cancel);".to_owned(),
+            "    Browse... opens a path prompt to import a preset .xml into <project>/SliderPresets (no overwrite).".to_owned(),
             "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+E Export NIF".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures)".to_owned(),
             "  Esc: close menu/popup, else quit (with confirmation when enabled in Settings)".to_owned(),
@@ -4362,8 +4394,106 @@ impl App {
         dialog.scroll = dialog.scroll.min(max_scroll);
     }
 
+    fn open_import_preset_prompt(&mut self) {
+        self.preset_dialog = None;
+        self.menu_open = false;
+        self.settings_open = false;
+        let default = if let Ok(home) = std::env::var("HOME") {
+            format!("{home}/Downloads/")
+        } else {
+            String::new()
+        };
+        self.prompt = Some(Prompt {
+            title: "Browse / import preset XML".to_owned(),
+            hint: "Path to a BodySlide preset .xml (from a mod/Downloads); imported into SliderPresets"
+                .to_owned(),
+            value: default,
+            action: PromptAction::ImportPreset,
+            secret: false,
+        });
+        self.status = "browse for a preset .xml file; Enter imports it into this project".to_owned();
+    }
+
+    fn import_preset_file(
+        &mut self,
+        raw: &str,
+        state: &mut WindowState,
+    ) -> Result<String, String> {
+        let path = expand_path(raw.trim().trim_matches('"'));
+        if !path.is_file() {
+            return Err(format!("preset file not found: {}", path.display()));
+        }
+        let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        let presets = slider::parse_presets(&text).map_err(|error| error.to_string())?;
+        if presets.is_empty() {
+            return Err(format!(
+                "preset file {} contains no <Preset> entries",
+                path.display()
+            ));
+        }
+        let dest_dir = self.project_dir.join("SliderPresets");
+        std::fs::create_dir_all(&dest_dir).map_err(|error| error.to_string())?;
+        let base_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Preset.xml");
+        let existing_dest = dest_dir.join(base_name);
+        let same_file = path
+            .canonicalize()
+            .ok()
+            .zip(existing_dest.canonicalize().ok())
+            .is_some_and(|(source, existing)| source == existing);
+        let mut dest_note = String::new();
+        if !same_file {
+            let dest = unique_preset_destination(&dest_dir, base_name);
+            std::fs::write(&dest, text.as_bytes()).map_err(|error| error.to_string())?;
+            dest_note = format!(" -> {}", dest.display());
+        }
+        let mut loaded = slider::load_presets(&self.project_dir);
+        merge_presets(&mut loaded, &self.startup_presets);
+        merge_presets(&mut loaded, &self.presets);
+        self.presets = loaded;
+        let names: Vec<String> = presets.iter().map(|preset| preset.name.clone()).collect();
+        let first_name = presets[0].name.clone();
+        self.open_preset_dialog();
+        let position = self.preset_dialog.as_ref().and_then(|dialog| {
+            dialog.filtered.iter().position(|index| {
+                self.presets
+                    .get(*index)
+                    .is_some_and(|preset| preset.name.eq_ignore_ascii_case(&first_name))
+            })
+        });
+        if let Some(position) = position {
+            let layout = preset_layout(state.width, state.height);
+            if let Some(dialog) = self.preset_dialog.as_mut() {
+                dialog.selected = position;
+                let visible = layout.max_rows.max(1);
+                if position >= visible {
+                    dialog.scroll = position + 1 - visible;
+                }
+                dialog.message = format!(
+                    "imported {} preset(s) from {}: {}; select and press Enter to load",
+                    presets.len(),
+                    base_name,
+                    names.join(", ")
+                );
+            }
+        }
+        Ok(format!(
+            "imported {} preset(s) from {}{} ({}); select and press Enter to load",
+            presets.len(),
+            base_name,
+            dest_note,
+            names.join(", ")
+        ))
+    }
+
     fn handle_preset_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
         let layout = preset_layout(state.width, state.height);
+        if hit_rect(x, y, layout.browse) {
+            self.open_import_preset_prompt();
+            return;
+        }
         if hit_rect(x, y, layout.load) {
             self.load_selected_preset(state);
             return;
@@ -4661,6 +4791,19 @@ impl App {
             }
             PromptAction::ExportNif => self.export_nif(&value),
             PromptAction::SavePresetAs => self.save_preset(Some(&value)),
+            PromptAction::ImportPreset => {
+                match self.import_preset_file(&value, state) {
+                    Ok(message) => self.status = message,
+                    Err(error) => {
+                        let message = format!("import preset failed: {error}");
+                        self.open_preset_dialog();
+                        if let Some(dialog) = self.preset_dialog.as_mut() {
+                            dialog.message = message.clone();
+                        }
+                        self.status = message;
+                    }
+                }
+            }
             PromptAction::InstallMod => self.install_mod_archive(&value),
             PromptAction::NewProfile => self.create_profile_from_prompt(&value),
             PromptAction::SetNexusKey => {
@@ -7329,12 +7472,15 @@ impl App {
                 [1.0, 0.68, 0.52]
             };
             ui.text(&info, x + 16.0, y + height - 64.0, 0.95, info_color, screen);
+            let (bx, by, bw, bh) = layout.browse;
+            ui.rect(bx, by, bw, bh, [0.16, 0.22, 0.30], screen);
+            ui.text("Browse...", bx + 12.0, by + 6.0, 1.0, [0.82, 0.90, 0.98], screen);
             let (lx, ly, lw, lh) = layout.load;
             ui.rect(lx, ly, lw, lh, [0.14, 0.30, 0.22], screen);
-            ui.text("Load", lx + 22.0, ly + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
+            ui.text("Load", lx + 16.0, ly + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
             let (cx, cy, cw, ch) = layout.cancel;
             ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
-            ui.text("Cancel", cx + 14.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
+            ui.text("Cancel", cx + 12.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
         }
         if self.confirm_quit_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
@@ -9662,6 +9808,30 @@ mod tests {
     }
 
     #[test]
+    fn preset_import_destination_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert_eq!(
+            unique_preset_destination(dir, "CBBE.xml"),
+            dir.join("CBBE.xml")
+        );
+        std::fs::write(dir.join("CBBE.xml"), b"a").unwrap();
+        assert_eq!(
+            unique_preset_destination(dir, "CBBE.xml"),
+            dir.join("CBBE_2.xml")
+        );
+        std::fs::write(dir.join("CBBE_2.xml"), b"b").unwrap();
+        assert_eq!(
+            unique_preset_destination(dir, "CBBE.xml"),
+            dir.join("CBBE_3.xml")
+        );
+        assert_eq!(
+            unique_preset_destination(dir, "MyPreset"),
+            dir.join("MyPreset")
+        );
+    }
+
+    #[test]
     fn preset_dialog_filter_and_layout() {
         use modsmith_studio::slider::Preset;
         let presets = vec![
@@ -9700,7 +9870,10 @@ mod tests {
         assert!(layout.x + layout.width <= 1280.0);
         assert!(layout.y + layout.height <= 800.0);
         assert!(layout.max_rows >= 1);
+        assert!(hit_rect(layout.browse.0 + 1.0, layout.browse.1 + 1.0, layout.browse));
         assert!(hit_rect(layout.load.0 + 1.0, layout.load.1 + 1.0, layout.load));
+        assert!(layout.browse.0 + layout.browse.2 <= layout.load.0);
+        assert!(layout.load.0 + layout.load.2 <= layout.cancel.0);
         let small = preset_layout(400.0, 300.0);
         assert!(small.x + small.width <= 400.0);
         assert!(small.y + small.height <= 300.0);
