@@ -2250,22 +2250,27 @@ impl App {
         }
     }
 
+    fn mod_record_matches_profile(&self, record: &ModRecord) -> bool {
+        let Some(profile) = self.profiles.get(self.selected_profile) else {
+            return true;
+        };
+        let Some(game) = modsmith_core::store::canonical_game(&profile.game) else {
+            return true;
+        };
+        record
+            .game
+            .as_deref()
+            .and_then(modsmith_core::store::canonical_game)
+            .is_some_and(|mod_game| mod_game == game)
+    }
+
     fn mods_display_rows(&self) -> Vec<ModsRow> {
         let profile = self.profiles.get(self.selected_profile);
         let enabled_ids: Vec<String> = profile.map(|profile| profile.mods.clone()).unwrap_or_default();
-        let profile_game = profile
-            .and_then(|profile| modsmith_core::store::canonical_game(&profile.game).map(str::to_owned));
         let mut records: BTreeMap<String, ModRecord> = self
             .mods
             .iter()
-            .filter(|record| match &profile_game {
-                Some(game) => record
-                    .game
-                    .as_deref()
-                    .and_then(modsmith_core::store::canonical_game)
-                    .is_some_and(|mod_game| mod_game == game),
-                None => true,
-            })
+            .filter(|record| self.mod_record_matches_profile(record))
             .map(|record| (record.id.clone(), record.clone()))
             .collect();
         let ordered_ids = loadorder::sort_mod_ids(&enabled_ids, |id| {
@@ -3609,9 +3614,10 @@ impl App {
         }
         // Main toolbar + mods list
         let rows_list = self.mods_display_rows();
-        let mod_count = rows_list
+        let mod_count = self
+            .mods
             .iter()
-            .filter(|row| matches!(row, ModsRow::Mod { .. }))
+            .filter(|record| self.mod_record_matches_profile(record))
             .count();
         let profile_name = self.mods_profile_name().unwrap_or_else(|| "(no profile)".to_owned());
         let view_label = if self.settings.mods_group_by_category { "category" } else { "load order" };
@@ -3715,7 +3721,7 @@ impl App {
                 }
             }
         }
-        if mod_count == 0 {
+        if rows_list.is_empty() {
             let game_note = self.profiles.get(self.selected_profile).map(|p| p.game.as_str()).unwrap_or("");
             ui.text(&format!("no mods for game '{}' in the store", game_note), mods_panel + 16.0, list_top, 1.05, [0.65, 0.72, 0.80], screen);
         }
