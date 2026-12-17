@@ -1246,6 +1246,7 @@ mod tests {
                 deploy_root: None,
                 game: Some("fo4".to_owned()),
                 nexus_category: None,
+            data_root: None,
             };
             write_json_atomic(&dir.join("meta.json"), &record).unwrap();
         };
@@ -1326,6 +1327,7 @@ mod tests {
                 deploy_root: None,
                 game: Some("fo4".to_owned()),
                 nexus_category: None,
+            data_root: None,
             };
             write_json_atomic(&dir.join("meta.json"), &record).unwrap();
         };
@@ -1414,6 +1416,7 @@ mod tests {
                 deploy_root: None,
                 game: Some("fo4".to_owned()),
                 nexus_category: None,
+            data_root: None,
             };
             write_json_atomic(&dir.join("meta.json"), &record).unwrap();
         };
@@ -1503,6 +1506,7 @@ mod tests {
             deploy_root: None,
             game: Some("fo4".to_owned()),
             nexus_category: None,
+            data_root: None,
         };
         let nac = crate::store::ModRecord {
             id: "bbbbbbbbbbbbbbbb".to_owned(),

@@ -445,6 +445,9 @@ struct Args {
     /// Extra material library root (Data/mod root containing Materials/; repeatable)
     #[arg(long = "material-root")]
     material_roots: Vec<PathBuf>,
+    /// Start with the archive Data-folder chooser open for this archive (Mods workspace)
+    #[arg(long)]
+    open_archive: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -862,6 +865,57 @@ fn load_nif_preview_texture(
         normal,
         specular,
     })
+}
+
+#[derive(Clone)]
+struct ArchiveLayoutDialog {
+    archive_path: PathBuf,
+    report: modsmith_core::store::ArchiveLayoutReport,
+    selected: usize,
+    scroll: usize,
+    message: String,
+}
+
+struct ArchiveLayoutDialogLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    list_top: f32,
+    row_height: f32,
+    max_rows: usize,
+    install: (f32, f32, f32, f32),
+    cancel: (f32, f32, f32, f32),
+}
+
+fn archive_layout_dialog_layout(state_width: f32, state_height: f32) -> ArchiveLayoutDialogLayout {
+    let width = (state_width - 70.0)
+        .clamp(420.0, 840.0)
+        .min((state_width - 12.0).max(300.0));
+    let height = (state_height - 60.0)
+        .clamp(320.0, 600.0)
+        .min((state_height - 12.0).max(260.0));
+    let x = ((state_width - width) * 0.5).max(0.0);
+    let y = ((state_height - height) * 0.5).max(0.0);
+    let list_top = y + 100.0;
+    let row_height = 38.0;
+    let max_rows = (((y + height - 48.0 - list_top) / row_height)
+        .floor()
+        .max(1.0)) as usize;
+    let button_y = y + height - 40.0;
+    let cancel = (x + width - 16.0 - 82.0, button_y, 82.0, 24.0);
+    let install = (cancel.0 - 8.0 - 96.0, button_y, 96.0, 24.0);
+    ArchiveLayoutDialogLayout {
+        x,
+        y,
+        width,
+        height,
+        list_top,
+        row_height,
+        max_rows,
+        install,
+        cancel,
+    }
 }
 
 fn collect_nifs_ci(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
@@ -2906,6 +2960,7 @@ struct App {
     batch_dialog: Option<BatchDialog>,
     material_dialog: Option<MaterialSwapDialog>,
     material_preview_revision: u64,
+    layout_dialog: Option<ArchiveLayoutDialog>,
     workspace: Workspace,
     profiles: Vec<Profile>,
     mods: Vec<ModRecord>,
@@ -3360,6 +3415,8 @@ impl App {
             "    reorder load order (green drop line, Esc cancels); right-click a mod for actions; hovering the".to_owned(),
             "    mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
             "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus / Materials; (Materials opens the separate Materials tab)".to_owned(),
+            "    Add Mod on an ambiguous archive opens Select Data folder (multiple candidate roots; Up/Down, Enter installs, Esc cancels);".to_owned(),
+            "    CLI: mods roots <archive> lists candidates, mods add <archive> --data-root \"<path>\" picks one.".to_owned(),
             "    View: Load Order/Category toggles category grouping vs flat load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
             "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional;".to_owned(),
             "      Check (dry-run) inspects collection without downloading; click a download to select,".to_owned(),
@@ -5762,7 +5819,7 @@ impl App {
             if let Some(index) = self.collections_selected_download
                 && let Some(entry) = self.collections_downloads.get(index).cloned()
             {
-                self.install_mod_archive(&entry.path);
+                self.begin_install_mod_archive(Path::new(&entry.path));
                 self.refresh_collections_data();
                 self.collections_message = self.mods_status.clone();
             } else {
@@ -7479,8 +7536,41 @@ impl App {
         }
     }
 
-    fn install_mod_archive(&mut self, raw: &str) {
-        let path = expand_path(raw);
+    fn begin_install_mod_archive(&mut self, path: &Path) {
+        match modsmith_core::store::inspect_archive_layout(path) {
+            Ok(report) if report.needs_choice && report.candidates.len() > 1 => {
+                let selected = report
+                    .candidates
+                    .iter()
+                    .position(|candidate| candidate.recommended)
+                    .unwrap_or(0);
+                let count = report.candidates.len();
+                self.layout_dialog = Some(ArchiveLayoutDialog {
+                    archive_path: path.to_path_buf(),
+                    report,
+                    selected,
+                    scroll: 0,
+                    message: String::new(),
+                });
+                self.mods_status = format!(
+                    "choose the Data folder inside this archive ({count} candidates; Up/Down + Enter)"
+                );
+            }
+            Ok(_) => match self.install_mod_archive_path(path, None) {
+                Ok(message) => self.mods_status = message,
+                Err(error) => self.mods_status = format!("install failed: {error}"),
+            },
+            Err(error) => {
+                self.mods_status = format!("cannot inspect archive layout: {error}");
+            }
+        }
+    }
+
+    fn install_mod_archive_path(
+        &mut self,
+        path: &Path,
+        data_root: Option<&str>,
+    ) -> Result<String, String> {
         let profile_game = self
             .profiles
             .get(self.selected_profile)
@@ -7488,7 +7578,7 @@ impl App {
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
             let outcome = store
-                .add_archive(&path, None)
+                .add_archive_with_data_root(path, None, None, None, data_root)
                 .map_err(|e| e.to_string())?;
             if outcome.record.game.is_none()
                 && let Some(game) = profile_game.as_deref()
@@ -7510,8 +7600,15 @@ impl App {
             } else {
                 ""
             };
+            let root_note = outcome
+                .record
+                .data_root
+                .as_deref()
+                .filter(|root| !root.is_empty())
+                .map(|root| format!(", data root '{root}'"))
+                .unwrap_or_default();
             Ok(format!(
-                "{} mod {} '{}' ({} file(s)){fomod_note}",
+                "{} mod {} '{}' ({} file(s){root_note}){fomod_note}",
                 if outcome.created { "installed" } else { "existing" },
                 record.id,
                 record.name,
@@ -7519,10 +7616,80 @@ impl App {
             ))
         })();
         self.refresh_mods();
-        self.mods_status = match result {
-            Ok(message) => message,
-            Err(error) => format!("install failed: {error}"),
+        result
+    }
+
+    fn execute_layout_dialog(&mut self) {
+        let Some(dialog) = self.layout_dialog.clone() else {
+            return;
         };
+        let Some(candidate) = dialog.report.candidates.get(dialog.selected) else {
+            return;
+        };
+        let root = candidate.path.clone();
+        match self.install_mod_archive_path(&dialog.archive_path, Some(&root)) {
+            Ok(message) => {
+                self.layout_dialog = None;
+                self.mods_status = message;
+            }
+            Err(error) => {
+                if let Some(dialog) = self.layout_dialog.as_mut() {
+                    dialog.message = error;
+                }
+            }
+        }
+    }
+
+    fn move_layout_selection(&mut self, down: bool) {
+        let layout_height = self
+            .state
+            .as_ref()
+            .map(|state| archive_layout_dialog_layout(state.width, state.height).max_rows)
+            .unwrap_or(4);
+        if let Some(dialog) = self.layout_dialog.as_mut() {
+            let count = dialog.report.candidates.len();
+            if count == 0 {
+                return;
+            }
+            if down {
+                dialog.selected = (dialog.selected + 1).min(count - 1);
+            } else {
+                dialog.selected = dialog.selected.saturating_sub(1);
+            }
+            if dialog.selected < dialog.scroll {
+                dialog.scroll = dialog.selected;
+            } else if dialog.selected >= dialog.scroll + layout_height {
+                dialog.scroll = dialog.selected + 1 - layout_height;
+            }
+        }
+    }
+
+    fn handle_layout_dialog_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        state_width: f32,
+        state_height: f32,
+    ) {
+        let layout = archive_layout_dialog_layout(state_width, state_height);
+        if hit_rect(x, y, layout.install) {
+            self.execute_layout_dialog();
+            return;
+        }
+        if hit_rect(x, y, layout.cancel) {
+            self.layout_dialog = None;
+            self.mods_status = "archive import cancelled".to_owned();
+            return;
+        }
+        if y >= layout.list_top && y < layout.list_top + layout.max_rows as f32 * layout.row_height {
+            let row = ((y - layout.list_top) / layout.row_height).floor() as usize;
+            if let Some(dialog) = self.layout_dialog.as_mut() {
+                let index = dialog.scroll + row;
+                if index < dialog.report.candidates.len() {
+                    dialog.selected = index;
+                }
+            }
+        }
     }
 
     fn create_profile_from_prompt(&mut self, raw: &str) {
@@ -7605,7 +7772,7 @@ impl App {
                     }
                 }
             }
-            PromptAction::InstallMod => self.install_mod_archive(&value),
+            PromptAction::InstallMod => self.begin_install_mod_archive(&expand_path(&value)),
             PromptAction::NewProfile => self.create_profile_from_prompt(&value),
             PromptAction::SetFo4GamePath => {
                 if value.is_empty() {
@@ -10035,7 +10202,130 @@ impl App {
                 .collect();
             ui.text(&hint, x + 16.0, y + 82.0, 1.1, [0.85, 0.90, 0.95], screen);
         }
+        self.build_archive_layout_dialog_ui(&mut *ui, state, screen);
         ui.font_scale = 1.0;
+    }
+
+    fn build_archive_layout_dialog_ui(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        let Some(dialog) = &self.layout_dialog else {
+            return;
+        };
+        let layout = archive_layout_dialog_layout(state.width, state.height);
+        let x = layout.x;
+        let y = layout.y;
+        let width = layout.width;
+        let height = layout.height;
+        let text_chars = |pixel_width: f32, scale: f32| -> usize {
+            ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
+        };
+        ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+        ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+        ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+        let title: String = "Select Data folder in archive"
+            .chars()
+            .take(text_chars(width - 32.0, 1.4))
+            .collect();
+        ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
+        let hint: String = "UP/DOWN or click selects  |  ENTER / Install imports with the chosen folder  |  ESC cancels"
+            .chars()
+            .take(text_chars(width - 32.0, 0.92))
+            .collect();
+        ui.text(&hint, x + 16.0, y + 32.0, 0.92, [0.65, 0.72, 0.80], screen);
+        let archive_name = dialog
+            .archive_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dialog.archive_path.display().to_string());
+        let archive_line: String = format!(
+            "Archive: {} ({})  - multiple candidate Data folders; choose the folder whose contents are your Data directory",
+            archive_name, dialog.report.archive_kind
+        )
+        .chars()
+        .take(text_chars(width - 32.0, 0.95))
+        .collect();
+        ui.text(&archive_line, x + 16.0, y + 54.0, 0.95, [0.88, 0.78, 0.52], screen);
+        if !dialog.message.is_empty() {
+            let message: String = dialog
+                .message
+                .chars()
+                .take(text_chars(width - 32.0, 0.92))
+                .collect();
+            ui.text(&message, x + 16.0, y + 76.0, 0.92, [1.0, 0.62, 0.48], screen);
+        }
+        let list_top = layout.list_top;
+        let start = dialog.scroll;
+        for row in 0..layout.max_rows {
+            let index = start + row;
+            let Some(candidate) = dialog.report.candidates.get(index) else {
+                break;
+            };
+            let row_y = list_top + row as f32 * layout.row_height;
+            let selected = index == dialog.selected;
+            if selected {
+                ui.rect(
+                    x + 12.0,
+                    row_y - 1.0,
+                    width - 24.0,
+                    layout.row_height - 2.0,
+                    [0.20, 0.26, 0.34],
+                    screen,
+                );
+            }
+            let path_label = if candidate.path.is_empty() {
+                "(archive root)".to_owned()
+            } else {
+                candidate.path.clone()
+            };
+            let line1 = format!(
+                "{}{}",
+                if candidate.recommended { "[recommended] " } else { "" },
+                path_label
+            );
+            let line1: String = line1.chars().take(text_chars(width - 44.0, 1.0)).collect();
+            ui.text(
+                &line1,
+                x + 18.0,
+                row_y + 2.0,
+                1.0,
+                if selected {
+                    [1.0, 0.95, 0.78]
+                } else if candidate.recommended {
+                    [0.75, 0.94, 0.80]
+                } else {
+                    [0.90, 0.94, 0.97]
+                },
+                screen,
+            );
+            let indicators = if candidate.indicators.is_empty() {
+                "no standard data markers".to_owned()
+            } else {
+                candidate.indicators.join(", ")
+            };
+            let line2 = format!(
+                "{} file(s)  |  {}{}{}",
+                candidate.files,
+                indicators,
+                if candidate.has_fomod { "  |  +fomod" } else { "" },
+                if candidate.mixed_data_root {
+                    "  |  mixed Data + game root"
+                } else {
+                    ""
+                }
+            );
+            let line2: String = line2.chars().take(text_chars(width - 44.0, 0.82)).collect();
+            ui.text(&line2, x + 18.0, row_y + 19.0, 0.82, [0.64, 0.72, 0.80], screen);
+        }
+        let (ix, iy, iw, ih) = layout.install;
+        ui.rect(ix, iy, iw, ih, [0.14, 0.30, 0.22], screen);
+        ui.text("Install", ix + 16.0, iy + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
+        let (cx, cy, cw, ch) = layout.cancel;
+        ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
+        ui.text("Cancel", cx + 12.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
     }
 
     fn build_materials_workspace_ui(
@@ -12007,6 +12297,11 @@ impl ApplicationHandler for App {
             self.args.open_materials = false;
             self.open_material_swap_dialog();
         }
+        if let Some(path) = self.args.open_archive.take() {
+            self.workspace = Workspace::Mods;
+            self.refresh_mods();
+            self.begin_install_mod_archive(&path);
+        }
         self.state = Some(state);
     }
 
@@ -12032,6 +12327,7 @@ impl ApplicationHandler for App {
                 && self.fomod_dialog.is_none()
                 && self.mod_drag.is_none()
                 && self.nexus_dialog.is_none()
+                && self.layout_dialog.is_none()
                 && self.mod_context.is_none()
                 && self.profile_context.is_none()
                 && self.mods_confirm.is_none()
@@ -12186,6 +12482,12 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
+                    if self.layout_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_layout_dialog_click(x, y, state.width, state.height);
+                        }
+                        return;
+                    }
                     if self.nexus_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_nexus_click(x, y, state);
@@ -12672,6 +12974,9 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.layout_dialog.is_some() {
+                    return;
+                }
                 if self.workspace == Workspace::Materials {
                     let layout = material_dialog_layout(state.width, state.height);
                     let x = self.cursor.x as f32;
@@ -12820,6 +13125,19 @@ impl App {
                         self.status = "quit cancelled".to_owned();
                     } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
                         event_loop.exit();
+                    }
+                    return;
+                }
+                if self.layout_dialog.is_some() {
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.layout_dialog = None;
+                            self.mods_status = "archive import cancelled".to_owned();
+                        }
+                        Key::Named(NamedKey::Enter) => self.execute_layout_dialog(),
+                        Key::Named(NamedKey::ArrowUp) => self.move_layout_selection(false),
+                        Key::Named(NamedKey::ArrowDown) => self.move_layout_selection(true),
+                        _ => {}
                     }
                     return;
                 }
@@ -14394,6 +14712,7 @@ fn main() {
         batch_dialog: None,
         material_dialog: None,
         material_preview_revision: 0,
+        layout_dialog: None,
         workspace: start_workspace,
         profiles: Vec::new(),
         mods: Vec::new(),

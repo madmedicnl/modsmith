@@ -64,7 +64,7 @@ pub fn extract(path: &Path, dest: &Path) -> Result<ArchiveKind> {
 }
 
 /// Turn an archive entry name into a safe relative path, rejecting traversal.
-fn safe_relative_path(raw: &str) -> Option<PathBuf> {
+pub(crate) fn safe_relative_path(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let mut out = PathBuf::new();
     for component in Path::new(&normalized).components() {

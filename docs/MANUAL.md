@@ -416,6 +416,40 @@ De configuratie staat in `<config>/game_paths.json` (`$MODSMITH_CONFIG_DIR/game_
 
 `--game-path`/`--prefix-path` blijven dus handig voor een eenmalige override; `config set` is bedoeld voor blijvende instellingen (en is wat de GUI gebruikt). Controleer je instelling met `modsmith --json games detect` of `modsmith config show` (toont `install_dir`, `data_dir`, `prefix_dir` en `source`) en test daarna veilig met `deploy --dry-run` en `plugins sync --dry-run`.
 
+## 7o. Mods met een onduidelijke archiefstructuur (Data-folder kiezen)
+
+De meeste mods worden automatisch goed uitgepakt: één wrapper-map (`MyMod/Data/...`), losse `Data/`-bestanden en FOMOD-archieven worden herkend, en gemengde archieven zoals F4SE (`Data/...` plus loader-DLL/EXE in de root) worden gesplitst in data-root en game-root. Bij echt rommelige archieven — bijvoorbeeld meerdere varianten (`Variant A/Data`, `Variant B/Data`), een wrapper-map met README ernaast of een onbekende mapstructuur — vraagt ModSmith welke map de **Data-map** is, net als MO2.
+
+**Wat ModSmith automatisch doet**
+- Wrapper-mappen en `Data/`-mappen worden gestript tot de map met datafolders (`Meshes`, `Textures`, `Materials`, `Scripts`, `Interface`, `Sound`, `F4SE`, enz.) of plugins (`.esp`/`.esm`/`.esl`), `.ba2` en `fomod`.
+- FOMOD-installaties blijven werken; de gekozen/automatische Data-root wordt als startpunt gebruikt.
+- De gekozen root wordt opgeslagen in de modmetadata (`data_root` in `mods show`).
+
+**GUI: Select Data folder**
+- Bij `Add Mod...` (of import van een download) inspecteert ModSmith het archief. Heeft het één duidelijke root (of alleen verwante wrapper/Data-mappen), dan wordt direct geïmporteerd.
+- Zijn er meerdere **onafhankelijke** kandidaten, dan opent de dialoog **Select Data folder in archive**:
+  - bovenaan staan archiefnaam, formaat en een uitleg;
+  - elke rij toont de map in het archief (bijv. `Variant A/Data`), of `(archive root)`, met het aantal bestanden, de herkende indicatoren (`.esp, meshes`, `fomod`, `mixed Data + game root`) en welke optie `[recommended]` is (de automatische keuze);
+  - `↑`/`↓` of klikken selecteert, `Enter` of **Install** importeert met die Data-map, `Esc`/Cancel annuleert;
+  - fouten (bijv. map verdwenen) blijven in de dialoog zichtbaar.
+- Voor screenshots/agents: `studio-gui --open-archive <archief>` opent de dialoog direct (Mods-workspace).
+
+**CLI (headless/agents)**
+```sh
+# Bekijk de kandidaten zonder te importeren
+modsmith --json mods roots /pad/naar/variants.zip
+modsmith mods roots /pad/naar/variants.zip
+
+# Importeer met de gekozen Data-map ("" of "." = archief-root)
+modsmith --json mods add /pad/naar/variants.zip --name "Variant B" --data-root "Variant B/Data"
+
+# Zonder --data-root gebruikt ModSmith automatisch de aanbevolen root
+modsmith --json mods add /pad/naar/variants.zip
+```
+- `mods roots` toont per kandidaat `path`, `files`, `score`, `indicators`, `recommended`, `has_fomod`, `mixed_data_root`, plus `auto_root` en `needs_choice`.
+- `--data-root` accepteert een relatieve map binnen het archief (met `/` of `\`); paden met `..` of absoluut worden geweigerd. Een onbekende map geeft een duidelijke fout.
+- Zonder `--data-root` kiest ModSmith de beste kandidaat als er geen directe data-indicatoren op de archief-root staan; bij twijfel is de GUI-dialoog de veilige route.
+
 ## 8. Commando-overzicht
 
 ```sh
@@ -424,7 +458,8 @@ modsmith config show
 modsmith --json config set --fo4-game-path <map> --fo4-prefix-path <prefix> [--fo4-launch-command <cmd>]
 modsmith --json config set --clear-fo4-game-path --clear-fo4-prefix-path --clear-fo4-launch-command
 modsmith --json status
-modsmith --json mods add <archief> [--name N] [--fomod-choices keuzes.json]
+modsmith --json mods add <archief> [--name N] [--fomod-choices keuzes.json] [--data-root <map>]
+modsmith --json mods roots <archief>
 modsmith --json mods list
 modsmith --json mods show <mod-id>
 modsmith --json mods configure <mod-id> [--fomod-choices keuzes.json]

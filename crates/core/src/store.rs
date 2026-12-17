@@ -119,6 +119,32 @@ pub struct ModRecord {
     /// Original category label from Nexus/collection metadata, if known.
     #[serde(default)]
     pub nexus_category: Option<String>,
+    /// Data-relative root chosen inside the source archive (`""` = archive root).
+    #[serde(default)]
+    pub data_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveDataRoot {
+    /// Folder path inside the archive using `/` (`""` = archive root).
+    pub path: String,
+    pub files: usize,
+    pub score: usize,
+    pub indicators: Vec<String>,
+    pub recommended: bool,
+    pub has_fomod: bool,
+    pub mixed_data_root: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveLayoutReport {
+    pub archive: String,
+    pub archive_kind: String,
+    /// Relative folder of the automatically selected Data root (`""` = root).
+    pub auto_root: String,
+    /// True when there are unrelated candidate roots; the GUI asks the user.
+    pub needs_choice: bool,
+    pub candidates: Vec<ArchiveDataRoot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -474,6 +500,29 @@ impl Store {
         self.add_archive_full_opts(archive_path, name, nexus, fomod_choices, true)
     }
 
+    /// Import an archive while choosing a specific Data root inside it (e.g.
+    /// `MyMod/Data` or `""` for the archive root). The path is validated against
+    /// traversal and normalized in the same way as automatic imports.
+    pub fn add_archive_with_data_root(
+        &self,
+        archive_path: &Path,
+        name: Option<&str>,
+        nexus: Option<NexusRef>,
+        fomod_choices: Option<&serde_json::Value>,
+        data_root: Option<&str>,
+    ) -> Result<AddOutcome> {
+        if let Some(raw) = data_root {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && trimmed != "."
+                && archive::safe_relative_path(trimmed).is_none()
+            {
+                return Err(Error::Invalid(format!("invalid data root '{raw}'")));
+            }
+        }
+        self.add_archive_full_opts_inner(archive_path, name, nexus, fomod_choices, true, data_root)
+    }
+
     /// Like [`add_archive_full`], with `normalize_layout` controlling whether a
     /// wrapper folder / `Data/` prefix is stripped. Collection bundle payloads
     /// are already laid out and use `false`.
@@ -484,6 +533,25 @@ impl Store {
         nexus: Option<NexusRef>,
         fomod_choices: Option<&serde_json::Value>,
         normalize_layout: bool,
+    ) -> Result<AddOutcome> {
+        self.add_archive_full_opts_inner(
+            archive_path,
+            name,
+            nexus,
+            fomod_choices,
+            normalize_layout,
+            None,
+        )
+    }
+
+    fn add_archive_full_opts_inner(
+        &self,
+        archive_path: &Path,
+        name: Option<&str>,
+        nexus: Option<NexusRef>,
+        fomod_choices: Option<&serde_json::Value>,
+        normalize_layout: bool,
+        data_root: Option<&str>,
     ) -> Result<AddOutcome> {
         let archive_path = if archive_path.is_absolute() {
             archive_path.to_path_buf()
@@ -526,11 +594,37 @@ impl Store {
         let extracted = temp.join("content");
         let result = (|| -> Result<ModRecord> {
             archive::extract(&archive_path, &extracted)?;
-            let content_root = if normalize_layout {
-                normalize_content_root(&extracted)
-            } else {
-                extracted.clone()
+            let base_root = match data_root {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    let relative = if trimmed.is_empty() || trimmed == "." {
+                        PathBuf::new()
+                    } else {
+                        archive::safe_relative_path(trimmed).ok_or_else(|| {
+                            Error::Invalid(format!("invalid data root '{raw}'"))
+                        })?
+                    };
+                    let selected = if relative.as_os_str().is_empty() {
+                        extracted.clone()
+                    } else {
+                        extracted.join(&relative)
+                    };
+                    if !selected.is_dir() {
+                        return Err(Error::NotFound(format!(
+                            "data root '{raw}' not found in archive: {}",
+                            archive_path.display()
+                        )));
+                    }
+                    selected
+                }
+                None => extracted.clone(),
             };
+            let content_root = if normalize_layout {
+                choose_auto_content_root(&base_root, data_root.is_some())
+            } else {
+                base_root
+            };
+            let chosen_data_root = relative_path_from_root(&extracted, &content_root);
             let default_name = archive_path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -648,6 +742,7 @@ impl Store {
                     .and_then(|nexus| canonical_game(&nexus.game))
                     .map(str::to_owned),
                 nexus_category: None,
+                data_root: Some(chosen_data_root),
             };
             // Metadata is written last so a partially imported mod is never listed.
             write_json_atomic(&self.mod_meta_path(&id), &record)?;
@@ -953,6 +1048,257 @@ fn normalize_content_root(extracted: &Path) -> PathBuf {
     dir
 }
 
+fn relative_path_from_root(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .ok()
+        .map(|relative| {
+            relative
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(value) => {
+                        Some(value.to_string_lossy().into_owned())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_default()
+}
+
+fn directory_data_indicators(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |value: String| {
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    };
+    for entry in non_junk_top_entries(dir) {
+        let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if entry.is_dir() {
+            if DATA_FOLDERS.contains(&lower.as_str()) {
+                push(lower);
+            } else if lower == "data" {
+                push("data/".to_owned());
+            } else if lower == "fomod" {
+                push("fomod".to_owned());
+            }
+        } else if entry.is_file() {
+            if lower == "customcontrolmap.txt" {
+                push("CustomControlMap.txt".to_owned());
+                continue;
+            }
+            if let Some(ext) = entry.extension().and_then(|ext| ext.to_str()) {
+                let ext = ext.to_ascii_lowercase();
+                if matches!(
+                    ext.as_str(),
+                    "esp" | "esm" | "esl" | "ba2" | "ini" | "dll" | "exe" | "xml"
+                ) {
+                    push(format!(".{ext}"));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn paths_related(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let a = a.to_ascii_lowercase();
+    let b = b.to_ascii_lowercase();
+    a.strip_prefix(&b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(&a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn raw_data_root_candidates(extracted: &Path) -> Vec<ArchiveDataRoot> {
+    let mut candidates = Vec::new();
+    let walker = WalkDir::new(extracted)
+        .max_depth(5)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            !entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_junk)
+        });
+    for entry in walker.flatten() {
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        let dir = entry.path();
+        let relative = relative_path_from_root(extracted, dir);
+        let indicators = directory_data_indicators(dir);
+        if indicators.is_empty() {
+            continue;
+        }
+        let files = WalkDir::new(dir)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.file_type().is_file())
+            .count();
+        let has_fomod = non_junk_top_entries(dir).iter().any(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("fomod"))
+        });
+        let mixed_data_root = has_mixed_data_root(dir);
+        if indicators.len() == 1 && indicators[0] == "data/" && !mixed_data_root {
+            // Pure wrapper around a Data/ folder: the actual Data root is listed separately.
+            continue;
+        }
+        let score = indicators.len() * 10
+            + if has_fomod { 15 } else { 0 }
+            + if mixed_data_root { 20 } else { 0 }
+            + usize::from(files > 0);
+        candidates.push(ArchiveDataRoot {
+            path: relative,
+            files,
+            score,
+            indicators,
+            recommended: false,
+            has_fomod,
+            mixed_data_root,
+        });
+    }
+    candidates
+}
+
+fn analyze_extracted_layout(extracted: &Path) -> (String, bool, Vec<ArchiveDataRoot>) {
+    let normalized = normalize_content_root(extracted);
+    let normalized_rel = relative_path_from_root(extracted, &normalized);
+    let normalized_has_indicators = !directory_data_indicators(&normalized).is_empty();
+    let mut candidates = raw_data_root_candidates(extracted);
+    let auto_root = if normalized != extracted || normalized_has_indicators {
+        normalized_rel
+    } else {
+        candidates
+            .iter()
+            .max_by_key(|candidate| (candidate.score, candidate.files))
+            .map(|candidate| candidate.path.clone())
+            .unwrap_or_default()
+    };
+    if let Some(existing) = candidates
+        .iter_mut()
+        .find(|candidate| candidate.path == auto_root)
+    {
+        existing.recommended = true;
+    } else {
+        let dir = if auto_root.is_empty() {
+            extracted.to_path_buf()
+        } else {
+            extracted.join(&auto_root)
+        };
+        let indicators = directory_data_indicators(&dir);
+        let files = WalkDir::new(&dir)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.file_type().is_file())
+            .count();
+        let has_fomod = non_junk_top_entries(&dir).iter().any(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("fomod"))
+        });
+        let mixed_data_root = has_mixed_data_root(&dir);
+        candidates.push(ArchiveDataRoot {
+            path: auto_root.clone(),
+            files,
+            score: indicators.len() * 10
+                + if has_fomod { 15 } else { 0 }
+                + if mixed_data_root { 20 } else { 0 },
+            indicators,
+            recommended: true,
+            has_fomod,
+            mixed_data_root,
+        });
+    }
+    candidates.sort_by(|a, b| {
+        b.recommended
+            .cmp(&a.recommended)
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| {
+                a.path
+                    .split('/')
+                    .count()
+                    .cmp(&b.path.split('/').count())
+            })
+            .then_with(|| a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase()))
+    });
+    let needs_choice = candidates.iter().any(|candidate| {
+        !candidate.recommended
+            && candidate.score > 0
+            && !paths_related(&candidate.path, &auto_root)
+    });
+    (auto_root, needs_choice, candidates)
+}
+
+fn choose_auto_content_root(base_root: &Path, explicit_root: bool) -> PathBuf {
+    if explicit_root {
+        return normalize_content_root(base_root);
+    }
+    let normalized = normalize_content_root(base_root);
+    if normalized != base_root || !directory_data_indicators(&normalized).is_empty() {
+        return normalized;
+    }
+    let (auto_root, _, _) = analyze_extracted_layout(base_root);
+    let selected = if auto_root.is_empty() {
+        base_root.to_path_buf()
+    } else {
+        base_root.join(&auto_root)
+    };
+    if selected.is_dir() {
+        normalize_content_root(&selected)
+    } else {
+        normalized
+    }
+}
+
+/// Inspect an archive before importing and list candidate Data roots. Useful for
+/// archives with wrapper folders, multiple variants or a non-standard layout.
+pub fn inspect_archive_layout(archive_path: &Path) -> Result<ArchiveLayoutReport> {
+    let archive_path = if archive_path.is_absolute() {
+        archive_path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(archive_path)
+    };
+    ensure_regular_file(&archive_path)?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = std::env::temp_dir().join(format!(
+        "modsmith-layout-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp);
+    let result = (|| -> Result<ArchiveLayoutReport> {
+        let kind = archive::extract(&archive_path, &temp)?;
+        let (auto_root, needs_choice, candidates) = analyze_extracted_layout(&temp);
+        Ok(ArchiveLayoutReport {
+            archive: archive_path.display().to_string(),
+            archive_kind: kind.as_str().to_owned(),
+            auto_root,
+            needs_choice,
+            candidates,
+        })
+    })();
+    let _ = std::fs::remove_dir_all(&temp);
+    result
+}
+
 fn collect_files(root: &Path) -> Result<Vec<ModFile>> {
     let mut files = Vec::new();
     let walker = WalkDir::new(root)
@@ -1216,6 +1562,7 @@ mod game_scope_tests {
             deploy_root: None,
             game: None,
             nexus_category: None,
+            data_root: None,
         }
     }
 
@@ -1234,6 +1581,57 @@ mod game_scope_tests {
         assert!(matches!(err, Error::Invalid(_)));
         store.set_mod_game(id, "cp2077").unwrap();
         assert_eq!(store.load_mod(id).unwrap().game.as_deref(), Some("cp2077"));
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        use std::io::Write;
+        for (name, bytes) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn archive_layout_candidates_support_manual_data_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("variants.zip");
+        write_test_zip(
+            &archive,
+            &[
+                ("Variant A/Data/Meshes/a.nif", b"a"),
+                ("Variant A/Data/VariantA.esp", b"esp"),
+                ("Variant B/Data/Meshes/b.nif", b"b"),
+                ("Variant B/Data/VariantB.esp", b"esp"),
+                ("readme.txt", b"docs"),
+            ],
+        );
+        let report = inspect_archive_layout(&archive).unwrap();
+        assert!(report.needs_choice);
+        assert!(report.candidates.iter().any(|c| c.path == "Variant A/Data"));
+        assert!(report.candidates.iter().any(|c| c.path == "Variant B/Data"));
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let outcome = store
+            .add_archive_with_data_root(&archive, Some("Picked B"), None, None, Some("Variant B/Data"))
+            .unwrap();
+        let paths: Vec<&str> = outcome
+            .record
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["Meshes/b.nif", "VariantB.esp"]);
+        assert_eq!(outcome.record.data_root.as_deref(), Some("Variant B/Data"));
+        // Explicit traversal paths are rejected.
+        assert!(
+            store
+                .add_archive_with_data_root(&archive, None, None, None, Some("../Variant A"))
+                .is_err()
+        );
     }
 
     #[test]

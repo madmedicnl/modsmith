@@ -655,7 +655,12 @@ enum ModsCommand {
         /// Game this mod belongs to: fo4, cp2077 or starfield
         #[arg(long)]
         game: Option<String>,
+        /// Data folder inside the archive (e.g. "MyMod/Data" or "" for the archive root)
+        #[arg(long)]
+        data_root: Option<String>,
     },
+    /// Inspect an archive and list candidate Data folders
+    Roots { archive: PathBuf },
     /// List mods in the store
     List,
     /// Show one mod's stored metadata, including FOMOD options and selections
@@ -1294,10 +1299,16 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     name,
                     fomod_choices,
                     game,
+                    data_root,
                 } => {
                     let choices = read_choices_file(fomod_choices.as_deref())?;
-                    let outcome =
-                        store.add_archive_full(archive, name.as_deref(), None, choices.as_ref())?;
+                    let outcome = store.add_archive_with_data_root(
+                        archive,
+                        name.as_deref(),
+                        None,
+                        choices.as_ref(),
+                        data_root.as_deref(),
+                    )?;
                     if let Some(game) = game.as_deref() {
                         store.set_mod_game(&outcome.record.id, game)?;
                     }
@@ -1314,6 +1325,43 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     }
                     let mut out = json_output(&outcome)?;
                     out.human = human;
+                    Ok(out)
+                }
+                ModsCommand::Roots { archive } => {
+                    let report = modsmith_core::store::inspect_archive_layout(archive)?;
+                    let human = report
+                        .candidates
+                        .iter()
+                        .map(|candidate| {
+                            format!(
+                                "{}{}  {} file(s)  score {}  [{}]{}",
+                                if candidate.recommended { "* " } else { "  " },
+                                if candidate.path.is_empty() {
+                                    "(archive root)".to_owned()
+                                } else {
+                                    candidate.path.clone()
+                                },
+                                candidate.files,
+                                candidate.score,
+                                candidate.indicators.join(", "),
+                                if candidate.has_fomod { "  +fomod" } else { "" }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let mut out = json_output(&report)?;
+                    out.human = format!(
+                        "{} candidate(s) in {} ({}){}:\n{}",
+                        report.candidates.len(),
+                        report.archive,
+                        report.archive_kind,
+                        if report.needs_choice {
+                            " - multiple unrelated roots, choose with --data-root"
+                        } else {
+                            ""
+                        },
+                        human
+                    );
                     Ok(out)
                 }
                 ModsCommand::Show { mod_id } => {

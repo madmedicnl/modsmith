@@ -585,6 +585,12 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 - GUI: `Settings` heeft drie nieuwe rijen (Fallout 4 install path, Proton/Wine prefix, launch command) met pad-/commandprompt (`PromptAction::SetFo4*`), toont paden afgekapt vanaf de staart, slaat op in `game_paths.json`; lege Enter wist naar auto. De Play-knop gebruikt, wanneer ingesteld, de custom launch command via `sh -c` in plaats van Steam; deploy/sync/collections gebruiken de config automatisch via `detect_fo4`.
 - Tests: unittests voor Wine-user-dir-resolutie (custom username + fallback); `games`/core/CLI-build groen. Docs: uitgebreide MANUAL-sectie 7n (GOG/custom/Proton-uitleg, GUI-stappen, CLI-voorbeelden, voorrang, verificatie) + Settings/commando-overzicht/PLAN bijgewerkt.
 
+### Fase 4 — resultaten (deel 87: Data-folder-keuze voor rommelige mod-archieven)
+- Core: `ModRecord.data_root` (default) + `store::ArchiveDataRoot`/`ArchiveLayoutReport`; `store::inspect_archive_layout` extraheert naar temp en scoort kandidaat-roots op data-indicatoren (datafolders, FOMOD, root-plugins/BA2/INI, mixed Data+game-root). Pure wrappers rond alleen `Data/` worden niet als losse kandidaat getoond; `needs_choice` is waar bij onafhankelijke kandidaten (bijv. `Variant A/Data` vs `Variant B/Data`). `add_archive_with_data_root` valideert `--data-root` (traversal/absoluut geweigerd), gebruikt de gekozen map als startpunt met dezelfde normalisatie/FOMOD/mixed-root-logica en slaat `data_root` op. Automatische import kiest bij ontbrekende root-indicatoren de best scorende kandidaat; bestaande wrapper/Data/FOMOD-archieven blijven werken. Unit-test voor variantarchief + handmatige root + traversal.
+- CLI: `mods roots <archief>` (JSON + human met `[recommended]`, files/score/indicators) en `mods add --data-root <map>`.
+- GUI: `ArchiveLayoutDialog` **Select Data folder in archive** met kandidatenlijst (recommended, pad, files, indicatoren, fomod/mixed), Up/Down/klik/Enter/Install/Esc; wordt automatisch geopend door `Add Mod`/download-import bij `needs_choice`, en via `--open-archive <archief>` voor screenshots/agents. Modale key/mouse/wheel-afhandeling en rendering visueel gecontroleerd op `variants.zip` (2 kandidaten, recommendation zichtbaar).
+- Docs: MANUAL-sectie 7o (automatische heuristiek, GUI-dialoog, CLI, voorbeelden, beveiliging) + commando-overzicht/help; PLAN bijgewerkt; tests/clippy groen.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
