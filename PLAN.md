@@ -354,6 +354,10 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 30: Inflate/Deflate responsiever + +/- nudge)
 - Inflate/Deflate gebruiken nu de dominante sleepas (omhoog of rechts = toolrichting, omlaag/links = omgekeerd), factor verhoogd van 0.8 naar 1.8, en tonen live in de statusregel hoeveel geselecteerde vertices worden geïnflateerd/gedeflateerd. `+`/`=` en `-`/`_` geven direct een inflate/deflate-stap van 2% van de scene-radius op de selectie (met undo). Core-offsetpad geverifieerd met probe: 100 vertices 3.0 langs normalen verplaatsen wijzigt `morphed_meshes` exact 3.000 en herberekent normals.
 
+### Fase 4 — resultaten (deel 31: fijnere stappen + klikbare Edit-tools)
+- Inflate/Deflate sleepfactor terug van 1.8 naar 1.0 (model-pixel per schermpixel), Smooth-factor 0.5 → 0.25, camerarotatie 0.01 → 0.008 rad/px, undo-stack gecapt op 120 acties. `+`/`-` nudge gebruikt nu exact `one_pixel_step` (2·afstand·tan(22.5°)/hoogte·radius, meeschalend met zoom/radius) = één schermpixel per druk.
+- Edit-modus heeft een klikbare toolknoppenrij (`SEL MOV INF DEF SMO`) boven de shapelijst; shapelijst start op `EDIT_LIST_TOP=106`. Muurklikken op de knoppen kiezen de tool, pijltjes/klik kiezen de shape.
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 

@@ -28,6 +28,9 @@ const FILE_BUTTON_WIDTH: f32 = 70.0;
 const MENU_WIDTH: f32 = 240.0;
 const MENU_ITEM_HEIGHT: f32 = 24.0;
 const LIST_TOP: f32 = 92.0;
+const EDIT_TOOLS_Y: f32 = 78.0;
+const EDIT_TOOL_HEIGHT: f32 = 22.0;
+const EDIT_LIST_TOP: f32 = 106.0;
 const TITLE_Y: f32 = 34.0;
 const SUBTITLE_Y: f32 = 58.0;
 const TRACK_LEFT: f32 = 205.0;
@@ -1637,6 +1640,9 @@ impl App {
                         shape,
                         offsets: offsets.to_vec(),
                     });
+                    if self.edit_undo.len() > 120 {
+                        self.edit_undo.remove(0);
+                    }
                     self.edit_redo.clear();
                 }
                 self.edit_dirty = true;
@@ -1718,7 +1724,7 @@ impl App {
                 // whether the user drags vertically or horizontally.
                 let drive = if dy.abs() >= dx.abs() { -dy } else { dx };
                 let sign = if self.edit_tool == EditTool::Inflate { 1.0 } else { -1.0 };
-                let amount = sign * drive * world_per_pixel * 1.8;
+                let amount = sign * drive * world_per_pixel;
                 self.edit_selection
                     .iter()
                     .filter_map(|index| {
@@ -1744,6 +1750,13 @@ impl App {
             self.status = format!("{verb} {} selected vertices", self.edit_selection.len());
             self.apply_values_from_session(state);
         }
+    }
+
+    fn one_pixel_step(&self, state: &WindowState) -> f32 {
+        let (_, radius) = self.scene_geometry();
+        2.0 * (2.6 / self.zoom.max(0.01)) * 22.5f32.to_radians().tan()
+            / state.height.max(1.0)
+            * radius
     }
 
     fn nudge_selected(&mut self, state: &mut WindowState, amount: f32) {
@@ -1812,7 +1825,7 @@ impl App {
             }
             let average = sum / count as f32;
             let current = glam::Vec3::from(mesh.positions[i]);
-            let delta = (average - current) * 0.5;
+            let delta = (average - current) * 0.25;
             if delta.length_squared() > 1e-10 {
                 offsets.push((index, delta));
             }
@@ -1915,7 +1928,8 @@ impl App {
     }
 
     fn update_scroll(&mut self, state: &WindowState) {
-        let visible = ((state.height - LIST_TOP - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
+        let list_top = if self.mode == Mode::Edit { EDIT_LIST_TOP } else { LIST_TOP };
+        let visible = ((state.height - list_top - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
         let selected = match self.mode {
             Mode::Sliders => self.selected,
             Mode::Weights => self.paint_bone,
@@ -1941,7 +1955,8 @@ impl App {
         let mut ui = UiBuilder::new(&self.font);
         let screen = (state.width, state.height);
         let count = self.session.slider_count();
-        let visible = ((state.height - LIST_TOP - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
+        let list_top = if self.mode == Mode::Edit { EDIT_LIST_TOP } else { LIST_TOP };
+        let visible = ((state.height - list_top - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
         ui.rect(0.0, 0.0, PANEL_WIDTH, state.height, [0.07, 0.08, 0.10], screen);
         ui.rect(PANEL_WIDTH - 2.0, 0.0, 2.0, state.height, [0.22, 0.26, 0.32], screen);
         ui.rect(0.0, 0.0, state.width, MENU_HEIGHT, [0.075, 0.085, 0.11], screen);
@@ -1982,16 +1997,46 @@ impl App {
             );
             ui.text(&title, 10.0, TITLE_Y, 1.5, [0.95, 0.95, 0.95], screen);
             let sub = format!(
-                "SEL {} verts  [1]SELECT [2]MOVE [3]INFLATE [4]DEFLATE [5]SMOOTH  A ALL  C CLEAR",
+                "SEL {} verts  A ALL  C CLEAR  +/- NUDGE",
                 self.edit_selection.len()
             );
             ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.95, 0.72, 0.58], screen);
+            let tools = [
+                (EditTool::Select, "SEL"),
+                (EditTool::Move, "MOV"),
+                (EditTool::Inflate, "INF"),
+                (EditTool::Deflate, "DEF"),
+                (EditTool::Smooth, "SMO"),
+            ];
+            let pad = 6.0f32;
+            let gap = 4.0f32;
+            let button_width = (PANEL_WIDTH - pad * 2.0 - gap * 4.0) / 5.0;
+            for (index, (tool, label)) in tools.iter().enumerate() {
+                let x = pad + index as f32 * (button_width + gap);
+                let active = self.edit_tool == *tool;
+                ui.rect(
+                    x,
+                    EDIT_TOOLS_Y,
+                    button_width,
+                    EDIT_TOOL_HEIGHT,
+                    if active { [0.24, 0.34, 0.42] } else { [0.12, 0.14, 0.18] },
+                    screen,
+                );
+                ui.text(
+                    label,
+                    x + 7.0,
+                    EDIT_TOOLS_Y + 4.0,
+                    1.05,
+                    if active { [1.0, 0.95, 0.75] } else { [0.75, 0.80, 0.85] },
+                    screen,
+                );
+            }
             for row in 0..visible {
                 let index = self.scroll + row;
                 if index >= shapes.len() {
                     break;
                 }
-                let y = LIST_TOP + row as f32 * ROW_HEIGHT;
+                let y = list_top + row as f32 * ROW_HEIGHT;
                 let selected = shapes[index].name.eq_ignore_ascii_case(&self.edit_shape);
                 if selected {
                     ui.rect(4.0, y - 2.0, PANEL_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.20, 0.17, 0.12], screen);
@@ -2419,8 +2464,8 @@ impl App {
                 } else if self.dragging_mesh {
                     let dx = (position.x - previous.x) as f32;
                     let dy = (position.y - previous.y) as f32;
-                    self.yaw += dx * 0.01;
-                    self.pitch = (self.pitch + dy * 0.01).clamp(-1.5, 1.5);
+                    self.yaw += dx * 0.008;
+                    self.pitch = (self.pitch + dy * 0.008).clamp(-1.5, 1.5);
                 } else if self.dragging_pan {
                     let dx = (position.x - previous.x) as f32;
                     let dy = (position.y - previous.y) as f32;
@@ -2461,8 +2506,25 @@ impl App {
                     }
                     if self.mode == Mode::Edit {
                         if button == MouseButton::Left {
-                            if x <= PANEL_WIDTH && y >= LIST_TOP {
-                                let row = ((y - LIST_TOP) / ROW_HEIGHT).floor() as usize;
+                            let tools = [
+                                EditTool::Select,
+                                EditTool::Move,
+                                EditTool::Inflate,
+                                EditTool::Deflate,
+                                EditTool::Smooth,
+                            ];
+                            let pad = 6.0f32;
+                            let gap = 4.0f32;
+                            let button_width = (PANEL_WIDTH - pad * 2.0 - gap * 4.0) / 5.0;
+                            if x <= PANEL_WIDTH
+                                && (EDIT_TOOLS_Y..EDIT_TOOLS_Y + EDIT_TOOL_HEIGHT).contains(&y)
+                            {
+                                let index = (((x - pad) / (button_width + gap)).floor() as usize)
+                                    .min(tools.len() - 1);
+                                self.edit_tool = tools[index];
+                                self.status = format!("tool {}", self.edit_tool.label());
+                            } else if x <= PANEL_WIDTH && y >= EDIT_LIST_TOP {
+                                let row = ((y - EDIT_LIST_TOP) / ROW_HEIGHT).floor() as usize;
                                 let shape_index = self.scroll + row;
                                 if let Some(shape) = self.session.set().shapes.get(shape_index) {
                                     let name = shape.name.clone();
@@ -2831,23 +2893,23 @@ impl App {
                         }
                         Key::Character(ref ch) if ch == "3" => {
                             self.edit_tool = EditTool::Inflate;
-                            self.status = "tool INFLATE (drag up/right to inflate; use + / - to nudge)".to_owned();
+                            self.status = "tool INFLATE (drag up/right; +/- one-pixel nudge)".to_owned();
                         }
                         Key::Character(ref ch) if ch == "4" => {
                             self.edit_tool = EditTool::Deflate;
-                            self.status = "tool DEFLATE (drag up/right to deflate; use + / - to nudge)".to_owned();
+                            self.status = "tool DEFLATE (drag up/right; +/- one-pixel nudge)".to_owned();
                         }
                         Key::Character(ref ch) if ch == "5" => {
                             self.edit_tool = EditTool::Smooth;
                             self.status = "tool SMOOTH (click selected region)".to_owned();
                         }
                         Key::Character(ref ch) if ch == "+" || ch == "=" => {
-                            let (_, radius) = self.scene_geometry();
-                            self.nudge_selected(state, radius * 0.02);
+                            let step = self.one_pixel_step(state);
+                            self.nudge_selected(state, step);
                         }
                         Key::Character(ref ch) if ch == "-" || ch == "_" => {
-                            let (_, radius) = self.scene_geometry();
-                            self.nudge_selected(state, -radius * 0.02);
+                            let step = self.one_pixel_step(state);
+                            self.nudge_selected(state, -step);
                         }
                         Key::Character(ref ch) if ch.eq_ignore_ascii_case("a") => {
                             let count = self.current_edit_mesh().map(|mesh| mesh.positions.len()).unwrap_or(0);
