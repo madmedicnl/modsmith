@@ -3700,13 +3700,13 @@ impl App {
         let st = &self.settings;
         vec![
             "GENERAL".to_owned(),
-            format!("  File menu: click 'File'. Save preset [{}]  Next preset [{}]  Reset sliders [{}]", st.save_preset, st.next_preset, st.reset_sliders),
+            format!("  File menu: click 'File'. Save preset [{}]  Load preset... [L] / Ctrl+L  Next preset [{}]  Reset sliders [{}]", st.save_preset, st.next_preset, st.reset_sliders),
             format!("  Undo [{}]  Redo [{}]  Toggle mannequin body [{}]  Front view/camera reset [{}]", st.undo, st.redo, st.toggle_body, st.camera_reset),
             format!("  Toggle big/small weights [{}];  Tab cycles modes: Sliders -> Edit -> Weights", st.toggle_variant),
             "  File > New = empty mannequin (Ctrl+N); Import Clothing... from installed mods or a .nif path (Ctrl+I)".to_owned(),
             "  Empty mannequin starts with the game/body preview preset (auto; override with --mannequin-preset NAME or none)".to_owned(),
             "  Extra preset XML files: --preset-file <file.xml> (repeatable) e.g. Ess.xml from a mod/game folder".to_owned(),
-            "  File > Load Preset... (Ctrl+L): pick/filter a preset; on an empty/static mannequin it sets the game/body".to_owned(),
+            "  File > Load Preset... (Ctrl+L or [L], or click the PRESET bar in the slider sidebar): pick/filter a preset; on an empty/static mannequin it sets the game/body".to_owned(),
             "    preset, on an outfit project it sets the outfit sliders (Up/Down, Enter Load, Esc cancel);".to_owned(),
             "    Browse... opens a path prompt to import a preset .xml into <project>/SliderPresets (no overwrite).".to_owned(),
             "  Ctrl+O Open project, Ctrl+S Save, Ctrl+Shift+S Save as, Ctrl+B Build Mod, Ctrl+Shift+B Batch Build, Ctrl+M Material Swap, Ctrl+E Export NIF".to_owned(),
@@ -10275,6 +10275,23 @@ impl App {
         }
     }
 
+    /// Clickable "PRESET ..." bar between the slider subtitle and the slider list.
+    fn studio_preset_button_rect(&self) -> (f32, f32, f32, f32) {
+        (6.0, 71.0, STUDIO_SIDEBAR_WIDTH - 16.0, 18.0)
+    }
+
+    fn studio_preset_button_hit(&self, x: f32, y: f32) -> bool {
+        if self.workspace != Workspace::Studio
+            || self.mode != Mode::Sliders
+            || self.session.slider_count() == 0
+            || !self.studio_sidebar_expanded()
+        {
+            return false;
+        }
+        let (px, py, pw, ph) = self.studio_preset_button_rect();
+        (px..=px + pw).contains(&x) && (py..=py + ph).contains(&y)
+    }
+
     fn sidebar_pin_hit(&self, x: f32, y: f32) -> bool {
         let (panel_width, expanded) = if self.workspace == Workspace::Mods {
             (MODS_PANEL_WIDTH, self.mods_sidebar_expanded())
@@ -13275,6 +13292,62 @@ impl App {
                 self.current_value(self.selected), variant
             );
             ui.text(&sub, 10.0, SUBTITLE_Y, 1.2, [0.65, 0.72, 0.78], screen);
+            let (px, py, pw, ph) = self.studio_preset_button_rect();
+            let hovered = self.studio_preset_button_hit(self.cursor.x as f32, self.cursor.y as f32);
+            ui.rect(
+                px,
+                py,
+                pw,
+                ph,
+                if hovered { [0.20, 0.27, 0.36] } else { [0.12, 0.15, 0.20] },
+                screen,
+            );
+            ui.rect(px, py, 2.0, ph, [0.35, 0.58, 0.74], screen);
+            let hint = "P next  L load";
+            let hint_scale = 0.88;
+            let hint_x = px + pw - 7.0 - hint.chars().count() as f32 * 5.8 * hint_scale;
+            ui.text(hint, hint_x, py + 4.0, hint_scale, [0.68, 0.80, 0.90], screen);
+            let preset_raw = match self.preset_index.and_then(|index| {
+                self.presets
+                    .get(index)
+                    .map(|preset| (index, preset))
+            }) {
+                Some((index, preset)) => format!(
+                    "PRESET {}/{}: {}",
+                    index + 1,
+                    self.presets.len(),
+                    preset.name
+                ),
+                None => {
+                    if self.presets.is_empty() {
+                        "PRESET: defaults (none loaded)".to_owned()
+                    } else {
+                        format!("PRESET: defaults ({} loaded)", self.presets.len())
+                    }
+                }
+            };
+            let label_width = (hint_x - 8.0 - (px + 8.0)).max(40.0);
+            let max_chars = ((label_width / (5.8 * 0.92)).floor() as usize).max(8);
+            let mut preset_label: String = preset_raw.chars().take(max_chars).collect();
+            if preset_raw.chars().count() > max_chars && max_chars > 3 {
+                preset_label = preset_raw
+                    .chars()
+                    .take(max_chars - 3)
+                    .collect::<String>()
+                    + "...";
+            }
+            ui.text(
+                &preset_label,
+                px + 8.0,
+                py + 4.0,
+                0.92,
+                if self.preset_index.is_some() {
+                    [0.94, 0.96, 0.98]
+                } else {
+                    [0.72, 0.78, 0.84]
+                },
+                screen,
+            );
             for row in 0..visible {
                 let index = self.scroll + row;
                 if index >= count {
@@ -15566,6 +15639,10 @@ impl App {
                         self.handle_mod_context_click(x, y, state.width, state.height);
                         return;
                     }
+                    if button == MouseButton::Left && self.studio_preset_button_hit(x, y) {
+                        self.open_preset_dialog();
+                        return;
+                    }
                     if button == MouseButton::Left && self.sidebar_pin_hit(x, y) {
                         if self.workspace == Workspace::Mods {
                             self.mods_sidebar_pinned = !self.mods_sidebar_pinned;
@@ -17168,6 +17245,14 @@ impl App {
                         self.zoom = 1.0;
                         return;
                     }
+                    Key::Character(_)
+                        if plain_keys
+                            && self.workspace == Workspace::Studio
+                            && key_is(&key, "l") =>
+                    {
+                        self.open_preset_dialog();
+                        return;
+                    }
                     Key::Character(_) if plain_keys && key_is(&key, &self.settings.toggle_body) => {
                         self.toggle_mannequin_layer();
                         let st = &mut *state;
@@ -17461,6 +17546,9 @@ impl App {
                                 Some(i) => (i + 1) % self.presets.len(),
                                 None => 0,
                             };
+                            let preset_name = self.presets[next].name.clone();
+                            let preset_set = self.presets[next].set.clone();
+                            let preset_values = self.presets[next].values.len();
                             self.push_history();
                             self.preset_index = Some(next);
                             self.session.reset_defaults();
@@ -17484,6 +17572,14 @@ impl App {
                                     self.session.set_value_by_name(name, *value);
                                 }
                             }
+                            self.status = format!(
+                                "preset {}/{}: '{}' [{}] ({} value(s))",
+                                next + 1,
+                                self.presets.len(),
+                                preset_name,
+                                preset_set,
+                                preset_values
+                            );
                         }
                         _ => {}
                     }
@@ -17952,13 +18048,18 @@ fn main() {
     let nexus_usage = nexus::cached_nexus_usage();
     let dir_for_app = dir.clone();
     let start_alpha_cutout = args.alpha_cutout;
+    let initial_preset_index = args.preset.as_deref().and_then(|name| {
+        presets
+            .iter()
+            .position(|preset| preset.name.eq_ignore_ascii_case(name))
+    });
     let event_loop = EventLoop::new().expect("create event loop");
     let mut app = App {
         args,
         session,
         startup_presets: presets.clone(),
         presets,
-        preset_index: None,
+        preset_index: initial_preset_index,
         selected: 0,
         scroll: 0,
         yaw: DEFAULT_YAW,
