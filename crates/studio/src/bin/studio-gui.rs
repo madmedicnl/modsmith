@@ -422,6 +422,9 @@ struct Args {
     /// Start with the Mods Collections & Downloads dialog open (screenshot/agent testing)
     #[arg(long)]
     open_collections: bool,
+    /// Start with the Collection Tools dialog open (also opens Collections; agent testing)
+    #[arg(long)]
+    open_collection_tools: bool,
     /// Start with the FOMOD Configure dialog open for this mod id (Mods workspace)
     #[arg(long)]
     open_fomod: Option<String>,
@@ -1617,7 +1620,7 @@ struct CollectionsLayout {
     field: (f32, f32, f32, f32),
     optional: (f32, f32, f32, f32),
     install: (f32, f32, f32, f32),
-    actions: [(f32, f32, f32, f32); 4],
+    actions: [(f32, f32, f32, f32); 5],
     warning_rect: Option<(f32, f32, f32, f32)>,
     warning_rows: usize,
     downloads_header_y: f32,
@@ -1657,13 +1660,14 @@ fn collections_layout(
         24.0,
     );
     let gap = 6.0;
-    let action_width = ((width - 32.0 - 3.0 * gap) / 4.0).max(40.0);
+    let action_width = ((width - 32.0 - 4.0 * gap) / 5.0).max(36.0);
     let action_y = y + height - 42.0;
     let actions = [
         (x + 16.0, action_y, action_width, 24.0),
         (x + 16.0 + action_width + gap, action_y, action_width, 24.0),
         (x + 16.0 + 2.0 * (action_width + gap), action_y, action_width, 24.0),
         (x + 16.0 + 3.0 * (action_width + gap), action_y, action_width, 24.0),
+        (x + 16.0 + 4.0 * (action_width + gap), action_y, action_width, 24.0),
     ];
     let warning_rows = warning_count.min(3);
     let warning_rect = if warning_count > 0 {
@@ -1700,6 +1704,97 @@ fn collections_layout(
         row_height,
         max_rows,
     }
+}
+
+#[derive(Clone)]
+struct CollectionToolsDialog {
+    profile: String,
+    tools: Vec<collections::CollectionToolStatus>,
+    selected: usize,
+    confirm: bool,
+    busy: bool,
+    message: String,
+    warnings: Vec<String>,
+}
+
+struct CollectionToolsLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    list_top: f32,
+    row_height: f32,
+    max_rows: usize,
+    details_top: f32,
+    run: (f32, f32, f32, f32),
+    cancel: (f32, f32, f32, f32),
+}
+
+fn collection_tools_layout(state_width: f32, state_height: f32) -> CollectionToolsLayout {
+    let width = (state_width - 140.0)
+        .clamp(360.0, 720.0)
+        .min((state_width - 12.0).max(280.0));
+    let height = (state_height - 100.0)
+        .clamp(280.0, 520.0)
+        .min((state_height - 12.0).max(220.0));
+    let x = ((state_width - width) * 0.5).max(0.0);
+    let y = ((state_height - height) * 0.5).max(0.0);
+    let list_top = y + 62.0;
+    let row_height = 21.0;
+    let max_rows = (((height - 190.0) / row_height).floor().max(2.0)) as usize;
+    let details_top = list_top + max_rows as f32 * row_height + 6.0;
+    let button_y = y + height - 42.0;
+    let cancel = (x + width - 16.0 - 182.0, button_y, 82.0, 24.0);
+    let run = (x + width - 16.0 - 92.0, button_y, 92.0, 24.0);
+    CollectionToolsLayout {
+        x,
+        y,
+        width,
+        height,
+        list_top,
+        row_height,
+        max_rows,
+        details_top,
+        run,
+        cancel,
+    }
+}
+
+fn collection_tool_run_message(report: &collections::CollectionToolRunReport) -> String {
+    let mut message = if report.detached {
+        format!(
+            "started '{}' detached (pid {}) [{}]",
+            report.name,
+            report
+                .pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "?".to_owned()),
+            report.runner
+        )
+    } else {
+        format!(
+            "tool '{}' {} (exit {}) [{}]",
+            report.name,
+            if report.success { "succeeded" } else { "failed" },
+            report
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "signal".to_owned()),
+            report.runner
+        )
+    };
+    if !report.success && !report.detached {
+        let output = report.output.trim();
+        if !output.is_empty() {
+            let tail: String = output
+                .chars()
+                .skip(output.chars().count().saturating_sub(240))
+                .collect();
+            message.push_str(": ");
+            message.push_str(&tail);
+        }
+    }
+    message
 }
 
 fn hit_rect(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
@@ -3123,6 +3218,9 @@ struct App {
     collections_message: String,
     collections_delete_confirm: Option<String>,
     collections_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
+    collection_tools_dialog: Option<CollectionToolsDialog>,
+    collection_tool_hidden: bool,
+    collection_tool_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
     fomod_dialog: Option<FomodDialog>,
     import_dialog: Option<ImportDialog>,
     preset_dialog: Option<PresetDialog>,
@@ -3546,9 +3644,9 @@ impl App {
             "    Add Mod on an ambiguous archive opens Select Data folder (multiple candidate roots; Up/Down, Enter installs, Esc cancels);".to_owned(),
             "    CLI: mods roots <archive> lists candidates, mods add <archive> --data-root \"<path>\" picks one.".to_owned(),
             "    View: Load Order/Category toggles category grouping vs flat load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
-            "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional; collection tools are listed/run explicitly via CLI collections tools / run-tool;".to_owned(),
+            "    Collections dialog: type slug or Nexus URL, Enter installs, Tab optional, Tools... lists/runs collection tools;".to_owned(),
             "      Check (dry-run) inspects collection without downloading; click a download to select,".to_owned(),
-            "      Import selected / Delete selected (confirm), Refresh, wheel scrolls, Esc closes.".to_owned(),
+            "      Import selected / Delete selected (confirm), Refresh, Tools... (collection tools), wheel scrolls, Esc closes.".to_owned(),
             "    Nexus...: paste nxm:// link or Nexus mod URL; Enter/Fetch lists files, Download installs/enables in profile;".to_owned(),
             "    Right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
@@ -5914,10 +6012,251 @@ impl App {
         self.menu_open = false;
         self.collections_open = true;
         self.collections_delete_confirm = None;
+        self.collection_tools_dialog = None;
         self.collections_scroll = 0;
         self.collections_input_focus = true;
         self.collections_message.clear();
         self.refresh_collections_data();
+    }
+
+    fn open_collection_tools_dialog(&mut self) {
+        let Some(profile) = self.mods_profile_name() else {
+            self.collections_message = "no profile selected".to_owned();
+            return;
+        };
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                self.collections_message = format!("store unavailable: {error}");
+                return;
+            }
+        };
+        match collections::list_collection_tools(&store, &profile, None) {
+            Ok(report) => {
+                if report.tools.is_empty() {
+                    self.collections_message =
+                        format!("collection '{}' defines no tools", report.name);
+                    return;
+                }
+                let count = report.tools.len();
+                let selected = report.tools.iter().position(|tool| tool.exists).unwrap_or(0);
+                self.collection_tools_dialog = Some(CollectionToolsDialog {
+                    profile,
+                    tools: report.tools,
+                    selected,
+                    confirm: false,
+                    busy: false,
+                    message: format!(
+                        "{count} tool(s) from '{}'; Up/Down select, Run... executes, Esc closes",
+                        report.name
+                    ),
+                    warnings: report.warnings,
+                });
+                self.collections_message = "collection tools opened".to_owned();
+            }
+            Err(error) => {
+                self.collections_message = format!("cannot list collection tools: {error}");
+            }
+        }
+    }
+
+    fn run_selected_collection_tool(&mut self) {
+        let Some(dialog) = self.collection_tools_dialog.clone() else {
+            return;
+        };
+        if dialog.busy {
+            if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                dialog.message = "tool is still running; wait for it to finish".to_owned();
+            }
+            return;
+        }
+        let Some(tool) = dialog.tools.get(dialog.selected).cloned() else {
+            if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                dialog.message = "no collection tool selected".to_owned();
+            }
+            return;
+        };
+        if !tool.exists {
+            if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                dialog.confirm = false;
+                dialog.message = format!("executable not found: {}", tool.resolved_exe);
+            }
+            return;
+        }
+        if !dialog.confirm {
+            if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                dialog.confirm = true;
+                dialog.message = format!(
+                    "Run external tool '{}' [{}]? Press Enter/Run... again to execute; Esc cancels",
+                    tool.name, tool.runner
+                );
+            }
+            return;
+        }
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                    dialog.confirm = false;
+                    dialog.message = format!("store unavailable: {error}");
+                }
+                return;
+            }
+        };
+        let profile = dialog.profile.clone();
+        let tool_name = tool.name.clone();
+        if tool.on_start.as_deref() == Some("close") {
+            match collections::run_collection_tool(
+                &store,
+                &profile,
+                &tool_name,
+                collections::CollectionToolRunOptions {
+                    dry_run: false,
+                    yes: true,
+                    wait: Some(false),
+                    ..Default::default()
+                },
+            ) {
+                Ok(report) => {
+                    self.collection_tools_dialog = None;
+                    self.collection_tool_hidden = false;
+                    self.mods_status = collection_tool_run_message(&report);
+                    self.quit_requested = true;
+                }
+                Err(error) => {
+                    if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                        dialog.confirm = false;
+                        dialog.message = format!("tool failed: {error}");
+                    }
+                }
+            }
+            return;
+        }
+        let hide = matches!(tool.on_start.as_deref(), Some("hide") | Some("hide_recover"));
+        let wait = if hide { Some(true) } else { None };
+        if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+            dialog.confirm = false;
+            dialog.busy = true;
+            dialog.message = format!("running '{}' [{}]...", tool.name, tool.runner);
+        }
+        self.mods_status = format!("running collection tool '{}'...", tool.name);
+        let slot = self.collection_tool_result.clone();
+        let thread_profile = profile.clone();
+        let thread_tool = tool_name.clone();
+        std::thread::spawn(move || {
+            let outcome = (|| -> Result<String, String> {
+                let store = Store::open_default().map_err(|e| e.to_string())?;
+                let report = collections::run_collection_tool(
+                    &store,
+                    &thread_profile,
+                    &thread_tool,
+                    collections::CollectionToolRunOptions {
+                        dry_run: false,
+                        yes: true,
+                        wait,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(collection_tool_run_message(&report))
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(outcome);
+            }
+        });
+        if hide {
+            self.collection_tool_hidden = true;
+            if let Some(state) = &self.state {
+                state.window.set_visible(false);
+            }
+        }
+    }
+
+    fn poll_collection_tool_result(&mut self) {
+        let result = self
+            .collection_tool_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(result) = result else {
+            return;
+        };
+        if self.collection_tool_hidden {
+            self.collection_tool_hidden = false;
+            if let Some(state) = &self.state {
+                state.window.set_visible(true);
+                state.window.focus_window();
+            }
+        }
+        let message = match result {
+            Ok(message) => message,
+            Err(error) => format!("tool failed: {error}"),
+        };
+        if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+            dialog.busy = false;
+            dialog.confirm = false;
+            dialog.message = message.clone();
+        }
+        self.mods_status = message;
+    }
+
+    fn handle_collection_tools_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        state_width: f32,
+        state_height: f32,
+    ) {
+        let layout = collection_tools_layout(state_width, state_height);
+        if x < layout.x
+            || x > layout.x + layout.width
+            || y < layout.y
+            || y > layout.y + layout.height
+        {
+            return;
+        }
+        if hit_rect(x, y, layout.run) {
+            self.run_selected_collection_tool();
+            return;
+        }
+        if hit_rect(x, y, layout.cancel) {
+            let busy = self
+                .collection_tools_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.busy);
+            if busy {
+                if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                    dialog.message = "tool is still running; wait for it to finish".to_owned();
+                }
+            } else {
+                self.collection_tools_dialog = None;
+            }
+            return;
+        }
+        let Some(dialog) = self.collection_tools_dialog.as_ref() else {
+            return;
+        };
+        if dialog.busy || y < layout.list_top {
+            return;
+        }
+        let row = ((y - layout.list_top) / layout.row_height).floor() as usize;
+        if row >= layout.max_rows {
+            return;
+        }
+        let len = dialog.tools.len();
+        let max_scroll = len.saturating_sub(layout.max_rows);
+        let start = dialog
+            .selected
+            .saturating_sub(layout.max_rows / 2)
+            .min(max_scroll);
+        let index = start + row;
+        if index < len
+            && let Some(dialog) = self.collection_tools_dialog.as_mut()
+        {
+            dialog.selected = index;
+            dialog.confirm = false;
+            dialog.message = format!("selected '{}'", dialog.tools[index].name);
+        }
     }
 
     fn collection_warning_lines(&self) -> Vec<String> {
@@ -6258,6 +6597,11 @@ impl App {
             self.refresh_collections_data();
             self.collections_message = "downloads refreshed".to_owned();
             self.mods_status = self.collections_message.clone();
+            return;
+        }
+        if hit_rect(x, y, layout.actions[4]) {
+            self.collection_tools_dialog = None;
+            self.open_collection_tools_dialog();
             return;
         }
         if hit_rect(x, y, layout.actions[1]) {
@@ -11173,10 +11517,18 @@ impl App {
                     );
                 }
             }
-            let action_labels = if layout.actions[0].2 < 100.0 {
-                ["Check", "Import", "Delete...", "Refresh"]
+            let action_labels = if layout.actions[0].2 < 76.0 {
+                ["Check", "Import", "Delete", "Refresh", "Tools"]
+            } else if layout.actions[0].2 < 100.0 {
+                ["Check", "Import", "Delete...", "Refresh", "Tools..."]
             } else {
-                ["Check (dry-run)", "Import selected", "Delete selected...", "Refresh"]
+                [
+                    "Check (dry-run)",
+                    "Import selected",
+                    "Delete selected...",
+                    "Refresh",
+                    "Tools...",
+                ]
             };
             for (index, rect) in layout.actions.iter().enumerate() {
                 ui.rect(
@@ -11188,6 +11540,8 @@ impl App {
                         [0.25, 0.14, 0.14]
                     } else if index == 0 {
                         [0.14, 0.24, 0.30]
+                    } else if index == 4 {
+                        [0.16, 0.24, 0.19]
                     } else {
                         [0.14, 0.19, 0.25]
                     },
@@ -11206,13 +11560,15 @@ impl App {
                         [0.98, 0.78, 0.74]
                     } else if index == 0 {
                         [0.78, 0.92, 0.98]
+                    } else if index == 4 {
+                        [0.82, 0.96, 0.86]
                     } else {
                         [0.90, 0.94, 0.97]
                     },
                     screen,
                 );
             }
-            let footer: String = "type / Ctrl+V paste in the field; click a download row to select; wheel scrolls; Delete asks confirmation"
+            let footer: String = "type / Ctrl+V paste; click download rows; wheel scrolls; Tools... runs collection executables; Delete confirms"
                 .chars()
                 .take(text_chars(width - 32.0, 0.9))
                 .collect();
@@ -11279,6 +11635,224 @@ impl App {
                     screen,
                 );
             }
+        }
+        if let Some(dialog) = &self.collection_tools_dialog {
+            let layout = collection_tools_layout(state.width, state.height);
+            let x = layout.x;
+            let y = layout.y;
+            let width = layout.width;
+            let height = layout.height;
+            let text_chars = |pixel_width: f32, scale: f32| -> usize {
+                ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
+            };
+            ui.rect(0.0, 0.0, state.width, state.height, [0.02, 0.025, 0.04], screen);
+            ui.rect(x, y, width, height, [0.10, 0.12, 0.16], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            let title: String = "Collection Tools"
+                .chars()
+                .take(text_chars(width - 84.0, 1.4))
+                .collect();
+            ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
+            ui.logo(x + width - 42.0, y + 6.0, 28.0, 28.0, screen);
+            let subtitle: String = format!(
+                "profile '{}' | Up/Down select | Enter/Run... executes | Esc closes",
+                dialog.profile
+            )
+            .chars()
+            .take(text_chars(width - 32.0, 0.92))
+            .collect();
+            ui.text(&subtitle, x + 16.0, y + 34.0, 0.92, [0.65, 0.72, 0.80], screen);
+            let len = dialog.tools.len();
+            let max_scroll = len.saturating_sub(layout.max_rows);
+            let start = dialog
+                .selected
+                .saturating_sub(layout.max_rows / 2)
+                .min(max_scroll);
+            for row in 0..layout.max_rows {
+                let index = start + row;
+                let Some(tool) = dialog.tools.get(index) else {
+                    break;
+                };
+                let row_y = layout.list_top + row as f32 * layout.row_height;
+                let selected = index == dialog.selected;
+                if selected {
+                    ui.rect(
+                        x + 12.0,
+                        row_y - 1.0,
+                        width - 24.0,
+                        layout.row_height - 1.0,
+                        [0.20, 0.27, 0.35],
+                        screen,
+                    );
+                }
+                let label = format!(
+                    "{} {}  [{}]  {}{}",
+                    if selected { ">" } else { " " },
+                    tool.name,
+                    tool.runner,
+                    tool.resolved_exe,
+                    if tool.exists { "" } else { "  (missing)" }
+                );
+                let label: String = label
+                    .chars()
+                    .take(text_chars(width - 40.0, 0.95))
+                    .collect();
+                ui.text(
+                    &label,
+                    x + 16.0,
+                    row_y + 2.0,
+                    0.95,
+                    if !tool.exists {
+                        [0.98, 0.72, 0.58]
+                    } else if selected {
+                        [1.0, 0.94, 0.74]
+                    } else {
+                        [0.82, 0.88, 0.92]
+                    },
+                    screen,
+                );
+            }
+            if let Some(tool) = dialog.tools.get(dialog.selected) {
+                let detail_chars = text_chars(width - 32.0, 0.86);
+                let details = [
+                    format!("exe: {}", tool.resolved_exe),
+                    format!(
+                        "args: {}  |  cwd: {}",
+                        if tool.args.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            tool.args.join(" ")
+                        },
+                        tool.resolved_cwd
+                    ),
+                    format!(
+                        "runner: {}  |  shell: {}  |  detach: {}  |  onStart: {}  |  env: {}",
+                        tool.runner,
+                        tool.shell,
+                        tool.detach,
+                        tool.on_start.as_deref().unwrap_or("(none)"),
+                        if tool.env.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            tool.env
+                                .iter()
+                                .map(|(key, value)| format!("{key}={value}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                    ),
+                ];
+                for (line_index, detail) in details.iter().enumerate() {
+                    let line: String = detail.chars().take(detail_chars).collect();
+                    ui.text(
+                        &line,
+                        x + 16.0,
+                        layout.details_top + line_index as f32 * 15.0,
+                        0.86,
+                        [0.68, 0.76, 0.84],
+                        screen,
+                    );
+                }
+            }
+            let warnings = dialog.warnings.join(" | ");
+            if !warnings.is_empty() {
+                let line: String = format!("warning: {warnings}")
+                    .chars()
+                    .take(text_chars(width - 32.0, 0.80))
+                    .collect();
+                ui.text(
+                    &line,
+                    x + 16.0,
+                    y + height - 58.0,
+                    0.80,
+                    [1.0, 0.78, 0.52],
+                    screen,
+                );
+            }
+            let message: String = dialog
+                .message
+                .chars()
+                .take(text_chars(width - 32.0, 0.90))
+                .collect();
+            let message_lower = dialog.message.to_ascii_lowercase();
+            let message_color = if message_lower.contains("failed")
+                || message_lower.contains("not found")
+                || message_lower.contains("unavailable")
+            {
+                [1.0, 0.62, 0.48]
+            } else if dialog.busy || dialog.confirm {
+                [0.98, 0.86, 0.56]
+            } else {
+                [0.68, 0.84, 0.72]
+            };
+            ui.text(
+                &message,
+                x + 16.0,
+                y + height - 74.0,
+                0.90,
+                message_color,
+                screen,
+            );
+            let (run_x, run_y, run_w, run_h) = layout.run;
+            ui.rect(
+                run_x,
+                run_y,
+                run_w,
+                run_h,
+                if dialog.busy {
+                    [0.25, 0.23, 0.16]
+                } else if dialog.confirm {
+                    [0.26, 0.20, 0.12]
+                } else {
+                    [0.14, 0.30, 0.22]
+                },
+                screen,
+            );
+            let run_label: String = (if dialog.busy {
+                "..."
+            } else if dialog.confirm {
+                "Confirm run"
+            } else {
+                "Run..."
+            })
+            .chars()
+            .take(text_chars(run_w - 12.0, 0.95))
+            .collect();
+            ui.text(
+                &run_label,
+                run_x + 8.0,
+                run_y + 6.0,
+                0.95,
+                if dialog.busy {
+                    [0.95, 0.85, 0.55]
+                } else if dialog.confirm {
+                    [1.0, 0.88, 0.58]
+                } else {
+                    [0.78, 0.96, 0.84]
+                },
+                screen,
+            );
+            let (cancel_x, cancel_y, cancel_w, cancel_h) = layout.cancel;
+            ui.rect(
+                cancel_x,
+                cancel_y,
+                cancel_w,
+                cancel_h,
+                [0.15, 0.18, 0.23],
+                screen,
+            );
+            let cancel_label: String = "Cancel"
+                .chars()
+                .take(text_chars(cancel_w - 12.0, 0.95))
+                .collect();
+            ui.text(
+                &cancel_label,
+                cancel_x + 8.0,
+                cancel_y + 6.0,
+                0.95,
+                [0.88, 0.92, 0.95],
+                screen,
+            );
         }
         if let Some(dialog) = &self.fomod_dialog {
             let layout = fomod_layout(state.width, state.height);
@@ -13985,6 +14559,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_play_result();
         self.poll_collections_result();
+        self.poll_collection_tool_result();
         self.poll_nexus_result();
         let now = Instant::now();
         let over_mod_list = if let Some(state) = &self.state {
@@ -14029,6 +14604,16 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
+        let collection_tool_active = self.collection_tool_hidden
+            || self
+                .collection_tools_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.busy);
+        event_loop.set_control_flow(if collection_tool_active {
+            winit::event_loop::ControlFlow::Poll
+        } else {
+            winit::event_loop::ControlFlow::Wait
+        });
         if let Some(state) = &self.state {
             state.window.request_redraw();
         }
@@ -14183,6 +14768,12 @@ impl App {
                         return;
                     }
                     if self.collections_open {
+                        if self.collection_tools_dialog.is_some() {
+                            if button == MouseButton::Left {
+                                self.handle_collection_tools_click(x, y, state.width, state.height);
+                            }
+                            return;
+                        }
                         if button == MouseButton::Left {
                             self.handle_collections_click(x, y, state.width, state.height);
                         }
@@ -14729,6 +15320,22 @@ impl App {
                     return;
                 }
                 if self.collections_open {
+                    if self.collection_tools_dialog.is_some() {
+                        if let Some(dialog) = self.collection_tools_dialog.as_mut()
+                            && !dialog.busy
+                            && !dialog.tools.is_empty()
+                        {
+                            if dy < 0.0 {
+                                dialog.selected =
+                                    (dialog.selected + 1).min(dialog.tools.len() - 1);
+                            } else if dy > 0.0 {
+                                dialog.selected = dialog.selected.saturating_sub(1);
+                            }
+                            dialog.confirm = false;
+                            dialog.message = format!("selected '{}'", dialog.tools[dialog.selected].name);
+                        }
+                        return;
+                    }
                     let layout = collections_layout(state.width, state.height, self.collection_warning_lines().len());
                     let max_scroll = self
                         .collections_downloads
@@ -14994,6 +15601,56 @@ impl App {
                     return;
                 }
                 if self.collections_open {
+                    if self.collection_tools_dialog.is_some() {
+                        let busy = self
+                            .collection_tools_dialog
+                            .as_ref()
+                            .is_some_and(|dialog| dialog.busy);
+                        let confirm = self
+                            .collection_tools_dialog
+                            .as_ref()
+                            .is_some_and(|dialog| dialog.confirm);
+                        match &key {
+                            Key::Named(NamedKey::Escape) => {
+                                if confirm {
+                                    if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                                        dialog.confirm = false;
+                                        dialog.message = "run cancelled".to_owned();
+                                    }
+                                } else if busy {
+                                    if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                                        dialog.message =
+                                            "tool is still running; wait for it to finish"
+                                                .to_owned();
+                                    }
+                                } else {
+                                    self.collection_tools_dialog = None;
+                                }
+                            }
+                            Key::Named(NamedKey::Enter) if !busy => {
+                                self.run_selected_collection_tool();
+                            }
+                            Key::Named(NamedKey::ArrowUp) if !busy => {
+                                if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                                    dialog.selected = dialog.selected.saturating_sub(1);
+                                    dialog.confirm = false;
+                                    dialog.message =
+                                        format!("selected '{}'", dialog.tools[dialog.selected].name);
+                                }
+                            }
+                            Key::Named(NamedKey::ArrowDown) if !busy => {
+                                if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                                    dialog.selected = (dialog.selected + 1)
+                                        .min(dialog.tools.len().saturating_sub(1));
+                                    dialog.confirm = false;
+                                    dialog.message =
+                                        format!("selected '{}'", dialog.tools[dialog.selected].name);
+                                }
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
                     if let Some(path) = self.collections_delete_confirm.clone() {
                         if matches!(&key, Key::Named(NamedKey::Escape)) || key_is(&key, "n") {
                             self.collections_delete_confirm = None;
@@ -16636,6 +17293,9 @@ fn main() {
         collections_message: String::new(),
         collections_delete_confirm: None,
         collections_result: std::sync::Arc::new(Mutex::new(None)),
+        collection_tools_dialog: None,
+        collection_tool_hidden: false,
+        collection_tool_result: std::sync::Arc::new(Mutex::new(None)),
         fomod_dialog: None,
         import_dialog: None,
         preset_dialog: None,
@@ -16660,6 +17320,12 @@ fn main() {
     }
     if app.args.open_collections {
         app.open_collections_dialog();
+    }
+    if app.args.open_collection_tools {
+        if !app.collections_open {
+            app.open_collections_dialog();
+        }
+        app.open_collection_tools_dialog();
     }
     if let Some(mod_id) = app.args.open_fomod.clone() {
         app.open_fomod_dialog(&mod_id);
@@ -16752,6 +17418,19 @@ mod tests {
         assert!(rect.0 >= warned.x && rect.0 + rect.2 <= warned.x + warned.width);
         assert!(warned.downloads_header_y > rect.1 + rect.3);
         assert!(warned.list_top > warned.downloads_header_y);
+        for action in &warned.actions {
+            assert!(action.0 >= warned.x && action.0 + action.2 <= warned.x + warned.width);
+        }
+        for (width, height) in [(1280.0, 800.0), (500.0, 360.0)] {
+            let tools = collection_tools_layout(width, height);
+            assert!(tools.x >= 0.0 && tools.y >= 0.0);
+            assert!(tools.x + tools.width <= width);
+            assert!(tools.y + tools.height <= height);
+            assert!(tools.max_rows >= 2);
+            assert!(tools.run.0 + tools.run.2 <= tools.x + tools.width);
+            assert!(tools.cancel.0 >= tools.x);
+            assert!(tools.details_top + 30.0 < tools.y + tools.height - 74.0);
+        }
     }
 
     #[test]
