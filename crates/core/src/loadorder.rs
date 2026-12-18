@@ -37,14 +37,15 @@ fn normalize(input: &str) -> String {
 }
 
 /// Rank used for sorting: `UNCATEGORIZED` is lowest (0), then FOUNDATION (1)
-/// through OVERWRITE (12).
+/// through OVERWRITE (12). Custom categories sort after the built-ins (13),
+/// matching their position at the end of the category view.
 pub fn category_rank(category: Option<&str>) -> usize {
     match category {
         None => 0,
         Some(value) => canonical_category(value)
             .and_then(|category| DEFAULT_CATEGORIES.iter().position(|c| *c == category))
             .map(|index| index + 1)
-            .unwrap_or(0),
+            .unwrap_or(DEFAULT_CATEGORIES.len() + 1),
     }
 }
 
@@ -473,7 +474,7 @@ mod tests {
         assert_eq!(category_rank(Some("WORLD CHANGES")), 10);
         assert_eq!(category_rank(Some("PATCHES")), 11);
         assert_eq!(category_rank(Some("OVERWRITE")), 12);
-        assert_eq!(category_rank(Some("unknown")), 0);
+        assert_eq!(category_rank(Some("unknown")), 13);
         assert_eq!(category_label(None), "UNCATEGORIZED");
         assert_eq!(category_label(Some("My Favorites")), "My Favorites");
         assert_eq!(category_label_for_game(Some("My Favorites"), "fo4"), "My Favorites");
