@@ -127,6 +127,23 @@ pub struct WorkbenchSwapSpec {
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Optional first-person mesh path (ARMA `MOD4`), relative to `Data\Meshes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_person_male: Option<String>,
+    /// Optional separate female first-person mesh path (ARMA `MOD5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_person_female: Option<String>,
+    /// Auto-detect a sibling first-person NIF in the source NIF folder that
+    /// shares a material with the source NIF (default true).
+    #[serde(default = "default_true")]
+    pub auto_first_person: bool,
+    /// Override an existing `ARMO` record instead of creating a new craftable item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armor_override: Option<plugin::ArmorOverrideSpec>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl WorkbenchSwapSpec {
@@ -145,6 +162,10 @@ impl WorkbenchSwapSpec {
             slot_mask: 0x7C8,
             author: Some("ModSmith".to_owned()),
             description: None,
+            first_person_male: None,
+            first_person_female: None,
+            auto_first_person: true,
+            armor_override: None,
         }
     }
 }
@@ -159,6 +180,12 @@ pub struct WorkbenchSwapBuildReport {
     pub textures: Vec<String>,
     pub missing_textures: Vec<String>,
     pub substitutions: Vec<plugin::MaterialSwapSubstitution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_person_male: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_person_female: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armor_override: Option<plugin::ArmorOverrideReport>,
 }
 
 fn find_child_ci(dir: &Path, wanted: &str) -> Option<PathBuf> {
@@ -684,6 +711,15 @@ pub fn find_material_sibling_nifs(
     main_mesh_path: &str,
     material_paths: &[String],
 ) -> Vec<MaterialSwapTarget> {
+    find_material_sibling_nifs_limit(main_nif, main_mesh_path, material_paths, 8)
+}
+
+fn find_material_sibling_nifs_limit(
+    main_nif: &Path,
+    main_mesh_path: &str,
+    material_paths: &[String],
+    limit: usize,
+) -> Vec<MaterialSwapTarget> {
     let wanted: HashSet<String> = material_paths
         .iter()
         .filter_map(|path| normalize_material_data_path(path))
@@ -751,11 +787,78 @@ pub fn find_material_sibling_nifs(
                 mesh_path,
             });
         }
-        if targets.len() >= 8 {
+        if targets.len() >= limit {
             break;
         }
     }
     targets
+}
+
+fn is_first_person_sibling_name(mesh_path: &str) -> bool {
+    let name = mesh_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(mesh_path)
+        .to_ascii_lowercase();
+    name.contains("1st")
+        || name.contains("firstperson")
+        || name.contains("first_person")
+        || name.ends_with("_fp.nif")
+        || name.contains("_fp_")
+}
+
+fn is_female_first_person_name(mesh_path: &str) -> bool {
+    let name = mesh_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(mesh_path)
+        .to_ascii_lowercase();
+    if name.contains("female")
+        || name.contains("1stpersonf")
+        || name.contains("firstpersonf")
+        || name.contains("_1st_f")
+    {
+        return true;
+    }
+    let stem = name.strip_suffix(".nif").unwrap_or(&name);
+    let core = stem
+        .replace("firstperson", "")
+        .replace("1stperson", "")
+        .replace("first", "")
+        .replace("1st", "")
+        .replace("person", "");
+    let trimmed = core.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    trimmed.starts_with('f') || trimmed.ends_with('f')
+}
+
+/// Find sibling first-person NIFs next to `main_nif` sharing an original
+/// material and return Data-relative mesh paths `(male/default, female)`.
+pub fn detect_first_person_sibling_models(
+    main_nif: &Path,
+    main_mesh_path: &str,
+    original_materials: &[String],
+) -> (Option<String>, Option<String>) {
+    let mut candidates: Vec<MaterialSwapTarget> =
+        find_material_sibling_nifs_limit(main_nif, main_mesh_path, original_materials, usize::MAX)
+            .into_iter()
+            .filter(|target| is_first_person_sibling_name(&target.mesh_path))
+            .collect();
+    candidates.sort_by(|a, b| {
+        a.mesh_path
+            .to_ascii_lowercase()
+            .cmp(&b.mesh_path.to_ascii_lowercase())
+    });
+    let female = candidates
+        .iter()
+        .find(|target| is_female_first_person_name(&target.mesh_path))
+        .map(|target| target.mesh_path.clone());
+    let male = candidates
+        .iter()
+        .find(|target| !is_female_first_person_name(&target.mesh_path))
+        .map(|target| target.mesh_path.clone());
+    let male = male.or_else(|| female.clone());
+    let female = female.or_else(|| male.clone());
+    (male, female)
 }
 
 fn assignment_matches(assignment: &MaterialAssignment, shape: &str, raw: &str, normalized: Option<&str>) -> bool {
@@ -1112,6 +1215,36 @@ pub fn build_material_swap_workbench_zip(
 ) -> Result<WorkbenchSwapBuildReport, StudioError> {
     let normalized_mesh_path = normalize_mesh_path(mesh_path)?;
     let substitutions = material_substitutions_for_assignments(source_nif, assignments)?;
+    let (first_person_male, first_person_female) = if options.armor_override.is_some() {
+        (None, None)
+    } else {
+        let mut male = options
+            .first_person_male
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned);
+        let mut female = options
+            .first_person_female
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned);
+        if male.is_none() && female.is_none() && options.auto_first_person {
+            let originals: Vec<String> = substitutions
+                .iter()
+                .map(|pair| pair.original.clone())
+                .collect();
+            let (auto_male, auto_female) = detect_first_person_sibling_models(
+                source_nif,
+                &normalized_mesh_path,
+                &originals,
+            );
+            male = auto_male;
+            female = auto_female;
+        }
+        (male, female)
+    };
     let plugin_file = normalize_plugin_filename(
         options.plugin_filename.as_deref(),
         &options.item_name,
@@ -1135,6 +1268,9 @@ pub fn build_material_swap_workbench_zip(
     plugin_spec.light = options.light && plugin_file.to_ascii_lowercase().ends_with(".esl");
     plugin_spec.author = options.author.clone();
     plugin_spec.description = options.description.clone();
+    plugin_spec.first_person_male = first_person_male.clone();
+    plugin_spec.first_person_female = first_person_female.clone();
+    plugin_spec.armor_override = options.armor_override.clone();
     plugin_spec.workbench_skin = Some(plugin::WorkbenchSkinSpec {
         skin_name: options.skin_name.clone(),
         attach_point_label: options.attach_point_label.clone(),
@@ -1223,6 +1359,9 @@ pub fn build_material_swap_workbench_zip(
     textures.sort();
     missing_textures.sort();
     files.sort();
+    let first_person_male = plugin_report.first_person_male.clone();
+    let first_person_female = plugin_report.first_person_female.clone();
+    let armor_override = plugin_report.armor_override.clone();
     Ok(WorkbenchSwapBuildReport {
         mesh_path: normalized_mesh_path,
         plugin_file,
@@ -1232,6 +1371,9 @@ pub fn build_material_swap_workbench_zip(
         textures,
         missing_textures,
         substitutions,
+        first_person_male,
+        first_person_female,
+        armor_override,
     })
 }
 
@@ -1540,6 +1682,22 @@ mod tests {
             "Skin"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_first_person_sibling_mesh_names() {
+        assert!(is_first_person_sibling_name("Armor/Outfit/outfit_1st.nif"));
+        assert!(is_first_person_sibling_name("Armor/1stPersonFemaleBody.nif"));
+        assert!(is_first_person_sibling_name("Armor/FOutfit1stPerson.nif"));
+        assert!(is_first_person_sibling_name("Armor/outfit_fp.nif"));
+        assert!(!is_first_person_sibling_name("Armor/outfit.nif"));
+        assert!(is_female_first_person_name("Actors/Character/1stPersonFemaleBody.nif"));
+        assert!(is_female_first_person_name("Armor/OutfitF1st.nif"));
+        assert!(is_female_first_person_name("Armor/outfit_1st_f.nif"));
+        assert!(!is_female_first_person_name("Armor/outfit_1st.nif"));
+        let spec = WorkbenchSwapSpec::new("Outfit", "Skin");
+        assert!(spec.auto_first_person);
+        assert!(spec.armor_override.is_none());
     }
 
     #[test]

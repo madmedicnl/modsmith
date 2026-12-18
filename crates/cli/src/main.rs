@@ -594,6 +594,19 @@ enum MaterialsCommand {
         /// Armor Workbench recipe ingredient <hex-formid>:<count> (repeatable; default free)
         #[arg(long = "workbench-component")]
         workbench_components: Vec<String>,
+        /// Override an existing ARMO instead of creating a new craftable item:
+        /// <plugin-path-or-name>[:<0xFormID|editor-id>] (omitted selector = the plugin's only ARMO)
+        #[arg(long = "workbench-existing-armor")]
+        workbench_existing_armor: Option<String>,
+        /// First-person mesh path for a new craftable workbench item (ARMA MOD4; default auto-detected sibling 1st-person NIF)
+        #[arg(long = "workbench-first-person")]
+        workbench_first_person: Option<String>,
+        /// Separate female first-person mesh path for a new craftable workbench item (ARMA MOD5)
+        #[arg(long = "workbench-first-person-female")]
+        workbench_first_person_female: Option<String>,
+        /// Do not auto-detect sibling first-person NIFs for a new craftable workbench item
+        #[arg(long)]
+        no_auto_first_person: bool,
         /// Override Fallout 4 install/Data directory for default roots
         #[arg(long)]
         game_path: Option<PathBuf>,
@@ -1410,6 +1423,100 @@ fn material_asset_resolver(
     }
     assets::AssetResolver::new(&dirs, ba2s)
         .map_err(|error| CoreError::Other(error.to_string()))
+}
+
+fn resolve_armor_override_arg(
+    raw: &str,
+    game_path: Option<&Path>,
+) -> Result<plugin::ArmorOverrideSpec, CoreError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(CoreError::Invalid(
+            "--workbench-existing-armor requires <plugin>[:<FormID|editor-id>]".to_owned(),
+        ));
+    }
+    let (path_text, selector) = match raw.rsplit_once(':') {
+        Some((path, selector)) if !path.trim().is_empty() && !selector.trim().is_empty() => {
+            (path.trim(), Some(selector.trim()))
+        }
+        _ => (raw, None),
+    };
+    let expand_home = |text: &str| -> PathBuf {
+        if let Some(rest) = text.strip_prefix("~/")
+            && let Ok(home) = std::env::var("HOME")
+        {
+            return PathBuf::from(home).join(rest);
+        }
+        PathBuf::from(text)
+    };
+    let mut plugin_path = expand_home(path_text);
+    if !plugin_path.is_file() {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(Some(install)) = games::detect_fo4(game_path) {
+            candidates.push(Path::new(&install.data_dir).join(&plugin_path));
+        }
+        if let Ok(store) = Store::open_default()
+            && let Ok(mods) = store.list_mods()
+        {
+            for record in mods {
+                for file in &record.files {
+                    let physical = file.source_path.as_deref().unwrap_or(&file.path);
+                    let basename = physical.rsplit('/').next().unwrap_or(physical);
+                    if basename.eq_ignore_ascii_case(path_text)
+                        || Path::new(&plugin_path)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|wanted| basename.eq_ignore_ascii_case(wanted))
+                    {
+                        candidates.push(store.mod_content_path(&record.id, physical));
+                    }
+                }
+            }
+        }
+        if let Some(found) = candidates.into_iter().find(|candidate| candidate.is_file()) {
+            plugin_path = found;
+        }
+    }
+    if !plugin_path.is_file() {
+        return Err(CoreError::NotFound(format!(
+            "existing armor plugin not found: {path_text} (pass a path, a filename in Fallout 4/Data, or a file installed in the store)"
+        )));
+    }
+    let form_id = match selector {
+        None => None,
+        Some(text) => {
+            let hex_text = text
+                .strip_prefix("0x")
+                .or_else(|| text.strip_prefix("0X"));
+            if let Some(hex_text) = hex_text {
+                let id = u32::from_str_radix(hex_text, 16).map_err(|_| {
+                    CoreError::Invalid(format!("invalid ARMO FormID '{text}' (expected hex like 0x01000802)"))
+                })?;
+                Some(id)
+            } else if text.chars().all(|ch| ch.is_ascii_digit()) && text.len() <= 8 {
+                let id = u32::from_str_radix(text, 16).map_err(|_| {
+                    CoreError::Invalid(format!("invalid ARMO FormID '{text}'"))
+                })?;
+                Some(id)
+            } else if text.len() == 8 && text.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                let id = u32::from_str_radix(text, 16).map_err(|_| {
+                    CoreError::Invalid(format!("invalid ARMO FormID '{text}'"))
+                })?;
+                Some(id)
+            } else {
+                return Ok(plugin::ArmorOverrideSpec {
+                    source_plugin: plugin_path,
+                    form_id: None,
+                    editor_id: Some(text.to_owned()),
+                });
+            }
+        }
+    };
+    Ok(plugin::ArmorOverrideSpec {
+        source_plugin: plugin_path,
+        form_id,
+        editor_id: None,
+    })
 }
 
 fn parse_replace_rule(rule: &str) -> Result<(String, String), CoreError> {
@@ -3963,6 +4070,10 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     workbench_label,
                     workbench_plugin,
                     workbench_components,
+                    workbench_existing_armor,
+                    workbench_first_person,
+                    workbench_first_person_female,
+                    no_auto_first_person,
                     game_path,
                     dry_run,
                     yes,
@@ -4004,9 +4115,13 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         || workbench_label.is_some()
                         || workbench_plugin.is_some()
                         || !workbench_components.is_empty()
+                        || workbench_existing_armor.is_some()
+                        || workbench_first_person.is_some()
+                        || workbench_first_person_female.is_some()
+                        || *no_auto_first_person
                     {
                         return Err(CoreError::Invalid(
-                            "--workbench-item/--workbench-skin/--workbench-label/--workbench-plugin/--workbench-component require --workbench"
+                            "--workbench-item/--workbench-skin/--workbench-label/--workbench-plugin/--workbench-component/--workbench-existing-armor/--workbench-first-person require --workbench"
                                 .to_owned(),
                         )
                         .into());
@@ -4145,6 +4260,15 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             spec.description = Some(format!(
                                 "Dynamic Workbench material-swap skin for {item_name}"
                             ));
+                            spec.first_person_male = workbench_first_person.clone();
+                            spec.first_person_female = workbench_first_person_female.clone();
+                            spec.auto_first_person = !*no_auto_first_person;
+                            if let Some(raw) = workbench_existing_armor {
+                                spec.armor_override = Some(resolve_armor_override_arg(
+                                    raw,
+                                    game_path.as_deref(),
+                                )?);
+                            }
                             let report = materials::build_material_swap_workbench_zip(
                                 &zip_path,
                                 nif,
@@ -4219,9 +4343,31 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             .workbench_skin
                             .as_ref()
                             .map(|skin| {
+                                let target = report
+                                    .armor_override
+                                    .as_ref()
+                                    .map(|armor| {
+                                        format!(
+                                            "existing ARMO {:08X}{} in {}",
+                                            armor.form_id,
+                                            armor
+                                                .editor_id
+                                                .as_deref()
+                                                .map(|id| format!(" ({id})"))
+                                                .unwrap_or_default(),
+                                            armor.source_plugin
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        format!("new craftable item '{}'", report.plugin.full_name)
+                                    });
+                                let first_person = report
+                                    .first_person_male
+                                    .as_deref()
+                                    .map(|path| format!(", first-person '{}'", path))
+                                    .unwrap_or_default();
                                 format!(
-                                    "item '{}', slot '{}', skin '{}', {} substitution(s)",
-                                    report.plugin.full_name,
+                                    "{target}, slot '{}', skin '{}', {} substitution(s){first_person}",
                                     skin.attach_point_label,
                                     skin.skin_name,
                                     skin.substitutions.len()

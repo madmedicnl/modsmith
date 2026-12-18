@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -497,6 +497,29 @@ pub struct WorkbenchSkinReport {
     pub components: Vec<RecipeComponent>,
 }
 
+/// Existing `ARMO` record to override instead of creating a new craftable item.
+/// `form_id` is the raw FormID stored in `source_plugin`; when both selectors are
+/// omitted the plugin must contain exactly one ARMO record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArmorOverrideSpec {
+    pub source_plugin: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArmorOverrideReport {
+    pub source_plugin: String,
+    pub form_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_id: Option<String>,
+    pub keywords_added: Vec<u32>,
+    pub attach_point_keywords_added: Vec<u32>,
+    pub preserved_fields: usize,
+}
+
 /// Specification for a standalone Fallout 4 craftable clothing plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClothingPluginSpec {
@@ -529,6 +552,10 @@ pub struct ClothingPluginSpec {
     /// Optional dynamic Armor Workbench material-swap slot (MSWP/OMOD plugin records).
     #[serde(default)]
     pub workbench_skin: Option<WorkbenchSkinSpec>,
+    /// Override an existing `ARMO` record (adding the workbench skin keywords)
+    /// instead of generating a new craftable ARMO/ARMA item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armor_override: Option<ArmorOverrideSpec>,
 }
 
 impl ClothingPluginSpec {
@@ -549,6 +576,7 @@ impl ClothingPluginSpec {
             author: Some("ModSmith".to_owned()),
             description: None,
             workbench_skin: None,
+            armor_override: None,
         }
     }
 }
@@ -578,6 +606,8 @@ pub struct ClothingPluginReport {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workbench_skin: Option<WorkbenchSkinReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armor_override: Option<ArmorOverrideReport>,
 }
 
 /// Minimal 20-byte FO4 model texture-data block used by ARMO/ARMA subrecords
@@ -586,6 +616,294 @@ fn fo4_model_extra_data() -> Vec<u8> {
     let mut data = vec![0u8; 20];
     data[0..4].copy_from_slice(&4u32.to_le_bytes());
     data
+}
+
+struct ArmorSourceRecord {
+    plugin_name: String,
+    plugin_masters: Vec<String>,
+    plugin_is_master: bool,
+    plugin_is_light: bool,
+    form_id: u32,
+    flags: u32,
+    form_version: u16,
+    editor_id: Option<String>,
+    model_male: Option<String>,
+    model_female: Option<String>,
+    fields: RawRecordFields,
+}
+
+type RawSubrecord = ([u8; 4], Vec<u8>);
+type RawRecordFields = Vec<RawSubrecord>;
+type RawArmoRecord = (u32, u32, u16, RawRecordFields);
+
+fn parse_record_fields(data: &[u8]) -> RawRecordFields {
+    let mut fields = Vec::new();
+    let mut offset = 0usize;
+    while offset + 6 <= data.len() {
+        let mut sig = [0u8; 4];
+        sig.copy_from_slice(&data[offset..offset + 4]);
+        let size = u16::from_le_bytes([data[offset + 4], data[offset + 5]]) as usize;
+        let start = offset + 6;
+        let Some(end) = start.checked_add(size) else {
+            break;
+        };
+        if end > data.len() {
+            break;
+        }
+        fields.push((sig, data[start..end].to_vec()));
+        offset = end;
+    }
+    fields
+}
+
+fn string_field(fields: &[RawSubrecord], sig: &[u8; 4]) -> Option<String> {
+    let data = fields.iter().find(|(field_sig, _)| field_sig == sig)? .1.as_slice();
+    if data.is_empty() {
+        return None;
+    }
+    let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+    Some(String::from_utf8_lossy(&data[..end]).into_owned())
+}
+
+fn collect_armo_records(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    out: &mut Vec<RawArmoRecord>,
+) -> Result<(), StudioError> {
+    let mut offset = start;
+    let limit = end.min(bytes.len());
+    while offset + 4 <= limit {
+        if &bytes[offset..offset + 4] == b"GRUP" {
+            if offset + 24 > limit {
+                return Err(StudioError::Invalid("truncated ARMO search group".to_owned()));
+            }
+            let group_size = u32_at(bytes, offset + 4).ok_or_else(|| {
+                StudioError::Invalid("bad ARMO search group size".to_owned())
+            })? as usize;
+            if group_size < 24 || offset + group_size > limit {
+                return Err(StudioError::Invalid("bad ARMO search group bounds".to_owned()));
+            }
+            collect_armo_records(bytes, offset + 24, offset + group_size, out)?;
+            offset += group_size;
+            continue;
+        }
+        if offset + 24 > limit {
+            break;
+        }
+        let data_size = u32_at(bytes, offset + 4)
+            .ok_or_else(|| StudioError::Invalid("bad record size while searching ARMO".to_owned()))?
+            as usize;
+        let next = offset + 24 + data_size;
+        if next > limit {
+            return Err(StudioError::Invalid(
+                "record overruns plugin while searching ARMO".to_owned(),
+            ));
+        }
+        if &bytes[offset..offset + 4] == b"ARMO" {
+            let flags = u32_at(bytes, offset + 8).unwrap_or(0);
+            if flags & 0x0004_0000 != 0 {
+                return Err(StudioError::Invalid(
+                    "compressed ARMO records are not supported for overrides; decompress/resave the source plugin in xEdit"
+                        .to_owned(),
+                ));
+            }
+            let form_id = u32_at(bytes, offset + 12)
+                .ok_or_else(|| StudioError::Invalid("truncated ARMO record header".to_owned()))?;
+            let form_version = u16::from_le_bytes([bytes[offset + 20], bytes[offset + 21]]);
+            let fields = parse_record_fields(&bytes[offset + 24..next]);
+            out.push((form_id, flags, form_version, fields));
+        }
+        offset = next;
+    }
+    Ok(())
+}
+
+fn read_armor_source(spec: &ArmorOverrideSpec) -> Result<ArmorSourceRecord, StudioError> {
+    let bytes = std::fs::read(&spec.source_plugin)?;
+    if bytes.len() < 24 || &bytes[0..4] != b"TES4" {
+        return Err(StudioError::Invalid(format!(
+            "{} is not a Fallout 4 plugin (missing TES4 header)",
+            spec.source_plugin.display()
+        )));
+    }
+    let flags = u32_at(&bytes, 8).ok_or_else(|| StudioError::Invalid("truncated TES4 header".to_owned()))?;
+    let data_size = u32_at(&bytes, 4).ok_or_else(|| StudioError::Invalid("truncated TES4 header".to_owned()))? as usize;
+    let data_end = 24usize
+        .checked_add(data_size)
+        .ok_or_else(|| StudioError::Invalid("TES4 header size overflow".to_owned()))?;
+    if data_end > bytes.len() {
+        return Err(StudioError::Invalid("TES4 header overruns plugin".to_owned()));
+    }
+    let mut masters = Vec::new();
+    let mut offset = 24usize;
+    while offset + 6 <= data_end {
+        let sig = &bytes[offset..offset + 4];
+        let size = u16::from_le_bytes([bytes[offset + 4], bytes[offset + 5]]) as usize;
+        let start = offset + 6;
+        let end = start + size;
+        if end > data_end {
+            break;
+        }
+        if sig == b"MAST" {
+            masters.push(cstr(&bytes[start..end]));
+        }
+        offset = end;
+    }
+    let mut records = Vec::new();
+    collect_armo_records(&bytes, data_end, bytes.len(), &mut records)?;
+    if records.is_empty() {
+        return Err(StudioError::Invalid(format!(
+            "{} contains no ARMO records",
+            spec.source_plugin.display()
+        )));
+    }
+    let selected = if let Some(form_id) = spec.form_id {
+        records
+            .into_iter()
+            .find(|(fid, _, _, _)| *fid == form_id)
+            .ok_or_else(|| {
+                StudioError::Invalid(format!(
+                    "ARMO FormID {:08X} not found in {}",
+                    form_id,
+                    spec.source_plugin.display()
+                ))
+            })?
+    } else if let Some(editor_id) = spec
+        .editor_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        records
+            .into_iter()
+            .find(|(_, _, _, fields)| {
+                string_field(fields, b"EDID")
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(editor_id))
+            })
+            .ok_or_else(|| {
+                StudioError::Invalid(format!(
+                    "ARMO with editor ID '{editor_id}' not found in {}",
+                    spec.source_plugin.display()
+                ))
+            })?
+    } else if records.len() == 1 {
+        records.into_iter().next().unwrap()
+    } else {
+        let sample: Vec<String> = records
+            .iter()
+            .take(8)
+            .map(|(fid, _, _, fields)| {
+                format!(
+                    "{:08X}{}",
+                    fid,
+                    string_field(fields, b"EDID")
+                        .map(|id| format!(" ({id})"))
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+        return Err(StudioError::Invalid(format!(
+            "{} contains {} ARMO records; pass a FormID or editor ID (e.g. {})",
+            spec.source_plugin.display(),
+            records.len(),
+            sample.join(", ")
+        )));
+    };
+    let (form_id, record_flags, form_version, fields) = selected;
+    let editor_id = string_field(&fields, b"EDID");
+    let model_male = string_field(&fields, b"MOD2");
+    let model_female = string_field(&fields, b"MOD3").or_else(|| model_male.clone());
+    let plugin_name = spec
+        .source_plugin
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| StudioError::Invalid("source plugin path has no filename".to_owned()))?
+        .to_owned();
+    Ok(ArmorSourceRecord {
+        plugin_name,
+        plugin_masters: masters,
+        plugin_is_master: flags & 0x1 != 0,
+        plugin_is_light: flags & 0x200 != 0,
+        form_id,
+        flags: record_flags,
+        form_version,
+        editor_id,
+        model_male,
+        model_female,
+        fields,
+    })
+}
+
+fn patch_armor_override_fields(
+    fields: &[RawSubrecord],
+    new_ma_keyword: u32,
+    new_ap_keyword: u32,
+) -> (RawRecordFields, bool, bool) {
+    let keyword_values = |sig: &[u8; 4]| -> Vec<u32> {
+        fields
+            .iter()
+            .find(|(field_sig, _)| field_sig == sig)
+            .map(|(_, data)| {
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| u32::from_le_bytes(*chunk))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut keywords = keyword_values(b"KWDA");
+    let mut attach_points = keyword_values(b"APPR");
+    let added_ma = if keywords.contains(&new_ma_keyword) {
+        false
+    } else {
+        keywords.push(new_ma_keyword);
+        true
+    };
+    let added_ap = if attach_points.contains(&new_ap_keyword) {
+        false
+    } else {
+        attach_points.push(new_ap_keyword);
+        true
+    };
+    let kw_bytes = |values: &[u32]| -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    };
+    let mut out: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(fields.len() + 2);
+    let mut saw_kwda = false;
+    let mut saw_ksiz = false;
+    let mut saw_appr = false;
+    for (sig, data) in fields {
+        if sig == b"KSIZ" {
+            out.push((*sig, (keywords.len() as u32).to_le_bytes().to_vec()));
+            saw_ksiz = true;
+        } else if sig == b"KWDA" {
+            if !saw_ksiz {
+                out.push((*b"KSIZ", (keywords.len() as u32).to_le_bytes().to_vec()));
+                saw_ksiz = true;
+            }
+            out.push((*sig, kw_bytes(&keywords)));
+            saw_kwda = true;
+        } else if sig == b"APPR" {
+            out.push((*sig, kw_bytes(&attach_points)));
+            saw_appr = true;
+        } else {
+            out.push((*sig, data.clone()));
+        }
+    }
+    if !saw_kwda {
+        out.push((*b"KSIZ", (keywords.len() as u32).to_le_bytes().to_vec()));
+        out.push((*b"KWDA", kw_bytes(&keywords)));
+    }
+    if !saw_appr {
+        out.push((*b"APPR", kw_bytes(&attach_points)));
+    }
+    (out, added_ma, added_ap)
 }
 
 /// Generate a standalone Fallout 4 plugin that adds a craftable clothing item:
@@ -608,31 +926,70 @@ pub fn write_clothing_plugin(
             spec.weight
         )));
     }
-    let model_male = normalize_armor_model_path(&spec.model_male)?;
-    let model_female = match spec.model_female.as_deref() {
-        Some(path) if !path.trim().is_empty() => normalize_armor_model_path(path)?,
-        _ => model_male.clone(),
+    let override_source = match spec.armor_override.as_ref() {
+        Some(override_spec) => Some(read_armor_source(override_spec)?),
+        None => None,
     };
-    let first_person_male = match spec.first_person_male.as_deref() {
-        Some(path) if !path.trim().is_empty() => Some(normalize_armor_model_path(path)?),
-        _ => None,
-    };
-    let first_person_female_input = match spec.first_person_female.as_deref() {
-        Some(path) if !path.trim().is_empty() => Some(normalize_armor_model_path(path)?),
-        _ => None,
-    };
-    if first_person_female_input.is_some() && first_person_male.is_none() {
+    if override_source.is_some() && spec.workbench_skin.is_none() {
         return Err(StudioError::Invalid(
-            "a female first-person model requires a male/default first-person model".to_owned(),
+            "an existing ARMO override requires a workbench skin (MSWP/OMOD)".to_owned(),
         ));
     }
-    let first_person_female = first_person_female_input.or_else(|| first_person_male.clone());
-    let mut warnings = Vec::new();
-    if first_person_male.is_none() {
-        warnings.push(
-            "no first-person model (ARMA MOD4/MOD5) provided; arms/outfit may not render correctly in first-person view".to_owned(),
-        );
-    }
+    let (model_male, model_female, first_person_male, first_person_female, mut warnings) =
+        if let Some(source) = &override_source {
+            if spec.first_person_male.as_deref().is_some_and(|p| !p.trim().is_empty())
+                || spec
+                    .first_person_female
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+            {
+                return Err(StudioError::Invalid(
+                    "an existing ARMO override keeps its own ARMA/first-person models; remove the first-person model flags"
+                        .to_owned(),
+                ));
+            }
+            let male = source
+                .model_male
+                .clone()
+                .or_else(|| source.model_female.clone())
+                .unwrap_or_else(|| spec.model_male.clone());
+            let female = source
+                .model_female
+                .clone()
+                .unwrap_or_else(|| male.clone());
+            (male, female, None, None, Vec::new())
+        } else {
+            let model_male = normalize_armor_model_path(&spec.model_male)?;
+            let model_female = match spec.model_female.as_deref() {
+                Some(path) if !path.trim().is_empty() => normalize_armor_model_path(path)?,
+                _ => model_male.clone(),
+            };
+            let first_person_male = match spec.first_person_male.as_deref() {
+                Some(path) if !path.trim().is_empty() => Some(normalize_armor_model_path(path)?),
+                _ => None,
+            };
+            let first_person_female_input = match spec.first_person_female.as_deref() {
+                Some(path) if !path.trim().is_empty() => {
+                    Some(normalize_armor_model_path(path)?)
+                }
+                _ => None,
+            };
+            if first_person_female_input.is_some() && first_person_male.is_none() {
+                return Err(StudioError::Invalid(
+                    "a female first-person model requires a male/default first-person model"
+                        .to_owned(),
+                ));
+            }
+            let first_person_female =
+                first_person_female_input.or_else(|| first_person_male.clone());
+            let mut warnings = Vec::new();
+            if first_person_male.is_none() {
+                warnings.push(
+                    "no first-person model (ARMA MOD4/MOD5) provided; arms/outfit may not render correctly in first-person view".to_owned(),
+                );
+            }
+            (model_male, model_female, first_person_male, first_person_female, warnings)
+        };
     let editor_root = match spec.editor_id.as_deref() {
         Some(id) => validate_editor_root(id.trim())?,
         None => default_editor_root(name),
@@ -713,124 +1070,171 @@ pub fn write_clothing_plugin(
             None
         };
 
-    // Light-master object IDs live in 0x0100_0800..=0x0100_0FFF (one master:
-    // Fallout4.esm, own mod index = 1). Regular ESPs use the same own index.
-    const FID_CATEGORY: u32 = 0x0100_0800;
-    const FID_ARMA: u32 = 0x0100_0801;
-    const FID_ARMO: u32 = 0x0100_0802;
-    const FID_COBJ: u32 = 0x0100_0803;
-    const FID_MSWP: u32 = 0x0100_0804;
-    const FID_AP_KW: u32 = 0x0100_0805;
-    const FID_MA_KW: u32 = 0x0100_0806;
-    const FID_OMOD: u32 = 0x0100_0807;
-    const FID_OMOD_COBJ: u32 = 0x0100_0808;
+    if override_source.is_some() && workbench_prepared.is_none() {
+        return Err(StudioError::Invalid(
+            "an existing ARMO override requires a workbench skin (MSWP/OMOD)".to_owned(),
+        ));
+    }
+    let (masters, own_index) = if let Some(source) = &override_source {
+        let mut masters = source.plugin_masters.clone();
+        if !masters
+            .iter()
+            .any(|master| master.eq_ignore_ascii_case(&source.plugin_name))
+        {
+            masters.push(source.plugin_name.clone());
+        }
+        let own_index = masters.len() as u32;
+        if own_index > 0xFE {
+            return Err(StudioError::Invalid(
+                "too many master files (plugin mod index exceeds 0xFE)".to_owned(),
+            ));
+        }
+        if !source.plugin_is_master && !source.plugin_is_light {
+            warnings.push(format!(
+                "master '{}' is a regular ESP; if Fallout 4 refuses it as a master, ESM-flag it or export an ESP plugin",
+                source.plugin_name
+            ));
+        }
+        (masters, own_index)
+    } else {
+        (vec!["Fallout4.esm".to_owned()], 1u32)
+    };
+    let own_base = (own_index << 24) | 0x0000_0800;
+    // Light-master object IDs live in own_base..=own_base+0xFFF.
+    let fid_category = own_base;
+    let fid_arma = own_base + 1;
+    let fid_armo = own_base + 2;
+    let fid_cobj = own_base + 3;
+    let fid_mswp = own_base + 4;
+    let fid_ap_kw = own_base + 5;
+    let fid_ma_kw = own_base + 6;
+    let fid_omod = own_base + 7;
+    let fid_omod_cobj = own_base + 8;
     const HUMAN_RACE: u32 = 0x0001_3746;
     const TRANS_ARMOR_TEMPLATE: u32 = 0x0001_9039; // xTranArmor
     const INNR_CLOTHES: u32 = 0x0020_DE44; // dn_Clothes
     const ARMOR_KEYWORDS: [u32; 3] = [0x0004_F42C, 0x0007_820B, 0x0020_DE40]; // Armor_NoFirstTimeLoot, DogmeatNoVisualsOnRetrieve, ma_Railroad_ClothingArmor
     const ATTACH_KEYWORDS: [u32; 1] = [0x0020_DE3E]; // ap_Railroad_ClothingArmor
 
-    let edid_arma = format!("{editor_root}_ARMA");
-    let edid_armo = format!("{editor_root}_ARMO");
-    let edid_cobj = format!("{editor_root}_Recipe");
-    let edid_category = format!("{editor_root}_RecipeCategory");
-
-    let mut arma = Record::new(b"ARMA", FID_ARMA);
-    let (sig, data) = zstring_field(b"EDID", &edid_arma, "armor addon editor ID")?;
-    arma = arma.field(&sig, data);
-    arma = arma.field(b"BOD2", 8u32.to_le_bytes());
-    arma = arma.field(b"RNAM", HUMAN_RACE.to_le_bytes());
-    arma = arma.field(b"DNAM", [0u8, 0, 0, 0, 2, 0, 0, 0x17, 0, 0, 0, 0]);
-    let (sig, data) = zstring_field(b"MOD2", &model_male, "male model path")?;
-    arma = arma.field(&sig, data).field(b"MO2T", fo4_model_extra_data());
-    let (sig, data) = zstring_field(b"MOD3", &model_female, "female model path")?;
-    arma = arma.field(&sig, data).field(b"MO3T", fo4_model_extra_data());
-    if let Some(first_person) = &first_person_male {
-        let (sig, data) = zstring_field(b"MOD4", first_person, "male first-person model path")?;
-        arma = arma.field(&sig, data).field(b"MO4T", fo4_model_extra_data());
-    }
-    if let Some(first_person) = &first_person_female {
-        let (sig, data) = zstring_field(b"MOD5", first_person, "female first-person model path")?;
-        arma = arma.field(&sig, data).field(b"MO5T", fo4_model_extra_data());
-    }
-
-    let mut armo_keywords: Vec<u32> = ARMOR_KEYWORDS.to_vec();
-    if workbench_prepared.is_some() {
-        armo_keywords.push(FID_MA_KW);
-    }
-    let armo_attach_keywords: Vec<u32> = if workbench_prepared.is_some() {
-        vec![FID_AP_KW]
-    } else {
-        ATTACH_KEYWORDS.to_vec()
-    };
-    let mut armo = Record::new(b"ARMO", FID_ARMO);
-    let (sig, data) = zstring_field(b"EDID", &edid_armo, "armor editor ID")?;
-    armo = armo.field(&sig, data);
-    armo = armo.field(b"OBND", [0u8; 12]);
-    armo = armo.field(b"PTRN", TRANS_ARMOR_TEMPLATE.to_le_bytes());
-    let (sig, data) = zstring_field(b"FULL", name, "clothing name")?;
-    armo = armo.field(&sig, data);
-    let (sig, data) = zstring_field(b"MOD2", &model_male, "armor world model path")?;
-    armo = armo.field(&sig, data).field(b"MO2T", fo4_model_extra_data());
-    armo = armo.field(b"BOD2", spec.slot_mask.to_le_bytes());
-    armo = armo.field(b"RNAM", HUMAN_RACE.to_le_bytes());
-    armo = armo.field(b"KSIZ", (armo_keywords.len() as u32).to_le_bytes());
-    let mut kwda = Vec::with_capacity(armo_keywords.len() * 4);
-    for keyword in &armo_keywords {
-        kwda.extend_from_slice(&keyword.to_le_bytes());
-    }
-    armo = armo.field(b"KWDA", kwda);
-    armo = armo.field(b"DESC", [0u8]);
-    armo = armo.field(b"INRD", INNR_CLOTHES.to_le_bytes());
-    armo = armo.field(b"INDX", [0u8; 2]);
-    armo = armo.field(b"MODL", FID_ARMA.to_le_bytes());
-    let mut item_data = Vec::with_capacity(12);
-    item_data.extend_from_slice(&spec.value.to_le_bytes());
-    item_data.extend_from_slice(&spec.weight.to_le_bytes());
-    item_data.extend_from_slice(&0u32.to_le_bytes());
-    armo = armo.field(b"DATA", item_data);
-    armo = armo.field(b"FNAM", [0u8; 8]);
-    let mut appr = Vec::with_capacity(armo_attach_keywords.len() * 4);
-    for keyword in &armo_attach_keywords {
-        appr.extend_from_slice(&keyword.to_le_bytes());
-    }
-    armo = armo.field(b"APPR", appr);
-
-    let mut cobj = Record::new(b"COBJ", FID_COBJ);
-    let (sig, data) = zstring_field(b"EDID", &edid_cobj, "recipe editor ID")?;
-    cobj = cobj.field(&sig, data);
-    let mut fvpa = Vec::with_capacity(components.len() * 8);
-    for component in &components {
-        if component.count == 0 {
-            return Err(StudioError::Invalid(
-                "recipe component count must be at least 1".to_owned(),
-            ));
+    let mut kywd_group = Group::top(b"KYWD");
+    let mut cobj_group = Group::top(b"COBJ");
+    let mut new_item_groups: Option<(Record, Record)> = None;
+    let mut override_record_parts: Option<(Record, bool, bool)> = None;
+    if let Some(source) = &override_source {
+        let (patched, added_ma, added_ap) =
+            patch_armor_override_fields(&source.fields, fid_ma_kw, fid_ap_kw);
+        let mut record = Record::new(b"ARMO", source.form_id)
+            .flags(source.flags & !0x0004_0000)
+            .form_version(source.form_version);
+        for (sig, data) in &patched {
+            record = record.field(sig, data);
         }
-        fvpa.extend_from_slice(&component.form_id.to_le_bytes());
-        fvpa.extend_from_slice(&component.count.to_le_bytes());
-    }
-    cobj = cobj.field(b"FVPA", fvpa);
-    cobj = cobj.field(b"DESC", [0u8]);
-    cobj = cobj.field(b"CNAM", FID_ARMO.to_le_bytes());
-    cobj = cobj.field(b"BNAM", FO4_WORKBENCH_CHEMLAB.to_le_bytes());
-    cobj = cobj.field(b"FNAM", FID_CATEGORY.to_le_bytes());
-    cobj = cobj.field(b"INTV", 1u32.to_le_bytes());
+        override_record_parts = Some((record, added_ma, added_ap));
+    } else {
+        let edid_arma = format!("{editor_root}_ARMA");
+        let edid_armo = format!("{editor_root}_ARMO");
+        let edid_cobj = format!("{editor_root}_Recipe");
+        let edid_category = format!("{editor_root}_RecipeCategory");
 
-    let mut kywd = Record::new(b"KYWD", FID_CATEGORY);
-    let (sig, data) = zstring_field(b"EDID", &edid_category, "recipe category editor ID")?;
-    kywd = kywd.field(&sig, data);
-    kywd = kywd.field(b"CNAM", [0xFF, 0xFF, 0xFF, 0x00]);
-    kywd = kywd.field(b"TNAM", 9u32.to_le_bytes());
-    let (sig, data) = zstring_field(b"FULL", category_name, "recipe category name")?;
-    kywd = kywd.field(&sig, data);
+        let mut arma = Record::new(b"ARMA", fid_arma);
+        let (sig, data) = zstring_field(b"EDID", &edid_arma, "armor addon editor ID")?;
+        arma = arma.field(&sig, data);
+        arma = arma.field(b"BOD2", 8u32.to_le_bytes());
+        arma = arma.field(b"RNAM", HUMAN_RACE.to_le_bytes());
+        arma = arma.field(b"DNAM", [0u8, 0, 0, 0, 2, 0, 0, 0x17, 0, 0, 0, 0]);
+        let (sig, data) = zstring_field(b"MOD2", &model_male, "male model path")?;
+        arma = arma.field(&sig, data).field(b"MO2T", fo4_model_extra_data());
+        let (sig, data) = zstring_field(b"MOD3", &model_female, "female model path")?;
+        arma = arma.field(&sig, data).field(b"MO3T", fo4_model_extra_data());
+        if let Some(first_person) = &first_person_male {
+            let (sig, data) = zstring_field(b"MOD4", first_person, "male first-person model path")?;
+            arma = arma.field(&sig, data).field(b"MO4T", fo4_model_extra_data());
+        }
+        if let Some(first_person) = &first_person_female {
+            let (sig, data) = zstring_field(b"MOD5", first_person, "female first-person model path")?;
+            arma = arma.field(&sig, data).field(b"MO5T", fo4_model_extra_data());
+        }
+
+        let mut armo_keywords: Vec<u32> = ARMOR_KEYWORDS.to_vec();
+        if workbench_prepared.is_some() {
+            armo_keywords.push(fid_ma_kw);
+        }
+        let armo_attach_keywords: Vec<u32> = if workbench_prepared.is_some() {
+            vec![fid_ap_kw]
+        } else {
+            ATTACH_KEYWORDS.to_vec()
+        };
+        let mut armo = Record::new(b"ARMO", fid_armo);
+        let (sig, data) = zstring_field(b"EDID", &edid_armo, "armor editor ID")?;
+        armo = armo.field(&sig, data);
+        armo = armo.field(b"OBND", [0u8; 12]);
+        armo = armo.field(b"PTRN", TRANS_ARMOR_TEMPLATE.to_le_bytes());
+        let (sig, data) = zstring_field(b"FULL", name, "clothing name")?;
+        armo = armo.field(&sig, data);
+        let (sig, data) = zstring_field(b"MOD2", &model_male, "armor world model path")?;
+        armo = armo.field(&sig, data).field(b"MO2T", fo4_model_extra_data());
+        armo = armo.field(b"BOD2", spec.slot_mask.to_le_bytes());
+        armo = armo.field(b"RNAM", HUMAN_RACE.to_le_bytes());
+        armo = armo.field(b"KSIZ", (armo_keywords.len() as u32).to_le_bytes());
+        let mut kwda = Vec::with_capacity(armo_keywords.len() * 4);
+        for keyword in &armo_keywords {
+            kwda.extend_from_slice(&keyword.to_le_bytes());
+        }
+        armo = armo.field(b"KWDA", kwda);
+        armo = armo.field(b"DESC", [0u8]);
+        armo = armo.field(b"INRD", INNR_CLOTHES.to_le_bytes());
+        armo = armo.field(b"INDX", [0u8; 2]);
+        armo = armo.field(b"MODL", fid_arma.to_le_bytes());
+        let mut item_data = Vec::with_capacity(12);
+        item_data.extend_from_slice(&spec.value.to_le_bytes());
+        item_data.extend_from_slice(&spec.weight.to_le_bytes());
+        item_data.extend_from_slice(&0u32.to_le_bytes());
+        armo = armo.field(b"DATA", item_data);
+        armo = armo.field(b"FNAM", [0u8; 8]);
+        let mut appr = Vec::with_capacity(armo_attach_keywords.len() * 4);
+        for keyword in &armo_attach_keywords {
+            appr.extend_from_slice(&keyword.to_le_bytes());
+        }
+        armo = armo.field(b"APPR", appr);
+
+        let mut cobj = Record::new(b"COBJ", fid_cobj);
+        let (sig, data) = zstring_field(b"EDID", &edid_cobj, "recipe editor ID")?;
+        cobj = cobj.field(&sig, data);
+        let mut fvpa = Vec::with_capacity(components.len() * 8);
+        for component in &components {
+            if component.count == 0 {
+                return Err(StudioError::Invalid(
+                    "recipe component count must be at least 1".to_owned(),
+                ));
+            }
+            fvpa.extend_from_slice(&component.form_id.to_le_bytes());
+            fvpa.extend_from_slice(&component.count.to_le_bytes());
+        }
+        cobj = cobj.field(b"FVPA", fvpa);
+        cobj = cobj.field(b"DESC", [0u8]);
+        cobj = cobj.field(b"CNAM", fid_armo.to_le_bytes());
+        cobj = cobj.field(b"BNAM", FO4_WORKBENCH_CHEMLAB.to_le_bytes());
+        cobj = cobj.field(b"FNAM", fid_category.to_le_bytes());
+        cobj = cobj.field(b"INTV", 1u32.to_le_bytes());
+
+        let mut kywd = Record::new(b"KYWD", fid_category);
+        let (sig, data) = zstring_field(b"EDID", &edid_category, "recipe category editor ID")?;
+        kywd = kywd.field(&sig, data);
+        kywd = kywd.field(b"CNAM", [0xFF, 0xFF, 0xFF, 0x00]);
+        kywd = kywd.field(b"TNAM", 9u32.to_le_bytes());
+        let (sig, data) = zstring_field(b"FULL", category_name, "recipe category name")?;
+        kywd = kywd.field(&sig, data);
+
+        kywd_group = kywd_group.record(kywd);
+        cobj_group = cobj_group.record(cobj);
+        new_item_groups = Some((armo, arma));
+    }
 
     let mut workbench_groups: Vec<Group> = Vec::new();
     let mut workbench_report: Option<WorkbenchSkinReport> = None;
-    let mut kywd_group = Group::top(b"KYWD").record(kywd);
-    let mut cobj_group = Group::top(b"COBJ").record(cobj);
     if let Some((skin_name, attach_label, substitutions, skin_components)) = workbench_prepared {
         // MSWP: original -> replacement material pairs (paths relative to Data\Materials).
-        let mut mswp = Record::new(b"MSWP", FID_MSWP);
+        let mut mswp = Record::new(b"MSWP", fid_mswp);
         let (sig, data) = zstring_field(b"EDID", &format!("{editor_root}_MSWP"), "MSWP editor ID")?;
         mswp = mswp.field(&sig, data);
         for pair in &substitutions {
@@ -839,14 +1243,14 @@ pub fn write_clothing_plugin(
             let (sig, data) = zstring_field(b"SNAM", &pair.replacement, "MSWP replacement material")?;
             mswp = mswp.field(&sig, data);
         }
-        let mut kywd_ap = Record::new(b"KYWD", FID_AP_KW);
+        let mut kywd_ap = Record::new(b"KYWD", fid_ap_kw);
         let (sig, data) = zstring_field(b"EDID", &format!("{editor_root}_ap_Skin"), "attach point editor ID")?;
         kywd_ap = kywd_ap.field(&sig, data);
         kywd_ap = kywd_ap.field(b"CNAM", [0xFF, 0xFF, 0xFF, 0x00]);
         kywd_ap = kywd_ap.field(b"TNAM", 2u32.to_le_bytes());
         let (sig, data) = zstring_field(b"FULL", &attach_label, "attach point label")?;
         kywd_ap = kywd_ap.field(&sig, data);
-        let mut kywd_ma = Record::new(b"KYWD", FID_MA_KW);
+        let mut kywd_ma = Record::new(b"KYWD", fid_ma_kw);
         let (sig, data) = zstring_field(b"EDID", &format!("{editor_root}_ma_Skin"), "mod association editor ID")?;
         kywd_ma = kywd_ma.field(&sig, data);
         kywd_ma = kywd_ma.field(b"CNAM", [0xFF, 0xFF, 0xFF, 0x00]);
@@ -855,7 +1259,7 @@ pub fn write_clothing_plugin(
         kywd_ma = kywd_ma.field(&sig, data);
         kywd_group = kywd_group.record(kywd_ap).record(kywd_ma);
 
-        let mut omod = Record::new(b"OMOD", FID_OMOD);
+        let mut omod = Record::new(b"OMOD", fid_omod);
         let (sig, data) = zstring_field(b"EDID", &format!("{editor_root}_Skin_OMOD"), "OMOD editor ID")?;
         omod = omod.field(&sig, data);
         let (sig, data) = zstring_field(b"FULL", &skin_name, "skin name")?;
@@ -869,7 +1273,7 @@ pub fn write_clothing_plugin(
         omod_data.extend_from_slice(b"ARMO"); // target form type
         omod_data.push(0); // max rank
         omod_data.push(0); // level tier scaled offset
-        omod_data.extend_from_slice(&FID_AP_KW.to_le_bytes()); // attach point
+        omod_data.extend_from_slice(&fid_ap_kw.to_le_bytes()); // attach point
         omod_data.extend_from_slice(&0u32.to_le_bytes()); // attach parent slots count
         omod_data.extend_from_slice(&0u32.to_le_bytes()); // items count
         // Property: ValueType FormID,Int (4), Function ADD (2), Armor MaterialSwaps (13)
@@ -879,13 +1283,13 @@ pub fn write_clothing_plugin(
         omod_data.extend_from_slice(&[0, 0, 0]);
         omod_data.extend_from_slice(&13u16.to_le_bytes());
         omod_data.extend_from_slice(&[0, 0]);
-        omod_data.extend_from_slice(&FID_MSWP.to_le_bytes()); // Value 1: MSWP FormID
+        omod_data.extend_from_slice(&fid_mswp.to_le_bytes()); // Value 1: MSWP FormID
         omod_data.extend_from_slice(&0u32.to_le_bytes()); // Value 2: unused
         omod_data.extend_from_slice(&0.0f32.to_le_bytes()); // Step
         omod = omod.field(b"DATA", omod_data);
-        omod = omod.field(b"MNAM", FID_MA_KW.to_le_bytes());
+        omod = omod.field(b"MNAM", fid_ma_kw.to_le_bytes());
 
-        let mut cobj_omod = Record::new(b"COBJ", FID_OMOD_COBJ);
+        let mut cobj_omod = Record::new(b"COBJ", fid_omod_cobj);
         let (sig, data) = zstring_field(b"EDID", &format!("{editor_root}_Skin_Recipe"), "skin recipe editor ID")?;
         cobj_omod = cobj_omod.field(&sig, data);
         if !skin_components.is_empty() {
@@ -897,7 +1301,7 @@ pub fn write_clothing_plugin(
             cobj_omod = cobj_omod.field(b"FVPA", fvpa);
         }
         cobj_omod = cobj_omod.field(b"DESC", [0u8]);
-        cobj_omod = cobj_omod.field(b"CNAM", FID_OMOD.to_le_bytes());
+        cobj_omod = cobj_omod.field(b"CNAM", fid_omod.to_le_bytes());
         cobj_omod = cobj_omod.field(b"INTV", 1u32.to_le_bytes());
         cobj_group = cobj_group.record(cobj_omod);
 
@@ -906,11 +1310,11 @@ pub fn write_clothing_plugin(
         workbench_report = Some(WorkbenchSkinReport {
             skin_name,
             attach_point_label: attach_label,
-            attach_point_keyword_form_id: FID_AP_KW,
-            mod_association_keyword_form_id: FID_MA_KW,
-            mswp_form_id: FID_MSWP,
-            omod_form_id: FID_OMOD,
-            omod_recipe_form_id: FID_OMOD_COBJ,
+            attach_point_keyword_form_id: fid_ap_kw,
+            mod_association_keyword_form_id: fid_ma_kw,
+            mswp_form_id: fid_mswp,
+            omod_form_id: fid_omod,
+            omod_recipe_form_id: fid_omod_cobj,
             substitutions,
             components: skin_components,
         });
@@ -920,19 +1324,25 @@ pub fn write_clothing_plugin(
     let mut plugin = Plugin::new(Game::Fallout4)
         .light(spec.light)
         .master_flag(spec.light)
-        .master("Fallout4.esm")
         .next_object_id(next_object_id);
+    for master in &masters {
+        plugin = plugin.master(master.as_str());
+    }
     if let Some(author) = &spec.author {
         plugin = plugin.author(author);
     }
     if let Some(description) = &spec.description {
         plugin = plugin.description(description);
     }
-    plugin = plugin
-        .group(kywd_group)
-        .group(Group::top(b"ARMO").record(armo))
-        .group(Group::top(b"ARMA").record(arma))
-        .group(cobj_group);
+    plugin = plugin.group(kywd_group);
+    if let Some((override_record, _, _)) = override_record_parts.as_ref() {
+        plugin = plugin.group(Group::top(b"ARMO").record(override_record.clone()));
+    } else if let Some((armo, arma)) = new_item_groups {
+        plugin = plugin
+            .group(Group::top(b"ARMO").record(armo))
+            .group(Group::top(b"ARMA").record(arma));
+    }
+    plugin = plugin.group(cobj_group);
     for group in workbench_groups {
         plugin = plugin.group(group);
     }
@@ -944,6 +1354,24 @@ pub fn write_clothing_plugin(
     }
     std::fs::write(out_path, &bytes)?;
     let info = inspect_plugin(out_path)?;
+    let armor_override_report = override_source.as_ref().map(|source| {
+        let (added_ma, added_ap) = override_record_parts
+            .as_ref()
+            .map(|(_, added_ma, added_ap)| (*added_ma, *added_ap))
+            .unwrap_or((false, false));
+        ArmorOverrideReport {
+            source_plugin: source.plugin_name.clone(),
+            form_id: source.form_id,
+            editor_id: source.editor_id.clone(),
+            keywords_added: if added_ma { vec![fid_ma_kw] } else { Vec::new() },
+            attach_point_keywords_added: if added_ap {
+                vec![fid_ap_kw]
+            } else {
+                Vec::new()
+            },
+            preserved_fields: source.fields.len(),
+        }
+    });
     let report = ClothingPluginReport {
         path: out_path.display().to_string(),
         bytes: bytes.len(),
@@ -956,16 +1384,20 @@ pub fn write_clothing_plugin(
         model_female,
         first_person_male,
         first_person_female,
-        armor_form_id: FID_ARMO,
-        armor_addon_form_id: FID_ARMA,
-        recipe_form_id: FID_COBJ,
-        recipe_category_form_id: FID_CATEGORY,
+        armor_form_id: override_source
+            .as_ref()
+            .map(|source| source.form_id)
+            .unwrap_or(fid_armo),
+        armor_addon_form_id: if override_source.is_some() { 0 } else { fid_arma },
+        recipe_form_id: if override_source.is_some() { 0 } else { fid_cobj },
+        recipe_category_form_id: if override_source.is_some() { 0 } else { fid_category },
         station: "WorkbenchChemlab".to_owned(),
         station_form_id: FO4_WORKBENCH_CHEMLAB,
         components,
         record_signatures: info.record_signatures,
         warnings,
         workbench_skin: workbench_report,
+        armor_override: armor_override_report,
     };
     Ok(report)
 }
@@ -1159,6 +1591,58 @@ mod tests {
                 .is_some_and(|f| f.hex == "07 08 00 01")
         }));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn workbench_skin_overrides_existing_armo_without_new_arma_or_item_recipe() {
+        let base = format!("modsmith-override-test-{}", std::process::id());
+        let source = std::env::temp_dir().join(format!("{base}-source.esl"));
+        let target = std::env::temp_dir().join(format!("{base}-skin.esl"));
+        let source_spec = ClothingPluginSpec::new("Existing Outfit", r"Armor\Existing\outfit.nif");
+        let source_report = write_clothing_plugin(&source, &source_spec).unwrap();
+        let mut spec = ClothingPluginSpec::new("Existing Outfit Adonis", r"Armor\Existing\outfit.nif");
+        spec.workbench_skin = Some(WorkbenchSkinSpec {
+            skin_name: "Adonis Skin".to_owned(),
+            attach_point_label: "Appearance".to_owned(),
+            substitutions: vec![MaterialSwapSubstitution {
+                original: "Materials/Armor/Base.bgsm".to_owned(),
+                replacement: "Materials/Armor/Adonis.bgsm".to_owned(),
+            }],
+            recipe_components: Vec::new(),
+        });
+        spec.armor_override = Some(ArmorOverrideSpec {
+            source_plugin: source.clone(),
+            form_id: None,
+            editor_id: None,
+        });
+        let report = write_clothing_plugin(&target, &spec).unwrap();
+        assert_eq!(report.masters.len(), 2);
+        assert_eq!(report.masters[0], "Fallout4.esm");
+        assert!(report.masters[1].ends_with("-source.esl"));
+        assert_eq!(report.armor_form_id, source_report.armor_form_id);
+        assert_eq!(report.armor_addon_form_id, 0);
+        assert_eq!(report.recipe_form_id, 0);
+        assert_eq!(report.record_signatures.get("ARMA"), None);
+        assert_eq!(report.record_signatures.get("ARMO"), Some(&1));
+        assert_eq!(report.record_signatures.get("COBJ"), Some(&1));
+        assert_eq!(report.record_signatures.get("MSWP"), Some(&1));
+        assert_eq!(report.record_signatures.get("OMOD"), Some(&1));
+        assert_eq!(report.record_signatures.get("KYWD"), Some(&2));
+        let override_report = report.armor_override.as_ref().unwrap();
+        assert_eq!(override_report.form_id, source_report.armor_form_id);
+        assert_eq!(override_report.keywords_added, vec![0x0200_0806]);
+        assert_eq!(override_report.attach_point_keywords_added, vec![0x0200_0805]);
+        let armos = dump_plugin_records(&target, "ARMO", 1).unwrap();
+        assert_eq!(armos[0].form_id, source_report.armor_form_id);
+        let kwda = armos[0].fields.iter().find(|f| f.signature == "KWDA").unwrap();
+        assert!(kwda.hex.contains("06 08 00 02"));
+        let appr = armos[0].fields.iter().find(|f| f.signature == "APPR").unwrap();
+        assert!(appr.hex.contains("05 08 00 02"));
+        let omod = dump_plugin_records(&target, "OMOD", 1).unwrap();
+        let mnam = omod[0].fields.iter().find(|f| f.signature == "MNAM").unwrap();
+        assert_eq!(mnam.hex, "06 08 00 02");
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&target);
     }
 
     #[test]

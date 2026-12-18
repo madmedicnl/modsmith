@@ -20,6 +20,7 @@ use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::AssetResolver;
 use modsmith_studio::dds;
 use modsmith_studio::materials;
+use modsmith_studio::plugin;
 use modsmith_studio::morph::MorphSession;
 use modsmith_studio::nif::NifFile;
 use modsmith_studio::slider;
@@ -537,6 +538,7 @@ enum PromptAction {
     NewProfile,
     ExportProfile,
     ImportProfile,
+    SetWorkbenchArmor,
     SetNexusKey,
     SetFo4GamePath,
     SetFo4PrefixPath,
@@ -695,6 +697,7 @@ struct MaterialSwapDialog {
     install_profile: Option<String>,
     enable_in_profile: bool,
     workbench_mode: bool,
+    override_armor: Option<plugin::ArmorOverrideSpec>,
     message: String,
     resolver: Option<AssetResolver>,
     library_swatches: HashMap<String, Vec<[u8; 3]>>,
@@ -3524,6 +3527,7 @@ impl App {
             "    warnings for skipped/unmapped sliders, or Conform current outfit to target body; Fusion Girl/Atomic Girl not supported.".to_owned(),
             "  Materials tab: pick a slot (1), filter/pick a .bgsm/.bgem material (2); click = assign + live 3D preview,".to_owned(),
             "    toggle Workbench skin for a dynamic MSWP/OMOD plugin + craftable item (Armor Workbench slot) instead of static NIF rewrite;".to_owned(),
+            "    E in Workbench mode overrides an existing ARMO (<plugin>[:<0xFormID|editor-id>]); blank clears; first-person sibling NIF is auto-detected.".to_owned(),
             "    Enter on APPLY & INSTALL packages swapped NIF / MSWP plugin + material + textures as a new mod; Esc/CLEAR clears assignments.".to_owned(),
             "    Open it from Studio File > Material Swap... (Ctrl+M), or select a mod in Mods and click Materials...;".to_owned(),
             "    the swap runs in its own tab with its own preview and does not change the Studio preview.".to_owned(),
@@ -4406,6 +4410,7 @@ impl App {
             enable_in_profile: install_profile.is_some(),
             install_profile,
             workbench_mode: false,
+            override_armor: None,
             message: String::new(),
             resolver,
             library_swatches: HashMap::new(),
@@ -4847,6 +4852,7 @@ impl App {
                 spec.description = Some(format!(
                     "Dynamic Workbench material-swap skin for {first_name}"
                 ));
+                spec.armor_override = dialog.override_armor.clone();
                 match materials::build_material_swap_workbench_zip(
                     &zip_path,
                     &dialog.target_nif,
@@ -4944,8 +4950,35 @@ impl App {
                     )
                 };
                 let skin = build.plugin.workbench_skin.as_ref();
+                let target_note = if let Some(armor) = &build.armor_override {
+                    format!(
+                        "existing ARMO {:08X}{} in {} (apply '{}' at the Armor Workbench, slot '{}'; keep '{}' enabled)",
+                        armor.form_id,
+                        armor
+                            .editor_id
+                            .as_deref()
+                            .map(|id| format!(" ({id})"))
+                            .unwrap_or_default(),
+                        armor.source_plugin,
+                        skin.map(|skin| skin.skin_name.as_str()).unwrap_or("Skin"),
+                        skin.map(|skin| skin.attach_point_label.as_str()).unwrap_or("Appearance"),
+                        armor.source_plugin
+                    )
+                } else {
+                    format!(
+                        "craft '{}' at a chemistry station, then apply '{}' at the Armor Workbench (slot '{}'); keep the source NIF mod enabled",
+                        build.plugin.full_name,
+                        skin.map(|skin| skin.skin_name.as_str()).unwrap_or("Skin"),
+                        skin.map(|skin| skin.attach_point_label.as_str()).unwrap_or("Appearance")
+                    )
+                };
+                let first_person_note = build
+                    .first_person_male
+                    .as_deref()
+                    .map(|path| format!("; first-person model '{}'", path))
+                    .unwrap_or_default();
                 format!(
-                    "workbench skin: installed mod {} '{}' (plugin {}, {} substitution(s), {} material(s), {} texture(s){}){}; craft '{}' at a chemistry station, then apply '{}' at the Armor Workbench (slot '{}'); keep the source NIF mod enabled",
+                    "workbench skin: installed mod {} '{}' (plugin {}, {} substitution(s), {} material(s), {} texture(s){}){}{}; {}",
                     record.id,
                     record.name,
                     build.plugin_file,
@@ -4954,9 +4987,8 @@ impl App {
                     build.textures.len(),
                     missing_note,
                     enabled_note,
-                    build.plugin.full_name,
-                    skin.map(|skin| skin.skin_name.as_str()).unwrap_or("Skin"),
-                    skin.map(|skin| skin.attach_point_label.as_str()).unwrap_or("Appearance")
+                    first_person_note,
+                    target_note
                 )
             } else {
                 let build = static_build.ok_or_else(|| "material swap produced no build report".to_owned())?;
@@ -5003,6 +5035,152 @@ impl App {
                 if let Some(dialog) = self.material_dialog.as_mut() {
                     dialog.message = error;
                 }
+            }
+        }
+    }
+
+    fn open_workbench_armor_prompt(&mut self) {
+        if self.material_dialog.is_none() {
+            return;
+        }
+        let value = self
+            .material_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.override_armor.as_ref())
+            .map(|spec| {
+                let base = spec.source_plugin.display().to_string();
+                match (spec.form_id, spec.editor_id.as_deref()) {
+                    (Some(id), _) => format!("{base}:0x{id:08X}"),
+                    (None, Some(edid)) => format!("{base}:{edid}"),
+                    _ => base,
+                }
+            })
+            .unwrap_or_default();
+        self.prompt = Some(Prompt {
+            title: "Override existing ARMO (workbench skin)".to_owned(),
+            hint: "plugin[:0xFormID|editor-id]; blank clears override and creates a new craftable item".to_owned(),
+            value,
+            action: PromptAction::SetWorkbenchArmor,
+            secret: false,
+        });
+    }
+
+    fn resolve_workbench_armor_spec(raw: &str) -> Result<plugin::ArmorOverrideSpec, String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err("empty armor selector".to_owned());
+        }
+        let (path_text, selector) = match raw.rsplit_once(':') {
+            Some((path, selector)) if !path.trim().is_empty() && !selector.trim().is_empty() => {
+                (path.trim(), Some(selector.trim()))
+            }
+            _ => (raw, None),
+        };
+        let expand_home = |text: &str| -> PathBuf {
+            if let Some(rest) = text.strip_prefix("~/")
+                && let Ok(home) = std::env::var("HOME")
+            {
+                return PathBuf::from(home).join(rest);
+            }
+            PathBuf::from(text)
+        };
+        let mut plugin_path = expand_home(path_text);
+        if !plugin_path.is_file() {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(Some(install)) = modsmith_core::games::detect_fo4(None) {
+                candidates.push(Path::new(&install.data_dir).join(&plugin_path));
+            }
+            if let Ok(store) = Store::open_default()
+                && let Ok(mods) = store.list_mods()
+            {
+                for record in mods {
+                    for file in &record.files {
+                        let physical = file.source_path.as_deref().unwrap_or(&file.path);
+                        let basename = physical.rsplit('/').next().unwrap_or(physical);
+                        if basename.eq_ignore_ascii_case(path_text)
+                            || plugin_path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|wanted| basename.eq_ignore_ascii_case(wanted))
+                        {
+                            candidates.push(store.mod_content_path(&record.id, physical));
+                        }
+                    }
+                }
+            }
+            if let Some(found) = candidates.into_iter().find(|candidate| candidate.is_file()) {
+                plugin_path = found;
+            }
+        }
+        if !plugin_path.is_file() {
+            return Err(format!("existing armor plugin not found: {path_text}"));
+        }
+        if let Some(selector) = selector {
+            let hex_text = selector
+                .strip_prefix("0x")
+                .or_else(|| selector.strip_prefix("0X"));
+            if let Some(hex_text) = hex_text {
+                let id = u32::from_str_radix(hex_text, 16)
+                    .map_err(|_| format!("invalid ARMO FormID '{selector}'"))?;
+                return Ok(plugin::ArmorOverrideSpec {
+                    source_plugin: plugin_path,
+                    form_id: Some(id),
+                    editor_id: None,
+                });
+            }
+            if ((selector.chars().all(|ch| ch.is_ascii_digit()) && selector.len() <= 8)
+                || (selector.len() == 8 && selector.chars().all(|ch| ch.is_ascii_hexdigit())))
+                && let Ok(id) = u32::from_str_radix(selector, 16)
+            {
+                return Ok(plugin::ArmorOverrideSpec {
+                    source_plugin: plugin_path,
+                    form_id: Some(id),
+                    editor_id: None,
+                });
+            }
+            return Ok(plugin::ArmorOverrideSpec {
+                source_plugin: plugin_path,
+                form_id: None,
+                editor_id: Some(selector.to_owned()),
+            });
+        }
+        Ok(plugin::ArmorOverrideSpec {
+            source_plugin: plugin_path,
+            form_id: None,
+            editor_id: None,
+        })
+    }
+
+    fn set_workbench_armor_override(&mut self, raw: &str) {
+        let Some(dialog) = self.material_dialog.as_mut() else {
+            return;
+        };
+        if raw.trim().is_empty() {
+            dialog.override_armor = None;
+            dialog.message = "existing armor override cleared; new craftable item mode".to_owned();
+            return;
+        }
+        match Self::resolve_workbench_armor_spec(raw) {
+            Ok(spec) => {
+                let name = spec
+                    .source_plugin
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("plugin")
+                    .to_owned();
+                let selector = match (spec.form_id, spec.editor_id.as_deref()) {
+                    (Some(id), _) => format!("0x{id:08X}"),
+                    (None, Some(edid)) => edid.to_owned(),
+                    _ => "single ARMO".to_owned(),
+                };
+                dialog.override_armor = Some(spec);
+                dialog.workbench_mode = true;
+                dialog.message = format!(
+                    "existing ARMO override: {name} ({selector}); kept source ARMA/first-person models"
+                );
+            }
+            Err(error) => {
+                dialog.message = format!("armor override failed: {error}");
             }
         }
     }
@@ -5074,6 +5252,7 @@ impl App {
         let mut assign_index: Option<usize> = None;
         let mut apply = false;
         let mut cancel = false;
+        let mut open_armor_prompt = false;
         let plain = !self.modifiers.control_key() && !self.modifiers.alt_key();
         if let Some(dialog) = self.material_dialog.as_mut() {
             let next_focus = |focus: MaterialFocus| match focus {
@@ -5202,6 +5381,8 @@ impl App {
                         dialog.filter.push_str(text);
                         refresh_material_filter(dialog);
                         dialog.message.clear();
+                    } else if text.eq_ignore_ascii_case("e") {
+                        open_armor_prompt = true;
                     } else if dialog.focus == MaterialFocus::InstallToggle && text == " " {
                         if dialog.install_profile.is_some() {
                             dialog.enable_in_profile = !dialog.enable_in_profile;
@@ -5219,6 +5400,8 @@ impl App {
             self.apply_material_dialog(state);
         } else if cancel {
             self.clear_material_assignments();
+        } else if open_armor_prompt {
+            self.open_workbench_armor_prompt();
         }
     }
 
@@ -8706,6 +8889,7 @@ impl App {
                     | PromptAction::SetFo4GamePath
                     | PromptAction::SetFo4PrefixPath
                     | PromptAction::SetFo4LaunchCommand
+                    | PromptAction::SetWorkbenchArmor
             )
         {
             self.status = "empty input".to_owned();
@@ -8745,6 +8929,7 @@ impl App {
                 let path = expand_path(&value);
                 self.export_profile_to(&path, false);
             }
+            PromptAction::SetWorkbenchArmor => self.set_workbench_armor_override(&value),
             PromptAction::ImportProfile => {
                 if let Some(rest) = value.strip_prefix("mo2:") {
                     let (instance, profile) = match rest.split_once("::") {
@@ -11447,7 +11632,7 @@ impl App {
             screen,
         );
         let subtitle = if dialog.message.is_empty() {
-            "Click a slot (1), then click a material (2) to assign + preview. Tab/arrows navigate; Enter assigns; Esc clears; Apply installs a new mod."
+            "Click a slot (1), then click a material (2) to assign + preview. Tab/arrows navigate; Enter assigns; E = existing ARMO override; Esc clears; Apply installs a new mod."
                 .to_owned()
         } else {
             dialog.message.clone()
@@ -11698,9 +11883,25 @@ impl App {
             .filter(|slot| slot.replacement.is_some())
             .count();
         let mode_text = if dialog.workbench_mode {
-            "workbench skin (MSWP/OMOD plugin)"
+            if let Some(armor) = &dialog.override_armor {
+                format!(
+                    "workbench skin override {} ({})",
+                    armor
+                        .source_plugin
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("ARMO"),
+                    armor
+                        .form_id
+                        .map(|id| format!("0x{id:08X}"))
+                        .or_else(|| armor.editor_id.clone())
+                        .unwrap_or_else(|| "single ARMO".to_owned())
+                )
+            } else {
+                "workbench skin (MSWP/OMOD plugin)".to_owned()
+            }
         } else {
-            "static NIF swap"
+            "static NIF swap".to_owned()
         };
         let summary = format!(
             "New mod: '{}'  |  {}  |  category: {}  |  slots: {}/{} assigned",
