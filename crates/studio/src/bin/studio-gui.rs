@@ -656,7 +656,7 @@ const BATCH_CONFLICT_POLICIES: [&str; 4] = ["skip", "first", "last", "error"];
 impl BatchDialog {
     fn field_label(index: usize) -> String {
         match index {
-            0 => "Preset name (blank = slider defaults)".to_owned(),
+            0 => "Preset / values (blank = current Studio sliders; \"-\" = defaults)".to_owned(),
             1 => "Set name filter (blank = all sets)".to_owned(),
             2 => "Mod name (store; blank = no mod)".to_owned(),
             3 => "Output dir (optional; Data layout Meshes/...)".to_owned(),
@@ -3741,6 +3741,8 @@ impl App {
             "SLIDERS MODE".to_owned(),
             "  Up/Down select slider, Left/Right adjust value, click/drag the track".to_owned(),
             "  Wheel in 3D view: zoom; wheel over left panel: scroll slider list".to_owned(),
+            "  BATCH BUILD... (bottom-right) or Ctrl+Shift+B builds all/filtered sets with the current Studio slider values;".to_owned(),
+            "    blank preset field = current sliders, type \"-\" for raw defaults, or type a loaded preset name".to_owned(),
             String::new(),
             "EDIT MODE".to_owned(),
             format!("  [{}] Select (drag a box; cyan outline)   [{}] Move (drag selection)", st.tool_select, st.tool_move),
@@ -4174,24 +4176,12 @@ impl App {
                 "batch build needs a BodySlide project directory (File > Open first)".to_owned();
             return;
         }
-        let default_preset = self
-            .args
-            .preset
-            .clone()
-            .or_else(|| {
-                self.preset_index
-                    .and_then(|index| self.presets.get(index))
-                    .map(|preset| preset.name.clone())
-            })
-            .or_else(|| {
-                self.mannequin
-                    .as_ref()
-                    .and_then(|mannequin| mannequin.preset_name.clone())
-            })
-            .unwrap_or_default();
         self.batch_dialog = Some(BatchDialog {
             selected: 0,
-            preset: default_preset,
+            // Blank = build all outfits with the slider values currently
+            // shown in Studio. Type a preset name for a saved preset, or
+            // "-" for raw slider defaults.
+            preset: String::new(),
             filter: String::new(),
             mod_name: "Studio Batch".to_owned(),
             output_dir: String::new(),
@@ -4207,7 +4197,7 @@ impl App {
         let Some(dialog) = self.batch_dialog.clone() else {
             return;
         };
-        let preset_name = dialog.preset.trim().to_owned();
+        let preset_input = dialog.preset.trim().to_owned();
         let filter = dialog.filter.trim().to_owned();
         let mod_name = dialog.mod_name.trim().to_owned();
         let output_raw = dialog.output_dir.trim().to_owned();
@@ -4245,21 +4235,62 @@ impl App {
         let result = (|| -> Result<(String, bool), String> {
             std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
             let mut preset_files = Vec::new();
-            if !preset_name.is_empty() {
+            let mut preset_name: Option<String> = None;
+            let mut preset_label = "slider defaults".to_owned();
+            if preset_input.eq_ignore_ascii_case("defaults") || preset_input == "-" {
+                // Explicit slider defaults (no preset file).
+            } else if preset_input.is_empty() {
+                if self.session.slider_count() > 0 {
+                    let (big_values, small_values) = self.session.values_snapshot();
+                    let set = self.session.set();
+                    let mut values = Vec::new();
+                    for (index, slider) in set.sliders.iter().enumerate() {
+                        if let Some(value) = big_values.get(index) {
+                            values.push((slider.name.clone(), *value, "big".to_owned()));
+                        }
+                        if set.gen_weights
+                            && let Some(value) = small_values.get(index)
+                        {
+                            values.push((slider.name.clone(), *value, "small".to_owned()));
+                        }
+                    }
+                    if !values.is_empty() {
+                        let current = slider::Preset {
+                            name: "Current Studio sliders".to_owned(),
+                            set: set.name.clone(),
+                            values,
+                        };
+                        let preset_path = temp_dir.join("batch-current-sliders.xml");
+                        slider::write_presets_file(
+                            &preset_path,
+                            std::slice::from_ref(&current),
+                        )
+                        .map_err(|error| error.to_string())?;
+                        preset_files.push(preset_path);
+                        preset_name = Some(current.name.clone());
+                        preset_label = format!(
+                            "current Studio sliders ({} value(s))",
+                            current.values.len()
+                        );
+                    }
+                }
+            } else {
                 let Some(found) = self
                     .presets
                     .iter()
-                    .find(|preset| preset.name.eq_ignore_ascii_case(&preset_name))
+                    .find(|preset| preset.name.eq_ignore_ascii_case(&preset_input))
                 else {
                     return Err(format!(
-                        "preset '{}' not found in loaded presets (use File > Load Preset... or leave blank for defaults)",
-                        preset_name
+                        "preset '{}' not found in loaded presets (use File > Load Preset... or leave blank for current Studio sliders; \"-\" for defaults)",
+                        preset_input
                     ));
                 };
                 let preset_path = temp_dir.join("batch-preset.xml");
                 slider::write_presets_file(&preset_path, std::slice::from_ref(found))
                     .map_err(|error| error.to_string())?;
                 preset_files.push(preset_path);
+                preset_name = Some(preset_input.clone());
+                preset_label = format!("named preset '{}'", preset_input);
             }
             let build_root = if output_raw.is_empty() {
                 temp_dir.join("out")
@@ -4269,7 +4300,7 @@ impl App {
             std::fs::create_dir_all(&build_root).map_err(|error| error.to_string())?;
             let report = modsmith_studio::batch::batch_build(
                 &self.project_dir,
-                (!preset_name.is_empty()).then_some(preset_name.as_str()),
+                preset_name.as_deref(),
                 &preset_files,
                 &[],
                 (!filter.is_empty()).then_some(filter.as_str()),
@@ -4352,14 +4383,10 @@ impl App {
             };
             Ok((
                 format!(
-                    "batch built {}/{} set(s) with preset {}: {} file(s), {} skipped, {} failed, {} conflict group(s){}{}",
+                    "batch built {}/{} set(s) with {}: {} file(s), {} skipped, {} failed, {} conflict group(s){}{}",
                     report.built,
                     report.selected,
-                    if preset_name.is_empty() {
-                        "(defaults)"
-                    } else {
-                        preset_name.as_str()
-                    },
+                    preset_label,
                     report.files.len(),
                     report.skipped,
                     report.failed,
@@ -4383,6 +4410,46 @@ impl App {
                 if let Some(dialog) = self.batch_dialog.as_mut() {
                     dialog.message = error;
                 }
+            }
+        }
+    }
+
+    fn handle_batch_dialog_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        state_width: f32,
+        state_height: f32,
+    ) {
+        let width = (state_width - 80.0)
+            .clamp(440.0, 800.0)
+            .min((state_width - 12.0).max(300.0));
+        let height = (state_height - 60.0)
+            .clamp(340.0, 430.0)
+            .min((state_height - 12.0).max(280.0));
+        let dx = (state_width - width) * 0.5;
+        let dy = (state_height - height) * 0.5;
+        if x < dx || x > dx + width || y < dy || y > dy + height {
+            return;
+        }
+        let row_height = 29.0_f32;
+        for index in 0..BATCH_FIELD_COUNT {
+            let row_y = dy + 54.0 + index as f32 * row_height;
+            if y >= row_y - 2.0 && y <= row_y + row_height - 3.0 {
+                match index {
+                    8 => self.execute_batch_dialog(),
+                    9 => {
+                        self.batch_dialog = None;
+                        self.status = "batch build cancelled".to_owned();
+                    }
+                    _ => {
+                        if let Some(dialog) = self.batch_dialog.as_mut() {
+                            dialog.selected = index;
+                            dialog.message.clear();
+                        }
+                    }
+                }
+                return;
             }
         }
     }
@@ -10292,6 +10359,19 @@ impl App {
         (px..=px + pw).contains(&x) && (py..=py + ph).contains(&y)
     }
 
+    /// Bottom-right Batch Build button shown in Sliders mode.
+    fn studio_batch_button_rect(&self, state_width: f32, state_height: f32) -> (f32, f32, f32, f32) {
+        (state_width - 150.0, state_height - 31.0, 138.0, 23.0)
+    }
+
+    fn studio_batch_button_hit(&self, x: f32, y: f32, state_width: f32, state_height: f32) -> bool {
+        if self.workspace != Workspace::Studio || self.mode != Mode::Sliders {
+            return false;
+        }
+        let (bx, by, bw, bh) = self.studio_batch_button_rect(state_width, state_height);
+        (bx..=bx + bw).contains(&x) && (by..=by + bh).contains(&y)
+    }
+
     fn sidebar_pin_hit(&self, x: f32, y: f32) -> bool {
         let (panel_width, expanded) = if self.workspace == Workspace::Mods {
             (MODS_PANEL_WIDTH, self.mods_sidebar_expanded())
@@ -13387,9 +13467,42 @@ impl App {
         } else {
             "F1: CONTROLS / HELP     TAB: MODE     ESC: QUIT".to_owned()
         };
-        let max_footer_chars = ((state.width - 20.0) / 8.0).max(16.0) as usize;
+        let show_batch_button = self.workspace == Workspace::Studio && self.mode == Mode::Sliders;
+        let footer_width = if show_batch_button {
+            state.width - 175.0
+        } else {
+            state.width - 20.0
+        };
+        let max_footer_chars = (footer_width / 8.0).max(16.0) as usize;
         let footer: String = footer.chars().take(max_footer_chars).collect();
         ui.text(&footer, 10.0, state.height - 22.0, 1.15, [0.55, 0.62, 0.68], screen);
+        if show_batch_button {
+            let (bx, by, bw, bh) =
+                self.studio_batch_button_rect(state.width, state.height);
+            let hovered = self.studio_batch_button_hit(
+                self.cursor.x as f32,
+                self.cursor.y as f32,
+                state.width,
+                state.height,
+            );
+            ui.rect(
+                bx,
+                by,
+                bw,
+                bh,
+                if hovered { [0.24, 0.38, 0.52] } else { [0.16, 0.27, 0.38] },
+                screen,
+            );
+            ui.rect(bx, by, 2.0, bh, [0.45, 0.72, 0.90], screen);
+            ui.text(
+                "BATCH BUILD...",
+                bx + 13.0,
+                by + 5.0,
+                1.02,
+                [0.88, 0.96, 1.0],
+                screen,
+            );
+        }
         if self.mode == Mode::Edit
             && !self.edit_selection.is_empty()
             && let Some(mesh) = self.current_edit_mesh()
@@ -14027,7 +14140,9 @@ impl App {
                 };
                 ui.text(&label, x + 18.0, row_y, 0.95, label_color, screen);
                 if index < 7 {
+                    let use_placeholder = index == 0 && dialog.preset.is_empty();
                     let value = match index {
+                        0 if use_placeholder => "(current Studio slider values)".to_owned(),
                         0 => dialog.preset.clone(),
                         1 => dialog.filter.clone(),
                         2 => dialog.mod_name.clone(),
@@ -14075,7 +14190,18 @@ impl App {
                         [0.055, 0.07, 0.09],
                         screen,
                     );
-                    ui.text(&shown, x + 22.0, row_y + 12.5, 0.92, [1.0, 0.94, 0.78], screen);
+                    ui.text(
+                        &shown,
+                        x + 22.0,
+                        row_y + 12.5,
+                        0.92,
+                        if use_placeholder {
+                            [0.55, 0.63, 0.70]
+                        } else {
+                            [1.0, 0.94, 0.78]
+                        },
+                        screen,
+                    );
                 } else if index == 7 {
                     let policy = BATCH_CONFLICT_POLICIES[dialog.conflict.min(3)];
                     ui.text(
@@ -15581,7 +15707,13 @@ impl App {
                         }
                         return;
                     }
-                    if self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() || self.batch_dialog.is_some() || self.convert_dialog.is_some() {
+                    if self.batch_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_batch_dialog_click(x, y, state.width, state.height);
+                        }
+                        return;
+                    }
+                    if self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() || self.convert_dialog.is_some() {
                         return;
                     }
                     if button == MouseButton::Left {
@@ -15641,6 +15773,12 @@ impl App {
                     }
                     if button == MouseButton::Left && self.studio_preset_button_hit(x, y) {
                         self.open_preset_dialog();
+                        return;
+                    }
+                    if button == MouseButton::Left
+                        && self.studio_batch_button_hit(x, y, state.width, state.height)
+                    {
+                        self.open_batch_dialog();
                         return;
                     }
                     if button == MouseButton::Left && self.sidebar_pin_hit(x, y) {
@@ -18533,6 +18671,7 @@ mod tests {
         assert_eq!(BATCH_CONFLICT_POLICIES, ["skip", "first", "last", "error"]);
         assert_eq!(BATCH_FIELD_COUNT, 10);
         assert!(BatchDialog::field_label(0).contains("Preset"));
+        assert!(BatchDialog::field_label(0).contains("current Studio sliders"));
         assert!(BatchDialog::field_label(3).contains("Output"));
         assert!(BatchDialog::field_label(4).contains("First-person"));
         assert!(BatchDialog::field_label(5).contains("raw"));
