@@ -773,12 +773,27 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum GamesCommand {
-    /// Detect supported game installations
+    /// Detect supported game installations (managed games only)
     Detect {
         /// Override the game install directory (or its Data directory)
         #[arg(long)]
         game_path: Option<PathBuf>,
     },
+    /// Manually add a supported game installation and enable managing it
+    Add {
+        /// Game id: fo4, cp2077 or starfield (aliases accepted)
+        game: String,
+        /// Install directory (or Data directory for Fallout 4/Starfield)
+        #[arg(long)]
+        path: PathBuf,
+        /// Optional Proton/Wine prefix containing drive_c
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+    },
+    /// Enable managing a supported game (auto-detect/deploy/launch)
+    Enable { game: String },
+    /// Stop managing a game (skip automatic detection until re-enabled)
+    Disable { game: String },
 }
 
 #[derive(Subcommand)]
@@ -1652,23 +1667,106 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 })
             }
         },
-        Command::Games {
-            command: GamesCommand::Detect { game_path },
-        } => {
-            let list = games::detect_all(game_path.as_deref())?;
-            let human = if list.is_empty() {
-                "no supported games detected".to_owned()
-            } else {
-                list.iter()
-                    .map(|g| format!("{}: {} ({})", g.name, g.install_dir, g.source))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            Ok(Output {
-                data: serde_json::json!({ "games": list }),
-                human,
-            })
-        }
+        Command::Games { command } => match command {
+            GamesCommand::Detect { game_path } => {
+                let list = games::detect_all(game_path.as_deref())?;
+                let human = if list.is_empty() {
+                    "no managed supported games detected".to_owned()
+                } else {
+                    list.iter()
+                        .map(|g| format!("{}: {} ({})", g.name, g.install_dir, g.source))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                Ok(Output {
+                    data: serde_json::json!({ "games": list }),
+                    human,
+                })
+            }
+            GamesCommand::Add {
+                game,
+                path,
+                prefix_path,
+            } => {
+                let id = games::canonical_game(game).ok_or_else(|| {
+                    CoreError::Invalid(format!(
+                        "unknown game '{game}' (known: fo4, cp2077, starfield)"
+                    ))
+                })?;
+                modsmith_core::config::set_game_install_dir(id, Some(path))?;
+                if let Some(prefix) = prefix_path {
+                    modsmith_core::config::set_game_prefix_dir(id, Some(prefix))?;
+                }
+                modsmith_core::config::set_game_managed(id, true)?;
+                let registry = games::game_registry()?;
+                let entry = registry.iter().find(|entry| entry.id == id);
+                let human = match entry {
+                    Some(entry) => format!(
+                        "managed game '{}' ({}) added: {} [{}]",
+                        entry.name,
+                        entry.id,
+                        entry
+                            .install
+                            .as_ref()
+                            .map(|install| install.install_dir.as_str())
+                            .or(entry.configured_path.as_deref())
+                            .unwrap_or("(not found)"),
+                        entry
+                            .install
+                            .as_ref()
+                            .map(|install| install.source.as_str())
+                            .unwrap_or("missing")
+                    ),
+                    None => format!("managed game '{id}' added"),
+                };
+                let mut out = json_output(&serde_json::json!({
+                    "game": id,
+                    "registry": registry,
+                }))?;
+                out.human = human;
+                Ok(out)
+            }
+            GamesCommand::Enable { game } => {
+                let id = games::canonical_game(game).ok_or_else(|| {
+                    CoreError::Invalid(format!(
+                        "unknown game '{game}' (known: fo4, cp2077, starfield)"
+                    ))
+                })?;
+                modsmith_core::config::set_game_managed(id, true)?;
+                let registry = games::game_registry()?;
+                let mut out = json_output(&serde_json::json!({
+                    "game": id,
+                    "managed": true,
+                    "registry": registry,
+                }))?;
+                out.human = format!(
+                    "game '{}' ({}) is now managed",
+                    games::display_name(id),
+                    id
+                );
+                Ok(out)
+            }
+            GamesCommand::Disable { game } => {
+                let id = games::canonical_game(game).ok_or_else(|| {
+                    CoreError::Invalid(format!(
+                        "unknown game '{game}' (known: fo4, cp2077, starfield)"
+                    ))
+                })?;
+                modsmith_core::config::set_game_managed(id, false)?;
+                let registry = games::game_registry()?;
+                let mut out = json_output(&serde_json::json!({
+                    "game": id,
+                    "managed": false,
+                    "registry": registry,
+                }))?;
+                out.human = format!(
+                    "game '{}' ({}) is no longer managed (profiles remain, auto-detection/deploy is disabled)",
+                    games::display_name(id),
+                    id
+                );
+                Ok(out)
+            }
+        },
         Command::Config { command } => match command {
             ConfigCommand::Show => {
                 let paths = modsmith_core::config::load_game_paths();
@@ -1699,6 +1797,22 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         install.prefix_dir.as_deref().unwrap_or("(none)"),
                         install.source
                     ));
+                }
+                if let Ok(registry) = games::game_registry() {
+                    for entry in &registry {
+                        human.push_str(&format!(
+                            "\nmanaged games: {} ({}): managed={} path={} detected={}",
+                            entry.name,
+                            entry.id,
+                            entry.managed,
+                            entry.configured_path.as_deref().unwrap_or("(auto)"),
+                            entry
+                                .install
+                                .as_ref()
+                                .map(|install| format!("{} ({})", install.install_dir, install.source))
+                                .unwrap_or_else(|| "(not detected)".to_owned())
+                        ));
+                    }
                 }
                 let mut out = json_output(&serde_json::json!({
                     "config_path": config_path,
@@ -1739,6 +1853,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     }
                     let absolute = std::fs::canonicalize(path).map_err(CoreError::from)?;
                     paths.fo4_game_path = Some(absolute.display().to_string());
+                    paths.game_mut("fo4").managed = true;
                 }
                 if let Some(path) = fo4_prefix_path {
                     if !path.is_dir() {

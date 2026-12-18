@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +41,35 @@ pub fn data_dir() -> Option<PathBuf> {
     home().map(|home| home.join(".local").join("share").join("modsmith"))
 }
 
-/// User-configured game paths (persisted in `config_dir()/game_paths.json`).
+fn default_managed() -> bool {
+    true
+}
+
+/// Per-game management configuration (persisted inside `game_paths.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameConfig {
+    /// Whether ModSmith manages (auto-detects / deploys / launches) this game.
+    #[serde(default = "default_managed")]
+    pub managed: bool,
+    /// Manually added install directory (or Data directory for Fallout 4/Starfield).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<String>,
+    /// Optional Proton/Wine prefix containing `drive_c`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_dir: Option<String>,
+}
+
+impl Default for GameConfig {
+    fn default() -> Self {
+        Self {
+            managed: true,
+            install_dir: None,
+            prefix_dir: None,
+        }
+    }
+}
+
+/// User-configured game paths and managed games (persisted in `config_dir()/game_paths.json`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GamePaths {
     /// Fallout 4 install directory or its `Data` directory. Empty = auto-detect.
@@ -52,6 +81,122 @@ pub struct GamePaths {
     /// Optional custom command to launch Fallout 4 (run through `sh -c`). Empty = Steam launch.
     #[serde(default)]
     pub fo4_launch_command: Option<String>,
+    /// Managed-game flags and manual paths for Fallout 4, Cyberpunk 2077 and Starfield.
+    #[serde(default)]
+    pub games: BTreeMap<String, GameConfig>,
+}
+
+impl GamePaths {
+    pub fn game(&self, game: &str) -> Option<&GameConfig> {
+        self.games.get(game)
+    }
+
+    pub fn game_mut(&mut self, game: &str) -> &mut GameConfig {
+        self.games.entry(game.to_owned()).or_default()
+    }
+
+    /// Games without an explicit entry are managed by default (preserves the
+    /// historical auto-detect behaviour until the user opts out).
+    pub fn is_game_managed(&self, game: &str) -> bool {
+        self.game(game).map(|config| config.managed).unwrap_or(true)
+    }
+
+    /// Configured install directory for a game. Fallout 4 keeps using the
+    /// legacy `fo4_game_path` field; Cyberpunk/Starfield use `games[id]`.
+    pub fn configured_install_dir(&self, game: &str) -> Option<PathBuf> {
+        let generic = self
+            .game(game)
+            .and_then(|config| config.install_dir.as_deref())
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        if game == "fo4" {
+            self.fo4_game_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .or(generic)
+        } else {
+            generic
+        }
+    }
+
+    pub fn configured_prefix_dir(&self, game: &str) -> Option<PathBuf> {
+        let generic = self
+            .game(game)
+            .and_then(|config| config.prefix_dir.as_deref())
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        if game == "fo4" {
+            self.fo4_prefix_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .or(generic)
+        } else {
+            generic
+        }
+    }
+}
+
+fn store_canonical_path(path: &Path, label: &str) -> Result<String> {
+    if !path.is_dir() {
+        return Err(crate::error::Error::Invalid(format!(
+            "{label} is not a directory: {}",
+            path.display()
+        )));
+    }
+    let absolute = std::fs::canonicalize(path)?;
+    Ok(absolute.display().to_string())
+}
+
+/// Enable or disable managing a supported game.
+pub fn set_game_managed(game: &str, managed: bool) -> Result<GamePaths> {
+    let mut paths = load_game_paths();
+    paths.game_mut(game).managed = managed;
+    save_game_paths(&paths)?;
+    Ok(paths)
+}
+
+/// Add/update a manual game install path and mark the game managed. Passing
+/// `None` clears the manual path (back to auto-detect) without changing the
+/// managed flag.
+pub fn set_game_install_dir(game: &str, dir: Option<&Path>) -> Result<GamePaths> {
+    let mut paths = load_game_paths();
+    let canonical = match dir {
+        Some(path) => Some(store_canonical_path(path, &format!("{game} game path"))?),
+        None => None,
+    };
+    if game == "fo4" {
+        paths.fo4_game_path = canonical;
+    } else {
+        let config = paths.games.entry(game.to_owned()).or_default();
+        config.install_dir = canonical;
+    }
+    if dir.is_some() {
+        paths.game_mut(game).managed = true;
+    }
+    save_game_paths(&paths)?;
+    Ok(paths)
+}
+
+/// Set or clear the manual Proton/Wine prefix for a game.
+pub fn set_game_prefix_dir(game: &str, dir: Option<&Path>) -> Result<GamePaths> {
+    let mut paths = load_game_paths();
+    let canonical = match dir {
+        Some(path) => Some(store_canonical_path(path, &format!("{game} prefix path"))?),
+        None => None,
+    };
+    if game == "fo4" {
+        paths.fo4_prefix_path = canonical;
+    } else {
+        paths.games.entry(game.to_owned()).or_default().prefix_dir = canonical;
+    }
+    save_game_paths(&paths)?;
+    Ok(paths)
 }
 
 pub fn game_paths_path() -> Option<PathBuf> {

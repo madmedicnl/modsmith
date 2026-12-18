@@ -11,6 +11,42 @@ pub const CP2077_INSTALL_DIR: &str = "Cyberpunk 2077";
 pub const STARFIELD_APP_ID: &str = "1716740";
 pub const STARFIELD_INSTALL_DIR: &str = "Starfield";
 
+pub const SUPPORTED_GAME_IDS: [&str; 3] = ["fo4", "cp2077", "starfield"];
+
+/// Normalise a game id or Nexus domain to ModSmith's internal short id.
+pub fn canonical_game(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().replace([' ', '_'], "").as_str() {
+        "fo4" | "fallout4" => Some("fo4"),
+        "cp2077" | "cyberpunk2077" | "cyberpunk" => Some("cp2077"),
+        "starfield" | "sf" => Some("starfield"),
+        _ => None,
+    }
+}
+
+pub fn display_name(game: &str) -> &'static str {
+    match canonical_game(game) {
+        Some("fo4") => "Fallout 4",
+        Some("cp2077") => "Cyberpunk 2077",
+        Some("starfield") => "Starfield",
+        _ => "Unknown game",
+    }
+}
+
+/// Whether the user has enabled managing this game (default: true).
+pub fn is_managed(game: &str) -> bool {
+    let id = canonical_game(game).unwrap_or(game);
+    crate::config::load_game_paths().is_game_managed(id)
+}
+
+pub fn game_steam_app_id(game: &str) -> Option<&'static str> {
+    match canonical_game(game) {
+        Some("fo4") => Some(FO4_APP_ID),
+        Some("cp2077") => Some(CP2077_APP_ID),
+        Some("starfield") => Some(STARFIELD_APP_ID),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GameInstall {
     pub id: String,
@@ -152,48 +188,14 @@ fn configured_fo4_prefix() -> Option<PathBuf> {
         return path.is_dir().then_some(path);
     }
     crate::config::load_game_paths()
-        .fo4_prefix_path
-        .map(PathBuf::from)
+        .configured_prefix_dir("fo4")
         .filter(|path| path.is_dir())
 }
 
-/// Detect a Fallout 4 install. `override_path` may point at the install directory
-/// or directly at its Data directory. Precedence: CLI override, then
-/// `MODSMITH_FO4_PATH`, then persisted `game_paths.json`, then Steam
-/// auto-detection. The Proton/Wine prefix comes from `--prefix-path` at call
-/// sites, then `MODSMITH_FO4_PREFIX`, then persisted config, then Steam
-/// `compatdata/377160/pfx`.
-pub fn detect_fo4(override_path: Option<&Path>) -> Result<Option<GameInstall>> {
-    if let Some(path) = override_path {
-        let absolute = absolute_dir(path)?;
-        let prefix = configured_fo4_prefix();
-        return Ok(Some(fo4_from_dir(&absolute, "override", prefix)));
-    }
-    if let Some(env_path) = std::env::var_os("MODSMITH_FO4_PATH")
-        && !env_path.is_empty()
-    {
-        return detect_fo4(Some(Path::new(&env_path)));
-    }
-    if let Some(config_path) = crate::config::load_game_paths()
-        .fo4_game_path
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        return detect_fo4(Some(&config_path));
-    }
-    for library in steam_libraries() {
-        let install = library
-            .join("steamapps")
-            .join("common")
-            .join(FO4_INSTALL_DIR);
-        if !install.is_dir() {
-            continue;
-        }
-        let prefix = configured_fo4_prefix().or_else(|| steam_prefix(&library, FO4_APP_ID));
-        let source = format!("steam:{}", library.display());
-        return Ok(Some(fo4_from_dir(&install, &source, prefix)));
-    }
-    Ok(None)
+fn find_existing_steam_prefix(app_id: &str) -> Option<PathBuf> {
+    steam_libraries()
+        .into_iter()
+        .find_map(|library| steam_prefix(&library, app_id))
 }
 
 fn resolve_existing_ci(base: &Path, components: &[&str]) -> Option<PathBuf> {
@@ -281,16 +283,97 @@ pub fn fo4_documents_dir(prefix: &Path) -> PathBuf {
         .join("Fallout4")
 }
 
-/// Detect a Cyberpunk 2077 install. The install root doubles as the data directory.
-pub fn detect_cp2077(override_path: Option<&Path>) -> Result<Option<GameInstall>> {
+fn detect_fo4_resolved(override_path: Option<&Path>) -> Result<Option<GameInstall>> {
     if let Some(path) = override_path {
         let absolute = absolute_dir(path)?;
-        return Ok(Some(cp2077_from_dir(&absolute, "override", None)));
+        let prefix = configured_fo4_prefix()
+            .or_else(|| find_existing_steam_prefix(FO4_APP_ID));
+        return Ok(Some(fo4_from_dir(&absolute, "override", prefix)));
+    }
+    if let Some(env_path) = std::env::var_os("MODSMITH_FO4_PATH")
+        && !env_path.is_empty()
+    {
+        return detect_fo4_resolved(Some(Path::new(&env_path)));
+    }
+    let paths = crate::config::load_game_paths();
+    if let Some(config_path) = paths.configured_install_dir("fo4")
+        && config_path.is_dir()
+    {
+        let absolute = absolute_dir(&config_path)?;
+        let prefix = configured_fo4_prefix()
+            .or_else(|| find_existing_steam_prefix(FO4_APP_ID));
+        return Ok(Some(fo4_from_dir(&absolute, "config", prefix)));
+    }
+    for library in steam_libraries() {
+        let install = library
+            .join("steamapps")
+            .join("common")
+            .join(FO4_INSTALL_DIR);
+        if !install.is_dir() {
+            continue;
+        }
+        let prefix = configured_fo4_prefix().or_else(|| steam_prefix(&library, FO4_APP_ID));
+        let source = format!("steam:{}", library.display());
+        return Ok(Some(fo4_from_dir(&install, &source, prefix)));
+    }
+    Ok(None)
+}
+
+/// Detect a Fallout 4 install. `override_path` may point at the install directory
+/// or directly at its Data directory. Precedence: CLI override, then
+/// `MODSMITH_FO4_PATH`, then persisted `game_paths.json` (when managed), then
+/// Steam auto-detection. The Proton/Wine prefix comes from `--prefix-path` at
+/// call sites, then `MODSMITH_FO4_PREFIX`, then persisted config, then Steam
+/// `compatdata/377160/pfx`.
+pub fn detect_fo4(override_path: Option<&Path>) -> Result<Option<GameInstall>> {
+    if override_path.is_some()
+        || std::env::var_os("MODSMITH_FO4_PATH").is_some_and(|value| !value.is_empty())
+    {
+        return detect_fo4_resolved(override_path);
+    }
+    if !crate::config::load_game_paths().is_game_managed("fo4") {
+        return Ok(None);
+    }
+    detect_fo4_resolved(None)
+}
+
+/// Auto-detected/config-path install regardless of the managed toggle (used by
+/// the Games manager to show what can be added/enabled).
+pub fn detect_fo4_installed() -> Result<Option<GameInstall>> {
+    detect_fo4_resolved(None)
+}
+
+fn cp2077_from_manual(path: &Path, prefix: Option<PathBuf>) -> GameInstall {
+    let absolute = match absolute_dir(path) {
+        Ok(path) => path,
+        Err(_) => path.to_path_buf(),
+    };
+    cp2077_from_dir(&absolute, "config", prefix)
+}
+
+fn detect_cp2077_resolved(override_path: Option<&Path>) -> Result<Option<GameInstall>> {
+    if let Some(path) = override_path {
+        let absolute = absolute_dir(path)?;
+        let prefix = crate::config::load_game_paths()
+            .configured_prefix_dir("cp2077")
+            .filter(|path| path.is_dir())
+            .or_else(|| find_existing_steam_prefix(CP2077_APP_ID));
+        return Ok(Some(cp2077_from_dir(&absolute, "override", prefix)));
     }
     if let Some(env_path) = std::env::var_os("MODSMITH_CP2077_PATH")
         && !env_path.is_empty()
     {
-        return detect_cp2077(Some(Path::new(&env_path)));
+        return detect_cp2077_resolved(Some(Path::new(&env_path)));
+    }
+    let paths = crate::config::load_game_paths();
+    if let Some(config_path) = paths.configured_install_dir("cp2077")
+        && config_path.is_dir()
+    {
+        let prefix = paths
+            .configured_prefix_dir("cp2077")
+            .filter(|path| path.is_dir())
+            .or_else(|| find_existing_steam_prefix(CP2077_APP_ID));
+        return Ok(Some(cp2077_from_manual(&config_path, prefix)));
     }
     for library in steam_libraries() {
         let install = library
@@ -300,11 +383,110 @@ pub fn detect_cp2077(override_path: Option<&Path>) -> Result<Option<GameInstall>
         if !install.is_dir() {
             continue;
         }
-        let prefix = steam_prefix(&library, CP2077_APP_ID);
+        let prefix = paths
+            .configured_prefix_dir("cp2077")
+            .filter(|path| path.is_dir())
+            .or_else(|| steam_prefix(&library, CP2077_APP_ID));
         let source = format!("steam:{}", library.display());
         return Ok(Some(cp2077_from_dir(&install, &source, prefix)));
     }
     Ok(None)
+}
+
+/// Detect a Cyberpunk 2077 install. The install root doubles as the data directory.
+pub fn detect_cp2077(override_path: Option<&Path>) -> Result<Option<GameInstall>> {
+    if override_path.is_some()
+        || std::env::var_os("MODSMITH_CP2077_PATH").is_some_and(|value| !value.is_empty())
+    {
+        return detect_cp2077_resolved(override_path);
+    }
+    if !crate::config::load_game_paths().is_game_managed("cp2077") {
+        return Ok(None);
+    }
+    detect_cp2077_resolved(None)
+}
+
+pub fn detect_cp2077_installed() -> Result<Option<GameInstall>> {
+    detect_cp2077_resolved(None)
+}
+
+fn starfield_from_dir(path: &Path, source: &str, prefix: Option<PathBuf>) -> GameInstall {
+    let data_dir = if path.join("Data").is_dir() {
+        path.join("Data")
+    } else {
+        path.to_path_buf()
+    };
+    install_from_dir("starfield", "Starfield", path, data_dir, source, prefix)
+}
+
+fn detect_starfield_resolved(override_path: Option<&Path>) -> Result<Option<GameInstall>> {
+    if let Some(path) = override_path {
+        let absolute = absolute_dir(path)?;
+        let prefix = crate::config::load_game_paths()
+            .configured_prefix_dir("starfield")
+            .filter(|path| path.is_dir())
+            .or_else(|| find_existing_steam_prefix(STARFIELD_APP_ID));
+        return Ok(Some(starfield_from_dir(&absolute, "override", prefix)));
+    }
+    if let Some(env_path) = std::env::var_os("MODSMITH_STARFIELD_PATH")
+        && !env_path.is_empty()
+    {
+        return detect_starfield_resolved(Some(Path::new(&env_path)));
+    }
+    let paths = crate::config::load_game_paths();
+    if let Some(config_path) = paths.configured_install_dir("starfield")
+        && config_path.is_dir()
+    {
+        let absolute = absolute_dir(&config_path)?;
+        let prefix = paths
+            .configured_prefix_dir("starfield")
+            .filter(|path| path.is_dir())
+            .or_else(|| find_existing_steam_prefix(STARFIELD_APP_ID));
+        return Ok(Some(starfield_from_dir(&absolute, "config", prefix)));
+    }
+    for library in steam_libraries() {
+        let install = library
+            .join("steamapps")
+            .join("common")
+            .join(STARFIELD_INSTALL_DIR);
+        if !install.is_dir() {
+            continue;
+        }
+        let prefix = paths
+            .configured_prefix_dir("starfield")
+            .filter(|path| path.is_dir())
+            .or_else(|| steam_prefix(&library, STARFIELD_APP_ID));
+        let source = format!("steam:{}", library.display());
+        return Ok(Some(starfield_from_dir(&install, &source, prefix)));
+    }
+    Ok(None)
+}
+
+/// Detect a Starfield install (managed games only for automatic detection).
+pub fn detect_starfield(override_path: Option<&Path>) -> Result<Option<GameInstall>> {
+    if override_path.is_some()
+        || std::env::var_os("MODSMITH_STARFIELD_PATH").is_some_and(|value| !value.is_empty())
+    {
+        return detect_starfield_resolved(override_path);
+    }
+    if !crate::config::load_game_paths().is_game_managed("starfield") {
+        return Ok(None);
+    }
+    detect_starfield_resolved(None)
+}
+
+pub fn detect_starfield_installed() -> Result<Option<GameInstall>> {
+    detect_starfield_resolved(None)
+}
+
+/// Auto-detected/configured install ignoring the managed toggle.
+pub fn detect_game_installed(game_id: &str) -> Result<Option<GameInstall>> {
+    match canonical_game(game_id) {
+        Some("fo4") => detect_fo4_installed(),
+        Some("cp2077") => detect_cp2077_installed(),
+        Some("starfield") => detect_starfield_installed(),
+        _ => Ok(None),
+    }
 }
 
 fn steam_prefix(library: &Path, app_id: &str) -> Option<PathBuf> {
@@ -316,15 +498,52 @@ fn steam_prefix(library: &Path, app_id: &str) -> Option<PathBuf> {
     prefix.is_dir().then_some(prefix)
 }
 
-/// Detect the install of a supported game by internal id (`fo4`, `cp2077`).
+/// Detect the install of a supported game by internal id (`fo4`, `cp2077`,
+/// `starfield`). Disabled games are skipped unless an explicit override path is
+/// supplied.
 pub fn detect_game(game_id: &str, override_path: Option<&Path>) -> Result<Option<GameInstall>> {
-    match game_id {
-        "fo4" => detect_fo4(override_path),
-        "cp2077" => detect_cp2077(override_path),
-        other => Err(Error::Invalid(format!(
-            "game '{other}' is not supported for deployment yet"
+    match canonical_game(game_id) {
+        Some("fo4") => detect_fo4(override_path),
+        Some("cp2077") => detect_cp2077(override_path),
+        Some("starfield") => detect_starfield(override_path),
+        _ => Err(Error::Invalid(format!(
+            "game '{game_id}' is not supported (known: fo4, cp2077, starfield)"
         ))),
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GameRegistryEntry {
+    pub id: String,
+    pub name: String,
+    pub managed: bool,
+    pub deploy_supported: bool,
+    pub configured_path: Option<String>,
+    pub configured_prefix: Option<String>,
+    pub install: Option<GameInstall>,
+}
+
+/// All supported games with their managed flag, manual paths and the install
+/// that auto-detection/configuration currently resolves (ignoring the toggle).
+pub fn game_registry() -> Result<Vec<GameRegistryEntry>> {
+    let paths = crate::config::load_game_paths();
+    let mut entries = Vec::new();
+    for id in SUPPORTED_GAME_IDS {
+        entries.push(GameRegistryEntry {
+            id: id.to_owned(),
+            name: display_name(id).to_owned(),
+            managed: paths.is_game_managed(id),
+            deploy_supported: matches!(id, "fo4" | "cp2077"),
+            configured_path: paths
+                .configured_install_dir(id)
+                .map(|path| path.display().to_string()),
+            configured_prefix: paths
+                .configured_prefix_dir(id)
+                .map(|path| path.display().to_string()),
+            install: detect_game_installed(id)?,
+        });
+    }
+    Ok(entries)
 }
 
 /// Detect all supported games. With an explicit `override_path`, classify the
@@ -354,6 +573,9 @@ pub fn detect_all(override_path: Option<&Path>) -> Result<Vec<GameInstall>> {
         found.push(game);
     }
     if let Some(game) = detect_cp2077(None)? {
+        found.push(game);
+    }
+    if let Some(game) = detect_starfield(None)? {
         found.push(game);
     }
     Ok(found)

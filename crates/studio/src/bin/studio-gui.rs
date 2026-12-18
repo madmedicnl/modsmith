@@ -12,6 +12,7 @@ use modsmith_core::store::{ModRecord, Profile, Store};
 use modsmith_core::collections;
 use modsmith_core::download;
 use modsmith_core::fomod::FomodStep;
+use modsmith_core::games;
 use modsmith_core::nexus::{self, NexusClient, NexusUsage};
 use modsmith_core::nxm;
 use modsmith_core::migration::{self, ManagerImportOptions};
@@ -245,7 +246,7 @@ impl Settings {
     }
 
     fn row_count() -> usize {
-        ACTION_COUNT + 11
+        ACTION_COUNT + 12
     }
 
     fn row_label(index: usize) -> String {
@@ -263,7 +264,8 @@ impl Settings {
                 7 => "Mods list: group by category".to_owned(),
                 8 => "Fallout 4 install path (Enter to set)".to_owned(),
                 9 => "Fallout 4 Proton/Wine prefix path".to_owned(),
-                _ => "Fallout 4 launch command (optional)".to_owned(),
+                10 => "Fallout 4 launch command (optional)".to_owned(),
+                _ => "Games: add/manage installed games (Enter)".to_owned(),
             }
         }
     }
@@ -425,6 +427,9 @@ struct Args {
     /// Start with the Collection Tools dialog open (also opens Collections; agent testing)
     #[arg(long)]
     open_collection_tools: bool,
+    /// Start with the Games manager dialog open (agent testing)
+    #[arg(long)]
+    open_games: bool,
     /// Start with the FOMOD Configure dialog open for this mod id (Mods workspace)
     #[arg(long)]
     open_fomod: Option<String>,
@@ -550,6 +555,8 @@ enum PromptAction {
     SetFo4GamePath,
     SetFo4PrefixPath,
     SetFo4LaunchCommand,
+    SetCp2077GamePath,
+    SetStarfieldGamePath,
 }
 
 struct Prompt {
@@ -1795,6 +1802,80 @@ fn collection_tool_run_message(report: &collections::CollectionToolRunReport) ->
         }
     }
     message
+}
+
+#[derive(Clone)]
+struct GameManagerRow {
+    id: String,
+    name: String,
+    managed: bool,
+    deploy_supported: bool,
+    configured_path: Option<String>,
+    install_dir: Option<String>,
+    install_source: Option<String>,
+    prefix_dir: Option<String>,
+}
+
+#[derive(Clone)]
+struct GamesDialog {
+    selected: usize,
+    rows: Vec<GameManagerRow>,
+    message: String,
+}
+
+struct GamesDialogLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    list_top: f32,
+    row_height: f32,
+    max_rows: usize,
+    actions: [(f32, f32, f32, f32); 4],
+}
+
+fn games_dialog_layout(state_width: f32, state_height: f32) -> GamesDialogLayout {
+    let width = (state_width - 120.0)
+        .clamp(500.0, 820.0)
+        .min((state_width - 12.0).max(300.0));
+    let height = (state_height - 120.0)
+        .clamp(300.0, 360.0)
+        .min((state_height - 12.0).max(240.0));
+    let x = ((state_width - width) * 0.5).max(0.0);
+    let y = ((state_height - height) * 0.5).max(0.0);
+    let list_top = y + 68.0;
+    let row_height = 54.0;
+    let max_rows = 3;
+    let gap = 6.0;
+    let action_width = ((width - 32.0 - 3.0 * gap) / 4.0).max(40.0);
+    let action_y = y + height - 42.0;
+    let actions = [
+        (x + 16.0, action_y, action_width, 24.0),
+        (x + 16.0 + action_width + gap, action_y, action_width, 24.0),
+        (x + 16.0 + 2.0 * (action_width + gap), action_y, action_width, 24.0),
+        (x + 16.0 + 3.0 * (action_width + gap), action_y, action_width, 24.0),
+    ];
+    GamesDialogLayout {
+        x,
+        y,
+        width,
+        height,
+        list_top,
+        row_height,
+        max_rows,
+        actions,
+    }
+}
+
+fn dialog_close_button_rect(
+    panel_x: f32,
+    panel_y: f32,
+    panel_width: f32,
+    panel_height: f32,
+) -> (f32, f32, f32, f32) {
+    let width = 28.0f32.min((panel_width - 12.0).max(16.0));
+    let height = 22.0f32.min((panel_height - 8.0).max(14.0));
+    (panel_x + panel_width - width - 8.0, panel_y + 6.0, width, height)
 }
 
 fn hit_rect(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
@@ -3221,6 +3302,7 @@ struct App {
     collection_tools_dialog: Option<CollectionToolsDialog>,
     collection_tool_hidden: bool,
     collection_tool_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
+    games_dialog: Option<GamesDialog>,
     fomod_dialog: Option<FomodDialog>,
     import_dialog: Option<ImportDialog>,
     preset_dialog: Option<PresetDialog>,
@@ -3680,6 +3762,7 @@ impl App {
             "  Settings (File > Settings...): rebind keys with Enter, adjust values with Left/Right;".to_owned(),
             "    Nexus API key row opens a masked input and validates/saves it; usage (hourly/daily) is in the bottom bar".to_owned(),
             "    Fallout 4 install path / Proton-Wine prefix / launch command rows: Enter opens a path/command prompt; empty clears to auto".to_owned(),
+            "    Games row opens Manage games: toggle managed per game, set a manual install path to add, clear path".to_owned(),
             "  F1 toggles this Controls / Help popup; Up/Down/PgUp/PgDn/wheel scroll it".to_owned(),
         ]
     }
@@ -5525,7 +5608,7 @@ impl App {
     fn profile_context_origin(&self, state_width: f32, state_height: f32) -> Option<(f32, f32)> {
         let context = self.profile_context.as_ref()?;
         let width = 200.0;
-        let height = 2.0 * MOD_CONTEXT_ITEM_H + 8.0;
+        let height = 3.0 * MOD_CONTEXT_ITEM_H + 8.0;
         let x = context.x.clamp(4.0, (state_width - width - 4.0).max(4.0));
         let y = context.y.clamp(4.0, (state_height - height - 4.0).max(4.0));
         Some((x, y))
@@ -5538,10 +5621,13 @@ impl App {
         let profile_name = context.profile_name.clone();
         if let Some((mx, my)) = self.profile_context_origin(state_width, state_height) {
             let width = 200.0;
-            let height = 2.0 * MOD_CONTEXT_ITEM_H + 8.0;
+            let height = 3.0 * MOD_CONTEXT_ITEM_H + 8.0;
             if x >= mx && x <= mx + width && y >= my && y <= my + height {
                 let row = ((y - my - 4.0) / MOD_CONTEXT_ITEM_H).floor() as isize;
                 if row == 1 {
+                    self.profile_context = None;
+                    self.open_games_dialog();
+                } else if row == 2 {
                     self.profile_context = None;
                     self.mods_confirm = Some(ModsConfirm::DeleteProfile(profile_name));
                 }
@@ -6004,6 +6090,230 @@ impl App {
         if row < layout.max_rows && index < dialog.files.len() {
             dialog.selected = index;
             dialog.message.clear();
+        }
+    }
+
+    fn game_manager_rows() -> Vec<GameManagerRow> {
+        match games::game_registry() {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| GameManagerRow {
+                    id: entry.id,
+                    name: entry.name,
+                    managed: entry.managed,
+                    deploy_supported: entry.deploy_supported,
+                    configured_path: entry.configured_path,
+                    install_dir: entry
+                        .install
+                        .as_ref()
+                        .map(|install| install.install_dir.clone()),
+                    install_source: entry
+                        .install
+                        .as_ref()
+                        .map(|install| install.source.clone()),
+                    prefix_dir: entry
+                        .install
+                        .as_ref()
+                        .and_then(|install| install.prefix_dir.clone())
+                        .or(entry.configured_prefix),
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn reload_games_dialog(&mut self) {
+        let rows = Self::game_manager_rows();
+        if let Some(dialog) = self.games_dialog.as_mut() {
+            let len = rows.len();
+            dialog.rows = rows;
+            if len > 0 {
+                dialog.selected = dialog.selected.min(len - 1);
+            } else {
+                dialog.selected = 0;
+            }
+        }
+    }
+
+    fn set_games_message(&mut self, message: String) {
+        self.status = message.clone();
+        self.mods_status = message.clone();
+        if let Some(dialog) = self.games_dialog.as_mut() {
+            dialog.message = message;
+        }
+    }
+
+    fn open_games_dialog(&mut self) {
+        self.menu_open = false;
+        self.profile_context = None;
+        self.games_dialog = Some(GamesDialog {
+            selected: 0,
+            rows: Self::game_manager_rows(),
+            message: "Up/Down selects a game; Enter/Space toggles managed; P sets an install path".to_owned(),
+        });
+    }
+
+    fn toggle_selected_game_managed(&mut self) {
+        let Some(row) = self
+            .games_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.rows.get(dialog.selected))
+            .cloned()
+        else {
+            return;
+        };
+        let next = !row.managed;
+        let message = match modsmith_core::config::set_game_managed(&row.id, next) {
+            Ok(paths) => {
+                self.game_paths = paths;
+                if next {
+                    format!("'{}' is now managed by ModSmith", row.name)
+                } else {
+                    format!(
+                        "'{}' is no longer managed (auto-detection/deploy disabled; profiles kept)",
+                        row.name
+                    )
+                }
+            }
+            Err(error) => format!("could not update game '{}': {error}", row.name),
+        };
+        self.reload_games_dialog();
+        self.set_games_message(message);
+    }
+
+    fn open_selected_game_path_prompt(&mut self) {
+        let Some(row) = self
+            .games_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.rows.get(dialog.selected))
+            .cloned()
+        else {
+            return;
+        };
+        let (action, title) = match row.id.as_str() {
+            "fo4" => (
+                PromptAction::SetFo4GamePath,
+                "Fallout 4 install path".to_owned(),
+            ),
+            "cp2077" => (
+                PromptAction::SetCp2077GamePath,
+                "Cyberpunk 2077 install path".to_owned(),
+            ),
+            _ => (
+                PromptAction::SetStarfieldGamePath,
+                "Starfield install path".to_owned(),
+            ),
+        };
+        self.prompt = Some(Prompt {
+            title,
+            hint: "Install dir (or Data dir); Enter saves and enables managing, empty Enter = auto-detect, Esc cancels".to_owned(),
+            value: row.configured_path.unwrap_or_default(),
+            action,
+            secret: false,
+        });
+    }
+
+    fn clear_selected_game_path(&mut self) {
+        let Some(row) = self
+            .games_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.rows.get(dialog.selected))
+            .cloned()
+        else {
+            return;
+        };
+        let message = match modsmith_core::config::set_game_install_dir(&row.id, None) {
+            Ok(paths) => {
+                self.game_paths = paths;
+                format!(
+                    "manual install path cleared for '{}' (auto-detect remains active if managed)",
+                    row.name
+                )
+            }
+            Err(error) => format!("could not clear install path: {error}"),
+        };
+        self.reload_games_dialog();
+        self.set_games_message(message);
+    }
+
+    fn apply_game_path_prompt(&mut self, game: &str, raw: &str) {
+        let trimmed = raw.trim();
+        let result = if trimmed.is_empty() {
+            modsmith_core::config::set_game_install_dir(game, None)
+        } else {
+            let path = expand_path(trimmed);
+            modsmith_core::config::set_game_install_dir(game, Some(&path))
+        };
+        match result {
+            Ok(paths) => {
+                self.game_paths = paths;
+                let name = games::display_name(game);
+                let message = if trimmed.is_empty() {
+                    format!("{name} install path cleared (auto-detect)")
+                } else {
+                    format!("{name} install path saved and managed enabled")
+                };
+                self.reload_games_dialog();
+                self.set_games_message(message);
+            }
+            Err(error) => {
+                let message =
+                    format!("{} install path error: {error}", games::display_name(game));
+                if self.games_dialog.is_some() {
+                    self.set_games_message(message);
+                } else {
+                    self.status = message;
+                    if game == "fo4" {
+                        self.settings_open = true;
+                        self.settings_selected = ACTION_COUNT + 8;
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_games_dialog_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        state_width: f32,
+        state_height: f32,
+    ) {
+        let layout = games_dialog_layout(state_width, state_height);
+        if x < layout.x
+            || x > layout.x + layout.width
+            || y < layout.y
+            || y > layout.y + layout.height
+        {
+            return;
+        }
+        if hit_rect(x, y, layout.actions[0]) {
+            self.toggle_selected_game_managed();
+            return;
+        }
+        if hit_rect(x, y, layout.actions[1]) {
+            self.open_selected_game_path_prompt();
+            return;
+        }
+        if hit_rect(x, y, layout.actions[2]) {
+            self.clear_selected_game_path();
+            return;
+        }
+        if hit_rect(x, y, layout.actions[3]) {
+            self.games_dialog = None;
+            return;
+        }
+        if y >= layout.list_top && y < layout.list_top + layout.max_rows as f32 * layout.row_height {
+            let row = ((y - layout.list_top) / layout.row_height).floor() as usize;
+            if let Some(dialog) = self.games_dialog.as_mut()
+                && row < dialog.rows.len()
+            {
+                dialog.selected = row;
+                dialog.message = format!(
+                    "selected '{}' ({})",
+                    dialog.rows[row].name, dialog.rows[row].id
+                );
+            }
         }
     }
 
@@ -9307,7 +9617,20 @@ impl App {
             self.mods_status = "profile name is empty".to_owned();
             return;
         };
-        let game = parts.get(1).copied().unwrap_or("fo4");
+        let raw_game = parts.get(1).copied().unwrap_or("fo4");
+        let Some(game) = games::canonical_game(raw_game) else {
+            self.mods_status = format!(
+                "create profile failed: unknown game '{raw_game}' (use fo4, cp2077 or starfield)"
+            );
+            return;
+        };
+        if !games::is_managed(game) {
+            self.mods_status = format!(
+                "game '{}' is not managed; open Games (Settings or right-click a profile) and enable it first",
+                games::display_name(game)
+            );
+            return;
+        }
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
             let profile = store
@@ -9348,6 +9671,8 @@ impl App {
                     | PromptAction::SetFo4GamePath
                     | PromptAction::SetFo4PrefixPath
                     | PromptAction::SetFo4LaunchCommand
+                    | PromptAction::SetCp2077GamePath
+                    | PromptAction::SetStarfieldGamePath
                     | PromptAction::SetWorkbenchArmor
             )
         {
@@ -9415,36 +9740,9 @@ impl App {
                     self.import_profile_from(&path, false);
                 }
             }
-            PromptAction::SetFo4GamePath => {
-                if value.is_empty() {
-                    self.game_paths.fo4_game_path = None;
-                } else {
-                    let path = expand_path(&value);
-                    if !path.is_dir() {
-                        self.status = format!(
-                            "Fallout 4 game path is not a directory: {}",
-                            path.display()
-                        );
-                        self.settings_open = true;
-                        self.settings_selected = ACTION_COUNT + 8;
-                        return;
-                    }
-                    let absolute = std::fs::canonicalize(&path).unwrap_or(path);
-                    self.game_paths.fo4_game_path = Some(absolute.display().to_string());
-                }
-                match modsmith_core::config::save_game_paths(&self.game_paths) {
-                    Ok(()) => {
-                        self.status = format!(
-                            "Fallout 4 install path: {}",
-                            self.game_paths
-                                .fo4_game_path
-                                .as_deref()
-                                .unwrap_or("(auto-detect)")
-                        );
-                    }
-                    Err(error) => self.status = format!("save game paths failed: {error}"),
-                }
-            }
+            PromptAction::SetFo4GamePath => self.apply_game_path_prompt("fo4", &value),
+            PromptAction::SetCp2077GamePath => self.apply_game_path_prompt("cp2077", &value),
+            PromptAction::SetStarfieldGamePath => self.apply_game_path_prompt("starfield", &value),
             PromptAction::SetFo4PrefixPath => {
                 if value.is_empty() {
                     self.game_paths.fo4_prefix_path = None;
@@ -11046,12 +11344,21 @@ impl App {
             let profile_name = context.profile_name.clone();
             if let Some((mx, my)) = self.profile_context_origin(state.width, state.height) {
                 let width = 200.0;
-                let height = 2.0 * MOD_CONTEXT_ITEM_H + 8.0;
+                let height = 3.0 * MOD_CONTEXT_ITEM_H + 8.0;
                 ui.rect(mx, my, width, height, [0.10, 0.12, 0.16], screen);
                 ui.rect(mx, my, width, 1.0, [0.34, 0.40, 0.48], screen);
                 let title: String = profile_name.chars().take(24).collect();
                 ui.text(&title, mx + 10.0, my + 5.0, 1.0, [1.0, 0.88, 0.60], screen);
-                let row_y = my + 4.0 + MOD_CONTEXT_ITEM_H;
+                let games_y = my + 4.0 + MOD_CONTEXT_ITEM_H;
+                let games_hover = (self.cursor.x as f32) >= mx
+                    && (self.cursor.x as f32) <= mx + width
+                    && (self.cursor.y as f32) >= games_y
+                    && (self.cursor.y as f32) < games_y + MOD_CONTEXT_ITEM_H;
+                if games_hover {
+                    ui.rect(mx + 2.0, games_y, width - 4.0, MOD_CONTEXT_ITEM_H - 1.0, [0.20, 0.26, 0.34], screen);
+                }
+                ui.text("Manage games...", mx + 12.0, games_y + 5.0, 1.0, [0.82, 0.94, 0.92], screen);
+                let row_y = games_y + MOD_CONTEXT_ITEM_H;
                 let hovered = (self.cursor.x as f32) >= mx
                     && (self.cursor.x as f32) <= mx + width
                     && (self.cursor.y as f32) >= row_y
@@ -12111,29 +12418,6 @@ impl App {
             ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
             ui.text("Cancel", cx + 14.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
         }
-        if self.confirm_quit_open {
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
-            let width = (state.width - 100.0)
-                .clamp(380.0, 560.0)
-                .min((state.width - 12.0).max(280.0));
-            let height = 140.0;
-            let x = (state.width - width) * 0.5;
-            let y = (state.height - height) * 0.5;
-            ui.rect(x, y, width, height, [0.12, 0.14, 0.18], screen);
-            let title_chars = (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(10);
-            let title: String = "Quit ModSmith Studio?".chars().take(title_chars).collect();
-            ui.text(&title, x + 16.0, y + 14.0, 1.4, [0.96, 0.96, 0.96], screen);
-            let hint_chars = (((width - 32.0) / (1.1 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(10);
-            let hint: String = "ENTER / Y = QUIT        ESC / N = CANCEL"
-                .chars()
-                .take(hint_chars)
-                .collect();
-            ui.text(&hint, x + 16.0, y + 82.0, 1.1, [0.85, 0.90, 0.95], screen);
-        }
         self.build_archive_layout_dialog_ui(&mut *ui, state, screen);
         ui.font_scale = 1.0;
     }
@@ -12739,10 +13023,14 @@ impl App {
         let screen = (state.width, state.height);
         if self.workspace == Workspace::Mods {
             self.build_mods_ui(&mut ui, state, screen);
+            self.build_common_dialogs(&mut ui, state, screen);
+            self.draw_dialog_close_button(&mut ui, state, screen);
             return ui.vertices;
         }
         if self.workspace == Workspace::Materials {
             self.build_materials_workspace_ui(&mut ui, state, screen);
+            self.build_common_dialogs(&mut ui, state, screen);
+            self.draw_dialog_close_button(&mut ui, state, screen);
             return ui.vertices;
         }
         let count = self.session.slider_count();
@@ -13197,7 +13485,161 @@ impl App {
                 ui.text(action.label(), 10.0, y + 5.0, 1.15, [0.92, 0.94, 0.96], screen);
             }
         }
+        self.build_common_dialogs(&mut ui, state, screen);
+        self.draw_dialog_close_button(&mut ui, state, screen);
+        ui.vertices
+    }
+
+    fn build_common_dialogs(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
         ui.font_scale = DIALOG_FONT_SCALE;
+        if let Some(dialog) = &self.games_dialog {
+            let layout = games_dialog_layout(state.width, state.height);
+            let x = layout.x;
+            let y = layout.y;
+            let width = layout.width;
+            let height = layout.height;
+            let text_chars = |pixel_width: f32, scale: f32| -> usize {
+                ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
+            };
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(x, y, width, height, [0.10, 0.12, 0.16], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            let title: String = "Games & managed libraries"
+                .chars()
+                .take(text_chars(width - 48.0, 1.4))
+                .collect();
+            ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.98, 0.96], screen);
+            let subtitle: String = "Up/Down select | Enter/Space toggle managed | P set path to add | Backspace clear path | Esc closes"
+                .chars()
+                .take(text_chars(width - 32.0, 0.85))
+                .collect();
+            ui.text(&subtitle, x + 16.0, y + 38.0, 0.85, [0.66, 0.74, 0.82], screen);
+            for (index, row) in dialog.rows.iter().take(layout.max_rows).enumerate() {
+                let row_y = layout.list_top + index as f32 * layout.row_height;
+                let selected = index == dialog.selected;
+                if selected {
+                    ui.rect(
+                        x + 12.0,
+                        row_y - 2.0,
+                        width - 24.0,
+                        layout.row_height - 3.0,
+                        [0.20, 0.27, 0.35],
+                        screen,
+                    );
+                }
+                let line1 = format!(
+                    "[{}] {} ({}){}  -- {}",
+                    if row.managed { "x" } else { " " },
+                    row.name,
+                    row.id,
+                    if row.deploy_supported {
+                        ""
+                    } else {
+                        "  (detect only; deploy not supported yet)"
+                    },
+                    if row.managed { "managed" } else { "not managed" }
+                );
+                let line1: String = line1
+                    .chars()
+                    .take(text_chars(width - 44.0, 1.0))
+                    .collect();
+                ui.text(
+                    &line1,
+                    x + 18.0,
+                    row_y + 3.0,
+                    1.0,
+                    if !row.managed {
+                        [0.64, 0.70, 0.76]
+                    } else if selected {
+                        [1.0, 0.94, 0.74]
+                    } else {
+                        [0.86, 0.94, 0.88]
+                    },
+                    screen,
+                );
+                let line2 = match (&row.install_dir, &row.install_source) {
+                    (Some(dir), Some(source)) => format!(
+                        "install: {dir}  [{source}]{}",
+                        if row.configured_path.is_some() && !source.starts_with("config")
+                        {
+                            "  (manual path configured)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    (Some(dir), None) => format!("install: {dir}"),
+                    _ if row.configured_path.is_some() => format!(
+                        "configured path not found: {}  -- press P/Set path to fix",
+                        row.configured_path.as_deref().unwrap_or("")
+                    ),
+                    _ => "not detected -- press P/Set path... to add this game".to_owned(),
+                };
+                let line2 = if let Some(prefix) = &row.prefix_dir {
+                    format!("{line2}  |  prefix: {prefix}")
+                } else {
+                    line2
+                };
+                let line2: String = line2
+                    .chars()
+                    .take(text_chars(width - 44.0, 0.84))
+                    .collect();
+                ui.text(&line2, x + 18.0, row_y + 24.0, 0.84, [0.62, 0.70, 0.78], screen);
+            }
+            let message: String = dialog
+                .message
+                .chars()
+                .take(text_chars(width - 32.0, 0.88))
+                .collect();
+            let lower = dialog.message.to_ascii_lowercase();
+            let message_color = if lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("not found")
+            {
+                [1.0, 0.62, 0.48]
+            } else {
+                [0.68, 0.84, 0.72]
+            };
+            ui.text(
+                &message,
+                x + 16.0,
+                y + height - 60.0,
+                0.88,
+                message_color,
+                screen,
+            );
+            let compact = layout.actions[0].2 < 100.0;
+            let labels = if compact {
+                ["Toggle", "Path...", "Clear", "Close"]
+            } else {
+                ["Toggle managed", "Set path...", "Clear path", "Close"]
+            };
+            for (index, rect) in layout.actions.iter().enumerate() {
+                let bg = match index {
+                    0 => [0.16, 0.24, 0.19],
+                    1 => [0.14, 0.24, 0.30],
+                    2 => [0.24, 0.19, 0.15],
+                    _ => [0.17, 0.20, 0.26],
+                };
+                ui.rect(rect.0, rect.1, rect.2, rect.3, bg, screen);
+                let label: String = labels[index]
+                    .chars()
+                    .take(text_chars(rect.2 - 12.0, 0.92))
+                    .collect();
+                ui.text(
+                    &label,
+                    rect.0 + 6.0,
+                    rect.1 + 6.0,
+                    0.92,
+                    [0.88, 0.94, 0.96],
+                    screen,
+                );
+            }
+        }
         if let Some(prompt) = &self.prompt {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
             let width = (state.width - 80.0)
@@ -13324,6 +13766,8 @@ impl App {
                         .fo4_launch_command
                         .clone()
                         .unwrap_or_else(|| "(Steam default)".to_owned())
+                } else if index == ACTION_COUNT + 11 {
+                    "(Enter opens)".to_owned()
                 } else {
                     self.settings.row_value(index)
                 };
@@ -14252,7 +14696,256 @@ impl App {
             ui.text(&note, x + 16.0, y + 118.0, 0.95, [0.55, 0.62, 0.68], screen);
         }
         ui.font_scale = 1.0;
-        ui.vertices
+    }
+
+    fn active_dialog_panel(&self, width: f32, height: f32) -> Option<(f32, f32, f32, f32)> {
+        let centered = |w: f32, h: f32| -> (f32, f32, f32, f32) {
+            ((width - w) * 0.5, (height - h) * 0.5, w, h)
+        };
+        // Common overlays are rendered after workspace-specific modals.
+        if self.prompt.is_some() {
+            let w = (width - 80.0)
+                .clamp(360.0, 720.0)
+                .min((width - 12.0).max(260.0));
+            let x = (width - w) * 0.5;
+            let y = (height * 0.30).max(MENU_HEIGHT + 40.0);
+            return Some((x, y, w, 128.0));
+        }
+        if self.games_dialog.is_some() {
+            let l = games_dialog_layout(width, height);
+            return Some((l.x, l.y, l.width, l.height));
+        }
+        if self.settings_open {
+            let w = (width - 80.0)
+                .clamp(420.0, 720.0)
+                .min((width - 12.0).max(280.0));
+            let h = (height - 60.0)
+                .clamp(320.0, 580.0)
+                .min((height - 12.0).max(240.0));
+            return Some(centered(w, h));
+        }
+        if self.controls_open {
+            let w = (width - 70.0)
+                .clamp(460.0, 900.0)
+                .min((width - 12.0).max(280.0));
+            let h = (height - 60.0)
+                .clamp(320.0, 680.0)
+                .min((height - 12.0).max(220.0));
+            return Some(centered(w, h));
+        }
+        if self.batch_dialog.is_some() {
+            let w = (width - 80.0)
+                .clamp(440.0, 800.0)
+                .min((width - 12.0).max(300.0));
+            let h = (height - 60.0)
+                .clamp(340.0, 430.0)
+                .min((height - 12.0).max(280.0));
+            return Some(centered(w, h));
+        }
+        if self.convert_dialog.is_some() {
+            let w = (width - 70.0)
+                .clamp(480.0, 880.0)
+                .min((width - 12.0).max(300.0));
+            let h = (height - 40.0)
+                .clamp(400.0, 430.0)
+                .min((height - 12.0).max(300.0));
+            let x = ((width - w) * 0.5).max(0.0);
+            let y = ((height - h) * 0.5).max(0.0);
+            return Some((x, y, w, h));
+        }
+        if self.build_dialog.is_some() {
+            let w = (width - 90.0)
+                .clamp(440.0, 760.0)
+                .min((width - 12.0).max(300.0));
+            let h = (height - 60.0)
+                .clamp(340.0, 400.0)
+                .min((height - 12.0).max(280.0));
+            return Some(centered(w, h));
+        }
+        if self.import_dialog.is_some() {
+            let l = import_layout(width, height);
+            return Some((l.x, l.y, l.width, l.height));
+        }
+        if self.preset_dialog.is_some() {
+            let l = preset_layout(width, height);
+            return Some((l.x, l.y, l.width, l.height));
+        }
+        if self.confirm_quit_open {
+            let w = (width - 100.0)
+                .clamp(380.0, 560.0)
+                .min((width - 12.0).max(280.0));
+            return Some(centered(w, 150.0));
+        }
+        // Workspace-specific dialogs.
+        if self.collections_open {
+            if let Some(dialog) = &self.collection_tools_dialog {
+                let _ = dialog;
+                let l = collection_tools_layout(width, height);
+                return Some((l.x, l.y, l.width, l.height));
+            }
+            if self.collections_delete_confirm.is_some() {
+                let w = (width - 110.0)
+                    .clamp(360.0, 520.0)
+                    .min((width - 12.0).max(280.0));
+                return Some(centered(w, 130.0));
+            }
+            let l = collections_layout(width, height, self.collection_warning_lines().len());
+            return Some((l.x, l.y, l.width, l.height));
+        }
+        if self.fomod_dialog.is_some() {
+            let l = fomod_layout(width, height);
+            return Some((l.x, l.y, l.width, l.height));
+        }
+        if self.nexus_dialog.is_some() {
+            let l = nexus_layout(width, height);
+            return Some((l.x, l.y, l.width, l.height));
+        }
+        if self.layout_dialog.is_some() {
+            let l = archive_layout_dialog_layout(width, height);
+            return Some((l.x, l.y, l.width, l.height));
+        }
+        if self.mods_confirm.is_some() {
+            let w = (width - 100.0)
+                .clamp(380.0, 560.0)
+                .min((width - 12.0).max(280.0));
+            return Some(centered(w, 140.0));
+        }
+        None
+    }
+
+    fn draw_dialog_close_button(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        let Some((px, py, pw, ph)) = self.active_dialog_panel(state.width, state.height) else {
+            return;
+        };
+        let (bx, by, bw, bh) = dialog_close_button_rect(px, py, pw, ph);
+        ui.rect(bx, by, bw, bh, [0.30, 0.12, 0.12], screen);
+        ui.rect(bx, by, bw, 1.0, [0.62, 0.26, 0.26], screen);
+        ui.text("X", bx + 8.5, by + 3.0, 1.15, [1.0, 0.88, 0.84], screen);
+    }
+
+    fn handle_dialog_close_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        state_width: f32,
+        state_height: f32,
+    ) -> bool {
+        let Some((px, py, pw, ph)) = self.active_dialog_panel(state_width, state_height) else {
+            return false;
+        };
+        let (bx, by, bw, bh) = dialog_close_button_rect(px, py, pw, ph);
+        if x < bx || x > bx + bw || y < by || y > by + bh {
+            return false;
+        }
+        self.close_active_dialog();
+        true
+    }
+
+    fn close_active_dialog(&mut self) {
+        if self.prompt.is_some() {
+            self.prompt = None;
+            return;
+        }
+        if self.games_dialog.is_some() {
+            self.games_dialog = None;
+            return;
+        }
+        if self.settings_open {
+            self.capturing_binding = None;
+            self.settings_open = false;
+            self.save_settings();
+            return;
+        }
+        if self.controls_open {
+            self.controls_open = false;
+            return;
+        }
+        if self.batch_dialog.is_some() {
+            self.batch_dialog = None;
+            self.status = "batch build cancelled".to_owned();
+            return;
+        }
+        if self.convert_dialog.is_some() {
+            self.convert_dialog = None;
+            self.status = "convert cancelled".to_owned();
+            return;
+        }
+        if self.build_dialog.is_some() {
+            self.build_dialog = None;
+            self.status = "build cancelled".to_owned();
+            return;
+        }
+        if self.import_dialog.is_some() {
+            self.import_dialog = None;
+            self.status = "import cancelled".to_owned();
+            return;
+        }
+        if self.preset_dialog.is_some() {
+            self.preset_dialog = None;
+            self.status = "load preset cancelled".to_owned();
+            return;
+        }
+        if self.confirm_quit_open {
+            self.confirm_quit_open = false;
+            self.status = "quit cancelled".to_owned();
+            return;
+        }
+        if self.collections_open {
+            if self.collection_tools_dialog.is_some() {
+                let busy = self
+                    .collection_tools_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.busy);
+                let confirm = self
+                    .collection_tools_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.confirm);
+                if confirm {
+                    if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                        dialog.confirm = false;
+                        dialog.message = "run cancelled".to_owned();
+                    }
+                } else if busy {
+                    if let Some(dialog) = self.collection_tools_dialog.as_mut() {
+                        dialog.message = "tool is still running; wait for it to finish".to_owned();
+                    }
+                } else {
+                    self.collection_tools_dialog = None;
+                }
+                return;
+            }
+            if let Some(path) = self.collections_delete_confirm.take() {
+                let _ = path;
+                self.collections_message = "delete cancelled".to_owned();
+                return;
+            }
+            self.collections_open = false;
+            self.collections_delete_confirm = None;
+            return;
+        }
+        if self.fomod_dialog.is_some() {
+            self.fomod_dialog = None;
+            self.mods_status = "FOMOD configure cancelled".to_owned();
+            return;
+        }
+        if self.nexus_dialog.is_some() {
+            self.nexus_dialog = None;
+            self.mods_status = "Nexus download cancelled".to_owned();
+            return;
+        }
+        if self.layout_dialog.is_some() {
+            self.layout_dialog = None;
+            self.mods_status = "archive import cancelled".to_owned();
+            return;
+        }
+        if self.mods_confirm.is_some() {
+            self.mods_confirm = None;
+        }
     }
 
     fn render(&mut self, state: &mut WindowState) {
@@ -14737,6 +15430,11 @@ impl App {
                 if button_state == ElementState::Pressed {
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
+                    if button == MouseButton::Left
+                        && self.handle_dialog_close_click(x, y, state.width, state.height)
+                    {
+                        return;
+                    }
                     if self.layout_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_layout_dialog_click(x, y, state.width, state.height);
@@ -14779,7 +15477,16 @@ impl App {
                         }
                         return;
                     }
-                    if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() || self.batch_dialog.is_some() || self.convert_dialog.is_some() {
+                    if self.prompt.is_some() {
+                        return;
+                    }
+                    if self.games_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_games_dialog_click(x, y, state.width, state.height);
+                        }
+                        return;
+                    }
+                    if self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() || self.batch_dialog.is_some() || self.convert_dialog.is_some() {
                         return;
                     }
                     if button == MouseButton::Left {
@@ -15241,7 +15948,7 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
-                if self.layout_dialog.is_some() {
+                if self.layout_dialog.is_some() || self.games_dialog.is_some() {
                     return;
                 }
                 if self.workspace == Workspace::Materials {
@@ -15420,6 +16127,49 @@ impl App {
                         Key::Named(NamedKey::Enter) => self.execute_layout_dialog(),
                         Key::Named(NamedKey::ArrowUp) => self.move_layout_selection(false),
                         Key::Named(NamedKey::ArrowDown) => self.move_layout_selection(true),
+                        _ => {}
+                    }
+                    return;
+                }
+                if self.prompt.is_none() && self.games_dialog.is_some() {
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.games_dialog = None;
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            if let Some(dialog) = self.games_dialog.as_mut() {
+                                dialog.selected = dialog.selected.saturating_sub(1);
+                                if let Some(row) = dialog.rows.get(dialog.selected) {
+                                    dialog.message =
+                                        format!("selected '{}' ({})", row.name, row.id);
+                                }
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            if let Some(dialog) = self.games_dialog.as_mut() {
+                                dialog.selected = (dialog.selected + 1)
+                                    .min(dialog.rows.len().saturating_sub(1));
+                                if let Some(row) = dialog.rows.get(dialog.selected) {
+                                    dialog.message =
+                                        format!("selected '{}' ({})", row.name, row.id);
+                                }
+                            }
+                        }
+                        Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                            self.toggle_selected_game_managed();
+                        }
+                        Key::Character(text) if text == " " => {
+                            self.toggle_selected_game_managed();
+                        }
+                        Key::Character(text) if text.eq_ignore_ascii_case("p") => {
+                            self.open_selected_game_path_prompt();
+                        }
+                        Key::Character(text)
+                            if text.eq_ignore_ascii_case("c")
+                                || text.eq_ignore_ascii_case("d") =>
+                        {
+                            self.clear_selected_game_path();
+                        }
                         _ => {}
                     }
                     return;
@@ -16161,6 +16911,10 @@ impl App {
                                     action: PromptAction::SetFo4LaunchCommand,
                                     secret: false,
                                 });
+                            } else if self.settings_selected == ACTION_COUNT + 11 {
+                                self.save_settings();
+                                self.settings_open = false;
+                                self.open_games_dialog();
                             }
                         }
                         Key::Named(NamedKey::ArrowLeft) => {
@@ -17296,6 +18050,7 @@ fn main() {
         collection_tools_dialog: None,
         collection_tool_hidden: false,
         collection_tool_result: std::sync::Arc::new(Mutex::new(None)),
+        games_dialog: None,
         fomod_dialog: None,
         import_dialog: None,
         preset_dialog: None,
@@ -17326,6 +18081,9 @@ fn main() {
             app.open_collections_dialog();
         }
         app.open_collection_tools_dialog();
+    }
+    if app.args.open_games {
+        app.open_games_dialog();
     }
     if let Some(mod_id) = app.args.open_fomod.clone() {
         app.open_fomod_dialog(&mod_id);
@@ -17420,6 +18178,24 @@ mod tests {
         assert!(warned.list_top > warned.downloads_header_y);
         for action in &warned.actions {
             assert!(action.0 >= warned.x && action.0 + action.2 <= warned.x + warned.width);
+        }
+        for (width, height) in [(1280.0, 800.0), (500.0, 360.0)] {
+            let dialog = games_dialog_layout(width, height);
+            assert!(dialog.x >= 0.0 && dialog.y >= 0.0);
+            assert!(dialog.x + dialog.width <= width);
+            assert!(dialog.y + dialog.height <= height);
+            assert_eq!(dialog.max_rows, 3);
+            for action in &dialog.actions {
+                assert!(action.0 >= dialog.x && action.0 + action.2 <= dialog.x + dialog.width);
+            }
+            let (cx, cy, cw, ch) = dialog_close_button_rect(
+                dialog.x,
+                dialog.y,
+                dialog.width,
+                dialog.height,
+            );
+            assert!(cx >= dialog.x && cx + cw <= dialog.x + dialog.width);
+            assert!(cy >= dialog.y && cy + ch <= dialog.y + dialog.height);
         }
         for (width, height) in [(1280.0, 800.0), (500.0, 360.0)] {
             let tools = collection_tools_layout(width, height);

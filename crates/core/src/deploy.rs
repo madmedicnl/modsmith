@@ -939,6 +939,12 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
             profile.game
         )));
     }
+    if opts.game_path.is_none() && !games::is_managed(&profile.game) {
+        return Err(Error::Invalid(format!(
+            "game '{}' is not managed in ModSmith; enable it in Games settings or add a manual install path (or pass --game-path for a one-off override)",
+            profile.game
+        )));
+    }
     let install = games::detect_game(&profile.game, opts.game_path)?
         .ok_or_else(|| Error::NotFound(format!("game install not found for '{}'", profile.game)))?;
     let install_prefix_dir = install.prefix_dir.clone();

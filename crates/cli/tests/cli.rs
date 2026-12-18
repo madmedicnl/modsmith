@@ -721,3 +721,83 @@ fn cli_collection_tools_list_and_run() {
     assert!(message.contains("exit 3"), "{message}");
     assert!(message.contains("nope"), "{message}");
 }
+
+#[test]
+fn cli_games_add_disable_enable_and_detect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let config = tmp.path().join("config");
+    let game = tmp.path().join("Cyberpunk 2077");
+    std::fs::create_dir_all(game.join("bin/x64")).unwrap();
+    let game_s = game.to_str().unwrap();
+    let run_cfg = |args: &[&str]| -> (i32, Value) {
+        let output = Command::new(bin())
+            .arg("--json")
+            .args(args)
+            .env("MODSMITH_DATA_DIR", &store)
+            .env("MODSMITH_CONFIG_DIR", &config)
+            .env_remove("MODSMITH_CP2077_PATH")
+            .env_remove("MODSMITH_FO4_PATH")
+            .env_remove("MODSMITH_STARFIELD_PATH")
+            .output()
+            .unwrap();
+        let code = output.status.code().unwrap_or(-1);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON from {args:?}: {e}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (code, value)
+    };
+
+    let (code, v) = run_cfg(&["games", "add", "cp2077", "--path", game_s]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["game"], "cp2077");
+    let entry = v["data"]["registry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "cp2077")
+        .unwrap();
+    assert_eq!(entry["managed"], true);
+    assert_eq!(entry["configured_path"], game_s);
+    assert_eq!(entry["install"]["source"], "config");
+
+    let (code, v) = run_cfg(&["games", "detect"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(v["data"]["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|game| game["id"] == "cp2077" && game["source"] == "config"));
+
+    let (code, v) = run_cfg(&["profiles", "create", "cp", "--game", "cp2077"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = run_cfg(&["games", "disable", "cp2077"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["managed"], false);
+    let (code, v) = run_cfg(&["games", "detect"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!v["data"]["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|game| game["id"] == "cp2077"));
+    let (code, v) = run_cfg(&["deploy", "--profile", "cp", "--dry-run"]);
+    assert_eq!(code, 2, "disabled game deploy must be rejected: {v}");
+    assert_eq!(v["error"]["code"], "invalid_input");
+    assert!(v["error"]["message"].as_str().unwrap().contains("not managed"));
+
+    let (code, v) = run_cfg(&["games", "enable", "cp2077"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["managed"], true);
+    let (code, v) = run_cfg(&["deploy", "--profile", "cp", "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["dry_run"], true);
+
+    let (code, v) = run_cfg(&["games", "add", "nope", "--path", game_s]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_input");
+}
