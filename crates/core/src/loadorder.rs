@@ -55,6 +55,33 @@ pub fn category_label(category: Option<&str>) -> &str {
     }
 }
 
+/// Category label shown for a record of `game`. Cyberpunk 2077 uses Nexus
+/// category labels verbatim (e.g. "User Interface", "Characters") instead of
+/// the Fallout 4 deploy-order buckets.
+pub fn category_label_for_game<'a>(category: Option<&'a str>, game: &str) -> &'a str {
+    if game.eq_ignore_ascii_case("cp2077") {
+        category
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(UNCATEGORIZED)
+    } else {
+        let value = category_label(category);
+        // `category_label` returns a &'static str for canonical/uncategorized;
+        // preserve CP2077-like raw values only in the CP branch above.
+        value
+    }
+}
+
+/// Category rank for sorting. Cyberpunk categories are informational Nexus
+/// labels, so they never reorder a CP2077 profile.
+pub fn category_rank_for_game(category: Option<&str>, game: &str) -> usize {
+    if game.eq_ignore_ascii_case("cp2077") {
+        0
+    } else {
+        category_rank(category)
+    }
+}
+
 /// Explicit aliases for MO2 internal category names and Nexus Mods category
 /// labels (Fallout 4 / common Bethesda categories). Values are canonical
 /// ModSmith load-order categories; matched case-/punctuation-insensitively.
@@ -179,6 +206,8 @@ pub const CATEGORY_ALIASES: &[(&str, &str)] = &[
     ("Backpacks", "OUTFITS & APPEARANCE"),
     ("Body, Face, & Hair", "OUTFITS & APPEARANCE"),
     ("Body, Face, and Hair", "OUTFITS & APPEARANCE"),
+    ("Characters", "OUTFITS & APPEARANCE"),
+    ("Appearance", "OUTFITS & APPEARANCE"),
     ("Tattoos", "OUTFITS & APPEARANCE"),
     ("Character Presets", "OUTFITS & APPEARANCE"),
     ("Makeup", "OUTFITS & APPEARANCE"),
@@ -466,6 +495,23 @@ mod tests {
         assert_eq!(category_from_alias("Models & Textures"), Some("VISUALS"));
         assert_eq!(category_from_alias("Pip-Boy"), Some("UI / HUD"));
         assert_eq!(category_from_alias("Miscellaneous"), None);
+    }
+
+    #[test]
+    fn cp2077_uses_nexus_categories_without_reordering() {
+        assert_eq!(
+            category_label_for_game(Some("User Interface"), "cp2077"),
+            "User Interface"
+        );
+        assert_eq!(
+            category_label_for_game(Some("Characters"), "cp2077"),
+            "Characters"
+        );
+        assert_eq!(category_label_for_game(None, "cp2077"), "UNCATEGORIZED");
+        assert_eq!(category_rank_for_game(Some("GAMEPLAY"), "cp2077"), 0);
+        assert_eq!(category_rank_for_game(Some("Gameplay"), "cp2077"), 0);
+        assert_eq!(category_label_for_game(Some("Gameplay"), "fo4"), "GAMEPLAY");
+        assert_eq!(category_rank_for_game(Some("GAMEPLAY"), "fo4"), 7);
     }
 
     #[test]

@@ -703,13 +703,18 @@ pub fn import_profile(
         } else if options.overwrite && collection_path.exists() {
             std::fs::remove_file(&collection_path)?;
         }
-        // Re-apply FO4 collection INI tweaks from the restored collection state
-        // on this machine (best effort; a missing prefix becomes a warning).
+        // Re-apply collection INI tweaks from the restored collection state on
+        // this machine (best effort; a missing FO4 prefix/CP2077 install warns).
         if let Some(state) = collection_state.as_ref()
             && !state.ini_tweaks.is_empty()
-            && game == "fo4"
+            && matches!(game, "fo4" | "cp2077")
         {
-            if options.apply_ini_tweaks {
+            if !options.apply_ini_tweaks {
+                report.warnings.push(
+                    "collection INI tweaks were kept in collection state but not applied (--skip-ini-tweaks)"
+                        .to_owned(),
+                );
+            } else if game == "fo4" {
                 let prefix = match options.prefix_path {
                     Some(path) => Some(path.to_path_buf()),
                     None => games::detect_fo4(None)?.and_then(|install| install.prefix_dir.map(PathBuf::from)),
@@ -726,10 +731,21 @@ pub fn import_profile(
                     ),
                 }
             } else {
-                report.warnings.push(
-                    "collection INI tweaks were kept in collection state but not applied (--skip-ini-tweaks)"
-                        .to_owned(),
-                );
+                match games::detect_cp2077(None)? {
+                    Some(install) => {
+                        let (applied, tweak_warnings) = ini::apply_cp2077_tweaks(
+                            Path::new(&install.data_dir),
+                            &state.ini_tweaks,
+                            false,
+                        )?;
+                        report.ini_tweaks_applied = applied;
+                        report.warnings.extend(tweak_warnings);
+                    }
+                    None => report.warnings.push(
+                        "collection INI tweaks were kept in collection state but not applied: no Cyberpunk 2077 install detected"
+                            .to_owned(),
+                    ),
+                }
             }
         }
         Ok(())

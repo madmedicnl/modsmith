@@ -6149,6 +6149,12 @@ impl App {
                         targets.join(", ")
                     ));
                 }
+                if !report.ini_tweak_warnings.is_empty() {
+                    message.push_str(&format!(
+                        "; INI tweak warning(s): {}",
+                        report.ini_tweak_warnings.join(" | ")
+                    ));
+                }
                 if !report.mod_rules_applied.is_empty()
                     || !report.mod_rule_conflicts.is_empty()
                     || !report.mod_rule_warnings.is_empty()
@@ -6740,7 +6746,7 @@ impl App {
     }
 
     fn mod_matches_search(&self, record: &ModRecord) -> bool {
-        let category = loadorder::category_label(record.category.as_deref());
+        let category = self.mod_category_label(record);
         mod_search_matches(
             &self.mod_search,
             &record.name,
@@ -6820,9 +6826,20 @@ impl App {
             .filter(|record| self.mod_matches_search(record))
             .map(|record| (record.id.clone(), record.clone()))
             .collect();
+        let game = profile
+            .map(|profile| profile.game.as_str())
+            .unwrap_or("fo4")
+            .to_owned();
+        let cp2077 = game.eq_ignore_ascii_case("cp2077");
         let ordered_ids = loadorder::sort_mod_ids_with_edges(
             &enabled_ids,
-            |id| records.get(id).and_then(|record| record.category.clone()),
+            |id| {
+                if cp2077 {
+                    None
+                } else {
+                    records.get(id).and_then(|record| record.category.clone())
+                }
+            },
             &self.mod_order_edges,
         );
         let mut enabled: Vec<(ModRecord, usize)> = Vec::new();
@@ -6837,17 +6854,31 @@ impl App {
         disabled.sort_by_key(|record| record.name.to_ascii_lowercase());
         let mut rows = Vec::new();
         if self.settings.mods_group_by_category {
-            let mut categories: Vec<&str> = vec![loadorder::UNCATEGORIZED];
-            categories.extend(loadorder::DEFAULT_CATEGORIES.iter().copied());
-            for category in categories {
+            let category_names: Vec<String> = if cp2077 {
+                let mut names = BTreeMap::new();
+                for (record, _) in &enabled {
+                    let label = loadorder::category_label_for_game(record.category.as_deref(), &game);
+                    names.entry(label.to_ascii_lowercase()).or_insert_with(|| label.to_owned());
+                }
+                for record in &disabled {
+                    let label = loadorder::category_label_for_game(record.category.as_deref(), &game);
+                    names.entry(label.to_ascii_lowercase()).or_insert_with(|| label.to_owned());
+                }
+                names.into_values().collect()
+            } else {
+                let mut names = vec![loadorder::UNCATEGORIZED.to_owned()];
+                names.extend(loadorder::DEFAULT_CATEGORIES.iter().map(|value| (*value).to_owned()));
+                names
+            };
+            for category in &category_names {
                 let mut members: Vec<(ModRecord, bool, Option<usize>)> = Vec::new();
                 for (record, load_number) in &enabled {
-                    if loadorder::category_label(record.category.as_deref()) == category {
+                    if loadorder::category_label_for_game(record.category.as_deref(), &game) == category {
                         members.push((record.clone(), true, Some(*load_number)));
                     }
                 }
                 for record in &disabled {
-                    if loadorder::category_label(record.category.as_deref()) == category {
+                    if loadorder::category_label_for_game(record.category.as_deref(), &game) == category {
                         members.push((record.clone(), false, None));
                     }
                 }
@@ -6855,7 +6886,7 @@ impl App {
                     continue;
                 }
                 rows.push(ModsRow::Header {
-                    category: category.to_owned(),
+                    category: category.clone(),
                     count: members.len(),
                 });
                 if !searching && self.category_collapsed(category) {
@@ -6906,6 +6937,17 @@ impl App {
         self.profiles
             .get(self.selected_profile)
             .map(|profile| profile.name.clone())
+    }
+
+    fn mods_game(&self) -> &str {
+        self.profiles
+            .get(self.selected_profile)
+            .map(|profile| profile.game.as_str())
+            .unwrap_or("fo4")
+    }
+
+    fn mod_category_label<'a>(&self, record: &'a ModRecord) -> &'a str {
+        loadorder::category_label_for_game(record.category.as_deref(), self.mods_game())
     }
 
     fn studio_tools_available(&self) -> bool {
@@ -6976,6 +7018,8 @@ impl App {
             self.mods_status = "no profile selected".to_owned();
             return;
         };
+        let game = self.mods_game().to_owned();
+        let cp2077 = game.eq_ignore_ascii_case("cp2077");
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
             let mut profile = store.load_profile(&profile_name).map_err(|e| e.to_string())?;
@@ -6988,21 +7032,32 @@ impl App {
                 .into_iter()
                 .map(|record| (record.id.clone(), record))
                 .collect();
-            let category = records
-                .get(mod_id)
-                .map(|record| loadorder::category_label(record.category.as_deref()).to_owned());
+            let category = records.get(mod_id).map(|record| {
+                loadorder::category_label_for_game(record.category.as_deref(), &game).to_owned()
+            });
             let edges = collections::load_mod_order_edges(&store, &profile_name)
                 .map_err(|error| error.to_string())?;
             let ordered = loadorder::sort_mod_ids_with_edges(
                 &profile.mods,
-                |id| records.get(id).and_then(|record| record.category.clone()),
+                |id| {
+                    if cp2077 {
+                        None
+                    } else {
+                        records.get(id).and_then(|record| record.category.clone())
+                    }
+                },
                 &edges,
             );
             let same_category: Vec<String> = ordered
                 .into_iter()
                 .filter(|id| {
-                    records.get(id).map(|record| loadorder::category_label(record.category.as_deref()).to_owned())
-                        == category
+                    records
+                        .get(id)
+                        .map(|record| {
+                            loadorder::category_label_for_game(record.category.as_deref(), &game)
+                        })
+                        .unwrap_or(loadorder::UNCATEGORIZED)
+                        == category.as_deref().unwrap_or(loadorder::UNCATEGORIZED)
                 })
                 .collect();
             let Some(position) = same_category.iter().position(|id| id == mod_id) else {
@@ -7060,7 +7115,7 @@ impl App {
                 enabled: true,
                 ..
             }) if record.id != drag.mod_id
-                && loadorder::category_label(record.category.as_deref()) == drag.category =>
+                && self.mod_category_label(record) == drag.category =>
             {
                 let row_top = list_top + row as f32 * row_height;
                 Some((
@@ -7096,18 +7151,28 @@ impl App {
                 .into_iter()
                 .map(|record| (record.id.clone(), record))
                 .collect();
-            let category_of = |id: &str| records.get(id).and_then(|record| record.category.clone());
+            let cp2077 = profile.game.eq_ignore_ascii_case("cp2077");
+            let game = profile.game.clone();
+            let category_of = |id: &str| {
+                if cp2077 {
+                    None
+                } else {
+                    records.get(id).and_then(|record| record.category.clone())
+                }
+            };
             let edges = collections::load_mod_order_edges(&store, &profile_name)
                 .map_err(|error| error.to_string())?;
             let ordered = loadorder::sort_mod_ids_with_edges(&profile.mods, category_of, &edges);
             let same_category: Vec<String> = ordered
                 .into_iter()
                 .filter(|id| {
-                    loadorder::category_label(
-                        records
-                            .get(id)
-                            .and_then(|record| record.category.as_deref()),
-                    ) == drag.category
+                    records
+                        .get(id)
+                        .map(|record| {
+                            loadorder::category_label_for_game(record.category.as_deref(), &game)
+                        })
+                        .unwrap_or(loadorder::UNCATEGORIZED)
+                        == drag.category
                 })
                 .collect();
             let reordered =
@@ -7118,7 +7183,8 @@ impl App {
                 let same = records
                     .get(id)
                     .map(|record| {
-                        loadorder::category_label(record.category.as_deref()) == drag.category
+                        loadorder::category_label_for_game(record.category.as_deref(), &game)
+                            == drag.category
                     })
                     .unwrap_or(false);
                 if same && let Some(next) = iter.next() {
@@ -10543,7 +10609,7 @@ impl App {
                         screen,
                     );
                     if !self.settings.mods_group_by_category {
-                        let category = loadorder::category_label(record.category.as_deref());
+                        let category = self.mod_category_label(record);
                         ui.text(category, state.width - 180.0, y + 4.0, detail_scale, [0.58, 0.66, 0.74], screen);
                     }
                 }
@@ -10578,7 +10644,7 @@ impl App {
                     ..
                 }) = rows_list.get(index)
                     && record.id != drag.mod_id
-                    && loadorder::category_label(record.category.as_deref()) == drag.category
+                    && self.mod_category_label(record) == drag.category
                 {
                     let row_top = list_top + row as f32 * mod_row_height;
                     let after = drag.pointer_y > row_top + mod_row_height * 0.5;
@@ -10740,7 +10806,10 @@ impl App {
                         let sub_height = 13.0 * MOD_CONTEXT_ITEM_H + 8.0;
                         ui.rect(sx, sy, MOD_CATEGORY_SUB_W, sub_height, [0.10, 0.12, 0.16], screen);
                         ui.rect(sx, sy, MOD_CATEGORY_SUB_W, 1.0, [0.34, 0.40, 0.48], screen);
-                        let current = loadorder::category_label(record.category.as_deref());
+                        let current = loadorder::category_label_for_game(
+                            record.category.as_deref(),
+                            self.mods_game(),
+                        );
                         for index in 0..13usize {
                             let category = if index == 0 {
                                 loadorder::UNCATEGORIZED
@@ -14359,7 +14428,7 @@ impl App {
                                         let mod_id = record.id.clone();
                                         let mod_name = record.name.clone();
                                         let drag_enabled = *enabled;
-                                        let category = loadorder::category_label(record.category.as_deref()).to_owned();
+                                        let category = self.mod_category_label(record).to_owned();
                                         let panel = self.mods_sidebar_width();
                                         self.selected_mod = Some(mod_id.clone());
                                         if mod_checkbox_hit(x, panel) {

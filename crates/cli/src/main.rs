@@ -1922,9 +1922,16 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     }
                     let mod_order_edges =
                         modsmith_core::collections::load_mod_order_edges(&store, &profile.name)?;
+                    let cp2077 = profile.game.eq_ignore_ascii_case("cp2077");
                     let ordered = modsmith_core::loadorder::sort_mod_ids_with_edges(
                         &profile.mods,
-                        |id| records.get(id).and_then(|r| r.category.clone()),
+                        |id| {
+                            if cp2077 {
+                                None
+                            } else {
+                                records.get(id).and_then(|r| r.category.clone())
+                            }
+                        },
                         &mod_order_edges,
                     );
                     let entries: Vec<modsmith_core::loadorder::LoadOrderEntry> = ordered
@@ -1936,12 +1943,14 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 position: index + 1,
                                 mod_id: id.clone(),
                                 name: record.name.clone(),
-                                category: modsmith_core::loadorder::category_label(
+                                category: modsmith_core::loadorder::category_label_for_game(
                                     record.category.as_deref(),
+                                    &profile.game,
                                 )
                                 .to_owned(),
-                                rank: modsmith_core::loadorder::category_rank(
+                                rank: modsmith_core::loadorder::category_rank_for_game(
                                     record.category.as_deref(),
+                                    &profile.game,
                                 ),
                             }
                         })

@@ -97,6 +97,9 @@ pub struct CollectionLoadOrderEntry {
     pub enabled: bool,
     #[serde(default, rename = "modId")]
     pub mod_id: Option<String>,
+    /// REDmod folder path from Vortex `data.redmodInfo.relativePath` (if present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redmod_path: Option<String>,
 }
 
 impl CollectionLoadOrderEntry {
@@ -214,6 +217,8 @@ pub struct CollectionInstallReport {
     pub fomod_defaulted: Vec<FomodNotice>,
     pub ini_tweaks_applied: Vec<IniApplied>,
     #[serde(default)]
+    pub ini_tweak_warnings: Vec<String>,
+    #[serde(default)]
     pub mod_rules_applied: Vec<String>,
     #[serde(default)]
     pub mod_rule_conflicts: Vec<String>,
@@ -271,11 +276,20 @@ fn parse_load_order_entries(value: Option<&serde_json::Value>) -> Vec<Collection
                 serde_json::Value::String(text) => text.clone(),
                 other => other.to_string(),
             });
+            let redmod_path = object
+                .get("data")
+                .and_then(|data| data.get("redmodInfo"))
+                .and_then(|info| info.get("relativePath"))
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
             entries.push(CollectionLoadOrderEntry {
                 id: id.to_owned(),
                 name,
                 enabled,
                 mod_id,
+                redmod_path,
             });
         }
     } else if let Some(object) = value.as_object() {
@@ -309,6 +323,7 @@ fn parse_load_order_entries(value: Option<&serde_json::Value>) -> Vec<Collection
                         name,
                         enabled,
                         mod_id: None,
+                        redmod_path: None,
                     },
                 ))
             })
@@ -397,20 +412,15 @@ pub fn resolve_collection_load_orders(
         }
         if game == "cp2077" && id.eq_ignore_ascii_case("cyberpunk2077-archive") {
             push_order("cyberpunk2077-archive".to_owned(), entries);
+        } else if game == "cp2077" && id.eq_ignore_ascii_case("cyberpunk2077-redmod") {
+            push_order("cyberpunk2077-redmod".to_owned(), entries);
         } else {
             let count = entries.len();
             push_order(id.to_owned(), entries);
-            if id.eq_ignore_ascii_case("cyberpunk2077-redmod") {
-                warnings.push(format!(
-                    "collection file load order '{}' ({} entries) is stored but REDmod ordering is not applied automatically; only cyberpunk2077-archive modlist.txt is generated",
-                    id, count
-                ));
-            } else {
-                warnings.push(format!(
-                    "collection file load order '{}' ({} entries) is stored but not applied for game '{}'",
-                    id, count, game
-                ));
-            }
+            warnings.push(format!(
+                "collection file load order '{}' ({} entries) is stored but not applied for game '{}'",
+                id, count, game
+            ));
         }
     }
     let tools = collection_tool_names(&manifest.tools);
@@ -1339,27 +1349,52 @@ pub fn install_collection(
             }
         }
 
-        if !ini_tweaks.is_empty() && profile.game == "fo4" {
-            let prefix = match prefix_override {
-                Some(path) => Some(path.to_path_buf()),
-                None => games::detect_fo4(None)?.and_then(|install| {
-                    install.prefix_dir.map(PathBuf::from)
-                }),
-            };
-            match prefix {
-                Some(prefix) => {
-                    let ini_dir = games::fo4_documents_dir(&prefix);
-                    match ini::apply_tweaks(&ini_dir, &ini_tweaks, false) {
-                        Ok(applied) => report.ini_tweaks_applied = applied,
-                        Err(error) => report
-                            .errors
-                            .push(format!("applying INI tweaks failed: {error}")),
+        if !ini_tweaks.is_empty() {
+            match profile.game.as_str() {
+                "fo4" => {
+                    let prefix = match prefix_override {
+                        Some(path) => Some(path.to_path_buf()),
+                        None => games::detect_fo4(None)?.and_then(|install| {
+                            install.prefix_dir.map(PathBuf::from)
+                        }),
+                    };
+                    match prefix {
+                        Some(prefix) => {
+                            let ini_dir = games::fo4_documents_dir(&prefix);
+                            match ini::apply_tweaks(&ini_dir, &ini_tweaks, false) {
+                                Ok(applied) => report.ini_tweaks_applied = applied,
+                                Err(error) => report
+                                    .errors
+                                    .push(format!("applying INI tweaks failed: {error}")),
+                            }
+                        }
+                        None => report.errors.push(
+                            "INI tweaks not applied: Fallout 4 Proton prefix not found (pass --prefix-path)"
+                                .to_owned(),
+                        ),
                     }
                 }
-                None => report.errors.push(
-                    "INI tweaks not applied: Fallout 4 Proton prefix not found (pass --prefix-path)"
-                        .to_owned(),
-                ),
+                "cp2077" => match games::detect_cp2077(None)? {
+                    Some(install) => {
+                        let root = PathBuf::from(&install.data_dir);
+                        match ini::apply_cp2077_tweaks(&root, &ini_tweaks, false) {
+                            Ok((applied, warnings)) => {
+                                report.ini_tweaks_applied = applied;
+                                report.ini_tweak_warnings.extend(warnings);
+                            }
+                            Err(error) => report
+                                .errors
+                                .push(format!("applying CP2077 INI tweaks failed: {error}")),
+                        }
+                    }
+                    None => report.ini_tweak_warnings.push(
+                        "CP2077 INI tweaks not applied: Cyberpunk 2077 install not found"
+                            .to_owned(),
+                    ),
+                },
+                other => report.ini_tweak_warnings.push(format!(
+                    "INI tweaks not applied for game '{other}' yet"
+                )),
             }
         }
 
@@ -1474,7 +1509,8 @@ mod tests {
                         {"id": "a.archive", "name": "a.archive", "enabled": false, "modId": "mod-a"}
                     ]},
                     {"id": "cyberpunk2077-redmod", "entries": [
-                        {"id": "some-redmod", "name": "some-redmod", "enabled": true}
+                        {"id": "some-vortex-id", "name": "some display", "enabled": true,
+                         "data": {"redmodInfo": {"relativePath": "mods\\SomeRed"}}}
                     ]},
                     {"id": "cyberpunk2077-redmod-empty", "entries": []}
                 ],
@@ -1493,8 +1529,14 @@ mod tests {
         assert!(!archive.entries[1].enabled);
         assert_eq!(tools, vec!["Tool A".to_owned()]);
         let text = warnings.join("\n");
-        assert!(text.contains("cyberpunk2077-redmod"));
+        assert!(!text.contains("not applied automatically"));
         assert!(text.contains("Tool A"));
+        let redmod = orders
+            .iter()
+            .find(|order| order.id == "cyberpunk2077-redmod")
+            .unwrap();
+        assert_eq!(redmod.entries.len(), 1);
+        assert_eq!(redmod.entries[0].redmod_path.as_deref(), Some(r"mods\SomeRed"));
 
         let legacy: CollectionManifest = serde_json::from_str(
             r#"{

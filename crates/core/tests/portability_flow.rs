@@ -92,6 +92,7 @@ fn sample_store(root: &Path) -> (Store, String, String, String) {
                 name: "entry".to_owned(),
                 enabled: true,
                 mod_id: None,
+                redmod_path: None,
             }],
         }],
         load_order_warnings: vec!["demo warning".to_owned()],

@@ -386,7 +386,21 @@ impl Store {
             return Ok(record);
         }
         record.nexus_category = Some(trimmed.to_owned());
-        if record.category.is_none() {
+        let game = record
+            .game
+            .as_deref()
+            .and_then(canonical_game)
+            .or_else(|| {
+                record
+                    .nexus
+                    .as_ref()
+                    .and_then(|nexus| canonical_game(&nexus.game))
+            });
+        if game == Some("cp2077") {
+            // Cyberpunk 2077 uses Nexus Mods category labels as-is; they are
+            // descriptive and must not reorder the profile.
+            record.category = Some(trimmed.to_owned());
+        } else if record.category.is_none() {
             record.category = Some(
                 crate::loadorder::category_from_nexus(trimmed)
                     .unwrap_or(crate::loadorder::UNCATEGORIZED)
@@ -398,7 +412,7 @@ impl Store {
     }
 
     fn backfill_nexus_categories(&self) -> Result<()> {
-        let marker = self.root.join("state").join("mod_categories_v2");
+        let marker = self.root.join("state").join("mod_categories_v3");
         if marker.is_file() {
             return Ok(());
         }
@@ -454,6 +468,21 @@ impl Store {
                     };
                     let record = &mut mods[index];
                     let had_nexus_category = record.nexus_category.is_some();
+                    let game = record
+                        .game
+                        .as_deref()
+                        .and_then(canonical_game)
+                        .or_else(|| {
+                            record
+                                .nexus
+                                .as_ref()
+                                .and_then(|nexus| canonical_game(&nexus.game))
+                        });
+                    if game == Some("cp2077") {
+                        record.nexus_category = Some(category.to_owned());
+                        record.category = Some(category.to_owned());
+                        continue;
+                    }
                     if record.nexus_category.is_none() {
                         record.nexus_category = Some(category.to_owned());
                     }
@@ -1857,6 +1886,28 @@ mod game_scope_tests {
                 "MCM/Settings/FallUIHUD.ini"
             ]
         );
+    }
+
+    #[test]
+    fn nexus_categories_are_verbatim_for_cp2077_and_mapped_for_fo4() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let cp_id = "1111111111111111";
+        let fo_id = "2222222222222222";
+        for (id, game) in [(cp_id, "cp2077"), (fo_id, "fo4")] {
+            std::fs::create_dir_all(store.mods_dir().join(id)).unwrap();
+            let mut record = fake_mod(id);
+            record.game = Some(game.to_owned());
+            write_json_atomic(&store.mod_meta_path(id), &record).unwrap();
+        }
+        let cp = store
+            .set_nexus_category(cp_id, "User Interface")
+            .unwrap();
+        assert_eq!(cp.nexus_category.as_deref(), Some("User Interface"));
+        assert_eq!(cp.category.as_deref(), Some("User Interface"));
+        let fo = store.set_nexus_category(fo_id, "User Interface").unwrap();
+        assert_eq!(fo.nexus_category.as_deref(), Some("User Interface"));
+        assert_eq!(fo.category.as_deref(), Some("UI / HUD"));
     }
 
     #[test]

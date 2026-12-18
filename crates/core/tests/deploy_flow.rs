@@ -1080,18 +1080,21 @@ fn cp2077_collection_archive_load_order_writes_and_restores_modlist() {
                     name: "c.archive".to_owned(),
                     enabled: true,
                     mod_id: None,
+                    redmod_path: None,
                 },
                 modsmith_core::collections::CollectionLoadOrderEntry {
                     id: "b.archive".to_owned(),
                     name: "b.archive".to_owned(),
                     enabled: false,
                     mod_id: None,
+                    redmod_path: None,
                 },
                 modsmith_core::collections::CollectionLoadOrderEntry {
                     id: "missing.archive".to_owned(),
                     name: "missing.archive".to_owned(),
                     enabled: true,
                     mod_id: None,
+                    redmod_path: None,
                 },
             ],
         }],
@@ -1195,4 +1198,126 @@ fn cp2077_without_collection_order_leaves_modlist_alone() {
     )
     .unwrap();
     assert!(!game.join("archive/pc/mod/modlist.txt").exists());
+}
+
+#[test]
+fn cp2077_collection_redmod_order_writes_v2077_modlist_and_restores_on_purge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("store")).unwrap();
+    let game = tmp.path().join("Cyberpunk 2077");
+    std::fs::create_dir_all(game.join("bin/x64")).unwrap();
+    std::fs::write(game.join("bin/x64/Cyberpunk2077.exe"), b"exe").unwrap();
+    let archive = tmp.path().join("redmods.zip");
+    make_zip(
+        &archive,
+        &[
+            ("mods/RedBeta/info.json", b"beta"),
+            ("mods/RedAlpha/info.json", b"alpha"),
+            ("mods/RedCore/info.json", b"core"),
+        ],
+    );
+    let record = store.add_archive(&archive, Some("REDmods")).unwrap().record;
+    store.create_profile("cp", "cp2077").unwrap();
+    store.enable_mod("cp", &record.id).unwrap();
+    let original = game.join("V2077/modlist.txt");
+    std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+    std::fs::write(&original, b"old-redmod").unwrap();
+
+    let state = modsmith_core::collections::CollectionState {
+        profile: "cp".to_owned(),
+        game: "cp2077".to_owned(),
+        domain: "cyberpunk2077".to_owned(),
+        slug: "redmod-test".to_owned(),
+        name: "REDmod Test".to_owned(),
+        revision: 1,
+        revision_id: 1,
+        collection_id: 1,
+        installed_at: 0,
+        manifest: modsmith_core::collections::CollectionManifest::default(),
+        ini_tweaks: Vec::new(),
+        mod_rule_warnings: Vec::new(),
+        mod_rule_conflicts: Vec::new(),
+        plugin_rule_warnings: Vec::new(),
+        mod_order_edges: Vec::new(),
+        file_load_orders: vec![modsmith_core::collections::CollectionFileLoadOrder {
+            id: "cyberpunk2077-redmod".to_owned(),
+            entries: vec![
+                modsmith_core::collections::CollectionLoadOrderEntry {
+                    id: "some-vortex-id".to_owned(),
+                    name: "RedBeta display".to_owned(),
+                    enabled: true,
+                    mod_id: None,
+                    redmod_path: Some(r"mods\RedBeta".to_owned()),
+                },
+                modsmith_core::collections::CollectionLoadOrderEntry {
+                    id: "RedAlpha".to_owned(),
+                    name: "RedAlpha".to_owned(),
+                    enabled: false,
+                    mod_id: None,
+                    redmod_path: Some("mods/RedAlpha".to_owned()),
+                },
+                modsmith_core::collections::CollectionLoadOrderEntry {
+                    id: "MissingRed".to_owned(),
+                    name: "MissingRed".to_owned(),
+                    enabled: true,
+                    mod_id: None,
+                    redmod_path: None,
+                },
+            ],
+        }],
+        load_order_warnings: Vec::new(),
+        collection_tools: Vec::new(),
+    };
+    let state_path = modsmith_core::collections::state_path(&store, "cp");
+    std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let dry = deploy(
+        &store,
+        "cp",
+        DeployOptions {
+            game_path: Some(&game),
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&original).unwrap(), b"old-redmod");
+    let action = dry
+        .generated_files
+        .iter()
+        .find(|file| file.target == "V2077/modlist.txt")
+        .unwrap();
+    assert_eq!(action.action, "write+backup");
+    assert!(dry.load_order_warnings.iter().any(|w| w.contains("REDmod")));
+
+    let report = deploy(
+        &store,
+        "cp",
+        DeployOptions {
+            game_path: Some(&game),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(report.files >= 3);
+    // Listed enabled REDmod first, then unlisted deployed REDmods ASCII;
+    // disabled and missing entries are omitted. Four-way CRLF lines.
+    assert_eq!(
+        std::fs::read(&original).unwrap(),
+        b"RedBeta\r\nRedAlpha\r\nRedCore"
+    );
+    let manifest = load_manifest(&store, "cp").unwrap().unwrap();
+    let backup_rel = manifest
+        .generated_files
+        .iter()
+        .find(|file| file.target == "V2077/modlist.txt")
+        .unwrap()
+        .backup
+        .clone()
+        .unwrap();
+    assert_eq!(std::fs::read(store.root().join(backup_rel)).unwrap(), b"old-redmod");
+
+    purge(&store, "cp", false, true).unwrap();
+    assert_eq!(std::fs::read(&original).unwrap(), b"old-redmod");
+    assert!(!game.join("mods/RedBeta/info.json").exists());
 }

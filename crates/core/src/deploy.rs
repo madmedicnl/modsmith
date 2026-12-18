@@ -420,17 +420,11 @@ struct PlannedGeneratedFile {
     sha256: String,
 }
 
-fn build_cp2077_modlist(
-    profile: &crate::store::Profile,
+fn cp2077_archive_plan(
     desired: &BTreeMap<String, PlannedFile>,
     collection_state: Option<&collections::CollectionState>,
-) -> (Option<PlannedGeneratedFile>, Vec<String>) {
-    let mut warnings: Vec<String> = collection_state
-        .map(|state| state.load_order_warnings.clone())
-        .unwrap_or_default();
-    if profile.game != "cp2077" {
-        return (None, warnings);
-    }
+    warnings: &mut Vec<String>,
+) -> Option<PlannedGeneratedFile> {
     let mod_ships_modlist = desired.values().any(|planned| {
         planned.root == "data" && planned.target.eq_ignore_ascii_case("archive/pc/mod/modlist.txt")
     });
@@ -439,18 +433,16 @@ fn build_cp2077_modlist(
             "archive/pc/mod/modlist.txt is shipped by an enabled mod; generated collection archive order was not written"
                 .to_owned(),
         );
-        return (None, warnings);
+        return None;
     }
-    let Some(order) = collection_state.and_then(|state| {
+    let order = collection_state.and_then(|state| {
         state
             .file_load_orders
             .iter()
             .find(|order| order.id.eq_ignore_ascii_case("cyberpunk2077-archive"))
-    }) else {
-        return (None, warnings);
-    };
+    })?;
     if order.entries.is_empty() {
-        return (None, warnings);
+        return None;
     }
     let mut deployed: BTreeMap<String, String> = BTreeMap::new();
     for planned in desired.values() {
@@ -499,8 +491,6 @@ fn build_cp2077_modlist(
             missing
         ));
     }
-    // Archives added by mods after the collection was authored keep the game's
-    // default order (ASCII alphabetical) after the explicitly listed archives.
     let mut extras: Vec<String> = deployed
         .iter()
         .filter(|(key, _)| !seen.contains(*key))
@@ -509,7 +499,7 @@ fn build_cp2077_modlist(
     extras.sort();
     lines.extend(extras);
     if lines.is_empty() {
-        return (None, warnings);
+        return None;
     }
     let mut content = String::new();
     for line in &lines {
@@ -518,14 +508,146 @@ fn build_cp2077_modlist(
     }
     let bytes = content.into_bytes();
     let sha256 = crate::hash::sha256_bytes(&bytes);
-    (
-        Some(PlannedGeneratedFile {
-            target: "archive/pc/mod/modlist.txt".to_owned(),
-            content: bytes,
-            sha256,
-        }),
-        warnings,
-    )
+    Some(PlannedGeneratedFile {
+        target: "archive/pc/mod/modlist.txt".to_owned(),
+        content: bytes,
+        sha256,
+    })
+}
+
+fn cp2077_redmod_plan(
+    desired: &BTreeMap<String, PlannedFile>,
+    collection_state: Option<&collections::CollectionState>,
+    warnings: &mut Vec<String>,
+) -> Option<PlannedGeneratedFile> {
+    let mod_ships_modlist = desired.values().any(|planned| {
+        planned.root == "data" && planned.target.eq_ignore_ascii_case("V2077/modlist.txt")
+    });
+    if mod_ships_modlist {
+        warnings.push(
+            "V2077/modlist.txt is shipped by an enabled mod; generated collection REDmod order was not written"
+                .to_owned(),
+        );
+        return None;
+    }
+    let mut deployed: BTreeMap<String, String> = BTreeMap::new();
+    for planned in desired.values() {
+        if planned.root != "data" {
+            continue;
+        }
+        let target = planned.target.replace('\\', "/");
+        let lower = target.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("mods/") else {
+            continue;
+        };
+        let Some((folder_lower, _)) = rest.split_once('/') else {
+            continue;
+        };
+        if folder_lower.is_empty() {
+            continue;
+        }
+        let original_folder = target
+            .split('/')
+            .nth(1)
+            .unwrap_or(folder_lower)
+            .to_owned();
+        deployed
+            .entry(folder_lower.to_owned())
+            .or_insert(original_folder);
+    }
+    if deployed.is_empty() {
+        return None;
+    }
+    let order = collection_state.and_then(|state| {
+        state
+            .file_load_orders
+            .iter()
+            .find(|order| order.id.eq_ignore_ascii_case("cyberpunk2077-redmod"))
+    })?;
+    if order.entries.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut missing = 0usize;
+    for entry in &order.entries {
+        if !entry.enabled {
+            continue;
+        }
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(path) = entry.redmod_path.as_deref() {
+            candidates.push(path);
+        }
+        candidates.push(entry.id.as_str());
+        candidates.push(entry.name.as_str());
+        let folder = candidates.into_iter().find_map(|candidate| {
+            let normalized = candidate.trim().replace('\\', "/");
+            let basename = normalized
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(normalized.as_str())
+                .trim();
+            if basename.is_empty() {
+                return None;
+            }
+            deployed.get(&basename.to_ascii_lowercase()).cloned()
+        });
+        let Some(folder) = folder else {
+            missing += 1;
+            continue;
+        };
+        let key = folder.to_ascii_lowercase();
+        if seen.insert(key) {
+            lines.push(folder);
+        }
+    }
+    if missing > 0 {
+        warnings.push(format!(
+            "collection REDmod load order references {} mod folder(s) not deployed in this profile; omitted from V2077/modlist.txt",
+            missing
+        ));
+    }
+    let mut extras: Vec<String> = deployed
+        .iter()
+        .filter(|(key, _)| !seen.contains(*key))
+        .map(|(_, name)| name.clone())
+        .collect();
+    extras.sort();
+    lines.extend(extras);
+    if lines.is_empty() {
+        return None;
+    }
+    // redMod reads the load-order file with Windows (CRLF) line endings.
+    let content = lines.join("\r\n");
+    let bytes = content.into_bytes();
+    let sha256 = crate::hash::sha256_bytes(&bytes);
+    Some(PlannedGeneratedFile {
+        target: "V2077/modlist.txt".to_owned(),
+        content: bytes,
+        sha256,
+    })
+}
+
+fn build_cp2077_generated_files(
+    profile: &crate::store::Profile,
+    desired: &BTreeMap<String, PlannedFile>,
+    collection_state: Option<&collections::CollectionState>,
+) -> (Vec<PlannedGeneratedFile>, Vec<String>) {
+    let mut warnings: Vec<String> = collection_state
+        .map(|state| state.load_order_warnings.clone())
+        .unwrap_or_default();
+    if profile.game != "cp2077" {
+        return (Vec::new(), warnings);
+    }
+    let mut files = Vec::new();
+    if let Some(plan) = cp2077_archive_plan(desired, collection_state, &mut warnings) {
+        files.push(plan);
+    }
+    if let Some(plan) = cp2077_redmod_plan(desired, collection_state, &mut warnings) {
+        files.push(plan);
+    }
+    (files, warnings)
 }
 
 pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Result<OperationReport> {
@@ -604,9 +726,16 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         records.insert(mod_id.clone(), store.load_mod(mod_id)?);
     }
     let mod_order_edges = collections::load_mod_order_edges(store, profile_name)?;
+    let cp2077 = profile.game.eq_ignore_ascii_case("cp2077");
     let ordered_ids = loadorder::sort_mod_ids_with_edges(
         &profile.mods,
-        |id| records.get(id).and_then(|record| record.category.clone()),
+        |id| {
+            if cp2077 {
+                None
+            } else {
+                records.get(id).and_then(|record| record.category.clone())
+            }
+        },
         &mod_order_edges,
     );
     let load_order: Vec<LoadOrderEntry> = ordered_ids
@@ -618,8 +747,15 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
                 position: index + 1,
                 mod_id: id.clone(),
                 name: record.name.clone(),
-                category: loadorder::category_label(record.category.as_deref()).to_owned(),
-                rank: loadorder::category_rank(record.category.as_deref()),
+                category: loadorder::category_label_for_game(
+                    record.category.as_deref(),
+                    &profile.game,
+                )
+                .to_owned(),
+                rank: loadorder::category_rank_for_game(
+                    record.category.as_deref(),
+                    &profile.game,
+                ),
             }
         })
         .collect();
@@ -743,9 +879,8 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     }
 
     let collection_state = collections::load_collection_state(store, profile_name)?;
-    let (planned_modlist, load_order_warnings) =
-        build_cp2077_modlist(&profile, &desired, collection_state.as_ref());
-    let planned_generated: Vec<PlannedGeneratedFile> = planned_modlist.into_iter().collect();
+    let (planned_generated, load_order_warnings) =
+        build_cp2077_generated_files(&profile, &desired, collection_state.as_ref());
     let previous_generated: BTreeMap<String, GeneratedFile> = existing_manifest
         .as_ref()
         .map(|manifest| {

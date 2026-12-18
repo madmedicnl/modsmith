@@ -276,7 +276,7 @@ fn apply_ini_tweaks_for_import(
     let Some(state) = state else {
         return Ok(());
     };
-    if report.game != "fo4" || state.ini_tweaks.is_empty() {
+    if !matches!(report.game.as_str(), "fo4" | "cp2077") || state.ini_tweaks.is_empty() {
         return Ok(());
     }
     if !options.apply_ini_tweaks {
@@ -285,17 +285,35 @@ fn apply_ini_tweaks_for_import(
         );
         return Ok(());
     }
-    let prefix = match options.prefix_path {
-        Some(path) => Some(path.to_path_buf()),
-        None => games::detect_fo4(None)?.and_then(|install| install.prefix_dir.map(PathBuf::from)),
-    };
-    match prefix {
-        Some(prefix) => {
-            let ini_dir = games::fo4_documents_dir(&prefix);
-            report.ini_tweaks_applied = ini::apply_tweaks(&ini_dir, &state.ini_tweaks, false)?;
+    if report.game == "fo4" {
+        let prefix = match options.prefix_path {
+            Some(path) => Some(path.to_path_buf()),
+            None => games::detect_fo4(None)?.and_then(|install| install.prefix_dir.map(PathBuf::from)),
+        };
+        match prefix {
+            Some(prefix) => {
+                let ini_dir = games::fo4_documents_dir(&prefix);
+                report.ini_tweaks_applied = ini::apply_tweaks(&ini_dir, &state.ini_tweaks, false)?;
+            }
+            None => report.warnings.push(
+                "INI tweaks were stored in collection state but not applied: no Fallout 4 Proton prefix detected (pass --prefix-path or configure it in Settings)"
+                    .to_owned(),
+            ),
+        }
+        return Ok(());
+    }
+    match games::detect_cp2077(None)? {
+        Some(install) => {
+            let (applied, tweak_warnings) = ini::apply_cp2077_tweaks(
+                std::path::Path::new(&install.data_dir),
+                &state.ini_tweaks,
+                false,
+            )?;
+            report.ini_tweaks_applied = applied;
+            report.warnings.extend(tweak_warnings);
         }
         None => report.warnings.push(
-            "INI tweaks were stored in collection state but not applied: no Fallout 4 Proton prefix detected (pass --prefix-path or configure it in Settings)"
+            "INI tweaks were stored in collection state but not applied: no Cyberpunk 2077 install detected"
                 .to_owned(),
         ),
     }
@@ -427,6 +445,7 @@ fn finalize_import(
                         name: archive,
                         enabled: true,
                         mod_id: None,
+                        redmod_path: None,
                     });
                 }
             }
@@ -977,8 +996,11 @@ pub fn import_mo2_profile(
         let enabled = sign == '+';
         let mod_dir = available_mods[&actual_name].clone();
         let meta = read_mo2_meta(&mod_dir, game, &category_maps);
-        let (category, category_source, category_alias) =
-            resolve_category_hint(meta.nexus_category_name.as_deref(), &meta.mo2_category_names);
+        let (category, category_source, category_alias) = resolve_category_hint(
+            meta.nexus_category_name.as_deref(),
+            &meta.mo2_category_names,
+            game,
+        );
         let index = candidates.len();
         candidates.push(ManagerModInput {
             source_dir: mod_dir.clone(),
@@ -1224,7 +1246,21 @@ fn read_mo2_meta(mod_dir: &Path, game: &str, maps: &Mo2CategoryMaps) -> Mo2Meta 
 fn resolve_category_hint(
     nexus_category: Option<&str>,
     mo2_categories: &[String],
+    game: &str,
 ) -> (Option<String>, String, String) {
+    if game.eq_ignore_ascii_case("cp2077") {
+        if let Some(name) = nexus_category.map(str::trim).filter(|name| !name.is_empty()) {
+            return (Some(name.to_owned()), "nexus".to_owned(), name.to_owned());
+        }
+        if let Some(name) = mo2_categories
+            .iter()
+            .map(|name| name.trim())
+            .find(|name| !name.is_empty())
+        {
+            return (Some(name.to_owned()), "mo2".to_owned(), name.to_owned());
+        }
+        return (None, "unmapped".to_owned(), String::new());
+    }
     if let Some(name) = nexus_category
         && let Some(category) = crate::loadorder::category_from_nexus(name)
     {
@@ -1424,11 +1460,20 @@ fn parse_vortex_load_order_entries(value: &serde_json::Value) -> Vec<CollectionL
             serde_json::Value::String(text) => text.clone(),
             other => other.to_string(),
         });
+        let redmod_path = obj
+            .get("data")
+            .and_then(|data| data.get("redmodInfo"))
+            .and_then(|info| info.get("relativePath"))
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         entries.push(CollectionLoadOrderEntry {
             id: id.to_owned(),
             name,
             enabled,
             mod_id,
+            redmod_path,
         });
     }
     entries
@@ -1824,7 +1869,7 @@ pub fn import_vortex_profile(
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
         let (category, category_source, category_alias) =
-            resolve_category_hint(category_label.as_deref(), &[]);
+            resolve_category_hint(category_label.as_deref(), &[], game);
         let index = candidates.len();
         candidates.push(ManagerModInput {
             source_dir: mod_dir.clone(),
@@ -1897,6 +1942,11 @@ pub fn import_vortex_profile(
                 if order_id.eq_ignore_ascii_case("cyberpunk2077-archive") {
                     file_load_orders.push(CollectionFileLoadOrder {
                         id: "cyberpunk2077-archive".to_owned(),
+                        entries,
+                    });
+                } else if order_id.eq_ignore_ascii_case("cyberpunk2077-redmod") {
+                    file_load_orders.push(CollectionFileLoadOrder {
+                        id: "cyberpunk2077-redmod".to_owned(),
                         entries,
                     });
                 } else {

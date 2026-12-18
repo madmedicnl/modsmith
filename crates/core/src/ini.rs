@@ -160,6 +160,109 @@ pub fn apply_tweaks(
     Ok(applied)
 }
 
+/// Apply collection INI tweaks to Cyberpunk 2077 configuration files under the
+/// game install root. Targets without path separators resolve to the known
+/// config directories (platform/pc first, then base, r6/config, bin/x64);
+/// targets with a safe relative path are resolved directly under the game root.
+/// Existing files are backed up as `<file>.modsmith.bak`.
+pub fn apply_cp2077_tweaks(
+    game_root: &Path,
+    tweaks: &[IniTweakFile],
+    dry_run: bool,
+) -> Result<(Vec<IniApplied>, Vec<String>)> {
+    use std::collections::BTreeMap;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut grouped: BTreeMap<(PathBuf, String), Vec<IniTweakFile>> = BTreeMap::new();
+    for tweak in tweaks {
+        let normalized = tweak.target_file.trim().replace('\\', "/");
+        let target_path = if normalized.contains('/') {
+            let Some(relative) = crate::archive::safe_relative_path(&normalized) else {
+                warnings.push(format!(
+                    "CP2077 INI tweak '{}' has an unsafe target file '{}'; skipped",
+                    tweak.name, tweak.target_file
+                ));
+                continue;
+            };
+            let candidate = game_root.join(&relative);
+            if candidate.is_file() {
+                Some(candidate)
+            } else {
+                None
+            }
+        } else {
+            resolve_cp2077_config_target(game_root, &normalized)
+        };
+        let Some(path) = target_path else {
+            warnings.push(format!(
+                "CP2077 INI tweak '{}': target config file '{}' not found under the game install; skipped",
+                tweak.name, tweak.target_file
+            ));
+            continue;
+        };
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        grouped
+            .entry((parent, filename.to_owned()))
+            .or_default()
+            .push(IniTweakFile {
+                name: tweak.name.clone(),
+                target_file: filename.to_owned(),
+                content: tweak.content.clone(),
+            });
+    }
+    let mut applied = Vec::new();
+    for ((parent, _filename), files) in grouped {
+        let mut result = apply_tweaks(&parent, &files, dry_run)?;
+        applied.append(&mut result);
+    }
+    Ok((applied, warnings))
+}
+
+fn resolve_cp2077_config_target(game_root: &Path, filename: &str) -> Option<PathBuf> {
+    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+        return None;
+    }
+    for relative in [
+        "engine/config/platform/pc",
+        "engine/config/base",
+        "r6/config",
+        "bin/x64",
+        "engine/config",
+    ] {
+        let candidate = game_root.join(relative).join(filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    // Fall back to a shallow case-insensitive lookup in the config trees.
+    for relative in ["engine/config", "r6/config"] {
+        let root = game_root.join(relative);
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(&root)
+            .max_depth(5)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(filename))
+            {
+                return Some(entry.path().to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,4 +312,42 @@ mod tests {
         let dry = apply_tweaks(dir.path(), &tweaks, true).unwrap();
         assert!(dry[0].backup_path.is_none());
     }
+    #[test]
+    fn cp2077_tweaks_target_platform_config_and_report_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = dir.path().join("engine/config/platform/pc");
+        let base = dir.path().join("engine/config/base");
+        std::fs::create_dir_all(&platform).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            platform.join("rendering.ini"),
+            b"[Rendering]\nOldValue=1\n",
+        )
+        .unwrap();
+        std::fs::write(base.join("rendering.ini"), b"[Rendering]\nBaseOnly=1\n").unwrap();
+        let tweaks = vec![
+            IniTweakFile {
+                name: "Test Tweak".to_owned(),
+                target_file: "rendering.ini".to_owned(),
+                content: "[Rendering]\nOldValue=2\nNewValue=3\n".to_owned(),
+            },
+            IniTweakFile {
+                name: "Missing Tweak".to_owned(),
+                target_file: "does_not_exist.ini".to_owned(),
+                content: "[General]\nX=1\n".to_owned(),
+            },
+        ];
+        let (applied, warnings) = apply_cp2077_tweaks(dir.path(), &tweaks, false).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].ini_path.contains("platform/pc/rendering.ini"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("does_not_exist.ini"));
+        let platform_text = std::fs::read_to_string(platform.join("rendering.ini")).unwrap();
+        assert!(platform_text.contains("OldValue=2"));
+        assert!(platform_text.contains("NewValue=3"));
+        assert!(platform.join("rendering.ini.modsmith.bak").is_file());
+        let base_text = std::fs::read_to_string(base.join("rendering.ini")).unwrap();
+        assert_eq!(base_text, "[Rendering]\nBaseOnly=1\n");
+    }
+
 }
