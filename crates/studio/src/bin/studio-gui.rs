@@ -2358,6 +2358,94 @@ impl<'a> UiBuilder<'a> {
         }
     }
 
+    fn char_advance(&self, ch: char, scale: f32) -> f32 {
+        let size_px = (scale * self.font_scale * 12.0).max(6.0);
+        let factor = size_px / BASE_PX;
+        self.font
+            .glyph(ch)
+            .map(|glyph| glyph.advance * factor)
+            .unwrap_or(0.0)
+    }
+
+    fn text_width(&self, text: &str, scale: f32) -> f32 {
+        text.chars().map(|ch| self.char_advance(ch, scale)).sum()
+    }
+
+    /// Fit text to a pixel width, appending `...` when truncated.
+    fn fit_text(&self, text: &str, max_width: f32, scale: f32) -> String {
+        if self.text_width(text, scale) <= max_width {
+            return text.to_owned();
+        }
+        let suffix = "...";
+        let suffix_width = self.text_width(suffix, scale);
+        let mut out = String::new();
+        let mut width = 0.0;
+        for ch in text.chars() {
+            let advance = self.char_advance(ch, scale);
+            if width + advance + suffix_width > max_width {
+                break;
+            }
+            out.push(ch);
+            width += advance;
+        }
+        out.push_str(suffix);
+        out
+    }
+
+    /// Wrap a line to a pixel width at word boundaries (hard-break long words),
+    /// preserving the leading indentation and indenting continuation lines.
+    fn wrap_text(&self, text: &str, max_width: f32, scale: f32) -> Vec<String> {
+        if text.is_empty() {
+            return vec![String::new()];
+        }
+        let leading = text.chars().take_while(|ch| *ch == ' ').count();
+        let content: Vec<char> = text.chars().skip(leading).collect();
+        if content.is_empty() {
+            return vec![text.to_owned()];
+        }
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let mut first = true;
+        while start < content.len() {
+            let indent = if first {
+                leading
+            } else {
+                (leading + 2).min(24)
+            };
+            let prefix = " ".repeat(indent);
+            let prefix_width = self.text_width(&prefix, scale);
+            let available = (max_width - prefix_width).max(24.0);
+            let mut end = start;
+            let mut width = 0.0;
+            while end < content.len() {
+                let advance = self.char_advance(content[end], scale);
+                if width + advance > available && end > start {
+                    break;
+                }
+                width += advance;
+                end += 1;
+            }
+            if end < content.len()
+                && let Some(split) = (start..end).rev().find(|&i| content[i].is_whitespace())
+                && split > start
+            {
+                end = split;
+            }
+            let mut trimmed_end = end;
+            while trimmed_end > start && content[trimmed_end - 1].is_whitespace() {
+                trimmed_end -= 1;
+            }
+            let segment: String = content[start..trimmed_end].iter().collect();
+            out.push(format!("{prefix}{segment}"));
+            start = end;
+            while start < content.len() && content[start].is_whitespace() {
+                start += 1;
+            }
+            first = false;
+        }
+        out
+    }
+
     /// Draw text; `scale` is converted to a pixel size (1.4 ~ 17 px).
     fn text(&mut self, text: &str, x: f32, y: f32, scale: f32, color: [f32; 3], screen: (f32, f32)) {
         let size_px = (scale * self.font_scale * 12.0).max(6.0);
@@ -13161,20 +13249,25 @@ impl App {
         ui.rect(0.0, MENU_HEIGHT - 1.0, state.width, 1.0, [0.22, 0.26, 0.32], screen);
         self.draw_topbar(&mut ui, state, screen, "RMB: hide layers", "RMB: layers");
         let dirty_mark = if self.edit_dirty { " *" } else { "" };
-        let project_title = format!(
-            "{}{}  |  {}",
-            self.session.set().name,
-            dirty_mark,
-            self.project_dir.display()
+        let outfit_title = ui.fit_text(
+            &format!("{}{}", self.session.set().name, dirty_mark),
+            (state.width - self.studio_sidebar_width() - 48.0).max(80.0),
+            1.45,
         );
-        let title_chars = (((state.width - WORKSPACE_TITLE_X - 185.0) / 8.4).floor() as usize).max(18);
-        let shown_title: String = project_title.chars().take(title_chars).collect();
+        let outfit_width = ui.text_width(&outfit_title, 1.45);
+        let outfit_x = (self.studio_sidebar_width()
+            + (state.width - self.studio_sidebar_width() - outfit_width) * 0.5)
+            .max(self.studio_sidebar_width() + 12.0);
         ui.text(
-            &shown_title,
-            WORKSPACE_TITLE_X,
-            6.0,
-            1.2,
-            [0.72, 0.78, 0.84],
+            &outfit_title,
+            outfit_x,
+            TITLE_Y,
+            1.45,
+            if self.edit_dirty {
+                [1.0, 0.88, 0.62]
+            } else {
+                [0.93, 0.96, 0.98]
+            },
             screen,
         );
         let sidebar_expanded = self.studio_sidebar_expanded();
@@ -13182,13 +13275,12 @@ impl App {
         if self.mode == Mode::Edit {
             let shapes = &self.session.set().shapes;
             let title = format!(
-                "EDIT {}  {}  {}/{}",
+                "EDIT {}  {}/{}",
                 self.edit_tool.label(),
-                self.edit_shape,
                 self.selected_shape_index().map(|i| i + 1).unwrap_or(0),
                 shapes.len()
             );
-            ui.text(&title, 10.0, TITLE_Y, 1.5, [0.95, 0.95, 0.95], screen);
+            ui.text(&title, 10.0, TITLE_Y, 1.4, [0.95, 0.95, 0.95], screen);
             let sub = if matches!(self.edit_tool, EditTool::Brush | EditTool::Lasso) {
                 format!(
                     "SEL {}  RAD {:.0} [ ]  A ALL  C CLEAR",
@@ -13260,9 +13352,8 @@ impl App {
             }
         } else if self.mode == Mode::Weights {
             let bone_count = self.editor.as_ref().map(|e| e.bones().len()).unwrap_or(0);
-            let shape = self.editor.as_ref().map(|e| e.shape_name()).unwrap_or("-");
-            let title = format!("WEIGHTS {}  {}/{}", shape, self.paint_bone + 1, bone_count);
-            ui.text(&title, 10.0, TITLE_Y, 1.5, [0.95, 0.95, 0.95], screen);
+            let title = format!("WEIGHTS  {}/{}", self.paint_bone + 1, bone_count);
+            ui.text(&title, 10.0, TITLE_Y, 1.4, [0.95, 0.95, 0.95], screen);
             let sub = format!(
                 "MODE {}  STR {:.2}  RAD {:.0}  ARROWS/[] ADJ  M MODE  S SAVE  TAB",
                 self.paint_mode, self.brush_strength, self.brush_radius
@@ -13291,11 +13382,7 @@ impl App {
         } else if count == 0 {
             let empty_outfit = self.session.set().shapes.is_empty();
             if empty_outfit {
-                let title: String = format!("EMPTY OUTFIT  {}", self.session.set().name)
-                    .chars()
-                    .take(26)
-                    .collect();
-                ui.text(&title, 10.0, TITLE_Y, 1.3, [0.95, 0.95, 0.95], screen);
+                ui.text("EMPTY OUTFIT", 10.0, TITLE_Y, 1.4, [0.95, 0.95, 0.95], screen);
                 ui.text(
                     "EMPTY - File > Import Clothing... (Ctrl+I)",
                     10.0,
@@ -13309,7 +13396,7 @@ impl App {
                     "File > Import Clothing... adds a piece",
                     "or paste a .nif path in the import dialog",
                     "TAB: Edit mode once a piece is imported",
-                    "F1: controls/help",
+                    "F1: help",
                 ];
                 for (index, line) in hint_lines.iter().enumerate() {
                     let text: String = line.chars().take(44).collect();
@@ -13323,11 +13410,7 @@ impl App {
                     );
                 }
             } else {
-                let title: String = format!("STATIC OUTFIT  {}", self.session.set().name)
-                    .chars()
-                    .take(28)
-                    .collect();
-                ui.text(&title, 10.0, TITLE_Y, 1.3, [0.95, 0.95, 0.95], screen);
+                ui.text("STATIC OUTFIT", 10.0, TITLE_Y, 1.4, [0.95, 0.95, 0.95], screen);
                 ui.text(
                     "STATIC - no sliders; TAB: Edit  F1: help",
                     10.0,
@@ -13355,23 +13438,18 @@ impl App {
                 }
             }
         } else {
-            let title = format!(
-                "SLIDER MODE  {}  {}/{}",
-                self.session.set().name,
-                self.selected + 1,
-                count
-            );
-            ui.text(&title, 10.0, TITLE_Y, 1.5, [0.95, 0.95, 0.95], screen);
+            let title = format!("SLIDER MODE  {}/{}", self.selected + 1, count);
+            ui.text(&title, 10.0, TITLE_Y, 1.45, [0.95, 0.95, 0.95], screen);
             let variant = if self.session.set().gen_weights {
                 if self.small_mode { " SMALL" } else { " BIG" }
             } else {
                 ""
             };
             let sub = format!(
-                "VALUE {:.0}%{}  UP/DN SELECT  LT/RT OR DRAG TRACK  TAB EDIT  R RESET  P PRESET",
+                "VALUE {:.0}%{}  UP/DN  DRAG TRACK  TAB EDIT  R RESET",
                 self.current_value(self.selected), variant
             );
-            ui.text(&sub, 10.0, SUBTITLE_Y, 1.2, [0.65, 0.72, 0.78], screen);
+            ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.65, 0.72, 0.78], screen);
             let (px, py, pw, ph) = self.studio_preset_button_rect();
             let hovered = self.studio_preset_button_hit(self.cursor.x as f32, self.cursor.y as f32);
             ui.rect(
@@ -13385,7 +13463,8 @@ impl App {
             ui.rect(px, py, 2.0, ph, [0.35, 0.58, 0.74], screen);
             let hint = "P next  L load";
             let hint_scale = 0.88;
-            let hint_x = px + pw - 7.0 - hint.chars().count() as f32 * 5.8 * hint_scale;
+            let hint_width = ui.text_width(hint, hint_scale);
+            let hint_x = px + pw - 7.0 - hint_width;
             ui.text(hint, hint_x, py + 4.0, hint_scale, [0.68, 0.80, 0.90], screen);
             let preset_raw = match self.preset_index.and_then(|index| {
                 self.presets
@@ -13407,15 +13486,7 @@ impl App {
                 }
             };
             let label_width = (hint_x - 8.0 - (px + 8.0)).max(40.0);
-            let max_chars = ((label_width / (5.8 * 0.92)).floor() as usize).max(8);
-            let mut preset_label: String = preset_raw.chars().take(max_chars).collect();
-            if preset_raw.chars().count() > max_chars && max_chars > 3 {
-                preset_label = preset_raw
-                    .chars()
-                    .take(max_chars - 3)
-                    .collect::<String>()
-                    + "...";
-            }
+            let preset_label = ui.fit_text(&preset_raw, label_width, 0.92);
             ui.text(
                 &preset_label,
                 px + 8.0,
@@ -13465,7 +13536,7 @@ impl App {
         let footer = if !self.status.is_empty() {
             self.status.clone()
         } else {
-            "F1: CONTROLS / HELP     TAB: MODE     ESC: QUIT".to_owned()
+            "F1: HELP     TAB: MODE     ESC: QUIT".to_owned()
         };
         let show_batch_button = self.workspace == Workspace::Studio && self.mode == Mode::Sliders;
         let footer_width = if show_batch_button {
@@ -14033,52 +14104,88 @@ impl App {
         }
         if self.controls_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
-            let width = (state.width - 70.0)
-                .clamp(460.0, 900.0)
-                .min((state.width - 12.0).max(280.0));
-            let height = (state.height - 60.0)
-                .clamp(320.0, 680.0)
-                .min((state.height - 12.0).max(220.0));
+            let width = (state.width - 60.0)
+                .clamp(520.0, 1180.0)
+                .min((state.width - 12.0).max(300.0));
+            let height = (state.height - 50.0)
+                .clamp(420.0, 760.0)
+                .min((state.height - 12.0).max(240.0));
             let x = (state.width - width) * 0.5;
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            let title_chars = (((width - 32.0) / (1.35 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(12);
-            let title: String = "Controls / Help  (F1 or Esc closes, Up/Down/PgUp/PgDn/wheel scrolls)"
-                .chars()
-                .take(title_chars)
+            let title = ui.fit_text("Controls / Help", width - 84.0, 2.0);
+            ui.text(&title, x + 20.0, y + 12.0, 2.0, [0.97, 0.98, 1.0], screen);
+            let subtitle = ui.fit_text(
+                "F1 or Esc closes  |  Up/Down, PgUp/PgDn or mouse wheel scrolls",
+                width - 36.0,
+                0.95,
+            );
+            ui.text(
+                &subtitle,
+                x + 20.0,
+                y + 48.0,
+                0.95,
+                [0.66, 0.74, 0.82],
+                screen,
+            );
+            ui.rect(x + 18.0, y + 68.0, width - 36.0, 1.0, [0.24, 0.29, 0.36], screen);
+            let body_scale = 1.06;
+            let header_scale = 1.28;
+            let wrapped: Vec<String> = self
+                .controls_lines()
+                .iter()
+                .flat_map(|line| ui.wrap_text(line, width - 48.0, body_scale))
                 .collect();
-            ui.text(&title, x + 16.0, y + 12.0, 1.35, [0.96, 0.96, 0.96], screen);
-            let lines = self.controls_lines();
-            let row_height = 21.0f32;
-            let max_rows = ((height - 70.0) / row_height).floor().max(1.0) as usize;
-            let max_scroll = lines.len().saturating_sub(max_rows);
+            let row_height = 24.5_f32;
+            let content_top = y + 78.0;
+            let max_rows = ((height - 78.0 - 36.0) / row_height).floor().max(1.0) as usize;
+            let max_scroll = wrapped.len().saturating_sub(max_rows);
             let scroll = self.controls_scroll.min(max_scroll);
             for row in 0..max_rows {
                 let index = scroll + row;
-                let Some(line) = lines.get(index) else {
+                let Some(line) = wrapped.get(index) else {
                     break;
                 };
-                let row_y = y + 46.0 + row as f32 * row_height;
-                let color = if line.chars().all(|ch| ch.is_ascii_uppercase() || ch == ' ' || ch == '/') && !line.is_empty() {
-                    [1.0, 0.88, 0.62]
+                let row_y = content_top + row as f32 * row_height;
+                let trimmed = line.trim();
+                let is_header = !trimmed.is_empty()
+                    && trimmed
+                        .chars()
+                        .all(|ch| ch.is_ascii_uppercase() || ch == ' ' || ch == '/');
+                if is_header {
+                    ui.text(
+                        line,
+                        x + 20.0,
+                        row_y,
+                        header_scale,
+                        [1.0, 0.86, 0.55],
+                        screen,
+                    );
                 } else {
-                    [0.82, 0.87, 0.92]
-                };
-                let line_chars = (((width - 40.0) / (1.0 * DIALOG_FONT_SCALE * 6.3)).floor()
-                    as usize)
-                    .max(20);
-                let short: String = line.chars().take(line_chars).collect();
-                ui.text(&short, x + 16.0, row_y, 1.0, color, screen);
+                    ui.text(
+                        line,
+                        x + 20.0,
+                        row_y,
+                        body_scale,
+                        [0.86, 0.90, 0.95],
+                        screen,
+                    );
+                }
             }
+            let range = format!(
+                "{}-{} / {}",
+                scroll + 1,
+                (scroll + max_rows).min(wrapped.len()),
+                wrapped.len()
+            );
+            let range_width = ui.text_width(&range, 0.95);
             ui.text(
-                &format!("{}-{} / {}", scroll + 1, (scroll + max_rows).min(lines.len()), lines.len()),
-                x + width - 130.0,
-                y + height - 18.0,
-                0.9,
-                [0.52, 0.60, 0.68],
+                &range,
+                x + width - 20.0 - range_width,
+                y + height - 25.0,
+                0.95,
+                [0.60, 0.68, 0.76],
                 screen,
             );
         }
@@ -14946,12 +15053,12 @@ impl App {
             return Some(centered(w, h));
         }
         if self.controls_open {
-            let w = (width - 70.0)
-                .clamp(460.0, 900.0)
-                .min((width - 12.0).max(280.0));
-            let h = (height - 60.0)
-                .clamp(320.0, 680.0)
-                .min((height - 12.0).max(220.0));
+            let w = (width - 60.0)
+                .clamp(520.0, 1180.0)
+                .min((width - 12.0).max(300.0));
+            let h = (height - 50.0)
+                .clamp(420.0, 760.0)
+                .min((height - 12.0).max(240.0));
             return Some(centered(w, h));
         }
         if self.batch_dialog.is_some() {
@@ -18664,6 +18771,24 @@ mod tests {
             &[("Demo Width", 40.0), ("Demo Lift", 30.0), ("Demo Body Depth", 25.0)],
         )];
         assert_eq!(choose_mannequin_preset(&demo, &demo_presets, Some("Demo Preset"), None), None);
+    }
+
+    #[test]
+    fn help_text_wraps_and_fits_dialog_width() {
+        let font = FontAtlas::load_default();
+        let ui = UiBuilder::new(&font);
+        let line = "  File > Load Preset... (Ctrl+L or [L], or click the PRESET bar in the slider sidebar): pick/filter a preset; on an empty/static mannequin it sets the game/body";
+        let wrapped = ui.wrap_text(line, 420.0, 1.1);
+        assert!(wrapped.len() > 1);
+        for row in &wrapped {
+            assert!(
+                ui.text_width(row, 1.1) <= 421.0,
+                "wrapped row exceeds width: {row:?}"
+            );
+        }
+        let fitted = ui.fit_text("CBBE Vanilla - Vault 111 Suit with a very long outfit name", 180.0, 1.0);
+        assert!(fitted.ends_with("..."));
+        assert!(ui.text_width(&fitted, 1.0) <= 181.0);
     }
 
     #[test]
