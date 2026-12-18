@@ -62,8 +62,10 @@ const LAYER_ROW_HEIGHT: f32 = 20.0;
 const LAYERS_HEADER_HEIGHT: f32 = 26.0;
 const LIST_TOP: f32 = 92.0;
 const EDIT_TOOLS_Y: f32 = 78.0;
-const EDIT_TOOL_HEIGHT: f32 = 22.0;
-const EDIT_LIST_TOP: f32 = 106.0;
+const EDIT_TOOL_HEIGHT: f32 = 24.0;
+const EDIT_TOOL_GAP: f32 = 3.0;
+const EDIT_TOOL_COLS: usize = 6;
+const EDIT_LIST_TOP: f32 = 134.0;
 const TITLE_Y: f32 = 34.0;
 const SUBTITLE_Y: f32 = 58.0;
 const TRACK_LEFT: f32 = 205.0;
@@ -1370,6 +1372,74 @@ fn import_layout(state_width: f32, state_height: f32) -> ImportLayout {
         import,
         cancel,
     }
+}
+
+#[derive(Clone)]
+struct SetEntry {
+    name: String,
+    folder: String,
+    shapes: usize,
+    is_body: bool,
+}
+
+struct SetDialog {
+    entries: Vec<SetEntry>,
+    order: Vec<usize>,
+    filtered: Vec<usize>,
+    selected: usize,
+    scroll: usize,
+    filter: String,
+    message: String,
+}
+
+fn set_is_body(name: &str, folder: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let folder = folder.to_ascii_lowercase();
+    name.contains("body")
+        || name.contains("nevernude")
+        || name.contains("nude")
+        || folder == "cbbe"
+}
+
+fn refresh_set_filter(dialog: &mut SetDialog) {
+    let query = dialog.filter.trim().to_ascii_lowercase();
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    let previous = dialog
+        .filtered
+        .get(dialog.selected)
+        .and_then(|index| dialog.entries.get(*index))
+        .map(|entry| entry.name.clone());
+    dialog.filtered = dialog
+        .order
+        .iter()
+        .copied()
+        .filter(|index| {
+            let Some(entry) = dialog.entries.get(*index) else {
+                return false;
+            };
+            let haystack = format!(
+                "{} {} {}",
+                entry.name,
+                entry.folder,
+                if entry.is_body { "body" } else { "outfit" }
+            )
+            .to_ascii_lowercase();
+            terms.iter().all(|term| haystack.contains(term))
+        })
+        .collect();
+    if let Some(previous) = previous
+        && let Some(position) = dialog.filtered.iter().position(|index| {
+            dialog
+                .entries
+                .get(*index)
+                .is_some_and(|entry| entry.name.eq_ignore_ascii_case(&previous))
+        })
+    {
+        dialog.selected = position;
+    } else {
+        dialog.selected = dialog.selected.min(dialog.filtered.len().saturating_sub(1));
+    }
+    dialog.scroll = 0;
 }
 
 struct PresetDialog {
@@ -3397,6 +3467,7 @@ struct App {
     fomod_dialog: Option<FomodDialog>,
     import_dialog: Option<ImportDialog>,
     preset_dialog: Option<PresetDialog>,
+    set_dialog: Option<SetDialog>,
     nexus_dialog: Option<NexusDownloadDialog>,
     nexus_busy: bool,
     nexus_result: std::sync::Arc<Mutex<Option<Result<NexusUiResult, String>>>>,
@@ -3827,6 +3898,8 @@ impl App {
             "    unpinned collapses to a thin left bar — hover the left edge to peek (default pinned).".to_owned(),
             String::new(),
             "SLIDERS MODE".to_owned(),
+            "  Workflow: Load Body / Set... (top bar) -> adjust body sliders -> BATCH BUILD... (bottom-right) -> S saves preset -> Esc quits".to_owned(),
+            "  LOAD BODY / SET... lists body sets first (CBBE Body, CBBE Body Physics, ...), then outfits; type to filter, Enter loads".to_owned(),
             "  Up/Down select slider, Left/Right adjust value, click/drag the track".to_owned(),
             "  Wheel in 3D view: zoom; wheel over left panel: scroll slider list".to_owned(),
             "  BATCH BUILD... (bottom-right) or Ctrl+Shift+B builds all/filtered sets with the current Studio slider values;".to_owned(),
@@ -9216,6 +9289,142 @@ impl App {
         self.session.slider_count() > 0
     }
 
+    fn open_set_dialog(&mut self) {
+        self.workspace = Workspace::Studio;
+        self.menu_open = false;
+        self.settings_open = false;
+        let sets = match slider::load_slider_sets(&self.project_dir) {
+            Ok(sets) => sets,
+            Err(error) => {
+                self.status = format!("load body/set failed: {error}");
+                return;
+            }
+        };
+        let mut entries: Vec<SetEntry> = sets
+            .values()
+            .map(|set| SetEntry {
+                name: set.name.clone(),
+                folder: set.data_folder.clone(),
+                shapes: set.shapes.len(),
+                is_body: set_is_body(&set.name, &set.data_folder),
+            })
+            .collect();
+        entries.sort_by_key(|entry| (!entry.is_body, entry.name.to_ascii_lowercase()));
+        let order: Vec<usize> = (0..entries.len()).collect();
+        let current = self.session.set().name.clone();
+        // Open at the top so body sets are immediately visible. Only preselect
+        // the current set when it is already a body set; when the user is on an
+        // outfit, preselect the first body set instead of scrolling past them.
+        let selected = entries
+            .iter()
+            .position(|entry| entry.is_body && entry.name.eq_ignore_ascii_case(&current))
+            .unwrap_or(0);
+        let scroll = 0;
+        let message = if entries.is_empty() {
+            format!(
+                "no slider sets found in {}",
+                self.project_dir.display()
+            )
+        } else {
+            String::new()
+        };
+        let filtered = order.clone();
+        self.set_dialog = Some(SetDialog {
+            entries,
+            order,
+            filtered,
+            selected,
+            scroll,
+            filter: String::new(),
+            message,
+        });
+        self.status =
+            "load body/set: Up/Down select, type to filter, Enter loads, Esc cancels".to_owned();
+    }
+
+    fn move_set_selection(&mut self, state: &WindowState, delta: i32) {
+        let layout = preset_layout(state.width, state.height);
+        let Some(dialog) = self.set_dialog.as_mut() else {
+            return;
+        };
+        if dialog.filtered.is_empty() {
+            return;
+        }
+        let last = dialog.filtered.len() - 1;
+        dialog.selected = if delta.is_negative() {
+            dialog.selected.saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            (dialog.selected + delta as usize).min(last)
+        };
+        let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
+        if dialog.selected < dialog.scroll {
+            dialog.scroll = dialog.selected;
+        }
+        if dialog.selected >= dialog.scroll + layout.max_rows {
+            dialog.scroll = dialog.selected + 1 - layout.max_rows;
+        }
+        dialog.scroll = dialog.scroll.min(max_scroll);
+    }
+
+    fn load_selected_set(&mut self, state: &mut WindowState) {
+        let Some(dialog) = self.set_dialog.as_ref() else {
+            return;
+        };
+        let Some(index) = dialog.filtered.get(dialog.selected).copied() else {
+            if let Some(dialog) = self.set_dialog.as_mut() {
+                dialog.message = "no slider set selected".to_owned();
+            }
+            return;
+        };
+        let Some(entry) = dialog.entries.get(index).cloned() else {
+            return;
+        };
+        let dir = self.project_dir.clone();
+        self.open_project(state, dir, Some(&entry.name));
+        if self.status.starts_with("opened ") {
+            self.set_dialog = None;
+            self.status = format!(
+                "loaded {} '{}' ({} shape(s)) -- adjust sliders, BATCH BUILD... builds outfits, S saves preset",
+                if entry.is_body { "body" } else { "set" },
+                entry.name,
+                entry.shapes
+            );
+        } else if let Some(dialog) = self.set_dialog.as_mut() {
+            dialog.message = self.status.clone();
+        }
+    }
+
+    fn handle_set_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
+        let layout = preset_layout(state.width, state.height);
+        if hit_rect(x, y, layout.load) {
+            self.load_selected_set(state);
+            return;
+        }
+        if hit_rect(x, y, layout.cancel) {
+            self.set_dialog = None;
+            self.status = "load body/set cancelled".to_owned();
+            return;
+        }
+        if x < layout.x
+            || x > layout.x + layout.width
+            || y < layout.list_top
+            || y > layout.list_top + layout.max_rows as f32 * layout.row_height
+        {
+            return;
+        }
+        let Some(dialog) = self.set_dialog.as_mut() else {
+            return;
+        };
+        let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
+        let start = dialog.scroll.min(max_scroll);
+        let row = ((y - layout.list_top) / layout.row_height).floor() as usize;
+        let position = start + row;
+        if row < layout.max_rows && position < dialog.filtered.len() {
+            dialog.selected = position;
+            dialog.message.clear();
+        }
+    }
+
     fn open_preset_dialog(&mut self) {
         self.workspace = Workspace::Studio;
         self.menu_open = false;
@@ -10325,6 +10534,7 @@ impl App {
         self.mannequin_textures = new_mannequin_textures;
         self.editor = editor;
         self.paint_bone = 0;
+        self.preset_index = None;
         self.selected = 0;
         self.scroll = 0;
         self.edit_shape = paint_shape;
@@ -10445,6 +10655,19 @@ impl App {
         }
         let (px, py, pw, ph) = self.studio_preset_button_rect();
         (px..=px + pw).contains(&x) && (py..=py + ph).contains(&y)
+    }
+
+    /// Top-bar "LOAD BODY / SET..." button in Studio.
+    fn studio_load_body_button_rect(&self) -> (f32, f32, f32, f32) {
+        (316.0, 3.0, 176.0, MENU_HEIGHT - 6.0)
+    }
+
+    fn studio_load_body_button_hit(&self, x: f32, y: f32) -> bool {
+        if self.workspace != Workspace::Studio {
+            return false;
+        }
+        let (bx, by, bw, bh) = self.studio_load_body_button_rect();
+        (bx..=bx + bw).contains(&x) && (by..=by + bh).contains(&y)
     }
 
     /// Bottom-right Batch Build button shown in Sliders mode.
@@ -13248,6 +13471,20 @@ impl App {
         ui.rect(0.0, 0.0, state.width, MENU_HEIGHT, [0.075, 0.085, 0.11], screen);
         ui.rect(0.0, MENU_HEIGHT - 1.0, state.width, 1.0, [0.22, 0.26, 0.32], screen);
         self.draw_topbar(&mut ui, state, screen, "RMB: hide layers", "RMB: layers");
+        if self.workspace == Workspace::Studio {
+            let (bx, by, bw, bh) = self.studio_load_body_button_rect();
+            let hovered = self.studio_load_body_button_hit(self.cursor.x as f32, self.cursor.y as f32);
+            ui.rect(
+                bx,
+                by,
+                bw,
+                bh,
+                if hovered { [0.20, 0.34, 0.46] } else { [0.14, 0.24, 0.34] },
+                screen,
+            );
+            let label = ui.fit_text("LOAD BODY / SET...", bw - 16.0, 1.0);
+            ui.text(&label, bx + 8.0, by + 5.0, 1.0, [0.86, 0.95, 1.0], screen);
+        }
         let dirty_mark = if self.edit_dirty { " *" } else { "" };
         let outfit_title = ui.fit_text(
             &format!("{}{}", self.session.set().name, dirty_mark),
@@ -13295,38 +13532,47 @@ impl App {
             };
             ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.95, 0.72, 0.58], screen);
             let tools = [
-                (Some(EditTool::Select), "SEL"),
-                (Some(EditTool::Move), "MOV"),
-                (Some(EditTool::Inflate), "INF"),
-                (Some(EditTool::Deflate), "DEF"),
-                (Some(EditTool::Smooth), "SMO"),
-                (Some(EditTool::Lasso), "LAS"),
-                (Some(EditTool::Brush), "BRU"),
-                (Some(EditTool::Flatten), "FLT"),
-                (Some(EditTool::Pinch), "PIN"),
-                (None, "DEL"),
-                (None, "CONF"),
+                (Some(EditTool::Select), "SELECT"),
+                (Some(EditTool::Move), "MOVE"),
+                (Some(EditTool::Inflate), "INFLATE"),
+                (Some(EditTool::Deflate), "DEFLATE"),
+                (Some(EditTool::Smooth), "SMOOTH"),
+                (Some(EditTool::Lasso), "LASSO"),
+                (Some(EditTool::Brush), "BRUSH"),
+                (Some(EditTool::Flatten), "FLATTEN"),
+                (Some(EditTool::Pinch), "PINCH"),
+                (None, "DELETE"),
+                (None, "CONFORM"),
             ];
             let pad = 4.0f32;
             let gap = 3.0f32;
-            let button_width = (STUDIO_SIDEBAR_WIDTH - pad * 2.0 - gap * 10.0) / 11.0;
+            let button_width = (STUDIO_SIDEBAR_WIDTH
+                - pad * 2.0
+                - gap * (EDIT_TOOL_COLS as f32 - 1.0))
+                / EDIT_TOOL_COLS as f32;
             for (index, (tool, label)) in tools.iter().enumerate() {
-                let x = pad + index as f32 * (button_width + gap);
+                let row = index / EDIT_TOOL_COLS;
+                let col = index % EDIT_TOOL_COLS;
+                let x = pad + col as f32 * (button_width + gap);
+                let y = EDIT_TOOLS_Y + row as f32 * (EDIT_TOOL_HEIGHT + EDIT_TOOL_GAP);
                 let active = tool.is_some_and(|tool| self.edit_tool == tool);
                 ui.rect(
                     x,
-                    EDIT_TOOLS_Y,
+                    y,
                     button_width,
                     EDIT_TOOL_HEIGHT,
                     if active { [0.24, 0.34, 0.42] } else { [0.12, 0.14, 0.18] },
                     screen,
                 );
+                let scale = 0.86;
+                let text = ui.fit_text(label, button_width - 4.0, scale);
+                let text_width = ui.text_width(&text, scale);
                 ui.text(
-                    label,
-                    x + 2.0,
-                    EDIT_TOOLS_Y + 5.5,
-                    0.66,
-                    if active { [1.0, 0.95, 0.75] } else { [0.75, 0.80, 0.85] },
+                    &text,
+                    x + ((button_width - text_width) * 0.5).max(2.0),
+                    y + 6.0,
+                    scale,
+                    if active { [1.0, 0.95, 0.75] } else { [0.82, 0.86, 0.91] },
                     screen,
                 );
             }
@@ -14975,6 +15221,149 @@ impl App {
             ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
             ui.text("Cancel", cx + 12.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
         }
+        if let Some(dialog) = &self.set_dialog {
+            let layout = preset_layout(state.width, state.height);
+            let x = layout.x;
+            let y = layout.y;
+            let width = layout.width;
+            let height = layout.height;
+            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+            ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+            let title = ui.fit_text("Load Body / Slider Set", width - 84.0, 1.4);
+            ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
+            ui.logo(x + width - 42.0, y + 6.0, 28.0, 28.0, screen);
+            let current = ui.fit_text(
+                &format!(
+                    "Current: {}  |  {} set(s) -- body sets first",
+                    self.session.set().name,
+                    dialog.entries.len()
+                ),
+                width - 32.0,
+                0.92,
+            );
+            ui.text(
+                &current,
+                x + 16.0,
+                y + 34.0,
+                0.92,
+                [0.66, 0.74, 0.82],
+                screen,
+            );
+            let (fx, fy, fw, fh) = layout.field;
+            ui.rect(fx, fy, fw, fh, [0.055, 0.07, 0.09], screen);
+            if dialog.filter.is_empty() {
+                let placeholder = ui.fit_text(
+                    "(type to filter sets by name / folder; body sets first)",
+                    fw - 10.0,
+                    1.0,
+                );
+                ui.text(
+                    &placeholder,
+                    fx + 5.0,
+                    fy + 5.0,
+                    1.0,
+                    [0.42, 0.48, 0.55],
+                    screen,
+                );
+            } else {
+                let shown = ui.fit_text(
+                    &format!("{}_", dialog.filter),
+                    fw - 10.0,
+                    1.0,
+                );
+                ui.text(&shown, fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
+            }
+            let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
+            let start = dialog.scroll.min(max_scroll);
+            if dialog.filtered.is_empty() {
+                let empty = if dialog.entries.is_empty() {
+                    "no slider sets found in the project/BodySlide directory"
+                } else {
+                    "no sets match the filter"
+                };
+                let empty = ui.fit_text(empty, width - 32.0, 0.98);
+                ui.text(&empty, x + 16.0, layout.list_top, 0.98, [0.60, 0.68, 0.76], screen);
+            } else {
+                for row in 0..layout.max_rows {
+                    let position = start + row;
+                    let Some(candidate_index) = dialog.filtered.get(position).copied() else {
+                        break;
+                    };
+                    let Some(entry) = dialog.entries.get(candidate_index) else {
+                        continue;
+                    };
+                    let row_y = layout.list_top + row as f32 * layout.row_height;
+                    let selected = position == dialog.selected;
+                    if selected {
+                        ui.rect(
+                            x + 12.0,
+                            row_y - 1.0,
+                            width - 24.0,
+                            layout.row_height - 2.0,
+                            [0.20, 0.26, 0.34],
+                            screen,
+                        );
+                    }
+                    let current = entry.name.eq_ignore_ascii_case(&self.session.set().name);
+                    let label = format!(
+                        "{}[{}] {}  ({})  {} shape(s)",
+                        if current { "* " } else { "  " },
+                        if entry.is_body { "BODY" } else { "SET " },
+                        entry.name,
+                        entry.folder,
+                        entry.shapes
+                    );
+                    let label = ui.fit_text(&label, width - 44.0, 0.96);
+                    ui.text(
+                        &label,
+                        x + 16.0,
+                        row_y + 2.0,
+                        0.96,
+                        if selected {
+                            [1.0, 0.94, 0.74]
+                        } else if current {
+                            [0.78, 0.90, 0.80]
+                        } else {
+                            [0.80, 0.86, 0.90]
+                        },
+                        screen,
+                    );
+                }
+            }
+            let info = if dialog.message.is_empty() {
+                format!(
+                    "{} set(s) available{}",
+                    dialog.entries.len(),
+                    if dialog.filtered.len() != dialog.entries.len() {
+                        format!(" ({} shown)", dialog.filtered.len())
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                dialog.message.clone()
+            };
+            let info = ui.fit_text(&info, width - 32.0, 0.95);
+            ui.text(
+                &info,
+                x + 16.0,
+                y + height - 64.0,
+                0.95,
+                if dialog.message.is_empty() {
+                    [0.60, 0.68, 0.76]
+                } else {
+                    [1.0, 0.68, 0.52]
+                },
+                screen,
+            );
+            let (lx, ly, lw, lh) = layout.load;
+            ui.rect(lx, ly, lw, lh, [0.14, 0.30, 0.22], screen);
+            ui.text("Load", lx + 16.0, ly + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
+            let (cx, cy, cw, ch) = layout.cancel;
+            ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
+            ui.text("Cancel", cx + 12.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
+        }
         if self.confirm_quit_open {
             ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
             let width = (state.width - 100.0)
@@ -15098,6 +15487,10 @@ impl App {
             let l = preset_layout(width, height);
             return Some((l.x, l.y, l.width, l.height));
         }
+        if self.set_dialog.is_some() {
+            let l = preset_layout(width, height);
+            return Some((l.x, l.y, l.width, l.height));
+        }
         if self.confirm_quit_open {
             let w = (width - 100.0)
                 .clamp(380.0, 560.0)
@@ -15216,6 +15609,11 @@ impl App {
         if self.preset_dialog.is_some() {
             self.preset_dialog = None;
             self.status = "load preset cancelled".to_owned();
+            return;
+        }
+        if self.set_dialog.is_some() {
+            self.set_dialog = None;
+            self.status = "load body/set cancelled".to_owned();
             return;
         }
         if self.confirm_quit_open {
@@ -15781,6 +16179,12 @@ impl App {
                         }
                         return;
                     }
+                    if self.set_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_set_click(x, y, state);
+                        }
+                        return;
+                    }
                     if self.import_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_import_click(x, y, state);
@@ -15845,6 +16249,10 @@ impl App {
                                     self.refresh_mods();
                                 }
                                 self.menu_open = false;
+                            } else if self.studio_load_body_button_hit(x, y) {
+                                self.menu_open = false;
+                                self.open_set_dialog();
+                                return;
                             } else {
                                 self.menu_open = false;
                             }
@@ -16115,19 +16523,33 @@ impl App {
                             ];
                             let pad = 4.0f32;
                             let gap = 3.0f32;
-                            let button_width = (self.studio_sidebar_width() - pad * 2.0 - gap * 10.0) / 11.0;
+                            let button_width = (self.studio_sidebar_width()
+                                - pad * 2.0
+                                - gap * (EDIT_TOOL_COLS as f32 - 1.0))
+                                / EDIT_TOOL_COLS as f32;
                             if x <= self.studio_sidebar_width()
-                                && (EDIT_TOOLS_Y..EDIT_TOOLS_Y + EDIT_TOOL_HEIGHT).contains(&y)
+                                && (EDIT_TOOLS_Y
+                                    ..=EDIT_TOOLS_Y + 2.0 * EDIT_TOOL_HEIGHT + EDIT_TOOL_GAP)
+                                    .contains(&y)
                             {
-                                let index = (((x - pad) / (button_width + gap)).floor() as usize)
-                                    .min(10);
-                                if index < tools.len() {
-                                    self.edit_tool = tools[index];
-                                    self.status = format!("tool {}", self.edit_tool.label());
-                                } else if index == 9 {
-                                    self.delete_selected_vertices(state);
-                                } else {
-                                    self.conform_to_mannequin(state);
+                                let row = ((y - EDIT_TOOLS_Y)
+                                    / (EDIT_TOOL_HEIGHT + EDIT_TOOL_GAP))
+                                    .floor() as usize;
+                                let row_y = EDIT_TOOLS_Y
+                                    + row as f32 * (EDIT_TOOL_HEIGHT + EDIT_TOOL_GAP);
+                                if y <= row_y + EDIT_TOOL_HEIGHT {
+                                    let col = (((x - pad) / (button_width + gap)).floor()
+                                        as usize)
+                                        .min(EDIT_TOOL_COLS - 1);
+                                    let index = row * EDIT_TOOL_COLS + col;
+                                    if index < tools.len() {
+                                        self.edit_tool = tools[index];
+                                        self.status = format!("tool {}", self.edit_tool.label());
+                                    } else if index == 9 {
+                                        self.delete_selected_vertices(state);
+                                    } else if index == 10 {
+                                        self.conform_to_mannequin(state);
+                                    }
                                 }
                             } else if x <= self.studio_sidebar_width() && y >= EDIT_LIST_TOP {
                                 let row = ((y - EDIT_LIST_TOP) / ROW_HEIGHT).floor() as usize;
@@ -16336,6 +16758,18 @@ impl App {
                 if self.preset_dialog.is_some() {
                     let layout = preset_layout(state.width, state.height);
                     if let Some(dialog) = self.preset_dialog.as_mut() {
+                        let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
+                        if dy < 0.0 {
+                            dialog.scroll = (dialog.scroll + 3).min(max_scroll);
+                        } else if dy > 0.0 {
+                            dialog.scroll = dialog.scroll.saturating_sub(3);
+                        }
+                    }
+                    return;
+                }
+                if self.set_dialog.is_some() {
+                    let layout = preset_layout(state.width, state.height);
+                    if let Some(dialog) = self.set_dialog.as_mut() {
                         let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
                         if dy < 0.0 {
                             dialog.scroll = (dialog.scroll + 3).min(max_scroll);
@@ -16614,6 +17048,37 @@ impl App {
                                 dialog.files.clear();
                                 dialog.selected = 0;
                                 dialog.scroll = 0;
+                                dialog.message.clear();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if self.set_dialog.is_some() {
+                    match &key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.set_dialog = None;
+                            self.status = "load body/set cancelled".to_owned();
+                        }
+                        Key::Named(NamedKey::Enter) => self.load_selected_set(state),
+                        Key::Named(NamedKey::ArrowUp) => self.move_set_selection(state, -1),
+                        Key::Named(NamedKey::ArrowDown) => self.move_set_selection(state, 1),
+                        Key::Named(NamedKey::PageUp) => self.move_set_selection(state, -5),
+                        Key::Named(NamedKey::PageDown) => self.move_set_selection(state, 5),
+                        Key::Named(NamedKey::Backspace) => {
+                            if let Some(dialog) = self.set_dialog.as_mut() {
+                                dialog.filter.pop();
+                                refresh_set_filter(dialog);
+                                dialog.message.clear();
+                            }
+                        }
+                        Key::Character(text)
+                            if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                        {
+                            if let Some(dialog) = self.set_dialog.as_mut() {
+                                dialog.filter.push_str(text);
+                                refresh_set_filter(dialog);
                                 dialog.message.clear();
                             }
                         }
@@ -18422,6 +18887,7 @@ fn main() {
         fomod_dialog: None,
         import_dialog: None,
         preset_dialog: None,
+        set_dialog: None,
         nexus_dialog: None,
         nexus_busy: false,
         nexus_result: std::sync::Arc::new(Mutex::new(None)),
@@ -18789,6 +19255,42 @@ mod tests {
         let fitted = ui.fit_text("CBBE Vanilla - Vault 111 Suit with a very long outfit name", 180.0, 1.0);
         assert!(fitted.ends_with("..."));
         assert!(ui.text_width(&fitted, 1.0) <= 181.0);
+    }
+
+    #[test]
+    fn body_set_picker_prioritizes_body_and_filters() {
+        assert!(set_is_body("CBBE Body", "CBBE"));
+        assert!(set_is_body("CBBE NeverNude", "CBBE"));
+        assert!(!set_is_body("CBBE Vanilla - Vault 111 Suit", "CBBE Vanilla"));
+        let entries = vec![
+            SetEntry {
+                name: "CBBE Vanilla - Vault 111 Suit".to_owned(),
+                folder: "CBBE Vanilla".to_owned(),
+                shapes: 3,
+                is_body: false,
+            },
+            SetEntry {
+                name: "CBBE Body".to_owned(),
+                folder: "CBBE".to_owned(),
+                shapes: 1,
+                is_body: true,
+            },
+        ];
+        let order = vec![1, 0];
+        let mut dialog = SetDialog {
+            entries,
+            order: order.clone(),
+            filtered: order,
+            selected: 0,
+            scroll: 0,
+            filter: "body".to_owned(),
+            message: String::new(),
+        };
+        refresh_set_filter(&mut dialog);
+        assert_eq!(dialog.filtered, vec![1]);
+        dialog.filter = "vault".to_owned();
+        refresh_set_filter(&mut dialog);
+        assert_eq!(dialog.filtered, vec![0]);
     }
 
     #[test]
