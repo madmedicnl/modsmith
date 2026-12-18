@@ -9,7 +9,7 @@
 
 ## Download (beta AppImage)
 
-Grab the latest **x86_64 AppImage** from [GitHub Releases](https://github.com/madmedicnl/modsmith/releases/latest).
+Grab the latest **x86_64 AppImage** from [GitHub Releases](https://github.com/madmedicnl/modsmith/releases/tag/v0.1.0-beta.1).
 
 ```sh
 chmod +x ModSmith-0.1.0-beta.1-x86_64.AppImage
