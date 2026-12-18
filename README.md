@@ -11,6 +11,20 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![Platform: Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey)](#install)
 
+## Screenshots
+
+![ModSmith Mods & Profiles with a live Fallout 4 profile](docs/screenshots/01-mods.png)
+*Mods & Profiles — enable, order and deploy a full mod list.*
+
+![ModSmith Studio with Fallout 4 BodySlide sliders and live 3D preview](docs/screenshots/02-studio.png)
+*Studio — BodySlide-compatible sliders with live textured 3D preview.*
+
+![ModSmith Material Swap workspace with material library and live preview](docs/screenshots/03-materials.png)
+*Material Swap — assign materials to outfit slots and preview them live.*
+
+![ModSmith Studio Edit mode with shape list and mesh tools](docs/screenshots/04-studio-edit.png)
+*Studio Edit mode — shape list, vertex tools and mesh editing.*
+
 ## Download (beta AppImage)
 
 Grab the latest **x86_64 AppImage** from [GitHub Releases](https://github.com/madmedicnl/modsmith/releases/tag/v0.1.0-beta.1).
