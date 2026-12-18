@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+HERE="$(dirname "$(readlink -f "$0")")"
+export APPDIR="$HERE"
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [ "${1:-}" = "--cli" ]; then
+    shift
+    exec "$HERE/usr/bin/modsmith" "$@"
+fi
+case "$(basename "$0")" in
+    modsmith)
+        exec "$HERE/usr/bin/modsmith" "$@"
+        ;;
+    nifview)
+        exec "$HERE/usr/bin/nifview" "$@"
+        ;;
+    *)
+        exec "$HERE/usr/bin/studio-gui" "$@"
+        ;;
+esac
