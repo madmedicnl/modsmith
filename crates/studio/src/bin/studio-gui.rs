@@ -356,6 +356,10 @@ fn key_is(key: &Key, binding: &str) -> bool {
     }
 }
 
+fn studio_available_for_profile_game(game: Option<&str>) -> bool {
+    game.is_none_or(|game| game.eq_ignore_ascii_case("fo4"))
+}
+
 #[derive(Parser)]
 #[command(name = "studio-gui", about = "ModSmith Studio: native Wayland slider preview (BodySlide-compatible)")]
 struct Args {
@@ -4200,10 +4204,25 @@ impl App {
     }
 
     fn open_material_swap_dialog(&mut self) -> bool {
-        let opened_from_mods = self.workspace == Workspace::Mods;
         self.menu_open = false;
         self.settings_open = false;
         self.ensure_profiles_loaded();
+        if !self.studio_tools_available() {
+            let game = self
+                .profiles
+                .get(self.selected_profile)
+                .map(|profile| profile.game.as_str())
+                .unwrap_or("?");
+            let message = format!(
+                "Material Swap is alleen beschikbaar voor Fallout 4-profielen (geselecteerd profiel is '{game}')"
+            );
+            if self.workspace == Workspace::Mods {
+                self.mods_status = message.clone();
+            }
+            self.status = message;
+            return false;
+        }
+        let opened_from_mods = self.workspace == Workspace::Mods;
         let target: Option<(PathBuf, String, String, String, String, bool)> = (|| {
             if opened_from_mods
                 && let Some(mod_id) = self.selected_mod.clone()
@@ -6668,6 +6687,7 @@ impl App {
             }
         }
         self.refresh_mod_order_edges();
+        self.enforce_workspace_for_profile();
     }
 
     fn refresh_mod_order_edges(&mut self) {
@@ -6870,6 +6890,7 @@ impl App {
                 self.selected_profile = 0;
             }
         }
+        self.enforce_workspace_for_profile();
     }
 
     fn remember_selected_profile(&mut self) {
@@ -6885,6 +6906,34 @@ impl App {
         self.profiles
             .get(self.selected_profile)
             .map(|profile| profile.name.clone())
+    }
+
+    fn studio_tools_available(&self) -> bool {
+        let game = self
+            .profiles
+            .get(self.selected_profile)
+            .map(|profile| profile.game.as_str());
+        studio_available_for_profile_game(game)
+    }
+
+    /// Hide Studio and Materials for profiles whose engine is not Fallout 4
+    /// (Cyberpunk 2077, Starfield). Returns true when the workspace changed.
+    fn enforce_workspace_for_profile(&mut self) -> bool {
+        if self.studio_tools_available() || self.workspace == Workspace::Mods {
+            return false;
+        }
+        self.workspace = Workspace::Mods;
+        self.material_dialog = None;
+        self.menu_open = false;
+        let game = self
+            .profiles
+            .get(self.selected_profile)
+            .map(|profile| profile.game.as_str())
+            .unwrap_or("?");
+        self.mods_status = format!(
+            "Studio en Materials zijn alleen beschikbaar voor Fallout 4-profielen (geselecteerd profiel is '{game}')"
+        );
+        true
     }
 
     fn toggle_mod(&mut self, mod_id: &str) {
@@ -8649,6 +8698,32 @@ impl App {
     }
 
     fn trigger_menu_action(&mut self, action: MenuAction, state: &mut WindowState) {
+        if !self.studio_tools_available() {
+            self.menu_open = false;
+            match action {
+                MenuAction::Settings => {
+                    self.settings_open = true;
+                    self.settings_selected = 0;
+                    self.capturing_binding = None;
+                }
+                MenuAction::Controls => {
+                    self.controls_open = true;
+                    self.controls_scroll = 0;
+                }
+                MenuAction::Quit => self.request_quit(),
+                _ => {
+                    let game = self
+                        .profiles
+                        .get(self.selected_profile)
+                        .map(|profile| profile.game.as_str())
+                        .unwrap_or("?");
+                    self.mods_status = format!(
+                        "Studio en Materials zijn alleen beschikbaar voor Fallout 4-profielen (geselecteerd profiel is '{game}')"
+                    );
+                }
+            }
+            return;
+        }
         match action {
             MenuAction::New => {
                 self.workspace = Workspace::Studio;
@@ -10142,11 +10217,12 @@ impl App {
         }
         ui.logo(4.0, 3.0, 20.0, 20.0, screen);
         ui.text("File", 29.0, 6.0, 1.35, [0.95, 0.95, 0.95], screen);
-        for (label, x, width, active) in [
-            ("Mods", MODS_TAB_X, MODS_TAB_W, self.workspace == Workspace::Mods),
-            ("Studio", STUDIO_TAB_X, STUDIO_TAB_W, self.workspace == Workspace::Studio),
-            ("Materials", MATERIALS_TAB_X, MATERIALS_TAB_W, self.workspace == Workspace::Materials),
-        ] {
+        let mut tabs = vec![("Mods", MODS_TAB_X, MODS_TAB_W, self.workspace == Workspace::Mods)];
+        if self.studio_tools_available() {
+            tabs.push(("Studio", STUDIO_TAB_X, STUDIO_TAB_W, self.workspace == Workspace::Studio));
+            tabs.push(("Materials", MATERIALS_TAB_X, MATERIALS_TAB_W, self.workspace == Workspace::Materials));
+        }
+        for (label, x, width, active) in tabs {
             ui.rect(
                 x,
                 3.0,
@@ -10214,7 +10290,12 @@ impl App {
 
     fn build_mods_ui(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
         ui.rect(0.0, 0.0, state.width, state.height, [0.04, 0.05, 0.07], screen);
-        self.draw_topbar(ui, state, screen, "F5: refresh   Tab: Studio", "");
+        let mods_hint = if self.studio_tools_available() {
+            "F5: refresh   Tab: Studio"
+        } else {
+            "F5: refresh"
+        };
+        self.draw_topbar(ui, state, screen, mods_hint, "");
         ui.text(
             "Mods & Profiles",
             WORKSPACE_TITLE_X,
@@ -10353,14 +10434,18 @@ impl App {
             "Import...",
         ];
         let collection_warning_count = self.collection_warning_lines().len();
+        let studio_available = self.studio_tools_available();
         for (index, x, y, width, height) in self.mods_button_rects(state.width) {
             let warning_button = index == 9 && collection_warning_count > 0;
+            let disabled_tool = index == 9 && !studio_available;
             ui.rect(
                 x,
                 y,
                 width,
                 height,
-                if warning_button {
+                if disabled_tool {
+                    [0.095, 0.105, 0.125]
+                } else if warning_button {
                     [0.30, 0.20, 0.08]
                 } else {
                     [0.14, 0.19, 0.25]
@@ -10387,7 +10472,9 @@ impl App {
                 x + 7.0,
                 y + 5.0,
                 scale,
-                if warning_button {
+                if disabled_tool {
+                    [0.40, 0.44, 0.48]
+                } else if warning_button {
                     [1.0, 0.86, 0.55]
                 } else {
                     [0.90, 0.94, 0.97]
@@ -13550,6 +13637,7 @@ impl App {
     }
 
     fn render(&mut self, state: &mut WindowState) {
+        self.enforce_workspace_for_profile();
         self.ensure_material_dialog_swatches(state);
         let preview = self.prepare_material_preview(state);
         let (mvp, model) = if let Some(preview) = &preview {
@@ -14062,10 +14150,14 @@ impl App {
                         if y < MENU_HEIGHT {
                             if x <= FILE_BUTTON_WIDTH {
                                 self.menu_open = !self.menu_open;
-                            } else if (STUDIO_TAB_X..STUDIO_TAB_X + STUDIO_TAB_W).contains(&x) {
+                            } else if self.studio_tools_available()
+                                && (STUDIO_TAB_X..STUDIO_TAB_X + STUDIO_TAB_W).contains(&x)
+                            {
                                 self.workspace = Workspace::Studio;
                                 self.menu_open = false;
-                            } else if (MATERIALS_TAB_X..MATERIALS_TAB_X + MATERIALS_TAB_W).contains(&x) {
+                            } else if self.studio_tools_available()
+                                && (MATERIALS_TAB_X..MATERIALS_TAB_X + MATERIALS_TAB_W).contains(&x)
+                            {
                                 self.menu_open = false;
                                 if self.workspace != Workspace::Materials {
                                     self.open_material_swap_dialog();
@@ -14703,7 +14795,9 @@ impl App {
                                     self.refresh_mods();
                                 }
                             }
-                            "2" => self.workspace = Workspace::Studio,
+                            "2" if self.studio_tools_available() => {
+                                self.workspace = Workspace::Studio;
+                            }
                             _ => {}
                         }
                         return;
@@ -15555,11 +15649,13 @@ impl App {
                         }
                         Key::Named(NamedKey::F5) => self.refresh_mods(),
                         Key::Named(NamedKey::F1) => {
-                            self.workspace = Workspace::Studio;
+                            if self.studio_tools_available() {
+                                self.workspace = Workspace::Studio;
+                            }
                             self.controls_open = true;
                             self.controls_scroll = 0;
                         }
-                        Key::Named(NamedKey::Tab) => {
+                        Key::Named(NamedKey::Tab) if self.studio_tools_available() => {
                             self.workspace = Workspace::Studio;
                         }
                         Key::Character(ch) if ch.eq_ignore_ascii_case("q") => self.request_quit(),
@@ -16506,11 +16602,16 @@ fn main() {
         app.refresh_mods();
     } else if app.workspace == Workspace::Materials {
         app.ensure_profiles_loaded();
-        if app.material_dialog.is_none() {
+        if app.enforce_workspace_for_profile() {
+            app.refresh_mods();
+        } else if app.material_dialog.is_none() {
             app.open_material_swap_dialog();
         }
     } else {
         app.ensure_profiles_loaded();
+        if app.enforce_workspace_for_profile() {
+            app.refresh_mods();
+        }
     }
     if app.args.open_collections {
         app.open_collections_dialog();
@@ -16527,6 +16628,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_tabs_are_hidden_for_non_fallout_profiles() {
+        assert!(studio_available_for_profile_game(None));
+        assert!(studio_available_for_profile_game(Some("fo4")));
+        assert!(studio_available_for_profile_game(Some("FO4")));
+        assert!(!studio_available_for_profile_game(Some("cp2077")));
+        assert!(!studio_available_for_profile_game(Some("starfield")));
+    }
 
     #[test]
     fn settings_roundtrip_and_key_matching() {
