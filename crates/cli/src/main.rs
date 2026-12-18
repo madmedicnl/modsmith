@@ -899,10 +899,10 @@ enum ProfilesCommand {
         #[arg(long)]
         prefix_path: Option<PathBuf>,
     },
-    /// Import a Vortex profile from a JSON state export plus its staging folder
+    /// Import a Vortex profile from live state.v2 (DuckDB/level_pivot LevelDB) or a JSON state export
     #[command(name = "import-vortex")]
     ImportVortex {
-        /// Vortex state.json / state backup JSON, or a Vortex userData directory containing one
+        /// Vortex state.v2 directory, userData directory containing it, or a state.json / state backup JSON
         state: PathBuf,
         /// Vortex profile name or id (default: the only/default profile)
         #[arg(long)]

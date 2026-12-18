@@ -1278,6 +1278,163 @@ fn resolve_category_hint(
     (None, "unmapped".to_owned(), alias)
 }
 
+fn copy_leveldb_directory(source: &Path, dest: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "LOCK" {
+            continue;
+        }
+        let target = dest.join(&name);
+        if entry.file_type()?.is_dir() {
+            copy_leveldb_directory(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn insert_vortex_state_leaf(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    path: &[String],
+    value: serde_json::Value,
+) -> Result<()> {
+    let Some((last, parents)) = path.split_last() else {
+        return Err(Error::Invalid(
+            "Vortex state contains an empty persisted key".to_owned(),
+        ));
+    };
+    let mut current = root;
+    for segment in parents {
+        let entry = current
+            .entry(segment.clone())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = serde_json::Value::Object(serde_json::Map::new());
+        }
+        current = entry
+            .as_object_mut()
+            .expect("inserted object for persisted parent");
+    }
+    current.insert(last.clone(), value);
+    Ok(())
+}
+
+/// Read a live Vortex `state.v2` LevelDB directory directly. Vortex opens it
+/// through DuckDB's `level_pivot` storage extension (`TYPE level_pivot`), which
+/// stores the raw `kv(key, value)` table in an ordinary LevelDB directory:
+/// keys are the persisted Redux paths joined by `###`, values are JSON strings.
+/// We copy the directory to a temporary location and iterate it with a pure
+/// Rust LevelDB reader so the live database is never locked or modified.
+fn load_vortex_state_v2(path: &Path) -> Result<serde_json::Value> {
+    if !path.is_dir() {
+        return Err(Error::Invalid(format!(
+            "Vortex state.v2 path is not a directory: {} (Vortex's DuckDB/level_pivot state is stored as a LevelDB directory)",
+            path.display()
+        )));
+    }
+    if !path.join("CURRENT").is_file() {
+        return Err(Error::Invalid(format!(
+            "{} does not look like a Vortex state.v2 LevelDB directory (missing CURRENT)",
+            path.display()
+        )));
+    }
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "modsmith-vortex-state-v2-{}-{unique}",
+        std::process::id()
+    ));
+    let outcome = (|| -> Result<serde_json::Value> {
+        copy_leveldb_directory(path, &temp_dir)?;
+        let options = rusty_leveldb::Options {
+            create_if_missing: false,
+            error_if_exists: false,
+            ..Default::default()
+        };
+        let mut db = rusty_leveldb::DB::open(&temp_dir, options).map_err(|error| {
+            Error::Invalid(format!(
+                "cannot open Vortex state.v2 at {}: {error} (close Vortex so its state is consistent, then retry)",
+                path.display()
+            ))
+        })?;
+        use rusty_leveldb::LdbIterator;
+        let mut iterator = db.new_iter().map_err(|error| {
+            Error::Invalid(format!(
+                "cannot iterate Vortex state.v2 at {}: {error}",
+                path.display()
+            ))
+        })?;
+        let mut root = serde_json::Map::new();
+        let mut rows = 0usize;
+        while let Some((key, value)) = iterator.next() {
+            rows += 1;
+            let key_text = String::from_utf8_lossy(&key);
+            let segments: Vec<String> = key_text
+                .split("###")
+                .map(str::to_owned)
+                .collect();
+            let raw = String::from_utf8_lossy(&value);
+            let parsed = if raw.is_empty() {
+                serde_json::Value::String(String::new())
+            } else {
+                serde_json::from_str(&raw)
+                    .unwrap_or_else(|_| serde_json::Value::String(raw.into_owned()))
+            };
+            insert_vortex_state_leaf(&mut root, &segments, parsed)?;
+        }
+        if rows == 0 {
+            return Err(Error::Invalid(format!(
+                "Vortex state.v2 at {} contains no persisted rows",
+                path.display()
+            )));
+        }
+        Ok(serde_json::Value::Object(root))
+    })();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    outcome
+}
+
+fn load_vortex_json_file(input: &Path) -> Result<(serde_json::Value, PathBuf)> {
+    let data = std::fs::read(input)?;
+    let value: serde_json::Value = serde_json::from_slice(&data)
+        .map_err(|e| Error::Invalid(format!("invalid Vortex state JSON {}: {e}", input.display())))?;
+    Ok((value, input.to_path_buf()))
+}
+
+fn find_vortex_json_state(input: &Path) -> Result<(serde_json::Value, PathBuf)> {
+    for candidate in [
+        input.join("state.json"),
+        input.join("state").join("state.json"),
+        input.join("temp").join("state_backups_full"),
+    ] {
+        if candidate.is_file() {
+            return load_vortex_json_file(&candidate);
+        }
+        if candidate.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&candidate)
+        {
+            let mut backups: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+                .collect();
+            backups.sort();
+            if let Some(latest) = backups.pop() {
+                return load_vortex_json_file(&latest);
+            }
+        }
+    }
+    Err(Error::Invalid(format!(
+        "no Vortex state found in {} (expected a state.v2 LevelDB directory, or state.json / state/state.json / temp/state_backups_full/*.json)",
+        input.display()
+    )))
+}
+
 fn load_vortex_state(input: &Path) -> Result<(serde_json::Value, PathBuf)> {
     let input = if input.is_absolute() {
         input.to_path_buf()
@@ -1290,14 +1447,12 @@ fn load_vortex_state(input: &Path) -> Result<(serde_json::Value, PathBuf)> {
             .and_then(|name| name.to_str())
             .unwrap_or("");
         if name.eq_ignore_ascii_case("state.v2") {
-            return Err(Error::Invalid(
-                "Vortex stores its live state in state.v2 (a DuckDB database); create a full state backup or support bundle in Vortex and pass that state.json, or export the profile state via Vortex MCP/fo4ctl".to_owned(),
-            ));
+            return Err(Error::Invalid(format!(
+                "{} is a file named state.v2; Vortex stores its live state as a state.v2 LevelDB directory - pass the userData directory containing state.v2",
+                input.display()
+            )));
         }
-        let data = std::fs::read(&input)?;
-        let value: serde_json::Value = serde_json::from_slice(&data)
-            .map_err(|e| Error::Invalid(format!("invalid Vortex state JSON {}: {e}", input.display())))?;
-        return Ok((value, input));
+        return load_vortex_json_file(&input);
     }
     if !input.is_dir() {
         return Err(Error::NotFound(format!(
@@ -1305,60 +1460,21 @@ fn load_vortex_state(input: &Path) -> Result<(serde_json::Value, PathBuf)> {
             input.display()
         )));
     }
-    if input.join("state.v2").exists() {
-        // A JSON backup might also exist next to state.v2; prefer those before
-        // giving the DuckDB explanation.
-        for candidate in [
-            input.join("state.json"),
-            input.join("state").join("state.json"),
-        ] {
-            if candidate.is_file() {
-                return load_vortex_state(&candidate);
-            }
-        }
-        let backups_dir = input.join("temp").join("state_backups_full");
-        if let Ok(entries) = std::fs::read_dir(&backups_dir) {
-            let mut backups: Vec<PathBuf> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
-                .collect();
-            backups.sort();
-            if let Some(latest) = backups.pop() {
-                return load_vortex_state(&latest);
-            }
-        }
-        return Err(Error::Invalid(format!(
-            "Vortex userData at {} contains state.v2 (DuckDB), not a JSON state export; create a full backup/support bundle in Vortex (or export via Vortex MCP/fo4ctl) and pass that state.json (or its directory)",
-            input.display()
-        )));
+    let state_v2 = input.join("state.v2");
+    if state_v2.is_dir() {
+        let value = load_vortex_state_v2(&state_v2)?;
+        return Ok((value, state_v2));
     }
-    for candidate in [
-        input.join("state.json"),
-        input.join("state").join("state.json"),
-        input.join("temp").join("state_backups_full"),
-    ] {
-        if candidate.is_file() {
-            return load_vortex_state(&candidate);
-        }
-        if candidate.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&candidate)
-        {
-            let mut backups: Vec<PathBuf> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
-                .collect();
-            backups.sort();
-            if let Some(latest) = backups.pop() {
-                return load_vortex_state(&latest);
-            }
-        }
+    if input
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("state.v2"))
+        && input.join("CURRENT").is_file()
+    {
+        let value = load_vortex_state_v2(&input)?;
+        return Ok((value, input));
     }
-    Err(Error::Invalid(format!(
-        "no Vortex state JSON found in {} (expected state.json, state/state.json or temp/state_backups_full/*.json)",
-        input.display()
-    )))
+    find_vortex_json_state(&input)
 }
 
 fn vortex_profile_game(profile: &serde_json::Value) -> Option<&'static str> {
@@ -1583,9 +1699,10 @@ fn collect_vortex_ini_tweaks(
     (tweaks, warnings)
 }
 
-/// Import a Vortex profile from a JSON state export (full state backup or
-/// support-bundle `state.json`) plus its staging folder. Live Vortex `state.v2`
-/// is DuckDB and must first be exported as JSON by Vortex/MCP.
+/// Import a Vortex profile from a live `state.v2` directory (DuckDB
+/// `level_pivot` storage, read as its underlying LevelDB key/value store from
+/// a temporary copy) or a JSON state export (full backup / support-bundle
+/// `state.json`), plus its staging folder.
 pub fn import_vortex_profile(
     store: &Store,
     state_path: &Path,
@@ -1994,4 +2111,165 @@ pub fn import_vortex_profile(
     let mut report = finalize_import(store, data, options)?;
     report.mods_skipped_disabled = skipped_disabled;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_state(db: &mut rusty_leveldb::DB, key: &str, value: serde_json::Value) {
+        db.put(key.as_bytes(), value.to_string().as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn vortex_state_v2_leveldb_directory_imports_directly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("vortex-staging");
+        std::fs::create_dir_all(staging.join("PluginMod")).unwrap();
+        std::fs::write(staging.join("PluginMod/Alpha.esp"), b"alpha").unwrap();
+        std::fs::write(staging.join("PluginMod/Beta.esp"), b"beta").unwrap();
+        std::fs::create_dir_all(staging.join("PluginMod/INI Tweaks")).unwrap();
+        std::fs::write(
+            staging.join("PluginMod/INI Tweaks/Req [Fallout4Custom].ini"),
+            b"[General]\nVortexStateV2=1\n",
+        )
+        .unwrap();
+
+        let user_data = tmp.path().join("Vortex");
+        let state_db = user_data.join("state.v2");
+        let mut db = rusty_leveldb::DB::open(&state_db, rusty_leveldb::Options::default()).unwrap();
+        put_state(
+            &mut db,
+            "settings###mods###installPath###fallout4",
+            serde_json::Value::String(staging.display().to_string()),
+        );
+        put_state(
+            &mut db,
+            "persistent###profiles###fo4prof###id",
+            serde_json::json!("fo4prof"),
+        );
+        put_state(
+            &mut db,
+            "persistent###profiles###fo4prof###gameId",
+            serde_json::json!("fallout4"),
+        );
+        put_state(
+            &mut db,
+            "persistent###profiles###fo4prof###name",
+            serde_json::json!("Vortex Live"),
+        );
+        put_state(
+            &mut db,
+            "persistent###profiles###fo4prof###modState###pluginmod###enabled",
+            serde_json::json!(true),
+        );
+        put_state(
+            &mut db,
+            "persistent###mods###fallout4###pluginmod###id",
+            serde_json::json!("pluginmod"),
+        );
+        put_state(
+            &mut db,
+            "persistent###mods###fallout4###pluginmod###name",
+            serde_json::json!("Plugin Mod"),
+        );
+        put_state(
+            &mut db,
+            "persistent###mods###fallout4###pluginmod###type",
+            serde_json::json!("mod"),
+        );
+        put_state(
+            &mut db,
+            "persistent###mods###fallout4###pluginmod###state",
+            serde_json::json!("installed"),
+        );
+        put_state(
+            &mut db,
+            "persistent###mods###fallout4###pluginmod###installationPath",
+            serde_json::json!("PluginMod"),
+        );
+        put_state(
+            &mut db,
+            "persistent###mods###fallout4###pluginmod###enabledINITweaks",
+            serde_json::json!(["Req [Fallout4Custom].ini"]),
+        );
+        put_state(
+            &mut db,
+            "persistent###mods###fallout4###pluginmod###attributes###modId",
+            serde_json::json!(111),
+        );
+        put_state(
+            &mut db,
+            "persistent###mods###fallout4###pluginmod###attributes###fileId",
+            serde_json::json!(222),
+        );
+        put_state(
+            &mut db,
+            "loadOrder###alpha.esp",
+            serde_json::json!({"name": "Alpha.esp", "enabled": true, "loadOrder": 0}),
+        );
+        put_state(
+            &mut db,
+            "loadOrder###beta.esp",
+            serde_json::json!({"name": "Beta.esp", "enabled": false, "loadOrder": 1}),
+        );
+        db.flush().unwrap();
+        drop(db);
+
+        let (state, source) = load_vortex_state(&user_data).unwrap();
+        assert_eq!(source, state_db);
+        assert_eq!(
+            state["persistent"]["profiles"]["fo4prof"]["name"],
+            "Vortex Live"
+        );
+        assert_eq!(state["loadOrder"]["alpha.esp"]["loadOrder"], 0);
+        assert_eq!(
+            state["persistent"]["mods"]["fallout4"]["pluginmod"]["attributes"]["modId"],
+            111
+        );
+
+        // Passing the state.v2 directory itself also works.
+        let (direct_state, _) = load_vortex_state(&state_db).unwrap();
+        assert_eq!(direct_state["persistent"]["profiles"]["fo4prof"]["id"], "fo4prof");
+
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let prefix = tmp.path().join("prefix");
+        let ini_dir = prefix.join("drive_c/users/steamuser/Documents/My Games/Fallout4");
+        std::fs::create_dir_all(&ini_dir).unwrap();
+        std::fs::write(ini_dir.join("Fallout4Custom.ini"), b"[General]\n").unwrap();
+        let report = import_vortex_profile(
+            &store,
+            &user_data,
+            &ManagerImportOptions {
+                prefix_path: Some(&prefix),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.source, "vortex");
+        assert_eq!(report.game, "fo4");
+        assert_eq!(report.profile, "Vortex_Live");
+        assert_eq!(report.mods_total, 1);
+        assert_eq!(report.mods_imported, 1);
+        assert_eq!(report.plugins_ordered, 2);
+        assert_eq!(report.plugins_enabled, 1);
+        let profile = store.load_profile("Vortex_Live").unwrap();
+        assert_eq!(profile.mods.len(), 1);
+        let record = store.load_mod(&profile.mods[0]).unwrap();
+        assert_eq!(record.name, "Plugin Mod");
+        assert_eq!(record.nexus.as_ref().unwrap().mod_id, 111);
+        assert_eq!(record.nexus.as_ref().unwrap().file_id, 222);
+        let collection = crate::collections::load_collection_state(&store, "Vortex_Live")
+            .unwrap()
+            .unwrap();
+        let plugins: Vec<(&str, bool)> = collection
+            .manifest
+            .plugins
+            .iter()
+            .map(|plugin| (plugin.name.as_str(), plugin.enabled))
+            .collect();
+        assert_eq!(plugins, vec![("Alpha.esp", true), ("Beta.esp", false)]);
+        let ini_text = std::fs::read_to_string(ini_dir.join("Fallout4Custom.ini")).unwrap();
+        assert!(ini_text.contains("VortexStateV2=1"), "{ini_text}");
+    }
 }
