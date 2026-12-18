@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -116,6 +117,97 @@ pub struct CollectionFileLoadOrder {
     pub entries: Vec<CollectionLoadOrderEntry>,
 }
 
+/// Executable tool provided by a Nexus collection (`tools` in the manifest).
+/// Tools are stored and listed by ModSmith but are only started on explicit
+/// user/agent request, never automatically during install or deploy.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct CollectionTool {
+    pub name: String,
+    /// Executable path as defined by the curator (relative to the game install
+    /// root unless absolute).
+    #[serde(default)]
+    pub exe: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub shell: bool,
+    #[serde(default)]
+    pub detach: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_start: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CollectionToolStatus {
+    pub name: String,
+    pub exe: String,
+    pub resolved_exe: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub resolved_cwd: String,
+    pub env: BTreeMap<String, String>,
+    pub shell: bool,
+    pub detach: bool,
+    pub on_start: Option<String>,
+    pub runner: String,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectionToolListReport {
+    pub profile: String,
+    pub game: String,
+    pub slug: String,
+    pub name: String,
+    pub revision: u32,
+    pub game_root: Option<String>,
+    pub tools: Vec<CollectionToolStatus>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectionToolRunReport {
+    pub profile: String,
+    pub game: String,
+    pub slug: String,
+    pub name: String,
+    pub exe: String,
+    pub resolved_exe: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub env: BTreeMap<String, String>,
+    pub runner: String,
+    pub shell: bool,
+    pub detach: bool,
+    pub dry_run: bool,
+    pub launched: bool,
+    pub detached: bool,
+    pub pid: Option<u32>,
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub display: String,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CollectionToolRunOptions {
+    pub game_path: Option<PathBuf>,
+    /// Proton/Wine prefix directory (contains `drive_c`).
+    pub prefix_path: Option<PathBuf>,
+    pub dry_run: bool,
+    /// Required for real execution: collection tools run external programs.
+    pub yes: bool,
+    /// Force waiting for exit (true) or detaching (false); default follows the
+    /// collection tool's `detach` field.
+    pub wait: Option<bool>,
+    /// Overrides `MODSMITH_PROTON` / auto-detected Proton (tests or custom installs).
+    pub proton_script: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ModOrderEdge {
     pub before: String,
@@ -230,6 +322,8 @@ pub struct CollectionInstallReport {
     pub load_order_warnings: Vec<String>,
     #[serde(default)]
     pub collection_tools: Vec<String>,
+    #[serde(default)]
+    pub collection_tool_defs: Vec<CollectionTool>,
     pub complete: bool,
     pub manifest_path: Option<String>,
 }
@@ -334,31 +428,142 @@ fn parse_load_order_entries(value: Option<&serde_json::Value>) -> Vec<Collection
     entries
 }
 
-fn collection_tool_names(tools: &[serde_json::Value]) -> Vec<String> {
-    let mut names = Vec::new();
+/// Parse Nexus collection `tools` entries into normalized executable tool
+/// definitions. Invalid or duplicate entries are skipped with warnings.
+pub fn parse_collection_tools(tools: &[serde_json::Value]) -> (Vec<CollectionTool>, Vec<String>) {
+    let mut parsed: Vec<CollectionTool> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     for (index, tool) in tools.iter().enumerate() {
-        let name = if let Some(text) = tool.as_str() {
-            text.trim().to_owned()
-        } else if let Some(object) = tool.as_object() {
-            ["name", "title", "label", "executable", "path"]
-                .iter()
-                .find_map(|key| {
-                    object
-                        .get(*key)
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|text| !text.is_empty())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| format!("tool #{}", index + 1))
-        } else {
-            format!("tool #{}", index + 1)
-        };
-        if !name.is_empty() && !names.iter().any(|existing: &String| existing == &name) {
-            names.push(name);
+        let default_name = format!("tool #{}", index + 1);
+        if let Some(text) = tool.as_str() {
+            let name = text.trim();
+            if name.is_empty() {
+                warnings.push(format!(
+                    "collection tools entry {} is empty; skipped",
+                    index + 1
+                ));
+            } else {
+                warnings.push(format!(
+                    "collection tool '{name}' has no executable path; skipped"
+                ));
+            }
+            continue;
         }
+        let Some(object) = tool.as_object() else {
+            warnings.push(format!(
+                "collection tools entry {} is not an object; skipped",
+                index + 1
+            ));
+            continue;
+        };
+        let field = |keys: &[&str]| -> Option<String> {
+            keys.iter().find_map(|key| {
+                object
+                    .get(*key)
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+            })
+        };
+        let exe = field(&["exe", "executable", "path"]).unwrap_or_default();
+        let name = field(&["name", "title", "label"])
+            .or_else(|| {
+                exe.rsplit(['/', '\\'])
+                    .next()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or(default_name);
+        if exe.is_empty() {
+            warnings.push(format!(
+                "collection tool '{name}' has no executable path; skipped"
+            ));
+            continue;
+        }
+        if parsed
+            .iter()
+            .any(|existing| existing.name.eq_ignore_ascii_case(&name))
+        {
+            warnings.push(format!("duplicate collection tool '{name}' ignored"));
+            continue;
+        }
+        let mut args = Vec::new();
+        match object.get("args") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Array(items)) => {
+                for item in items {
+                    match item {
+                        serde_json::Value::String(text) => args.push(text.clone()),
+                        serde_json::Value::Number(number) => args.push(number.to_string()),
+                        serde_json::Value::Bool(flag) => args.push(flag.to_string()),
+                        serde_json::Value::Null => {}
+                        _ => warnings.push(format!(
+                            "collection tool '{name}' has a non-scalar args entry; skipped"
+                        )),
+                    }
+                }
+            }
+            Some(serde_json::Value::String(text)) => {
+                warnings.push(format!(
+                    "collection tool '{name}' args is a string (expected an array); using it as one argument"
+                ));
+                args.push(text.clone());
+            }
+            Some(_) => warnings.push(format!(
+                "collection tool '{name}' args is not an array; ignored"
+            )),
+        }
+        let cwd = field(&["cwd", "workingDirectory", "workingDir"]).unwrap_or_default();
+        let mut env = BTreeMap::new();
+        match object.get("env") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(values)) => {
+                for (key, value) in values {
+                    if key.trim().is_empty() {
+                        continue;
+                    }
+                    match value {
+                        serde_json::Value::String(text) => {
+                            env.insert(key.clone(), text.clone());
+                        }
+                        serde_json::Value::Number(number) => {
+                            env.insert(key.clone(), number.to_string());
+                        }
+                        serde_json::Value::Bool(flag) => {
+                            env.insert(key.clone(), flag.to_string());
+                        }
+                        serde_json::Value::Null => {}
+                        _ => warnings.push(format!(
+                            "collection tool '{name}' env '{key}' is not scalar; skipped"
+                        )),
+                    }
+                }
+            }
+            Some(_) => warnings.push(format!(
+                "collection tool '{name}' env is not an object; ignored"
+            )),
+        }
+        let on_start = field(&["onStart", "on_start"]);
+        parsed.push(CollectionTool {
+            name,
+            exe,
+            args,
+            cwd,
+            env,
+            shell: object
+                .get("shell")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            detach: object
+                .get("detach")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            on_start,
+        });
     }
-    names
+    (parsed, warnings)
 }
 
 /// Resolve collection `loadOrder`/`fbLoadOrders` into file-based load orders
@@ -423,15 +628,422 @@ pub fn resolve_collection_load_orders(
             ));
         }
     }
-    let tools = collection_tool_names(&manifest.tools);
-    if !tools.is_empty() {
-        warnings.push(format!(
-            "collection defines {} tool(s) that are not executed automatically: {}",
-            tools.len(),
-            tools.join(", ")
+    let (parsed_tools, tool_warnings) = parse_collection_tools(&manifest.tools);
+    warnings.extend(tool_warnings);
+    let tools = parsed_tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    (orders, warnings, tools)
+}
+
+fn collection_game_install(
+    game: &str,
+    override_path: Option<&Path>,
+) -> Result<Option<(PathBuf, Option<PathBuf>)>> {
+    let Some(install) = games::detect_game(game, override_path)? else {
+        return Ok(None);
+    };
+    let data_dir = std::fs::canonicalize(&install.data_dir)?;
+    let root = if game.eq_ignore_ascii_case("fo4")
+        && data_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("data"))
+    {
+        data_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| data_dir.clone())
+    } else {
+        data_dir
+    };
+    Ok(Some((root, install.prefix_dir.map(PathBuf::from))))
+}
+
+fn looks_absolute_tool_path(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+fn tool_path(raw: &str, game_root: Option<&Path>) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() || looks_absolute_tool_path(raw) {
+        path.to_path_buf()
+    } else if let Some(root) = game_root {
+        root.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn is_windows_tool(exe: &str) -> bool {
+    let trimmed = exe.trim().trim_matches('"');
+    let extension = Path::new(trimmed)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(extension.as_str(), "exe" | "bat" | "cmd" | "com")
+}
+
+fn is_batch_tool(exe: &str) -> bool {
+    let trimmed = exe.trim().trim_matches('"');
+    let extension = Path::new(trimmed)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(extension.as_str(), "bat" | "cmd")
+}
+
+fn collection_tool_status(tool: &CollectionTool, game_root: Option<&Path>) -> CollectionToolStatus {
+    let resolved_exe = tool_path(&tool.exe, game_root);
+    let resolved_cwd = if tool.cwd.trim().is_empty() {
+        resolved_exe
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(|| game_root.map(Path::to_path_buf))
+            .unwrap_or_default()
+    } else {
+        tool_path(&tool.cwd, game_root)
+    };
+    CollectionToolStatus {
+        name: tool.name.clone(),
+        exe: tool.exe.clone(),
+        resolved_exe: resolved_exe.display().to_string(),
+        args: tool.args.clone(),
+        cwd: tool.cwd.clone(),
+        resolved_cwd: resolved_cwd.display().to_string(),
+        env: tool.env.clone(),
+        shell: tool.shell,
+        detach: tool.detach,
+        on_start: tool.on_start.clone(),
+        runner: if is_windows_tool(&tool.exe) {
+            "proton".to_owned()
+        } else if tool.shell {
+            "shell".to_owned()
+        } else {
+            "native".to_owned()
+        },
+        exists: resolved_exe.is_file(),
+    }
+}
+
+/// List normalized collection `tools` with executable paths resolved against
+/// the profile's game install. Nothing is executed.
+pub fn list_collection_tools(
+    store: &Store,
+    profile_name: &str,
+    game_path: Option<&Path>,
+) -> Result<CollectionToolListReport> {
+    let state = load_collection_state(store, profile_name)?.ok_or_else(|| {
+        Error::NotFound(format!(
+            "no installed collection state for profile '{profile_name}'"
+        ))
+    })?;
+    let game_install = collection_game_install(&state.game, game_path)?;
+    let game_root = game_install.as_ref().map(|(root, _)| root.as_path());
+    let (tools, warnings) = parse_collection_tools(&state.manifest.tools);
+    let statuses = tools
+        .iter()
+        .map(|tool| collection_tool_status(tool, game_root))
+        .collect();
+    Ok(CollectionToolListReport {
+        profile: state.profile,
+        game: state.game,
+        slug: state.slug,
+        name: state.name,
+        revision: state.revision,
+        game_root: game_root.map(|root| root.display().to_string()),
+        tools: statuses,
+        warnings,
+    })
+}
+
+fn default_compat_data(app_id: &str) -> Option<PathBuf> {
+    if app_id.is_empty() {
+        return None;
+    }
+    for library in games::steam_libraries() {
+        let candidate = library
+            .join("steamapps")
+            .join("compatdata")
+            .join(app_id);
+        if candidate.join("pfx").is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn game_app_id(game: &str) -> Option<&'static str> {
+    match game {
+        "fo4" => Some(games::FO4_APP_ID),
+        "cp2077" => Some(games::CP2077_APP_ID),
+        "starfield" => Some(games::STARFIELD_APP_ID),
+        _ => None,
+    }
+}
+
+fn shell_quote_arg(text: &str) -> String {
+    if !text.is_empty()
+        && text.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '=' | '+' | '@' | '%' | ',')
+        })
+    {
+        return text.to_owned();
+    }
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn shell_join(program: &str, args: &[String]) -> String {
+    let mut parts = vec![shell_quote_arg(program)];
+    parts.extend(args.iter().map(|arg| shell_quote_arg(arg)));
+    parts.join(" ")
+}
+
+fn tail_output(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    text.chars().skip(count - max_chars).collect()
+}
+
+/// Start one collection-defined tool. The executable is resolved relative to
+/// the game install root; Windows executables (`.exe`/`.bat`/`.cmd`) run via
+/// Proton/Wine, native executables run directly (or through `sh -c` when the
+/// tool sets `shell`). Real execution requires `yes` (CLI `--yes`) unless
+/// `dry_run` is set; install/deploy never call this implicitly.
+pub fn run_collection_tool(
+    store: &Store,
+    profile_name: &str,
+    selector: &str,
+    options: CollectionToolRunOptions,
+) -> Result<CollectionToolRunReport> {
+    let state = load_collection_state(store, profile_name)?.ok_or_else(|| {
+        Error::NotFound(format!(
+            "no installed collection state for profile '{profile_name}'"
+        ))
+    })?;
+    let (tools, _) = parse_collection_tools(&state.manifest.tools);
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return Err(Error::Invalid(
+            "missing collection tool name (use --tool or run without --tool to see available tools)"
+                .to_owned(),
         ));
     }
-    (orders, warnings, tools)
+    let tool = tools
+        .iter()
+        .find(|tool| tool.name.eq_ignore_ascii_case(selector))
+        .ok_or_else(|| {
+            let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+            Error::NotFound(if names.is_empty() {
+                format!("collection for profile '{profile_name}' defines no tools")
+            } else {
+                format!(
+                    "collection tool '{selector}' not found (available: {})",
+                    names.join(", ")
+                )
+            })
+        })?;
+    if !options.dry_run && !options.yes {
+        return Err(Error::Invalid(
+            "running a collection tool executes an external program; pass --yes (or use --dry-run)"
+                .to_owned(),
+        ));
+    }
+    let game_install = collection_game_install(&state.game, options.game_path.as_deref())?;
+    let game_root = game_install.as_ref().map(|(root, _)| root.as_path());
+    let status = collection_tool_status(tool, game_root);
+    let exe_path = PathBuf::from(&status.resolved_exe);
+    let cwd_path = PathBuf::from(&status.resolved_cwd);
+    let wait = options.wait.unwrap_or(!tool.detach);
+    let mut report = CollectionToolRunReport {
+        profile: state.profile.clone(),
+        game: state.game.clone(),
+        slug: state.slug.clone(),
+        name: tool.name.clone(),
+        exe: tool.exe.clone(),
+        resolved_exe: status.resolved_exe.clone(),
+        args: tool.args.clone(),
+        cwd: status.resolved_cwd.clone(),
+        env: tool.env.clone(),
+        runner: status.runner.clone(),
+        shell: tool.shell,
+        detach: tool.detach,
+        dry_run: options.dry_run,
+        launched: false,
+        detached: !wait,
+        pid: None,
+        exit_code: None,
+        success: false,
+        display: String::new(),
+        output: String::new(),
+    };
+    if !exe_path.is_file() {
+        return Err(Error::NotFound(format!(
+            "collection tool '{}' executable not found: {}",
+            tool.name,
+            exe_path.display()
+        )));
+    }
+    if !cwd_path.is_dir() {
+        return Err(Error::NotFound(format!(
+            "collection tool '{}' working directory not found: {}",
+            tool.name,
+            cwd_path.display()
+        )));
+    }
+    let windows = is_windows_tool(&tool.exe);
+    let mut command;
+    if windows {
+        let proton = options
+            .proton_script
+            .clone()
+            .or_else(|| {
+                std::env::var_os("MODSMITH_PROTON")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(crate::deploy::find_proton_script)
+            .ok_or_else(|| {
+                Error::NotFound(
+                    "Windows collection tool requires Proton (set MODSMITH_PROTON to a Proton script)"
+                        .to_owned(),
+                )
+            })?;
+        if !proton.is_file() {
+            return Err(Error::NotFound(format!(
+                "Proton script not found: {}",
+                proton.display()
+            )));
+        }
+        let app_id = game_app_id(&state.game).ok_or_else(|| {
+            Error::Invalid(format!(
+                "cannot determine Steam app id for game '{}'",
+                state.game
+            ))
+        })?;
+        let prefix_dir = options
+            .prefix_path
+            .as_deref()
+            .or_else(|| game_install.as_ref().and_then(|(_, prefix)| prefix.as_deref()));
+        let compat = prefix_dir
+            .and_then(|prefix| prefix.parent().map(Path::to_path_buf))
+            .or_else(|| default_compat_data(app_id))
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "Proton prefix compatdata/{} not found for Windows collection tool (pass --prefix-path)",
+                    app_id
+                ))
+            })?;
+        command = std::process::Command::new(&proton);
+        command.arg("run");
+        if is_batch_tool(&tool.exe) {
+            command
+                .arg("cmd.exe")
+                .arg("/c")
+                .arg(crate::deploy::wine_path(&exe_path));
+        } else {
+            command.arg(&exe_path);
+        }
+        command.args(&tool.args);
+        command
+            .env("STEAM_COMPAT_DATA_PATH", &compat)
+            .env("STEAM_COMPAT_APP_ID", app_id);
+        if let Some(steam_root) = crate::deploy::steam_root_from_compat_data(&compat) {
+            command.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root);
+        }
+        let mut display_args = vec!["run".to_owned()];
+        if is_batch_tool(&tool.exe) {
+            display_args.extend(["cmd.exe".to_owned(), "/c".to_owned()]);
+            display_args.push(crate::deploy::wine_path(&exe_path));
+        } else {
+            display_args.push(exe_path.display().to_string());
+        }
+        display_args.extend(tool.args.iter().cloned());
+        let display_args = display_args
+            .iter()
+            .map(|arg| shell_quote_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        report.display = format!(
+            "{} {display_args}",
+            shell_quote_arg(&proton.display().to_string())
+        );
+        report.runner = "proton".to_owned();
+    } else if tool.shell {
+        let line = shell_join(&exe_path.display().to_string(), &tool.args);
+        command = std::process::Command::new("sh");
+        command.arg("-c").arg(&line);
+        report.display = format!("sh -c {}", shell_quote_arg(&line));
+        report.runner = "shell".to_owned();
+    } else {
+        command = std::process::Command::new(&exe_path);
+        command.args(&tool.args);
+        report.display = shell_join(&exe_path.display().to_string(), &tool.args);
+        report.runner = "native".to_owned();
+    }
+    command
+        .current_dir(&cwd_path)
+        .envs(&tool.env)
+        .stdin(std::process::Stdio::null());
+    if options.dry_run {
+        report.success = true;
+        return Ok(report);
+    }
+    if wait {
+        let output = command.output().map_err(|error| {
+            Error::Other(format!(
+                "could not start collection tool '{}': {error}",
+                tool.name
+            ))
+        })?;
+        let mut text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if !stderr.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(stderr);
+        }
+        report.output = tail_output(&text, 16_000);
+        report.launched = true;
+        report.detached = false;
+        report.exit_code = output.status.code();
+        report.success = output.status.success();
+    } else {
+        command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child = command.spawn().map_err(|error| {
+            Error::Other(format!(
+                "could not start collection tool '{}': {error}",
+                tool.name
+            ))
+        })?;
+        report.pid = Some(child.id());
+        report.launched = true;
+        report.detached = true;
+        report.success = true;
+    }
+    Ok(report)
 }
 
 pub fn inspect_collection(
@@ -1403,6 +2015,7 @@ pub fn install_collection(
         report.file_load_orders = file_load_orders.clone();
         report.load_order_warnings = load_order_warnings.clone();
         report.collection_tools = collection_tools.clone();
+        report.collection_tool_defs = parse_collection_tools(&manifest.tools).0;
         // Persist the full manifest and INI tweaks for load order and later reference.
         let mut state = CollectionState {
             profile: profile.name.clone(),
@@ -1497,6 +2110,251 @@ mod tests {
     }
 
     #[test]
+    fn parses_collection_tools_fields_and_warnings() {
+        let tools = serde_json::json!([
+            {
+                "name": "Editor",
+                "exe": "tools/editor.exe",
+                "args": ["--foo", 2, true],
+                "cwd": "bin",
+                "env": {"A": "1", "N": 2},
+                "shell": true,
+                "detach": true,
+                "onStart": "close"
+            },
+            {"title": "NoName", "executable": "tools/other.exe"},
+            "loose-string",
+            {"name": "MissingExe"},
+            {"name": "Editor", "exe": "tools/dup.exe"},
+            {"name": "OddArgs", "exe": "a.exe", "args": "--single"}
+        ]);
+        let (parsed, warnings) = parse_collection_tools(tools.as_array().unwrap());
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].name, "Editor");
+        assert_eq!(parsed[0].exe, "tools/editor.exe");
+        assert_eq!(parsed[0].args, vec!["--foo", "2", "true"]);
+        assert_eq!(parsed[0].cwd, "bin");
+        assert_eq!(parsed[0].env.get("A").map(String::as_str), Some("1"));
+        assert_eq!(parsed[0].env.get("N").map(String::as_str), Some("2"));
+        assert!(parsed[0].shell);
+        assert!(parsed[0].detach);
+        assert_eq!(parsed[0].on_start.as_deref(), Some("close"));
+        assert_eq!(parsed[1].name, "NoName");
+        assert_eq!(parsed[2].name, "OddArgs");
+        assert_eq!(parsed[2].args, vec!["--single"]);
+        let text = warnings.join("\n");
+        assert!(text.contains("loose-string") || text.contains("has no executable"));
+        assert!(text.contains("MissingExe"));
+        assert!(text.contains("duplicate collection tool 'Editor'"));
+        assert!(text.contains("OddArgs"));
+    }
+
+    fn tool_test_state(game: &str, domain: &str, tools: serde_json::Value) -> CollectionState {
+        let manifest: CollectionManifest = serde_json::from_value(serde_json::json!({
+            "info": {"name": "Tools Collection", "domainName": domain},
+            "mods": [],
+            "tools": tools
+        }))
+        .unwrap();
+        let names = parse_collection_tools(&manifest.tools)
+            .0
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        CollectionState {
+            profile: "main".to_owned(),
+            game: game.to_owned(),
+            domain: domain.to_owned(),
+            slug: "tools-test".to_owned(),
+            name: "Tools Collection".to_owned(),
+            revision: 1,
+            revision_id: 1,
+            collection_id: 1,
+            installed_at: 0,
+            manifest,
+            ini_tweaks: Vec::new(),
+            mod_rule_warnings: Vec::new(),
+            mod_rule_conflicts: Vec::new(),
+            plugin_rule_warnings: Vec::new(),
+            mod_order_edges: Vec::new(),
+            file_load_orders: Vec::new(),
+            load_order_warnings: Vec::new(),
+            collection_tools: names,
+        }
+    }
+
+    #[test]
+    fn native_collection_tool_lists_and_runs_only_after_confirmation() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let game = tmp.path().join("Fallout 4");
+        std::fs::create_dir_all(game.join("Data")).unwrap();
+        std::fs::create_dir_all(game.join("tools")).unwrap();
+        std::fs::create_dir_all(game.join("work")).unwrap();
+        let script = game.join("tools/hello.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$1\" \"$FOO\" \"$PWD\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = tool_test_state(
+            "fo4",
+            "fallout4",
+            serde_json::json!([{
+                "name": "Hello Tool",
+                "exe": "tools/hello.sh",
+                "args": ["one"],
+                "cwd": "work",
+                "env": {"FOO": "bar"},
+                "detach": false
+            }]),
+        );
+        save_collection_state(&store, &state).unwrap();
+
+        let listed = list_collection_tools(&store, "main", Some(&game)).unwrap();
+        assert_eq!(listed.tools.len(), 1);
+        assert_eq!(listed.tools[0].name, "Hello Tool");
+        assert_eq!(listed.tools[0].runner, "native");
+        assert!(listed.tools[0].exists);
+        assert!(listed.tools[0].resolved_exe.ends_with("tools/hello.sh"));
+        assert!(listed.tools[0].resolved_cwd.ends_with("work"));
+
+        let unconfirmed = run_collection_tool(
+            &store,
+            "main",
+            "Hello Tool",
+            CollectionToolRunOptions {
+                game_path: Some(game.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(unconfirmed, Err(Error::Invalid(_))));
+
+        let dry = run_collection_tool(
+            &store,
+            "main",
+            "hello tool",
+            CollectionToolRunOptions {
+                game_path: Some(game.clone()),
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dry.success);
+        assert!(!dry.launched);
+        assert_eq!(dry.runner, "native");
+        assert!(dry.display.contains("tools/hello.sh"));
+        assert!(dry.display.contains("one"));
+
+        let ran = run_collection_tool(
+            &store,
+            "main",
+            "Hello Tool",
+            CollectionToolRunOptions {
+                game_path: Some(game.clone()),
+                yes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ran.launched);
+        assert!(!ran.detached);
+        assert!(ran.success);
+        assert_eq!(ran.exit_code, Some(0));
+        assert!(ran.output.contains("one|bar|"), "{}", ran.output);
+        assert!(ran.output.trim().ends_with("/work"), "{}", ran.output);
+    }
+
+    #[test]
+    fn windows_collection_tool_runs_via_proton_runner() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let game = tmp.path().join("Cyberpunk 2077");
+        std::fs::create_dir_all(game.join("tools")).unwrap();
+        std::fs::write(game.join("tools/main.exe"), b"fake-windows-exe").unwrap();
+        std::fs::write(game.join("tools/run.bat"), b"@echo off\r\n").unwrap();
+        let prefix = tmp.path().join("compatdata/1091500/pfx");
+        std::fs::create_dir_all(&prefix).unwrap();
+        let fake_proton = tmp.path().join("fake-proton.sh");
+        std::fs::write(
+            &fake_proton,
+            "#!/bin/sh\necho \"fake-proton:$*\"\necho \"data=$STEAM_COMPAT_DATA_PATH\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_proton, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = tool_test_state(
+            "cp2077",
+            "cyberpunk2077",
+            serde_json::json!([{
+                "name": "Win Tool",
+                "exe": "tools/main.exe",
+                "args": ["-x"],
+                "detach": false
+            }, {
+                "name": "Batch Tool",
+                "exe": "tools/run.bat",
+                "args": ["hello"],
+                "detach": false
+            }]),
+        );
+        save_collection_state(&store, &state).unwrap();
+        let report = run_collection_tool(
+            &store,
+            "main",
+            "Win Tool",
+            CollectionToolRunOptions {
+                game_path: Some(game.clone()),
+                prefix_path: Some(prefix.clone()),
+                yes: true,
+                wait: Some(true),
+                proton_script: Some(fake_proton.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.runner, "proton");
+        assert!(report.launched);
+        assert!(report.success);
+        assert_eq!(report.exit_code, Some(0));
+        assert!(report.output.contains("fake-proton:run "), "{}", report.output);
+        assert!(report.output.contains("-x"), "{}", report.output);
+        assert!(
+            report
+                .output
+                .contains(&format!("data={}", prefix.parent().unwrap().display())),
+            "{}",
+            report.output
+        );
+        assert!(report.display.contains("run"));
+
+        let batch = run_collection_tool(
+            &store,
+            "main",
+            "Batch Tool",
+            CollectionToolRunOptions {
+                game_path: Some(game.clone()),
+                prefix_path: Some(prefix.clone()),
+                yes: true,
+                wait: Some(true),
+                proton_script: Some(fake_proton),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(batch.runner, "proton");
+        assert!(batch.success);
+        assert!(batch.output.contains("fake-proton:run cmd.exe /c "), "{}", batch.output);
+        assert!(batch.output.contains("run.bat"), "{}", batch.output);
+        assert!(batch.output.contains("Z:\\"), "{}", batch.output);
+        assert!(batch.output.contains("hello"), "{}", batch.output);
+        assert!(batch.display.contains("cmd.exe /c"), "{}", batch.display);
+    }
+
+    #[test]
     fn resolves_cp2077_file_load_orders_and_settings_warnings() {
         let manifest: CollectionManifest = serde_json::from_str(
             r#"{
@@ -1537,6 +2395,22 @@ mod tests {
             .unwrap();
         assert_eq!(redmod.entries.len(), 1);
         assert_eq!(redmod.entries[0].redmod_path.as_deref(), Some(r"mods\SomeRed"));
+
+        let valid: CollectionManifest = serde_json::from_str(
+            r#"{
+                "info": {"name": "Valid tools", "domainName": "cyberpunk2077"},
+                "mods": [],
+                "tools": [{"name": "Tool A", "exe": "tools/a.exe", "args": ["--x"], "env": {"K": "V"}}]
+            }"#,
+        )
+        .unwrap();
+        let (_, warnings, tools) = resolve_collection_load_orders("cp2077", &valid);
+        assert_eq!(tools, vec!["Tool A".to_owned()]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let parsed = parse_collection_tools(&valid.tools).0;
+        assert_eq!(parsed[0].exe, "tools/a.exe");
+        assert_eq!(parsed[0].args, vec!["--x"]);
+        assert_eq!(parsed[0].env.get("K").map(String::as_str), Some("V"));
 
         let legacy: CollectionManifest = serde_json::from_str(
             r#"{

@@ -687,6 +687,39 @@ enum CollectionsCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// List executable tools defined by the installed collection
+    Tools {
+        #[arg(long)]
+        profile: String,
+        /// Override the game install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+    },
+    /// Explicitly run one executable tool defined by the installed collection
+    RunTool {
+        #[arg(long)]
+        profile: String,
+        /// Tool name from the collection `tools` array (case-insensitive)
+        tool: String,
+        /// Override the game install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Override the Proton/Wine prefix directory (contains drive_c)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        /// Show the resolved command without starting it
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm executing an external program
+        #[arg(long)]
+        yes: bool,
+        /// Wait for the tool to exit even if its definition says detach
+        #[arg(long, conflicts_with = "detach")]
+        wait: bool,
+        /// Start detached even if the tool definition does not request it
+        #[arg(long, conflicts_with = "wait")]
+        detach: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2370,7 +2403,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     }
                     if !report.collection_tools.is_empty() {
                         human.push_str(&format!(
-                            "\ncollection tools (not run automatically): {}",
+                            "\ncollection tools ({}; run explicitly with modsmith collections run-tool): {}",
+                            report.collection_tools.len(),
                             report.collection_tools.join(", ")
                         ));
                     }
@@ -2404,6 +2438,141 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             format!(" | {}", report.warnings.join(" | "))
                         }
                     );
+                    let mut out = json_output(&report)?;
+                    out.human = human;
+                    Ok(out)
+                }
+                CollectionsCommand::Tools {
+                    profile,
+                    game_path,
+                } => {
+                    let store = Store::open_default()?;
+                    let report = collections::list_collection_tools(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                    )?;
+                    let mut human = format!(
+                        "collection '{}' ({} r{}): {} tool(s){}",
+                        report.name,
+                        report.slug,
+                        report.revision,
+                        report.tools.len(),
+                        report
+                            .game_root
+                            .as_deref()
+                            .map(|root| format!(", game root {root}"))
+                            .unwrap_or_default()
+                    );
+                    for tool in &report.tools {
+                        human.push_str(&format!(
+                            "\n  {}{} [{}] {}  ({})",
+                            tool.name,
+                            if tool.exists { "" } else { " (missing)" },
+                            tool.runner,
+                            tool.resolved_exe,
+                            tool.args.join(" ")
+                        ));
+                        if !tool.cwd.is_empty() {
+                            human.push_str(&format!("  cwd={}", tool.resolved_cwd));
+                        }
+                        if tool.detach {
+                            human.push_str("  detach");
+                        }
+                        if let Some(on_start) = &tool.on_start {
+                            human.push_str(&format!("  onStart={on_start}"));
+                        }
+                    }
+                    for warning in &report.warnings {
+                        human.push_str(&format!("\nwarning: {warning}"));
+                    }
+                    let mut out = json_output(&report)?;
+                    out.human = human;
+                    Ok(out)
+                }
+                CollectionsCommand::RunTool {
+                    profile,
+                    tool,
+                    game_path,
+                    prefix_path,
+                    dry_run,
+                    yes,
+                    wait,
+                    detach,
+                } => {
+                    let store = Store::open_default()?;
+                    let report = collections::run_collection_tool(
+                        &store,
+                        profile,
+                        tool,
+                        collections::CollectionToolRunOptions {
+                            game_path: game_path.clone(),
+                            prefix_path: prefix_path.clone(),
+                            dry_run: *dry_run,
+                            yes: *yes,
+                            wait: if *wait {
+                                Some(true)
+                            } else if *detach {
+                                Some(false)
+                            } else {
+                                None
+                            },
+                            proton_script: None,
+                        },
+                    )?;
+                    if report.launched && !report.success {
+                        let mut detail = format!(
+                            "collection tool '{}' failed (exit {})",
+                            report.name,
+                            report
+                                .exit_code
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "signal".to_owned())
+                        );
+                        if !report.output.trim().is_empty() {
+                            detail.push_str(": ");
+                            let output = report.output.trim();
+                            if output.chars().count() > 4000 {
+                                detail.extend(output.chars().skip(output.chars().count() - 4000));
+                            } else {
+                                detail.push_str(output);
+                            }
+                        }
+                        return Err(CoreError::Other(detail).into());
+                    }
+                    let mut human = if report.dry_run {
+                        format!(
+                            "(dry-run) would run collection tool '{}' [{}]: {}",
+                            report.name, report.runner, report.display
+                        )
+                    } else if report.detached {
+                        format!(
+                            "started collection tool '{}' detached (pid {}) [{}]: {}",
+                            report.name,
+                            report
+                                .pid
+                                .map(|pid| pid.to_string())
+                                .unwrap_or_else(|| "?".to_owned()),
+                            report.runner,
+                            report.display
+                        )
+                    } else {
+                        format!(
+                            "collection tool '{}' {} (exit {}) [{}]: {}",
+                            report.name,
+                            if report.success { "succeeded" } else { "failed" },
+                            report
+                                .exit_code
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "signal".to_owned()),
+                            report.runner,
+                            report.display
+                        )
+                    };
+                    if !report.output.is_empty() {
+                        human.push('\n');
+                        human.push_str(&report.output);
+                    }
                     let mut out = json_output(&report)?;
                     out.human = human;
                     Ok(out)

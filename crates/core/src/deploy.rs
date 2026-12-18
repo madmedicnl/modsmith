@@ -678,7 +678,7 @@ fn cp2077_redmod_plan(
     })
 }
 
-fn find_proton_script() -> Option<PathBuf> {
+pub(crate) fn find_proton_script() -> Option<PathBuf> {
     if let Some(raw) = std::env::var_os("MODSMITH_PROTON")
         && !raw.is_empty()
     {
@@ -721,7 +721,7 @@ fn default_cp2077_compat_data() -> Option<PathBuf> {
     None
 }
 
-fn steam_root_from_compat_data(compat_data: &Path) -> Option<PathBuf> {
+pub(crate) fn steam_root_from_compat_data(compat_data: &Path) -> Option<PathBuf> {
     compat_data
         .ancestors()
         .find(|path| path.file_name().and_then(|name| name.to_str()) == Some("steamapps"))
@@ -739,7 +739,7 @@ fn tail_text(text: &str, max_chars: usize) -> String {
 
 /// redMod.exe is a Windows binary, so paths passed on its command line must use
 /// Wine's `Z:` drive mapping for the host root.
-fn wine_path(path: &Path) -> String {
+pub(crate) fn wine_path(path: &Path) -> String {
     let text = path.to_string_lossy().replace('/', "\\");
     if text.starts_with("\\\\") || text.chars().nth(1) == Some(':') {
         text

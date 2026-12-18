@@ -3546,7 +3546,7 @@ impl App {
             "    Add Mod on an ambiguous archive opens Select Data folder (multiple candidate roots; Up/Down, Enter installs, Esc cancels);".to_owned(),
             "    CLI: mods roots <archive> lists candidates, mods add <archive> --data-root \"<path>\" picks one.".to_owned(),
             "    View: Load Order/Category toggles category grouping vs flat load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
-            "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional;".to_owned(),
+            "    Collections dialog: type slug or Nexus URL, Enter installs in background, Tab toggles optional; collection tools are listed/run explicitly via CLI collections tools / run-tool;".to_owned(),
             "      Check (dry-run) inspects collection without downloading; click a download to select,".to_owned(),
             "      Import selected / Delete selected (confirm), Refresh, wheel scrolls, Esc closes.".to_owned(),
             "    Nexus...: paste nxm:// link or Nexus mod URL; Enter/Fetch lists files, Download installs/enables in profile;".to_owned(),
@@ -6176,6 +6176,13 @@ impl App {
                         } else {
                             " (not applied)"
                         }
+                    ));
+                }
+                if !report.collection_tools.is_empty() {
+                    message.push_str(&format!(
+                        "; {} collection tool(s) available (run explicitly via CLI collections tools/run-tool): {}",
+                        report.collection_tools.len(),
+                        report.collection_tools.join(", ")
                     ));
                 }
                 if !report.load_order_warnings.is_empty() {
@@ -10935,8 +10942,9 @@ impl App {
                     .map(|items| items.len())
                     .unwrap_or(0);
                 let file_load_order_count = collection.file_load_orders.len();
+                let collection_tool_count = collection.collection_tools.len();
                 let line2 = format!(
-                    "profile '{}' | domain {} | installed {} ago | {} | {} modRule(s), {} pluginRule(s), {} file load order(s), {} INI tweak(s)",
+                    "profile '{}' | domain {} | installed {} ago | {} | {} modRule(s), {} pluginRule(s), {} file load order(s), {} INI tweak(s), {} tool(s)",
                     collection.profile,
                     collection.domain,
                     age,
@@ -10944,7 +10952,8 @@ impl App {
                     mod_rule_count,
                     plugin_rule_count,
                     file_load_order_count,
-                    collection.ini_tweaks.len()
+                    collection.ini_tweaks.len(),
+                    collection_tool_count
                 );
                 let line2: String = line2.chars().take(text_chars(width - 32.0, 0.95)).collect();
                 ui.text(&line2, x + 16.0, y + 92.0, 0.95, [0.58, 0.66, 0.74], screen);

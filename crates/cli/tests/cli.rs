@@ -559,3 +559,165 @@ fn cli_play_dry_run_plans_cp2077_modded_launch() {
     assert_eq!(v["data"]["launch"]["steam_args"], serde_json::json!(["-applaunch", "1091500"]));
     assert_eq!(v["data"]["launch"]["fallback_url"], "steam://rungameid/1091500");
 }
+
+#[test]
+fn cli_collection_tools_list_and_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let game = tmp.path().join("Fallout 4");
+    std::fs::create_dir_all(game.join("Data")).unwrap();
+    std::fs::create_dir_all(game.join("tools")).unwrap();
+    std::fs::create_dir_all(game.join("work")).unwrap();
+    let script = game.join("tools/hello.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$1\" \"$FOO\" \"$PWD\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let failing_script = game.join("tools/fail.sh");
+    std::fs::write(&failing_script, "#!/bin/sh\necho nope >&2\nexit 3\n").unwrap();
+    std::fs::set_permissions(&failing_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, v) = run(&store, &["profiles", "create", "main", "--game", "fo4"]);
+    assert_eq!(code, 0, "{v}");
+    let state_dir = store.join("state/collections");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("main.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "profile": "main",
+            "game": "fo4",
+            "domain": "fallout4",
+            "slug": "tools-test",
+            "name": "Tools Collection",
+            "revision": 1,
+            "revision_id": 1,
+            "collection_id": 1,
+            "installed_at": 0,
+            "manifest": {
+                "info": {"name": "Tools Collection", "domainName": "fallout4"},
+                "mods": [],
+                "tools": [{
+                    "name": "Hello Tool",
+                    "exe": "tools/hello.sh",
+                    "args": ["one"],
+                    "cwd": "work",
+                    "env": {"FOO": "bar"},
+                    "detach": false
+                }, {
+                    "name": "Missing Tool",
+                    "exe": "tools/missing.sh"
+                }, {
+                    "name": "Fail Tool",
+                    "exe": "tools/fail.sh"
+                }]
+            },
+            "collection_tools": ["Hello Tool", "Missing Tool", "Fail Tool"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let game_s = game.to_str().unwrap();
+
+    let (code, v) = run(
+        &store,
+        &["collections", "tools", "--profile", "main", "--game-path", game_s],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(v["data"]["tools"][0]["runner"], "native");
+    assert_eq!(v["data"]["tools"][0]["exists"], true);
+    assert_eq!(v["data"]["tools"][1]["exists"], false);
+    assert_eq!(v["data"]["tools"][2]["exists"], true);
+
+    let (code, v) = run(
+        &store,
+        &[
+            "collections",
+            "run-tool",
+            "--profile",
+            "main",
+            "--game-path",
+            game_s,
+            "Hello Tool",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["dry_run"], true);
+    assert_eq!(v["data"]["launched"], false);
+    assert_eq!(v["data"]["runner"], "native");
+    assert!(v["data"]["display"].as_str().unwrap().contains("tools/hello.sh"));
+
+    let (code, v) = run(
+        &store,
+        &[
+            "collections",
+            "run-tool",
+            "--profile",
+            "main",
+            "--game-path",
+            game_s,
+            "Hello Tool",
+        ],
+    );
+    assert_eq!(code, 2, "must require --yes: {v}");
+    assert_eq!(v["error"]["code"], "invalid_input");
+
+    let (code, v) = run(
+        &store,
+        &[
+            "collections",
+            "run-tool",
+            "--profile",
+            "main",
+            "--game-path",
+            game_s,
+            "Hello Tool",
+            "--yes",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["launched"], true);
+    assert_eq!(v["data"]["success"], true);
+    assert_eq!(v["data"]["exit_code"], 0);
+    let output = v["data"]["output"].as_str().unwrap();
+    assert!(output.contains("one|bar|"), "{output}");
+    assert!(output.trim().ends_with("/work"), "{output}");
+
+    let (code, v) = run(
+        &store,
+        &[
+            "collections",
+            "run-tool",
+            "--profile",
+            "main",
+            "--game-path",
+            game_s,
+            "Missing Tool",
+            "--yes",
+        ],
+    );
+    assert_eq!(code, 3, "{v}");
+    assert_eq!(v["error"]["code"], "not_found");
+
+    let (code, v) = run(
+        &store,
+        &[
+            "collections",
+            "run-tool",
+            "--profile",
+            "main",
+            "--game-path",
+            game_s,
+            "Fail Tool",
+            "--yes",
+        ],
+    );
+    assert_eq!(code, 1, "tool exit failure must fail the CLI: {v}");
+    assert_eq!(v["ok"], false);
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("exit 3"), "{message}");
+    assert!(message.contains("nope"), "{message}");
+}
