@@ -48,10 +48,12 @@ pub fn category_rank(category: Option<&str>) -> usize {
     }
 }
 
+/// Keep known load-order categories canonical; custom user categories are
+/// preserved verbatim so they can own their own group in the Mods list.
 pub fn category_label(category: Option<&str>) -> &str {
-    match category {
+    match category.map(str::trim).filter(|value| !value.is_empty()) {
         None => UNCATEGORIZED,
-        Some(value) => canonical_category(value).unwrap_or(UNCATEGORIZED),
+        Some(value) => canonical_category(value).unwrap_or(value),
     }
 }
 
@@ -65,10 +67,7 @@ pub fn category_label_for_game<'a>(category: Option<&'a str>, game: &str) -> &'a
             .filter(|value| !value.is_empty())
             .unwrap_or(UNCATEGORIZED)
     } else {
-        let value = category_label(category);
-        // `category_label` returns a &'static str for canonical/uncategorized;
-        // preserve CP2077-like raw values only in the CP branch above.
-        value
+        category_label(category)
     }
 }
 
@@ -476,6 +475,8 @@ mod tests {
         assert_eq!(category_rank(Some("OVERWRITE")), 12);
         assert_eq!(category_rank(Some("unknown")), 0);
         assert_eq!(category_label(None), "UNCATEGORIZED");
+        assert_eq!(category_label(Some("My Favorites")), "My Favorites");
+        assert_eq!(category_label_for_game(Some("My Favorites"), "fo4"), "My Favorites");
     }
 
     #[test]

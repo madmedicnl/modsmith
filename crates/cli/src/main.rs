@@ -830,13 +830,15 @@ enum ModsCommand {
     /// Set (or clear with --clear) the load-order category of a mod
     Categorize {
         mod_id: String,
-        /// Category: FOUNDATION, PATCHES & FIXES, FRAMEWORKS, UI / HUD, AUDIO,
-        /// VISUALS, GAMEPLAY, WEAPONS & ARMOR, OUTFITS & APPEARANCE, WORLD CHANGES,
-        /// PATCHES, OVERWRITE
+        /// Built-in category or a custom category added with `mods add-category`
         category: Option<String>,
         #[arg(long)]
         clear: bool,
     },
+    /// Add a custom load-order category (use its name with `mods categorize`)
+    AddCategory { name: String },
+    /// List built-in and custom load-order categories
+    Categories,
 }
 
 #[derive(Subcommand)]
@@ -1979,6 +1981,41 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     }
                     let record = store.set_category(mod_id, value)?;
                     json_output(&record)
+                }
+                ModsCommand::AddCategory { name } => {
+                    let categories = store.add_custom_category(name)?;
+                    let stored = categories
+                        .iter()
+                        .find(|category| category.eq_ignore_ascii_case(name.trim()))
+                        .cloned()
+                        .unwrap_or_else(|| name.trim().to_owned());
+                    let data = serde_json::json!({
+                        "name": stored,
+                        "custom": categories,
+                    });
+                    let mut out = json_output(&data)?;
+                    out.human = format!("custom category '{stored}' is available");
+                    Ok(out)
+                }
+                ModsCommand::Categories => {
+                    let custom = store.list_custom_categories()?;
+                    let mut categories =
+                        vec![modsmith_core::loadorder::UNCATEGORIZED.to_owned()];
+                    categories.extend(
+                        modsmith_core::loadorder::DEFAULT_CATEGORIES
+                            .iter()
+                            .map(|category| (*category).to_owned()),
+                    );
+                    categories.extend(custom.iter().cloned());
+                    let data = serde_json::json!({
+                        "uncategorized": modsmith_core::loadorder::UNCATEGORIZED,
+                        "built_in": modsmith_core::loadorder::DEFAULT_CATEGORIES,
+                        "custom": custom,
+                        "categories": categories,
+                    });
+                    let mut out = json_output(&data)?;
+                    out.human = categories.join("\n");
+                    Ok(out)
                 }
                 ModsCommand::Configure {
                     mod_id,

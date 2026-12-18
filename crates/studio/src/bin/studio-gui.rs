@@ -559,6 +559,7 @@ enum PromptAction {
     SetFo4LaunchCommand,
     SetCp2077GamePath,
     SetStarfieldGamePath,
+    NewCategory,
 }
 
 struct Prompt {
@@ -1231,6 +1232,25 @@ struct ModDragState {
     pointer_x: f32,
     pointer_y: f32,
     dragging: bool,
+    max_scroll: usize,
+    last_scroll_at: Option<Instant>,
+}
+
+const MOD_DRAG_SCROLL_MARGIN: f32 = 56.0;
+const MOD_DRAG_SCROLL_INTERVAL_MS: u64 = 45;
+const NEW_MOD_CATEGORY_ENTRY: &str = "+ New category...";
+
+/// -1 = scroll up, +1 = scroll down, 0 = not in an edge zone.
+fn mod_drag_scroll_direction(pointer_y: f32, list_top: f32, state_height: f32) -> i32 {
+    let top_edge = list_top + 48.0;
+    let bottom_edge = (state_height - MOD_DRAG_SCROLL_MARGIN).max(top_edge + 1.0);
+    if pointer_y <= top_edge {
+        -1
+    } else if pointer_y >= bottom_edge {
+        1
+    } else {
+        0
+    }
 }
 
 fn reorder_in_category(
@@ -3424,8 +3444,10 @@ struct App {
     workspace: Workspace,
     profiles: Vec<Profile>,
     mods: Vec<ModRecord>,
+    custom_categories: Vec<String>,
     selected_profile: usize,
     selected_mod: Option<String>,
+    new_category_for_mod: Option<String>,
     mod_scroll: usize,
     mods_status: String,
     mod_search: String,
@@ -3474,6 +3496,60 @@ struct App {
 }
 
 impl App {
+    fn update_mod_drag_autoscroll(&mut self, now: Instant) -> bool {
+        let Some((state_width, state_height)) =
+            self.state.as_ref().map(|state| (state.width, state.height))
+        else {
+            return false;
+        };
+        let Some(drag) = self.mod_drag.as_ref() else {
+            return false;
+        };
+        if !drag.dragging || drag.max_scroll == 0 {
+            return false;
+        }
+        let direction = mod_drag_scroll_direction(
+            drag.pointer_y,
+            self.mods_list_top(state_width),
+            state_height,
+        );
+        if direction == 0 {
+            if let Some(drag) = self.mod_drag.as_mut() {
+                drag.last_scroll_at = None;
+            }
+            return false;
+        }
+        let due = self
+            .mod_drag
+            .as_ref()
+            .and_then(|drag| drag.last_scroll_at)
+            .is_none_or(|last| {
+                now.duration_since(last)
+                    >= Duration::from_millis(MOD_DRAG_SCROLL_INTERVAL_MS)
+            });
+        if !due {
+            return true;
+        }
+        let max_scroll = self
+            .mod_drag
+            .as_ref()
+            .map(|drag| drag.max_scroll)
+            .unwrap_or(0);
+        let new_scroll = if direction < 0 {
+            self.mod_scroll.saturating_sub(1)
+        } else {
+            (self.mod_scroll + 1).min(max_scroll)
+        };
+        if new_scroll == self.mod_scroll {
+            return false;
+        }
+        self.mod_scroll = new_scroll;
+        if let Some(drag) = self.mod_drag.as_mut() {
+            drag.last_scroll_at = Some(now);
+        }
+        true
+    }
+
     fn mannequin_meshes(&self, visible_only: bool) -> Vec<Mesh> {
         let Some(mannequin) = &self.mannequin else {
             return Vec::new();
@@ -3882,7 +3958,8 @@ impl App {
             "  Workspace tabs: click 'Mods' or 'Studio'. Mods: click profile, click mod name selects,".to_owned(),
             "    Ctrl+F searches mods (name/id/category); type filters live, Enter selects first match, Esc clears;".to_owned(),
             "    click the [x] checkbox to enable/disable; drag an enabled mod row up/down within its category to".to_owned(),
-            "    reorder load order (green drop line, Esc cancels); right-click a mod for actions; hovering the".to_owned(),
+            "    reorder load order (green drop line, Esc cancels); drag near the top/bottom of the window auto-scrolls the list;".to_owned(),
+            "    right-click a mod > Set category... > + New category... adds a custom category; hovering the".to_owned(),
             "    mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
             "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus / Materials / Export / Import; (Export = ModSmith archive for Steam Deck; Import also accepts mo2:<instance>::<profile> and vortex:<state.json>::<profile>)".to_owned(),
             "    Add Mod on an ambiguous archive opens Select Data folder (multiple candidate roots; Up/Down, Enter installs, Esc cancels);".to_owned(),
@@ -5904,6 +5981,26 @@ impl App {
         Some((x, y))
     }
 
+    fn mod_category_menu_entries(&self) -> Vec<String> {
+        let mut entries = Vec::new();
+        entries.push(loadorder::UNCATEGORIZED.to_owned());
+        entries.extend(
+            loadorder::DEFAULT_CATEGORIES
+                .iter()
+                .map(|category| (*category).to_owned()),
+        );
+        for custom in &self.custom_categories {
+            if !entries
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(custom))
+            {
+                entries.push(custom.clone());
+            }
+        }
+        entries.push(NEW_MOD_CATEGORY_ENTRY.to_owned());
+        entries
+    }
+
     fn mod_context_sub_origin(&self, state_width: f32, state_height: f32) -> Option<(f32, f32)> {
         let (mx, my) = self.mod_context_main_origin(state_width, state_height)?;
         let x = if mx + MOD_CONTEXT_W + MOD_CATEGORY_SUB_W + 2.0 <= state_width {
@@ -5911,9 +6008,38 @@ impl App {
         } else {
             (mx - MOD_CATEGORY_SUB_W).max(4.0)
         };
-        let height = 13.0 * MOD_CONTEXT_ITEM_H + 8.0;
+        let height = self.mod_category_menu_entries().len() as f32 * MOD_CONTEXT_ITEM_H + 8.0;
         let y = my.clamp(4.0, (state_height - height - 4.0).max(4.0));
         Some((x, y))
+    }
+
+    fn create_custom_category_from_prompt(&mut self, name: &str) {
+        let name = name.trim();
+        let mod_id = self.new_category_for_mod.take();
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let categories = store
+                .add_custom_category(name)
+                .map_err(|error| error.to_string())?;
+            let stored = categories
+                .iter()
+                .find(|category| category.eq_ignore_ascii_case(name))
+                .cloned()
+                .unwrap_or_else(|| name.to_owned());
+            let mut message = format!("custom category '{stored}' added");
+            if let Some(mod_id) = &mod_id {
+                store
+                    .set_category(mod_id, Some(&stored))
+                    .map_err(|error| error.to_string())?;
+                message.push_str(&format!("; {mod_id} assigned to it"));
+            }
+            Ok(message)
+        })();
+        self.refresh_mods();
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("add category failed: {error}"),
+        };
     }
 
     fn set_mod_category_from_menu(&mut self, mod_id: &str, category: Option<&str>) {
@@ -5976,17 +6102,30 @@ impl App {
         if submenu
             && let Some((sx, sy)) = self.mod_context_sub_origin(state_width, state_height)
         {
-            let height = 13.0 * MOD_CONTEXT_ITEM_H + 8.0;
+            let entries = self.mod_category_menu_entries();
+            let height = entries.len() as f32 * MOD_CONTEXT_ITEM_H + 8.0;
             if x >= sx && x <= sx + MOD_CATEGORY_SUB_W && y >= sy && y <= sy + height {
                 let row = ((y - sy - 4.0) / MOD_CONTEXT_ITEM_H).floor() as usize;
-                if row < 13 {
-                    let category = if row == 0 {
-                        None
-                    } else {
-                        Some(loadorder::DEFAULT_CATEGORIES[row - 1])
-                    };
+                if row < entries.len() {
+                    let entry = entries[row].clone();
                     self.mod_context = None;
-                    self.set_mod_category_from_menu(&mod_id, category);
+                    if row + 1 == entries.len() {
+                        self.new_category_for_mod = Some(mod_id);
+                        self.prompt = Some(Prompt {
+                            title: "New category".to_owned(),
+                            hint: "Name for a custom category; Enter creates it and assigns the selected mod"
+                                .to_owned(),
+                            value: String::new(),
+                            action: PromptAction::NewCategory,
+                            secret: false,
+                        });
+                        self.mods_status =
+                            "new custom category: type a name and press Enter".to_owned();
+                    } else if row == 0 {
+                        self.set_mod_category_from_menu(&mod_id, None);
+                    } else {
+                        self.set_mod_category_from_menu(&mod_id, Some(&entry));
+                    }
                 }
                 return true;
             }
@@ -7493,6 +7632,7 @@ impl App {
             Ok(store) => {
                 self.profiles = store.list_profiles().unwrap_or_default();
                 self.mods = store.list_mods().unwrap_or_default();
+                self.custom_categories = store.list_custom_categories().unwrap_or_default();
                 if first_load {
                     if let Some(last) = self.settings.last_profile.as_deref()
                         && let Some(index) = self
@@ -7710,6 +7850,14 @@ impl App {
             } else {
                 let mut names = vec![loadorder::UNCATEGORIZED.to_owned()];
                 names.extend(loadorder::DEFAULT_CATEGORIES.iter().map(|value| (*value).to_owned()));
+                for custom in &self.custom_categories {
+                    if !names
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(custom))
+                    {
+                        names.push(custom.clone());
+                    }
+                }
                 names
             };
             for category in &category_names {
@@ -10129,6 +10277,7 @@ impl App {
             PromptAction::SetFo4GamePath => self.apply_game_path_prompt("fo4", &value),
             PromptAction::SetCp2077GamePath => self.apply_game_path_prompt("cp2077", &value),
             PromptAction::SetStarfieldGamePath => self.apply_game_path_prompt("starfield", &value),
+            PromptAction::NewCategory => self.create_custom_category_from_prompt(&value),
             PromptAction::SetFo4PrefixPath => {
                 if value.is_empty() {
                     self.game_paths.fo4_prefix_path = None;
@@ -11858,21 +12007,23 @@ impl App {
                     if context.category_submenu
                         && let Some((sx, sy)) = self.mod_context_sub_origin(state.width, state.height)
                     {
-                        let sub_height = 13.0 * MOD_CONTEXT_ITEM_H + 8.0;
+                        let entries = self.mod_category_menu_entries();
+                        let sub_height = entries.len() as f32 * MOD_CONTEXT_ITEM_H + 8.0;
                         ui.rect(sx, sy, MOD_CATEGORY_SUB_W, sub_height, [0.10, 0.12, 0.16], screen);
                         ui.rect(sx, sy, MOD_CATEGORY_SUB_W, 1.0, [0.34, 0.40, 0.48], screen);
                         let current = loadorder::category_label_for_game(
                             record.category.as_deref(),
                             self.mods_game(),
                         );
-                        for index in 0..13usize {
-                            let category = if index == 0 {
-                                loadorder::UNCATEGORIZED
-                            } else {
-                                loadorder::DEFAULT_CATEGORIES[index - 1]
-                            };
+                        for (index, category) in entries.iter().enumerate() {
+                            let is_new = index + 1 == entries.len();
                             let row_y = sy + 4.0 + index as f32 * MOD_CONTEXT_ITEM_H;
-                            let active = category.eq_ignore_ascii_case(current);
+                            let active = !is_new
+                                && if index == 0 {
+                                    loadorder::UNCATEGORIZED.eq_ignore_ascii_case(current)
+                                } else {
+                                    category.eq_ignore_ascii_case(current)
+                                };
                             let hovered = (self.cursor.x as f32) >= sx
                                 && (self.cursor.x as f32) <= sx + MOD_CATEGORY_SUB_W
                                 && (self.cursor.y as f32) >= row_y
@@ -11887,8 +12038,19 @@ impl App {
                                     screen,
                                 );
                             }
-                            let label = format!("{}{}", if active { "* " } else { "  " }, category);
-                            ui.text(&label, sx + 8.0, row_y + 5.0, 0.95, if active { [1.0, 0.90, 0.58] } else { [0.88, 0.92, 0.95] }, screen);
+                            let label = if is_new {
+                                category.clone()
+                            } else {
+                                format!("{}{}", if active { "* " } else { "  " }, category)
+                            };
+                            let color = if is_new {
+                                [0.72, 0.90, 0.78]
+                            } else if active {
+                                [1.0, 0.90, 0.58]
+                            } else {
+                                [0.88, 0.92, 0.95]
+                            };
+                            ui.text(&label, sx + 8.0, row_y + 5.0, 0.95, color, screen);
                         }
                     }
                 }
@@ -16023,12 +16185,13 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
+        let mod_drag_autoscroll = self.update_mod_drag_autoscroll(now);
         let collection_tool_active = self.collection_tool_hidden
             || self
                 .collection_tools_dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.busy);
-        event_loop.set_control_flow(if collection_tool_active {
+        event_loop.set_control_flow(if collection_tool_active || mod_drag_autoscroll {
             winit::event_loop::ControlFlow::Poll
         } else {
             winit::event_loop::ControlFlow::Wait
@@ -16063,13 +16226,27 @@ impl App {
                 let previous = self.cursor;
                 self.cursor = position;
                 let cursor_x = position.x as f32;
+                let mut drag_started = false;
                 if self.workspace == Workspace::Mods
                     && let Some(drag) = self.mod_drag.as_mut()
                 {
                     drag.pointer_x = position.x as f32;
                     drag.pointer_y = position.y as f32;
-                    if (drag.pointer_y - drag.start_y).abs() > 5.0 {
+                    if !drag.dragging && (drag.pointer_y - drag.start_y).abs() > 5.0 {
                         drag.dragging = true;
+                        drag_started = true;
+                    }
+                }
+                if drag_started {
+                    let rows_len = self.mods_display_rows().len();
+                    let list_top = self.mods_list_top(state.width);
+                    let visible = ((state.height - list_top - 34.0) / self.mod_row_height())
+                        .floor()
+                        .max(1.0) as usize;
+                    let max_scroll = rows_len.saturating_sub(visible);
+                    if let Some(drag) = self.mod_drag.as_mut() {
+                        drag.max_scroll = max_scroll;
+                        drag.last_scroll_at = None;
                     }
                 }
                 if self.workspace == Workspace::Mods {
@@ -16474,6 +16651,8 @@ impl App {
                                                     pointer_x: x,
                                                     pointer_y: y,
                                                     dragging: false,
+                                                    max_scroll: 0,
+                                                    last_scroll_at: None,
                                                 });
                                             }
                                         }
@@ -17632,6 +17811,11 @@ impl App {
                                     }
                                 }
                                 Err(error) => self.status = error,
+                            }
+                        }
+                        Key::Named(NamedKey::Space) => {
+                            if let Some(prompt) = &mut self.prompt {
+                                prompt.value.push(' ');
                             }
                         }
                         Key::Character(text) if !self.modifiers.control_key() => {
@@ -18844,8 +19028,10 @@ fn main() {
         workspace: start_workspace,
         profiles: Vec::new(),
         mods: Vec::new(),
+        custom_categories: Vec::new(),
         selected_profile: 0,
         selected_mod: None,
+        new_category_for_mod: None,
         mod_scroll: 0,
         mods_status: String::new(),
         mod_search: String::new(),
@@ -19326,6 +19512,20 @@ mod tests {
             assert!(layout.cancel_rect.0 + layout.cancel_rect.2 <= layout.x + layout.width);
             assert!(layout.apply_rect.1 + layout.apply_rect.3 <= height);
         }
+    }
+
+    #[test]
+    fn mod_drag_autoscroll_triggers_near_window_edges() {
+        let list_top = 170.0;
+        let height = 1080.0;
+        assert_eq!(mod_drag_scroll_direction(20.0, list_top, height), -1);
+        assert_eq!(mod_drag_scroll_direction(list_top + 48.0, list_top, height), -1);
+        assert_eq!(mod_drag_scroll_direction(400.0, list_top, height), 0);
+        assert_eq!(
+            mod_drag_scroll_direction(height - MOD_DRAG_SCROLL_MARGIN, list_top, height),
+            1
+        );
+        assert_eq!(mod_drag_scroll_direction(height - 2.0, list_top, height), 1);
     }
 
     #[test]

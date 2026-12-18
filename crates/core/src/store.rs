@@ -786,24 +786,98 @@ impl Store {
         })
     }
 
-    /// Assign a load-order category to a mod. Unknown categories are rejected
-    /// with the list of accepted values.
+    /// Assign a load-order category to a mod. Built-in categories are
+    /// canonicalized; custom categories must have been added with
+    /// [`Store::add_custom_category`] first.
     pub fn set_category(&self, mod_id: &str, category: Option<&str>) -> Result<ModRecord> {
         let mut record = self.load_mod(mod_id)?;
         match category {
             None => record.category = None,
             Some(input) => {
-                let canonical = crate::loadorder::canonical_category(input).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "unknown category '{input}' (known: {})",
-                        crate::loadorder::DEFAULT_CATEGORIES.join(", ")
-                    ))
-                })?;
-                record.category = Some(canonical.to_owned());
+                let trimmed = input.trim();
+                let resolved = if let Some(canonical) =
+                    crate::loadorder::canonical_category(trimmed)
+                {
+                    canonical.to_owned()
+                } else {
+                    self.list_custom_categories()?
+                        .into_iter()
+                        .find(|custom| custom.eq_ignore_ascii_case(trimmed))
+                        .ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "unknown category '{input}' (use a built-in category or add one first with `modsmith mods add-category <name>`)"
+                            ))
+                        })?
+                };
+                record.category = Some(resolved);
             }
         }
         write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
         Ok(record)
+    }
+
+    fn custom_categories_path(&self) -> PathBuf {
+        self.root.join("state").join("mod_categories_custom.json")
+    }
+
+    /// List user-created load-order categories, in insertion order.
+    pub fn list_custom_categories(&self) -> Result<Vec<String>> {
+        let path = self.custom_categories_path();
+        match read_json::<serde_json::Value>(&path) {
+            Ok(value) => Ok(value
+                .get("categories")
+                .and_then(|categories| categories.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()),
+            Err(Error::NotFound(_)) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Add a custom load-order category and return the updated list.
+    /// Re-adding an existing custom category (case-insensitively) is a no-op.
+    pub fn add_custom_category(&self, name: &str) -> Result<Vec<String>> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Invalid("category name is empty".to_owned()));
+        }
+        if trimmed.chars().count() > 48 {
+            return Err(Error::Invalid(
+                "category name is too long (max 48 characters)".to_owned(),
+            ));
+        }
+        if trimmed.chars().any(|ch| ch.is_control()) {
+            return Err(Error::Invalid(
+                "category name contains control characters".to_owned(),
+            ));
+        }
+        if trimmed.eq_ignore_ascii_case(crate::loadorder::UNCATEGORIZED)
+            || crate::loadorder::canonical_category(trimmed).is_some()
+            || crate::loadorder::category_from_alias(trimmed).is_some()
+            || crate::loadorder::category_from_nexus(trimmed).is_some()
+        {
+            return Err(Error::Invalid(format!(
+                "category '{trimmed}' conflicts with a built-in category"
+            )));
+        }
+        let mut categories = self.list_custom_categories()?;
+        if categories
+            .iter()
+            .any(|category| category.eq_ignore_ascii_case(trimmed))
+        {
+            return Ok(categories);
+        }
+        categories.push(trimmed.to_owned());
+        write_json_atomic(
+            &self.custom_categories_path(),
+            &serde_json::json!({ "version": 1, "categories": categories }),
+        )?;
+        Ok(categories)
     }
 
     /// Set where a mod deploys: `None`/`"data"` = game data directory,
@@ -1908,6 +1982,40 @@ mod game_scope_tests {
         let fo = store.set_nexus_category(fo_id, "User Interface").unwrap();
         assert_eq!(fo.nexus_category.as_deref(), Some("User Interface"));
         assert_eq!(fo.category.as_deref(), Some("UI / HUD"));
+    }
+
+    #[test]
+    fn custom_categories_are_added_persisted_and_assignable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let id = "3333333333333333";
+        std::fs::create_dir_all(store.mods_dir().join(id)).unwrap();
+        let mut record = fake_mod(id);
+        record.game = Some("fo4".to_owned());
+        write_json_atomic(&store.mod_meta_path(id), &record).unwrap();
+
+        assert!(store.set_category(id, Some("My Favorites")).is_err());
+        assert!(store.add_custom_category("GAMEPLAY").is_err());
+        assert!(store.add_custom_category("Gameplay").is_err());
+        assert!(store.add_custom_category("  ").is_err());
+        let categories = store.add_custom_category("  My Favorites ").unwrap();
+        assert_eq!(categories, vec!["My Favorites".to_owned()]);
+        assert_eq!(
+            store.add_custom_category("my favorites").unwrap(),
+            vec!["My Favorites".to_owned()]
+        );
+        let updated = store.set_category(id, Some("my favorites")).unwrap();
+        assert_eq!(updated.category.as_deref(), Some("My Favorites"));
+
+        let reopened = Store::open(tmp.path()).unwrap();
+        assert_eq!(
+            reopened.list_custom_categories().unwrap(),
+            vec!["My Favorites".to_owned()]
+        );
+        assert_eq!(
+            reopened.load_mod(id).unwrap().category.as_deref(),
+            Some("My Favorites")
+        );
     }
 
     #[test]

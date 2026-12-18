@@ -240,6 +240,20 @@ fn cli_categories_and_profile_order() {
     let (code, v) = run(&store, &["mods", "categorize", &ids[2]]);
     assert_eq!(code, 2);
     assert_eq!(v["error"]["code"], "invalid_input");
+
+    let (code, v) = run(&store, &["mods", "add-category", "My Favorites"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["data"]["custom"], serde_json::json!(["My Favorites"]));
+    let (code, v) = run(&store, &["mods", "categorize", &ids[2], "my favorites"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["data"]["category"], "My Favorites");
+    let (code, v) = run(&store, &["mods", "categories"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["data"]["custom"], serde_json::json!(["My Favorites"]));
+    assert_eq!(v["data"]["categories"][0], "UNCATEGORIZED");
+    let (code, v) = run(&store, &["mods", "add-category", "GAMEPLAY"]);
+    assert_eq!(code, 2);
+    assert_eq!(v["error"]["code"], "invalid_input");
 }
 
 #[test]
