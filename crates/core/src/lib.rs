@@ -8,6 +8,7 @@ pub mod fomod;
 pub mod games;
 pub mod hash;
 pub mod ini;
+pub mod launch;
 pub mod loadorder;
 pub mod migration;
 pub mod nexus;

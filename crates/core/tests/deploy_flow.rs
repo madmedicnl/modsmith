@@ -1317,9 +1317,57 @@ fn cp2077_collection_redmod_order_writes_v2077_modlist_and_restores_on_purge() {
         .unwrap();
     assert_eq!(std::fs::read(store.root().join(backup_rel)).unwrap(), b"old-redmod");
 
-    purge(&store, "cp", false, true).unwrap();
+    // Reordering the same set of REDmods clears the compiled cache first.
+    let cache_dir = game.join("r6/cache/modded");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(cache_dir.join("mods.json"), b"stale-order").unwrap();
+    let mut reordered = state;
+    reordered.file_load_orders[0].entries = vec![
+        modsmith_core::collections::CollectionLoadOrderEntry {
+            id: "RedCore".to_owned(),
+            name: "RedCore".to_owned(),
+            enabled: true,
+            mod_id: None,
+            redmod_path: Some("mods/RedCore".to_owned()),
+        },
+        modsmith_core::collections::CollectionLoadOrderEntry {
+            id: "RedBeta".to_owned(),
+            name: "RedBeta".to_owned(),
+            enabled: true,
+            mod_id: None,
+            redmod_path: Some(r"mods\RedBeta".to_owned()),
+        },
+    ];
+    std::fs::write(&state_path, serde_json::to_vec(&reordered).unwrap()).unwrap();
+    let reordered_report = deploy(
+        &store,
+        "cp",
+        DeployOptions {
+            game_path: Some(&game),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&original).unwrap(),
+        b"RedCore\r\nRedBeta\r\nRedAlpha"
+    );
+    assert!(!cache_dir.exists());
+    assert!(reordered_report
+        .generated_files
+        .iter()
+        .any(|file| file.target == "r6/cache/modded" && file.action == "reset"));
+
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(cache_dir.join("mods.json"), b"stale-purge").unwrap();
+    let purge_report = purge(&store, "cp", false, true).unwrap();
     assert_eq!(std::fs::read(&original).unwrap(), b"old-redmod");
     assert!(!game.join("mods/RedBeta/info.json").exists());
+    assert!(!cache_dir.exists());
+    assert!(purge_report
+        .generated_files
+        .iter()
+        .any(|file| file.target == "r6/cache/modded" && file.action == "remove"));
 }
 
 #[test]
@@ -1348,7 +1396,8 @@ fn cp2077_redmod_deploy_runs_fake_proton_and_reports_status() {
     assert!(report.tool_installed);
     assert_eq!(report.exit_code, Some(0));
     assert!(report.output.contains("deploy -reportProgress -root"));
-    assert!(report.output.contains("-modlist="));
+    assert!(report.output.contains("Z:\\"));
+    assert!(report.output.contains("-modlist=Z:\\"));
     assert!(report.modlist.as_deref().unwrap().ends_with("V2077/modlist.txt"));
 
     let failing = tmp.path().join("fail-proton.sh");
@@ -1364,6 +1413,21 @@ fn cp2077_redmod_deploy_runs_fake_proton_and_reports_status() {
     assert!(!failed.success);
     assert_eq!(failed.exit_code, Some(7));
     assert!(failed.warnings.iter().any(|w| w.contains("boom")));
+
+    // redMod.exe can exit 0 while reporting an error in REDmodLog.txt.
+    std::fs::write(
+        game.join("tools/redmod/bin/REDmodLog.txt"),
+        "[REDMod][Error] simulated compile failure\n",
+    )
+    .unwrap();
+    let log_failed =
+        modsmith_core::deploy::run_cp2077_redmod_deploy(&game, Some(&compat), Some(&fake_proton));
+    assert!(log_failed.attempted);
+    assert!(!log_failed.success);
+    assert_eq!(log_failed.exit_code, Some(0));
+    assert!(log_failed.output.contains("simulated compile failure"));
+    assert!(log_failed.warnings.iter().any(|w| w.contains("simulated compile failure")));
+    let _ = std::fs::remove_file(game.join("tools/redmod/bin/REDmodLog.txt"));
 
     let missing = tmp.path().join("empty-game");
     std::fs::create_dir_all(&missing).unwrap();

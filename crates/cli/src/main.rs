@@ -5,6 +5,7 @@ use modsmith_core::collections;
 use modsmith_core::deploy::{self, DeployOptions};
 use modsmith_core::error::Error as CoreError;
 use modsmith_core::games;
+use modsmith_core::launch;
 use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
 use modsmith_core::nxm;
 use modsmith_core::plugins;
@@ -68,6 +69,20 @@ enum Command {
         /// Confirm destructive actions
         #[arg(long)]
         yes: bool,
+    },
+    /// Deploy, sync plugins (Fallout 4) and launch a profile via Steam
+    Play {
+        #[arg(long)]
+        profile: String,
+        /// Override the game install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Override the Proton prefix directory for Fallout 4 plugins.txt
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        /// Show the deploy/plugin/launch plan without writing or starting anything
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Remove all files deployed by a profile and restore backups
     Purge {
@@ -2181,6 +2196,72 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 },
             )?;
             json_output(&report)
+        }
+        Command::Play {
+            profile,
+            game_path,
+            prefix_path,
+            dry_run,
+        } => {
+            let store = Store::open_default()?;
+            let report = launch::play(
+                &store,
+                profile,
+                launch::PlayOptions {
+                    game_path: game_path.clone(),
+                    prefix_path: prefix_path.clone(),
+                    dry_run: *dry_run,
+                },
+            )?;
+            let mut human = format!(
+                "{} profile '{}' ({}): {} hardlink(s), {} copy(ies), {} unchanged, {} removed",
+                if report.dry_run { "dry-run" } else { "deployed and launched" },
+                report.profile,
+                report.game,
+                report.deploy.linked,
+                report.deploy.copied,
+                report.deploy.unchanged,
+                report.deploy.removed,
+            );
+            if let Some(sync) = &report.plugins_sync {
+                human.push_str(&format!(
+                    "\nplugins.txt {}: {} managed plugin(s), {} preserved line(s)",
+                    if report.dry_run { "plan" } else { "written" },
+                    sync.managed.len(),
+                    sync.preserved.len(),
+                ));
+            }
+            if let Some(redmod) = &report.deploy.redmod_deploy {
+                if redmod.success && redmod.attempted {
+                    human.push_str("\nREDmod deploy: done");
+                } else if redmod.success {
+                    for warning in &redmod.warnings {
+                        human.push_str(&format!("\nREDmod: {warning}"));
+                    }
+                } else {
+                    human.push_str(&format!(
+                        "\nREDmod deploy FAILED: {}",
+                        redmod.warnings.join("; ")
+                    ));
+                }
+            }
+            human.push_str(&format!(
+                "\nlaunch: {} ({})",
+                report.launch.display,
+                if report.launched {
+                    "started"
+                } else if report.dry_run {
+                    "not started (dry-run)"
+                } else {
+                    "not started"
+                }
+            ));
+            for warning in &report.deploy.load_order_warnings {
+                human.push_str(&format!("\nwarning: {warning}"));
+            }
+            let mut out = json_output(&report)?;
+            out.human = human;
+            Ok(out)
         }
         Command::Purge {
             profile,

@@ -536,6 +536,30 @@ fn cp2077_archive_plan(
     })
 }
 
+/// redMod rebuilds changed files but does not notice a pure load-order change
+/// when the same set of mods is already compiled. Like Vortex, clear the
+/// generated `r6/cache/modded` directory before redeploying in that case.
+fn cp2077_redmod_reorder_requires_reset(previous: &[u8], next: &[u8]) -> bool {
+    let (Ok(previous), Ok(next)) = (std::str::from_utf8(previous), std::str::from_utf8(next))
+    else {
+        return true;
+    };
+    let lines = |text: &str| -> Vec<String> {
+        text.split('\n')
+            .map(|line| line.trim_end_matches('\r'))
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let previous_lines = lines(previous);
+    let next_lines = lines(next);
+    let mut previous_sorted = previous_lines.clone();
+    let mut next_sorted = next_lines.clone();
+    previous_sorted.sort();
+    next_sorted.sort();
+    previous_sorted == next_sorted && previous_lines != next_lines
+}
+
 fn cp2077_redmod_folders(desired: &BTreeMap<String, PlannedFile>) -> BTreeMap<String, String> {
     let mut deployed: BTreeMap<String, String> = BTreeMap::new();
     for planned in desired.values() {
@@ -713,6 +737,23 @@ fn tail_text(text: &str, max_chars: usize) -> String {
     text.chars().skip(count - max_chars).collect()
 }
 
+/// redMod.exe is a Windows binary, so paths passed on its command line must use
+/// Wine's `Z:` drive mapping for the host root.
+fn wine_path(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    if text.starts_with("\\\\") || text.chars().nth(1) == Some(':') {
+        text
+    } else if text.starts_with('\\') {
+        format!("Z:{text}")
+    } else {
+        format!("Z:\\{text}")
+    }
+}
+
+fn redmod_log_path(redmod_exe: &Path) -> Option<PathBuf> {
+    redmod_exe.parent().map(|dir| dir.join("REDmodLog.txt"))
+}
+
 /// Run `tools/redmod/bin/redMod.exe deploy` for a CP2077 install via Proton/Wine.
 /// `compat_data` is the Steam `compatdata/1091500` directory (not the `pfx`
 /// subdirectory); when omitted it is discovered from Steam libraries.
@@ -788,9 +829,9 @@ pub fn run_cp2077_redmod_deploy(
         .arg("deploy")
         .arg("-reportProgress")
         .arg("-root")
-        .arg(game_root)
-        .arg(format!("-rttiSchemaPath={}", metadata.display()))
-        .arg(format!("-modlist={}", modlist.display()))
+        .arg(wine_path(game_root))
+        .arg(format!("-rttiSchemaPath={}", wine_path(&metadata)))
+        .arg(format!("-modlist={}", wine_path(&modlist)))
         .current_dir(redmod_exe.parent().unwrap_or(game_root))
         .env("STEAM_COMPAT_DATA_PATH", &compat)
         .env("STEAM_COMPAT_APP_ID", games::CP2077_APP_ID)
@@ -809,23 +850,51 @@ pub fn run_cp2077_redmod_deploy(
     };
     match output {
         Ok(output) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stderr = stderr.trim();
-            if !stderr.is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(stderr);
+            let log = redmod_log_path(&redmod_exe)
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .unwrap_or_default();
+            let log = log.trim();
+            let log_lower = log.to_ascii_lowercase();
+            let error_lines: Vec<&str> = log
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.contains("[redmod][error]")
+                        || lower.contains("invalid root path")
+                        || lower.contains("has failed")
+                        || lower.contains("deployment failed")
+                })
+                .collect();
+            let log_failed = !error_lines.is_empty();
+            let log_succeeded = log_lower.contains("commandlet deploy has succeeded");
+            let mut parts: Vec<String> = Vec::new();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !stdout.is_empty() {
+                parts.push(stdout);
             }
-            report.output = tail_text(&text, 8000);
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            if !stderr.is_empty() {
+                parts.push(stderr);
+            }
+            if !log.is_empty() {
+                parts.push(log.to_owned());
+            }
+            let combined = parts.join("\n");
+            report.output = tail_text(&combined, 8000);
             report.exit_code = output.status.code();
-            report.success = output.status.success();
+            report.success = output.status.success()
+                && !log_failed
+                && (log.is_empty() || log_succeeded);
             if !report.success {
-                let reason = if report.output.trim().is_empty() {
-                    format!("exit code {}", output.status.code().unwrap_or(-1))
-                } else {
+                let reason = if !error_lines.is_empty() {
+                    tail_text(&error_lines.join("; "), 500)
+                } else if !log.is_empty() && !log_succeeded {
+                    tail_text(log, 500)
+                } else if !report.output.trim().is_empty() {
                     tail_text(report.output.trim(), 500)
+                } else {
+                    format!("exit code {}", output.status.code().unwrap_or(-1))
                 };
                 report.warnings.push(format!("REDmod deploy failed: {reason}"));
             }
@@ -1094,6 +1163,22 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     let collection_state = collections::load_collection_state(store, profile_name)?;
     let (planned_generated, load_order_warnings) =
         build_cp2077_generated_files(&profile, &desired, collection_state.as_ref());
+    let redmod_reorder_reset = if !opts.dry_run && profile.game.eq_ignore_ascii_case("cp2077") {
+        planned_generated
+            .iter()
+            .find(|file| file.target.eq_ignore_ascii_case("V2077/modlist.txt"))
+            .is_some_and(|planned| {
+                match std::fs::read(data_dir.join("V2077/modlist.txt")) {
+                    Ok(previous) => {
+                        cp2077_redmod_reorder_requires_reset(&previous, &planned.content)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                }
+            })
+    } else {
+        false
+    };
     let previous_generated: BTreeMap<String, GeneratedFile> = existing_manifest
         .as_ref()
         .map(|manifest| {
@@ -1382,14 +1467,37 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     if profile.game.eq_ignore_ascii_case("cp2077")
         && !cp2077_redmod_folders(&desired).is_empty()
     {
+        let mut cache_warning = None;
+        if redmod_reorder_reset {
+            let cache_dir = data_dir.join("r6/cache/modded");
+            if cache_dir.exists() {
+                match std::fs::remove_dir_all(&cache_dir) {
+                    Ok(()) => report.generated_files.push(GeneratedFileAction {
+                        target: "r6/cache/modded".to_owned(),
+                        action: "reset".to_owned(),
+                        backup: None,
+                    }),
+                    Err(error) => {
+                        cache_warning = Some(format!(
+                            "could not clear REDmod cache {} before redeploy: {error}",
+                            cache_dir.display()
+                        ));
+                    }
+                }
+            }
+        }
         let compat_data = install_prefix_dir
             .as_deref()
             .and_then(|prefix| Path::new(prefix).parent().map(Path::to_path_buf));
-        report.redmod_deploy = Some(run_cp2077_redmod_deploy(
+        let mut redmod_report = run_cp2077_redmod_deploy(
             &data_dir,
             compat_data.as_deref(),
             None,
-        ));
+        );
+        if let Some(warning) = cache_warning {
+            redmod_report.warnings.insert(0, warning);
+        }
+        report.redmod_deploy = Some(redmod_report);
     }
     Ok(report)
 }
@@ -1529,6 +1637,24 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
             backup: generated.backup.clone(),
         });
     }
+    if profile.game.eq_ignore_ascii_case("cp2077")
+        && manifest
+            .generated_files
+            .iter()
+            .any(|file| file.target.eq_ignore_ascii_case("V2077/modlist.txt"))
+    {
+        let cache_dir = data_dir.join("r6/cache/modded");
+        if cache_dir.exists() {
+            if !dry_run {
+                std::fs::remove_dir_all(&cache_dir)?;
+            }
+            report.generated_files.push(GeneratedFileAction {
+                target: "r6/cache/modded".to_owned(),
+                action: if dry_run { "would_remove" } else { "remove" }.to_owned(),
+                backup: None,
+            });
+        }
+    }
     if !dry_run {
         let path = manifest_path(store, profile_name);
         if remaining.is_empty() {
@@ -1551,6 +1677,26 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redmod_reorder_reset_only_for_reordered_same_mods() {
+        assert!(cp2077_redmod_reorder_requires_reset(
+            b"ModA\r\nModB",
+            b"ModB\r\nModA"
+        ));
+        assert!(!cp2077_redmod_reorder_requires_reset(
+            b"ModA\r\nModB",
+            b"ModA\r\nModB"
+        ));
+        assert!(!cp2077_redmod_reorder_requires_reset(
+            b"ModA\r\nModB",
+            b"ModA\r\nModB\r\nModC"
+        ));
+        assert!(cp2077_redmod_reorder_requires_reset(
+            b"\xff\xfe",
+            b"ModA"
+        ));
+    }
 
     #[test]
     fn deploy_keys_are_case_insensitive() {

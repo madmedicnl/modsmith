@@ -6555,95 +6555,37 @@ impl App {
         std::thread::spawn(move || {
             let result = (|| -> Result<String, String> {
                 let store = Store::open_default().map_err(|e| e.to_string())?;
-                let profile = store.load_profile(&name).map_err(|e| e.to_string())?;
-                let deploy_report = deploy::deploy(
+                let report = modsmith_core::launch::play(
                     &store,
                     &name,
-                    deploy::DeployOptions {
+                    modsmith_core::launch::PlayOptions {
                         game_path: None,
+                        prefix_path: None,
                         dry_run: false,
-                        force: false,
-                        yes: false,
                     },
                 )
-                .map_err(|e| format!("deploy failed: {e}"))?;
-                if let Some(redmod) = &deploy_report.redmod_deploy
-                    && !redmod.success
+                .map_err(|e| e.to_string())?;
+                let mut message = format!(
+                    "deployed{} and launched {} profile '{}' via {}",
+                    if let Some(sync) = &report.plugins_sync {
+                        format!(", synced {} plugin(s)", sync.managed.len())
+                    } else {
+                        String::new()
+                    },
+                    report.game,
+                    report.profile,
+                    report.launch.display
+                );
+                if report.launch.modded {
+                    message.push_str(" (modded)");
+                }
+                if let Some(redmod) = &report.deploy.redmod_deploy
+                    && redmod.attempted
+                    && redmod.success
                 {
-                    return Err(format!(
-                        "REDmod deploy failed: {}",
-                        redmod.warnings.join("; ")
-                    ));
+                    message.push_str("; REDmod deploy done");
                 }
-                if profile.game == "fo4" {
-                    core_plugins::sync_plugins(&store, &name, None, None, false)
-                        .map_err(|e| format!("plugins sync failed: {e}"))?;
-                    let game_paths = modsmith_core::config::load_game_paths();
-                    if let Some(command) = game_paths
-                        .fo4_launch_command
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|command| !command.is_empty())
-                    {
-                        std::process::Command::new("sh")
-                            .arg("-c")
-                            .arg(command)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn()
-                            .map_err(|e| format!("custom launch command failed: {e}"))?;
-                        return Ok(format!(
-                            "deployed, synced and launched {} profile '{}' via custom launch command",
-                            profile.game, name
-                        ));
-                    }
-                }
-                let app_id = match profile.game.as_str() {
-                    "fo4" => "377160",
-                    "cp2077" => "1091500",
-                    "starfield" => "1716740",
-                    other => return Err(format!("cannot launch unsupported game '{other}'")),
-                };
-                let mut candidates: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from("steam")];
-                if let Ok(home) = std::env::var("HOME") {
-                    let script = std::path::PathBuf::from(home)
-                        .join(".local/share/Steam/steam.sh");
-                    if script.is_file() {
-                        candidates.push(script);
-                    }
-                }
-                let mut launched = false;
-                for executable in &candidates {
-                    let command = std::process::Command::new(executable)
-                        .arg("-applaunch")
-                        .arg(app_id)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                    if command.is_ok() {
-                        launched = true;
-                        break;
-                    }
-                }
-                if !launched {
-                    let url = format!("steam://rungameid/{app_id}");
-                    launched = std::process::Command::new("xdg-open")
-                        .arg(&url)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                        .is_ok();
-                }
-                if !launched {
-                    return Err("could not launch Steam (tried steam, steam.sh and xdg-open)".to_owned());
-                }
-                Ok(format!(
-                    "deployed, synced and launched {} profile '{}' via Steam app {app_id}",
-                    profile.game, name
-                ))
+                Ok(message)
             })();
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(result);

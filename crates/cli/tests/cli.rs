@@ -513,3 +513,49 @@ fn cli_studio_preset_save_and_import() {
         .collect();
     assert!(names.contains(&"Essie") && names.contains(&"Weird"));
 }
+
+#[test]
+fn cli_play_dry_run_plans_cp2077_modded_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let game = tmp.path().join("Cyberpunk 2077");
+    std::fs::create_dir_all(game.join("bin/x64")).unwrap();
+    std::fs::write(game.join("REDprelauncher.exe"), b"launcher").unwrap();
+    std::fs::create_dir_all(game.join("tools/redmod/bin")).unwrap();
+    std::fs::write(game.join("tools/redmod/bin/redMod.exe"), b"redmod").unwrap();
+    std::fs::write(game.join("tools/redmod/metadata.json"), b"{}").unwrap();
+    let game_s = game.to_str().unwrap();
+
+    let (code, v) = run(&store, &["profiles", "create", "cp", "--game", "cp2077"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = run(
+        &store,
+        &["play", "--profile", "cp", "--game-path", game_s, "--dry-run"],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["dry_run"], true);
+    assert_eq!(v["data"]["launched"], false);
+    assert_eq!(v["data"]["deploy"]["dry_run"], true);
+    assert_eq!(v["data"]["launch"]["modded"], true);
+    assert_eq!(v["data"]["launch"]["steam_args"], serde_json::json!(["-applaunch", "1091500", "-modded"]));
+    assert_eq!(v["data"]["launch"]["display"], "steam -applaunch 1091500 -modded");
+    assert_eq!(v["data"]["launch"]["fallback_url"], "steam://run/1091500//-modded");
+
+    let plain_game = tmp.path().join("Plain Cyberpunk");
+    std::fs::create_dir_all(plain_game.join("bin/x64")).unwrap();
+    let (code, v) = run(
+        &store,
+        &[
+            "play",
+            "--profile",
+            "cp",
+            "--game-path",
+            plain_game.to_str().unwrap(),
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["launch"]["modded"], false);
+    assert_eq!(v["data"]["launch"]["steam_args"], serde_json::json!(["-applaunch", "1091500"]));
+    assert_eq!(v["data"]["launch"]["fallback_url"], "steam://rungameid/1091500");
+}
