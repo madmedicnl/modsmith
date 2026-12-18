@@ -647,12 +647,16 @@ Vastgelegd in `AGENTS.md`: case-insensitief werken (incl. CP2077-canonicalisatie
 ### Fase 4 — resultaten (deel 97: CP2077 hanteert Nexus-categorieën)
 - `Store::set_nexus_category` en `backfill_nexus_categories` (marker `mod_categories_v3`) zetten voor `cp2077` `category` en `nexus_category` direct op het Nexus-label (bijv. `User Interface`, `Characters`, `Appearance`) i.p.v. de Fallout-mapping; FO4 blijft mappen zoals voorheen. `loadorder::category_label_for_game`/`category_rank_for_game`: CP toont Nexus-labels verbatim en geeft rank 0, zodat CP-profielvolgorde niet door labels wordt herordend; deploy, `profiles order`, GUI-lijst/grouping/drag/contextmenu en MO2/Vortex-import (CP: Nexus/MO2-label ruw overnemen) gebruiken de game-bewuste helpers. Unittests voor `set_nexus_category` (CP vs FO4) en CP-label/rank; docs/PLAN bijgewerkt.
 
+### Fase 4 — resultaten (deel 98: REDmod daadwerkelijk deployen via Proton)
+- `deploy::run_cp2077_redmod_deploy`: detecteert `tools/redmod/bin/redMod.exe` + `metadata.json` en draait via Proton (`STEAM_COMPAT_DATA_PATH=<compatdata/1091500>`, `STEAM_COMPAT_CLIENT_INSTALL_PATH`, automatische Proton-scriptdetectie via `games::steam_libraries` of `MODSMITH_PROTON`) `run redMod.exe deploy -reportProgress -root ... -rttiSchemaPath=... -modlist=V2077/modlist.txt`; `RedmodDeployReport` (`attempted`,`success`,`tool_installed`,`runner`,`exit_code`,`modlist`,`output`,`warnings`) in `OperationReport.redmod_deploy`. `cp2077_redmod_plan` schrijft nu `V2077/modlist.txt` zodra REDmods gedeployed zijn (collectievolgorde of ASCII-default). Deploy roept REDmod automatisch aan na het schrijven als er REDmod-mappen in het profiel zitten; GUI-Deploy toont resultaat, GUI-Play stopt bij REDmod-fout; ontbrekende tool/Proton = duidelijke warning en verder geen blokkade.
+- Tests: fake-Proton unittests voor succes/failure/missing tool in `deploy_flow`; bestaande REDmod-order test blijft groen; clippy/tests groen. Echte `redMod.exe`-deploy is nog niet met een echte REDmod uitgevoerd (n0nymh bevat geen REDmods; Proton-run zelf werkte zonder args).
+
 ### Open fase-0-punten
 - Release-build tegen oude glibc / CI-workflow.
 
 ### Backlog — geplande features
 - **Material swap**: statische NIF-swap (incl. automatische same-folder sibling-NIF's), Materials-tab met live 3D-preview, BC7-preview, dynamische Workbench skin (`MSWP`/`OMOD`/keywords/recipe) met nieuw craftbaar item + automatisch/expliciet first-person model en bestaande ARMO-override zijn afgerond; nog open: in-game verificatie van de dynamische plugin (nieuw en override) en de bestaande-ARMO-override op echte mod-outfits.
-- **Collecties**: `modRules`, `pluginRules`, `loadOrder`/`fbLoadOrders` (CP2077 archive `modlist.txt` + REDmod `V2077/modlist.txt`), CP2077 INI-tweaks, Steam Deck-export/import en MO2-/Vortex-import zijn afgerond; nog open: Starfield (incl. INI-tweaks), REDmod-compilatie via `redMod.exe deploy` en het uitvoeren van collection-tools.
+- **Collecties**: `modRules`, `pluginRules`, `loadOrder`/`fbLoadOrders` (CP2077 archive `modlist.txt` + REDmod `V2077/modlist.txt` + automatische `redMod.exe deploy` via Proton), CP2077 INI-tweaks, Steam Deck-export/import en MO2-/Vortex-import zijn afgerond; nog open: Starfield (incl. INI-tweaks), echte REDmod-deploy met een REDmod-inhoud testen en het uitvoeren van collection-tools.
 
 ## 6. Risico's
 

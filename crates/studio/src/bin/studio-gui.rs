@@ -6556,7 +6556,7 @@ impl App {
             let result = (|| -> Result<String, String> {
                 let store = Store::open_default().map_err(|e| e.to_string())?;
                 let profile = store.load_profile(&name).map_err(|e| e.to_string())?;
-                deploy::deploy(
+                let deploy_report = deploy::deploy(
                     &store,
                     &name,
                     deploy::DeployOptions {
@@ -6567,6 +6567,14 @@ impl App {
                     },
                 )
                 .map_err(|e| format!("deploy failed: {e}"))?;
+                if let Some(redmod) = &deploy_report.redmod_deploy
+                    && !redmod.success
+                {
+                    return Err(format!(
+                        "REDmod deploy failed: {}",
+                        redmod.warnings.join("; ")
+                    ));
+                }
                 if profile.game == "fo4" {
                     core_plugins::sync_plugins(&store, &name, None, None, false)
                         .map_err(|e| format!("plugins sync failed: {e}"))?;
@@ -7530,7 +7538,7 @@ impl App {
         };
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
-            deploy::deploy(
+            let report = deploy::deploy(
                 &store,
                 &profile_name,
                 deploy::DeployOptions {
@@ -7541,7 +7549,24 @@ impl App {
                 },
             )
             .map_err(|e| e.to_string())?;
-            Ok(format!("deploy finished for '{profile_name}'"))
+            let redmod_note = report
+                .redmod_deploy
+                .as_ref()
+                .map(|redmod| {
+                    if redmod.success && redmod.attempted {
+                        "; REDmod deploy done".to_owned()
+                    } else if redmod.success {
+                        redmod
+                            .warnings
+                            .first()
+                            .map(|warning| format!("; {warning}"))
+                            .unwrap_or_default()
+                    } else {
+                        format!("; REDmod deploy FAILED: {}", redmod.warnings.join("; "))
+                    }
+                })
+                .unwrap_or_default();
+            Ok(format!("deploy finished for '{profile_name}'{redmod_note}"))
         })();
         self.refresh_mods();
         self.mods_status = match result {

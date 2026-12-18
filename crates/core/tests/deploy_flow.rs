@@ -1321,3 +1321,59 @@ fn cp2077_collection_redmod_order_writes_v2077_modlist_and_restores_on_purge() {
     assert_eq!(std::fs::read(&original).unwrap(), b"old-redmod");
     assert!(!game.join("mods/RedBeta/info.json").exists());
 }
+
+#[test]
+fn cp2077_redmod_deploy_runs_fake_proton_and_reports_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let game = tmp.path().join("Cyberpunk 2077");
+    std::fs::create_dir_all(game.join("tools/redmod/bin")).unwrap();
+    std::fs::write(game.join("tools/redmod/bin/redMod.exe"), b"fake-exe").unwrap();
+    std::fs::write(game.join("tools/redmod/metadata.json"), b"{}").unwrap();
+    std::fs::create_dir_all(game.join("V2077")).unwrap();
+    std::fs::write(game.join("V2077/modlist.txt"), b"RedModA").unwrap();
+    let compat = tmp.path().join("steamapps/compatdata/1091500");
+    std::fs::create_dir_all(compat.join("pfx")).unwrap();
+    let fake_proton = tmp.path().join("fake-proton.sh");
+    std::fs::write(
+        &fake_proton,
+        b"#!/bin/sh\necho \"fake-proton:$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_proton, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let report =
+        modsmith_core::deploy::run_cp2077_redmod_deploy(&game, Some(&compat), Some(&fake_proton));
+    assert!(report.attempted);
+    assert!(report.success);
+    assert!(report.tool_installed);
+    assert_eq!(report.exit_code, Some(0));
+    assert!(report.output.contains("deploy -reportProgress -root"));
+    assert!(report.output.contains("-modlist="));
+    assert!(report.modlist.as_deref().unwrap().ends_with("V2077/modlist.txt"));
+
+    let failing = tmp.path().join("fail-proton.sh");
+    std::fs::write(
+        &failing,
+        b"#!/bin/sh\necho boom >&2\nexit 7\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let failed =
+        modsmith_core::deploy::run_cp2077_redmod_deploy(&game, Some(&compat), Some(&failing));
+    assert!(failed.attempted);
+    assert!(!failed.success);
+    assert_eq!(failed.exit_code, Some(7));
+    assert!(failed.warnings.iter().any(|w| w.contains("boom")));
+
+    let missing = tmp.path().join("empty-game");
+    std::fs::create_dir_all(&missing).unwrap();
+    let skipped = modsmith_core::deploy::run_cp2077_redmod_deploy(
+        &missing,
+        Some(&compat),
+        Some(&fake_proton),
+    );
+    assert!(!skipped.attempted);
+    assert!(!skipped.tool_installed);
+    assert!(skipped.success);
+    assert!(skipped.warnings.iter().any(|w| w.contains("not installed")));
+}

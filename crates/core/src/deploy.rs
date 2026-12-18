@@ -224,11 +224,32 @@ pub struct OperationReport {
     /// DLLs that were moved out of the game directory with a `.off` extension
     /// because their mod was disabled, removed or purged.
     pub parked_dlls: Vec<ParkedDll>,
-    /// Manager-generated files (e.g. CP2077 archive modlist.txt) created/updated/restored.
+    /// Manager-generated files (e.g. CP2077 archive/REDmod modlists) created/updated/restored.
     #[serde(default)]
     pub generated_files: Vec<GeneratedFileAction>,
     #[serde(default)]
     pub load_order_warnings: Vec<String>,
+    /// Result of running `tools/redmod/bin/redMod.exe deploy` for CP2077 profiles
+    /// with deployed `mods/<folder>` REDmods (Proton/Wine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redmod_deploy: Option<RedmodDeployReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct RedmodDeployReport {
+    pub attempted: bool,
+    pub success: bool,
+    pub tool_installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modlist: Option<String>,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -515,21 +536,7 @@ fn cp2077_archive_plan(
     })
 }
 
-fn cp2077_redmod_plan(
-    desired: &BTreeMap<String, PlannedFile>,
-    collection_state: Option<&collections::CollectionState>,
-    warnings: &mut Vec<String>,
-) -> Option<PlannedGeneratedFile> {
-    let mod_ships_modlist = desired.values().any(|planned| {
-        planned.root == "data" && planned.target.eq_ignore_ascii_case("V2077/modlist.txt")
-    });
-    if mod_ships_modlist {
-        warnings.push(
-            "V2077/modlist.txt is shipped by an enabled mod; generated collection REDmod order was not written"
-                .to_owned(),
-        );
-        return None;
-    }
+fn cp2077_redmod_folders(desired: &BTreeMap<String, PlannedFile>) -> BTreeMap<String, String> {
     let mut deployed: BTreeMap<String, String> = BTreeMap::new();
     for planned in desired.values() {
         if planned.root != "data" {
@@ -555,6 +562,25 @@ fn cp2077_redmod_plan(
             .entry(folder_lower.to_owned())
             .or_insert(original_folder);
     }
+    deployed
+}
+
+fn cp2077_redmod_plan(
+    desired: &BTreeMap<String, PlannedFile>,
+    collection_state: Option<&collections::CollectionState>,
+    warnings: &mut Vec<String>,
+) -> Option<PlannedGeneratedFile> {
+    let mod_ships_modlist = desired.values().any(|planned| {
+        planned.root == "data" && planned.target.eq_ignore_ascii_case("V2077/modlist.txt")
+    });
+    if mod_ships_modlist {
+        warnings.push(
+            "V2077/modlist.txt is shipped by an enabled mod; generated collection REDmod order was not written"
+                .to_owned(),
+        );
+        return None;
+    }
+    let deployed = cp2077_redmod_folders(desired);
     if deployed.is_empty() {
         return None;
     }
@@ -563,43 +589,42 @@ fn cp2077_redmod_plan(
             .file_load_orders
             .iter()
             .find(|order| order.id.eq_ignore_ascii_case("cyberpunk2077-redmod"))
-    })?;
-    if order.entries.is_empty() {
-        return None;
-    }
+    });
     let mut lines: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut missing = 0usize;
-    for entry in &order.entries {
-        if !entry.enabled {
-            continue;
-        }
-        let mut candidates: Vec<&str> = Vec::new();
-        if let Some(path) = entry.redmod_path.as_deref() {
-            candidates.push(path);
-        }
-        candidates.push(entry.id.as_str());
-        candidates.push(entry.name.as_str());
-        let folder = candidates.into_iter().find_map(|candidate| {
-            let normalized = candidate.trim().replace('\\', "/");
-            let basename = normalized
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or(normalized.as_str())
-                .trim();
-            if basename.is_empty() {
-                return None;
+    if let Some(order) = order {
+        for entry in &order.entries {
+            if !entry.enabled {
+                continue;
             }
-            deployed.get(&basename.to_ascii_lowercase()).cloned()
-        });
-        let Some(folder) = folder else {
-            missing += 1;
-            continue;
-        };
-        let key = folder.to_ascii_lowercase();
-        if seen.insert(key) {
-            lines.push(folder);
+            let mut candidates: Vec<&str> = Vec::new();
+            if let Some(path) = entry.redmod_path.as_deref() {
+                candidates.push(path);
+            }
+            candidates.push(entry.id.as_str());
+            candidates.push(entry.name.as_str());
+            let folder = candidates.into_iter().find_map(|candidate| {
+                let normalized = candidate.trim().replace('\\', "/");
+                let basename = normalized
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(normalized.as_str())
+                    .trim();
+                if basename.is_empty() {
+                    return None;
+                }
+                deployed.get(&basename.to_ascii_lowercase()).cloned()
+            });
+            let Some(folder) = folder else {
+                missing += 1;
+                continue;
+            };
+            let key = folder.to_ascii_lowercase();
+            if seen.insert(key) {
+                lines.push(folder);
+            }
         }
     }
     if missing > 0 {
@@ -627,6 +652,193 @@ fn cp2077_redmod_plan(
         content: bytes,
         sha256,
     })
+}
+
+fn find_proton_script() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("MODSMITH_PROTON")
+        && !raw.is_empty()
+    {
+        let path = PathBuf::from(raw);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for library in games::steam_libraries() {
+        let common = library.join("steamapps").join("common");
+        let Ok(entries) = std::fs::read_dir(&common) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.starts_with("proton") {
+                continue;
+            }
+            let script = entry.path().join("proton");
+            if script.is_file() {
+                candidates.push(script);
+            }
+        }
+    }
+    candidates.sort_by_key(|path| path.to_string_lossy().to_ascii_lowercase());
+    candidates.pop()
+}
+
+fn default_cp2077_compat_data() -> Option<PathBuf> {
+    for library in games::steam_libraries() {
+        let candidate = library
+            .join("steamapps")
+            .join("compatdata")
+            .join(games::CP2077_APP_ID);
+        if candidate.join("pfx").is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn steam_root_from_compat_data(compat_data: &Path) -> Option<PathBuf> {
+    compat_data
+        .ancestors()
+        .find(|path| path.file_name().and_then(|name| name.to_str()) == Some("steamapps"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
+fn tail_text(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    text.chars().skip(count - max_chars).collect()
+}
+
+/// Run `tools/redmod/bin/redMod.exe deploy` for a CP2077 install via Proton/Wine.
+/// `compat_data` is the Steam `compatdata/1091500` directory (not the `pfx`
+/// subdirectory); when omitted it is discovered from Steam libraries.
+pub fn run_cp2077_redmod_deploy(
+    game_root: &Path,
+    compat_data: Option<&Path>,
+    proton_override: Option<&Path>,
+) -> RedmodDeployReport {
+    let redmod_exe = game_root.join("tools/redmod/bin/redMod.exe");
+    let metadata = game_root.join("tools/redmod/metadata.json");
+    let modlist = game_root.join("V2077/modlist.txt");
+    if !redmod_exe.is_file() || !metadata.is_file() {
+        return RedmodDeployReport {
+            attempted: false,
+            success: true,
+            tool_installed: false,
+            warnings: vec![format!(
+                "REDmod tooling not installed at {}; REDmod deployment skipped",
+                redmod_exe.display()
+            )],
+            ..Default::default()
+        };
+    }
+    if !modlist.is_file() {
+        return RedmodDeployReport {
+            attempted: false,
+            success: true,
+            tool_installed: true,
+            warnings: vec![format!(
+                "REDmod deployment skipped: {} does not exist (no REDmod order generated)",
+                modlist.display()
+            )],
+            ..Default::default()
+        };
+    }
+    let Some(proton) = proton_override
+        .map(Path::to_path_buf)
+        .or_else(find_proton_script)
+    else {
+        return RedmodDeployReport {
+            attempted: false,
+            success: true,
+            tool_installed: true,
+            modlist: Some(modlist.display().to_string()),
+            warnings: vec![
+                "REDmod tooling is installed but no Proton runner was found (set MODSMITH_PROTON to a Proton script); REDmod deployment skipped"
+                    .to_owned(),
+            ],
+            ..Default::default()
+        };
+    };
+    let compat = compat_data
+        .map(Path::to_path_buf)
+        .or_else(default_cp2077_compat_data);
+    let Some(compat) = compat else {
+        return RedmodDeployReport {
+            attempted: false,
+            success: true,
+            tool_installed: true,
+            runner: Some(proton.display().to_string()),
+            modlist: Some(modlist.display().to_string()),
+            warnings: vec![format!(
+                "REDmod deployment skipped: Proton prefix compatdata/{} not found",
+                games::CP2077_APP_ID
+            )],
+            ..Default::default()
+        };
+    };
+    let mut command = std::process::Command::new(&proton);
+    command
+        .arg("run")
+        .arg(&redmod_exe)
+        .arg("deploy")
+        .arg("-reportProgress")
+        .arg("-root")
+        .arg(game_root)
+        .arg(format!("-rttiSchemaPath={}", metadata.display()))
+        .arg(format!("-modlist={}", modlist.display()))
+        .current_dir(redmod_exe.parent().unwrap_or(game_root))
+        .env("STEAM_COMPAT_DATA_PATH", &compat)
+        .env("STEAM_COMPAT_APP_ID", games::CP2077_APP_ID)
+        .stdin(std::process::Stdio::null());
+    if let Some(steam_root) = steam_root_from_compat_data(&compat) {
+        command.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root);
+    }
+    let output = command.output();
+    let mut report = RedmodDeployReport {
+        attempted: true,
+        success: false,
+        tool_installed: true,
+        runner: Some(proton.display().to_string()),
+        modlist: Some(modlist.display().to_string()),
+        ..Default::default()
+    };
+    match output {
+        Ok(output) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = stderr.trim();
+            if !stderr.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(stderr);
+            }
+            report.output = tail_text(&text, 8000);
+            report.exit_code = output.status.code();
+            report.success = output.status.success();
+            if !report.success {
+                let reason = if report.output.trim().is_empty() {
+                    format!("exit code {}", output.status.code().unwrap_or(-1))
+                } else {
+                    tail_text(report.output.trim(), 500)
+                };
+                report.warnings.push(format!("REDmod deploy failed: {reason}"));
+            }
+        }
+        Err(error) => {
+            report.attempted = false;
+            report.success = true;
+            report
+                .warnings
+                .push(format!("REDmod deploy could not start Proton: {error}"));
+        }
+    }
+    report
 }
 
 fn build_cp2077_generated_files(
@@ -660,6 +872,7 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     }
     let install = games::detect_game(&profile.game, opts.game_path)?
         .ok_or_else(|| Error::NotFound(format!("game install not found for '{}'", profile.game)))?;
+    let install_prefix_dir = install.prefix_dir.clone();
     let data_dir = std::fs::canonicalize(&install.data_dir).map_err(|_| {
         Error::NotFound(format!(
             "game data directory not found: {}",
@@ -1166,6 +1379,18 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         updated_at: config::now_unix(),
     };
     write_json_atomic(&manifest_path(store, profile_name), &manifest)?;
+    if profile.game.eq_ignore_ascii_case("cp2077")
+        && !cp2077_redmod_folders(&desired).is_empty()
+    {
+        let compat_data = install_prefix_dir
+            .as_deref()
+            .and_then(|prefix| Path::new(prefix).parent().map(Path::to_path_buf));
+        report.redmod_deploy = Some(run_cp2077_redmod_deploy(
+            &data_dir,
+            compat_data.as_deref(),
+            None,
+        ));
+    }
     Ok(report)
 }
 
