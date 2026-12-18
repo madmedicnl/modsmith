@@ -4,3 +4,5 @@
 *.key
 nexus_api_key
 .env
+
+/dist/
