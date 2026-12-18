@@ -2759,9 +2759,12 @@ fn create_gpu(
     });
     let preview_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("studio preview sampler"),
-        address_mode_u: wgpu::AddressMode::ClampToEdge,
-        address_mode_v: wgpu::AddressMode::ClampToEdge,
-        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        // FO4 outfit UVs can cross the 0..1 tile edge (e.g. Vault 111 Suit's
+        // right-side limbs use u > 1); wrap like the game instead of clamping
+        // those vertices onto the atlas border.
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
@@ -7524,10 +7527,29 @@ impl App {
     }
 
     fn ensure_profiles_loaded(&mut self) {
+        let first_load = !self.mods_loaded;
         if let Ok(store) = Store::open_default()
             && let Ok(profiles) = store.list_profiles()
         {
             self.profiles = profiles;
+            if first_load {
+                if let Some(last) = self.settings.last_profile.as_deref()
+                    && let Some(index) = self
+                        .profiles
+                        .iter()
+                        .position(|profile| profile.name.eq_ignore_ascii_case(last))
+                {
+                    self.selected_profile = index;
+                } else if let Some(index) = self
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, profile)| profile.mods.len())
+                    .map(|(index, _)| index)
+                {
+                    self.selected_profile = index;
+                }
+            }
             if self.selected_profile >= self.profiles.len() {
                 self.selected_profile = 0;
             }
