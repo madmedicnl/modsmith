@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/modsmith-logo-256.png" alt="ModSmith logo" width="160">
+</p>
+
 # ModSmith
 
 **Linux-native mod manager and integrated BodySlide / Outfit Studio replacement for Fallout 4**, with Cyberpunk 2077 mod/collection support and Starfield detection. Built in Rust, Wayland-native, Steam Deck-friendly, and fully scriptable through a headless JSON CLI.
