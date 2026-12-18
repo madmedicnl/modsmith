@@ -91,7 +91,16 @@ fn attr_bool(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
 }
 
 fn parse_data_ref(node: roxmltree::Node<'_, '_>, slider_name: &str) -> SliderDataRef {
-    let raw = node.text().unwrap_or("").trim().replace('\\', "/");
+    // Preserve trailing spaces in OSD data names: TWB's `True Wasteland BodyShades `
+    // is stored with a trailing space in both the OSP and the OSD key. Only
+    // strip line breaks/indentation from multiline XML, never content spaces.
+    let raw_text = node.text().unwrap_or("");
+    let raw_text = if raw_text.contains('\n') || raw_text.contains('\r') {
+        raw_text.trim()
+    } else {
+        raw_text.trim_start_matches(['\r', '\n', '\t'])
+    };
+    let raw = raw_text.replace('\\', "/");
     let target = node.attribute("target").unwrap_or("").to_owned();
     let local = node
         .attribute("local")
@@ -493,6 +502,29 @@ mod tests {
         assert_eq!(sets[0].sliders[0].default_value, 30.0);
         assert_eq!(sets[0].sliders[0].big_value, Some(30.0));
         assert_eq!(sets[0].sliders[0].small_value, Some(10.0));
+    }
+
+    #[test]
+    fn preserves_trailing_spaces_in_osd_data_references() {
+        let xml = r#"<SliderSetInfo version="1">
+          <SliderSet name="TWB 3BBB Body">
+            <DataFolder>TWB 3BBB Body</DataFolder><SourceFile>Body.nif</SourceFile>
+            <OutputPath>Meshes</OutputPath><OutputFile>FemaleBody</OutputFile>
+            <Shape target="True Wasteland Body" DataFolder="CBBE">TWB-3BBB</Shape>
+            <Slider name="Shades " invert="false" default="0">
+              <Data name="True Wasteland BodyShades " target="True Wasteland Body" local="true">The Wasteland Body.osd\True Wasteland BodyShades </Data>
+            </Slider>
+          </SliderSet></SliderSetInfo>"#;
+        let sets = parse_slider_sets(xml).unwrap();
+        assert_eq!(sets[0].sliders[0].name, "Shades ");
+        assert_eq!(
+            sets[0].sliders[0].data[0].data_name,
+            "True Wasteland BodyShades "
+        );
+        assert_eq!(
+            sets[0].sliders[0].data[0].data_file.as_deref(),
+            Some("The Wasteland Body.osd")
+        );
     }
 
     #[test]

@@ -71,10 +71,19 @@ fn resolve_data_paths(
     local: bool,
 ) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    let folder = shape_folder.unwrap_or(&set.data_folder);
     if local {
-        candidates.push(base_dir.join("ShapeData").join(folder).join(data_file));
+        // BodySlide: local slider data lives under the set's own DataFolder,
+        // even when the Shape element points at a shared target DataFolder
+        // (e.g. TWB 3BBB shares CBBE OSD data for common sliders but keeps
+        // its TWB-specific OSD under ShapeData/TWB 3BBB Body).
+        candidates.push(
+            base_dir
+                .join("ShapeData")
+                .join(&set.data_folder)
+                .join(data_file),
+        );
     } else {
+        let folder = shape_folder.unwrap_or(&set.data_folder);
         candidates.push(base_dir.join("ShapeData").join(folder).join(data_file));
         candidates.push(base_dir.join("ShapeData").join(data_file));
     }
@@ -1502,4 +1511,50 @@ pub fn conform_set(
         osd_data_records: osd.data.len(),
     };
     Ok((new_set, report, osd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_set() -> SliderSet {
+        SliderSet {
+            name: "TWB 3BBB Body".to_owned(),
+            data_folder: "TWB 3BBB Body".to_owned(),
+            source_file: "TWB 3BBB Body.nif".to_owned(),
+            output_path: "Meshes".to_owned(),
+            output_file: "FemaleBody".to_owned(),
+            gen_weights: false,
+            prevent_morph_file: false,
+            shapes: vec![ShapeAttribute {
+                name: "TWB-3BBB".to_owned(),
+                target: "True Wasteland Body".to_owned(),
+                data_folder: Some("CBBE".to_owned()),
+            }],
+            sliders: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn local_osd_data_resolves_against_the_set_data_folder() {
+        let set = test_set();
+        let base = Path::new("/game/Tools/BodySlide");
+        assert_eq!(
+            resolve_data_paths(
+                base,
+                &set,
+                Some("CBBE"),
+                "The Wasteland Body.osd",
+                true
+            ),
+            vec![base.join("ShapeData/TWB 3BBB Body/The Wasteland Body.osd")]
+        );
+        assert_eq!(
+            resolve_data_paths(base, &set, Some("CBBE"), "CBBEBody.osd", false),
+            vec![
+                base.join("ShapeData/CBBE/CBBEBody.osd"),
+                base.join("ShapeData/CBBEBody.osd")
+            ]
+        );
+    }
 }

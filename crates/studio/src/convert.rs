@@ -508,6 +508,39 @@ fn apply_plan_and_build(
     })
 }
 
+fn conversion_build_warnings(
+    plan: &ConversionPlan,
+    target_set: &SliderSet,
+    session: &MorphSession,
+    big_meshes: &[crate::nif::Mesh],
+) -> Vec<String> {
+    let mut warnings = plan.warnings.clone();
+    let report = session.report(big_meshes);
+    warnings.extend(report.warnings.clone());
+    for shape in &report.shapes {
+        if shape.missing_data.is_empty() {
+            continue;
+        }
+        let examples: Vec<&str> = shape
+            .missing_data
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect();
+        warnings.push(format!(
+            "target '{}' shape '{}' is missing {} OSD slider data entr{} ({}); affected sliders keep their base geometry",
+            target_set.name,
+            shape.shape,
+            shape.missing_data.len(),
+            if shape.missing_data.len() == 1 { "y" } else { "ies" },
+            examples.join("; ")
+        ));
+    }
+    warnings.sort();
+    warnings.dedup();
+    warnings
+}
+
 fn tri_data_relative_path(output_path: &str, output_file: &str) -> String {
     let base = output_file
         .trim_end_matches(".nif")
@@ -571,7 +604,8 @@ pub fn write_converted_nif(
     out: &Path,
 ) -> Result<ConversionBuildReport, StudioError> {
     let built = apply_plan_and_build(target_dir, target_set, plan)?;
-    let mut warnings = plan.warnings.clone();
+    let mut warnings =
+        conversion_build_warnings(plan, target_set, &built.session, &built.big_meshes);
     let tri_meta = if target_set.prevent_morph_file {
         None
     } else {
@@ -671,7 +705,8 @@ pub fn write_converted_data_files(
     data_root: &Path,
 ) -> Result<ConversionBuildReport, StudioError> {
     let built = apply_plan_and_build(target_dir, target_set, plan)?;
-    let mut warnings = plan.warnings.clone();
+    let mut warnings =
+        conversion_build_warnings(plan, target_set, &built.session, &built.big_meshes);
     let output_path = safe_output_dir(&target_set.output_path)?;
     let output_dir = if output_path.is_empty() {
         data_root.to_path_buf()
