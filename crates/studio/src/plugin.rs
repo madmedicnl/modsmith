@@ -1477,11 +1477,6 @@ fn override_record_from_fields(
                     field.signature
                 ))
             })?;
-        if &field_sig == b"XXXX" {
-            return Err(StudioError::Invalid(
-                "XXXX overflow subrecords are not supported for overrides yet".to_owned(),
-            ));
-        }
         record = record.field(&field_sig, &field.data);
     }
     Ok(record)
@@ -1570,9 +1565,11 @@ pub fn append_record_override_plugin(
     let high = (raw.raw_form_id >> 24) as usize;
     if high == 0xFE {
         return Err(StudioError::Invalid(
-            "copying records owned by a light (ESL) plugin is not supported yet".to_owned(),
+            "copying records with raw 0xFE light-master FormIDs is not supported yet".to_owned(),
         ));
     }
+    let existing = modsmith_core::records::read_plugin_records(target_plugin)
+        .map_err(|error| StudioError::Invalid(error.to_string()))?;
     let source_masters = &source_header.masters;
     if high > source_masters.len() {
         return Err(StudioError::Invalid(format!(
@@ -1612,7 +1609,19 @@ pub fn append_record_override_plugin(
             )));
         }
     } else {
-        // `masters_prefix` guarantees `high == masters.len()` here.
+        // `masters_prefix` guarantees `high == masters.len()` here. Adding a
+        // master at this slot would collide with records owned by the target
+        // plugin itself (for example newly created records).
+        let own_slot = masters.len() as u32;
+        if existing
+            .iter()
+            .any(|(_, record)| record.raw_form_id >> 24 >= own_slot)
+        {
+            return Err(StudioError::Invalid(format!(
+                "cannot add master '{}' at slot {}: target plugin contains its own/new records at that slot; finalize the master list before creating new records",
+                source_name, own_slot
+            )));
+        }
         masters.push(source_name.clone());
     }
     if masters.len() > 0xFE {
@@ -1620,8 +1629,6 @@ pub fn append_record_override_plugin(
             "too many master files for a Fallout 4 plugin".to_owned(),
         ));
     }
-    let existing = modsmith_core::records::read_plugin_records(target_plugin)
-        .map_err(|error| StudioError::Invalid(error.to_string()))?;
     let mut replaced = false;
     let mut groups: BTreeMap<String, Vec<esl_writer::Record>> = BTreeMap::new();
     for (_offset, record) in existing {
@@ -1661,7 +1668,7 @@ pub fn append_record_override_plugin(
     let mut plugin = Plugin::new(Game::Fallout4)
         .light(light)
         .master_flag(light || target_header.is_master)
-        .next_object_id(1);
+        .next_object_id(target_header.next_object_id.max(1));
     for master in &masters {
         plugin = plugin.master(master.as_str());
     }
@@ -1694,6 +1701,181 @@ pub fn append_record_override_plugin(
         form_id: raw.raw_form_id,
         field_count: fields.len(),
         replaced,
+        total_records,
+    })
+}
+
+/// Append a brand-new record owned by `target_plugin`, allocating the next
+/// object ID from its HEDR and writing it at the plugin's own master slot.
+/// The target must already have a fixed master list (at least one master) and
+/// must not later gain new master slots, because its own records occupy the
+/// slot at `masters.len()`.
+pub fn write_new_record_to_plugin(
+    target_plugin: &Path,
+    signature: &str,
+    editor_id: Option<&str>,
+    flags: u32,
+    fields: &[OverrideField],
+    author: Option<&str>,
+) -> Result<OverridePluginReport, StudioError> {
+    use esl_writer::{Game, Group, Plugin, Record};
+    let target_header = modsmith_core::records::read_plugin_header(target_plugin)
+        .map_err(|error| StudioError::Invalid(error.to_string()))?;
+    if target_header.masters.is_empty() {
+        return Err(StudioError::Invalid(
+            "target base plugin has no masters yet; append at least one override record first so the master list is fixed before creating new records"
+                .to_owned(),
+        ));
+    }
+    let signature_trimmed = signature.trim();
+    if signature_trimmed.len() != 4
+        || !signature_trimmed.is_ascii()
+        || !signature_trimmed
+            .bytes()
+            .all(|byte| (0x20..=0x7E).contains(&byte))
+    {
+        return Err(StudioError::Invalid(format!(
+            "record signature must be exactly 4 printable ASCII bytes (got '{signature}')"
+        )));
+    }
+    if signature_trimmed.eq_ignore_ascii_case("XXXX") {
+        return Err(StudioError::Invalid(
+            "XXXX is reserved and cannot be a record signature".to_owned(),
+        ));
+    }
+    let signature_bytes: [u8; 4] = signature_trimmed
+        .as_bytes()
+        .try_into()
+        .map_err(|_| StudioError::Invalid("record signature is not 4 ASCII bytes".to_owned()))?;
+    let light = override_output_light(target_plugin)?;
+    let existing = modsmith_core::records::read_plugin_records(target_plugin)
+        .map_err(|error| StudioError::Invalid(error.to_string()))?;
+    let own_slot = u32::try_from(target_header.masters.len())
+        .map_err(|_| StudioError::Invalid("master list too large".to_owned()))?;
+    if own_slot >= 0xFE {
+        return Err(StudioError::Invalid(
+            "too many master files to allocate a new record slot".to_owned(),
+        ));
+    }
+    let mut next_object_id = target_header.next_object_id.max(1);
+    let mut form_id = (own_slot << 24) | (next_object_id & 0x00FF_FFFF);
+    let mut attempts = 0u32;
+    while existing
+        .iter()
+        .any(|(_, record)| record.signature == signature_trimmed && record.raw_form_id == form_id)
+    {
+        attempts += 1;
+        if attempts > 0x00FF_FFFF {
+            return Err(StudioError::Invalid(
+                "no free FormID available in target plugin".to_owned(),
+            ));
+        }
+        next_object_id = next_object_id.wrapping_add(1);
+        if next_object_id & 0x00FF_FFFF == 0 {
+            next_object_id = next_object_id.wrapping_add(1);
+        }
+        form_id = (own_slot << 24) | (next_object_id & 0x00FF_FFFF);
+    }
+    let mut record_fields: Vec<OverrideField> = Vec::new();
+    let trimmed_editor_id = editor_id.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(editor_id) = trimmed_editor_id {
+        if editor_id.bytes().any(|byte| !(0x20..=0x7E).contains(&byte)) {
+            return Err(StudioError::Invalid(
+                "Editor ID must contain printable ASCII characters only".to_owned(),
+            ));
+        }
+        let mut data = editor_id.as_bytes().to_vec();
+        data.push(0);
+        record_fields.push(OverrideField {
+            signature: "EDID".to_owned(),
+            data,
+        });
+    }
+    for field in fields {
+        if trimmed_editor_id.is_some() && field.signature == "EDID" {
+            continue;
+        }
+        record_fields.push(field.clone());
+    }
+    let mut groups: BTreeMap<String, Vec<Record>> = BTreeMap::new();
+    for (_offset, record) in existing {
+        let converted: Vec<OverrideField> = record
+            .fields
+            .iter()
+            .map(|field| OverrideField {
+                signature: field.signature.clone(),
+                data: field.data.clone(),
+            })
+            .collect();
+        let built = override_record_from_fields(
+            &record.signature,
+            record.raw_form_id,
+            record.flags,
+            record.form_version,
+            &converted,
+        )?;
+        groups.entry(record.signature).or_default().push(built);
+    }
+    let mut new_record = Record::new(&signature_bytes, form_id).flags(flags & !0x0004_0000);
+    for field in &record_fields {
+        let field_sig: [u8; 4] = field
+            .signature
+            .as_bytes()
+            .try_into()
+            .map_err(|_| {
+                StudioError::Invalid(format!(
+                    "field signature '{}' is not 4 ASCII bytes",
+                    field.signature
+                ))
+            })?;
+        if &field_sig == b"XXXX" {
+            return Err(StudioError::Invalid(
+                "XXXX is reserved and managed automatically for large fields".to_owned(),
+            ));
+        }
+        new_record = new_record.field(&field_sig, &field.data);
+    }
+    groups
+        .entry(signature_trimmed.to_owned())
+        .or_default()
+        .push(new_record);
+    let total_records = groups.values().map(Vec::len).sum();
+    let mut plugin = Plugin::new(Game::Fallout4)
+        .light(light)
+        .master_flag(light || target_header.is_master)
+        .next_object_id(next_object_id.saturating_add(1));
+    for master in &target_header.masters {
+        plugin = plugin.master(master.as_str());
+    }
+    if let Some(author) = author.map(str::trim).filter(|author| !author.is_empty()) {
+        plugin = plugin.author(author);
+    }
+    for (group_signature, records) in groups {
+        let sig: [u8; 4] = group_signature
+            .as_bytes()
+            .try_into()
+            .map_err(|_| StudioError::Invalid("record signature is not 4 ASCII bytes".to_owned()))?;
+        let mut group = Group::top(&sig);
+        for record in records {
+            group = group.record(record);
+        }
+        plugin = plugin.group(group);
+    }
+    let bytes = plugin
+        .to_bytes()
+        .map_err(|error| StudioError::Invalid(format!("base plugin write failed: {error}")))?;
+    write_plugin_bytes_atomic(target_plugin, &bytes)?;
+    let info = inspect_plugin(target_plugin)?;
+    Ok(OverridePluginReport {
+        path: target_plugin.display().to_string(),
+        bytes: bytes.len(),
+        is_master: info.is_master,
+        is_light: info.is_light,
+        masters: info.masters,
+        signature: signature_trimmed.to_owned(),
+        form_id,
+        field_count: record_fields.len(),
+        replaced: false,
         total_records,
     })
 }
@@ -1788,11 +1970,6 @@ pub fn write_record_override_plugin(
                     field.signature
                 ))
             })?;
-        if &field_sig == b"XXXX" {
-            return Err(StudioError::Invalid(
-                "XXXX overflow subrecords are not supported for overrides yet".to_owned(),
-            ));
-        }
         record = record.field(&field_sig, &field.data);
     }
     let group = Group::top(&signature).record(record);
@@ -2187,6 +2364,161 @@ mod tests {
             })
             .expect("written ARMO record");
         assert!(written.fields.iter().any(|field| field.signature == "FULL" && field.data == b"Edited Armor\0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_field_xxxx_roundtrip() {
+        use esl_writer::{Game, Group, Plugin, Record};
+        let dir = std::env::temp_dir().join(format!(
+            "modsmith-xxxx-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("BigSource.esp");
+        let big = vec![0xABu8; 70_000];
+        let bytes = Plugin::new(Game::Fallout4)
+            .master("Fallout4.esm")
+            .group(Group::top(b"KYWD").record(
+                Record::new(b"KYWD", 0x00123456)
+                    .field(b"EDID", b"BigKeyword\0")
+                    .field(b"DATA", &big),
+            ))
+            .to_bytes()
+            .unwrap();
+        std::fs::write(&source, bytes).unwrap();
+        let source_records =
+            modsmith_core::records::read_plugin_records(&source).unwrap();
+        assert_eq!(source_records.len(), 1);
+        let (source_offset, raw) = &source_records[0];
+        let data = raw
+            .fields
+            .iter()
+            .find(|field| field.signature == "DATA")
+            .unwrap();
+        assert_eq!(data.data, big);
+        let fields: Vec<OverrideField> = raw
+            .fields
+            .iter()
+            .map(|field| OverrideField {
+                signature: field.signature.clone(),
+                data: field.data.clone(),
+            })
+            .collect();
+        let out = dir.join("BigOverride.esp");
+        let report = write_record_override_plugin(
+            &source,
+            *source_offset,
+            &out,
+            0,
+            &fields,
+            Some("ModSmith"),
+        )
+        .unwrap();
+        assert_eq!(report.field_count, 2);
+        let written = modsmith_core::records::read_plugin_records(&out).unwrap();
+        let data = written[0]
+            .1
+            .fields
+            .iter()
+            .find(|field| field.signature == "DATA")
+            .unwrap();
+        assert_eq!(data.data, big);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_record_allocation_updates_hedr_and_guards_master_growth() {
+        use esl_writer::{Game, Group, Plugin, Record};
+        let dir = std::env::temp_dir().join(format!(
+            "modsmith-new-record-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("BaseNew.esp");
+        write_empty_plugin(&base, Some("ModSmith")).unwrap();
+        let seed = dir.join("Seed.esp");
+        let seed_bytes = Plugin::new(Game::Fallout4)
+            .master("Fallout4.esm")
+            .group(Group::top(b"ARMO").record(
+                Record::new(b"ARMO", 0x00123456).field(b"EDID", b"SeedArmor\0"),
+            ))
+            .to_bytes()
+            .unwrap();
+        std::fs::write(&seed, seed_bytes).unwrap();
+        let (seed_offset, _) = modsmith_core::records::read_plugin_records(&seed).unwrap()[0];
+        append_record_override_plugin(
+            &base,
+            &seed,
+            seed_offset,
+            0,
+            &[OverrideField {
+                signature: "EDID".to_owned(),
+                data: b"SeedArmor\0".to_vec(),
+            }],
+            Some("ModSmith"),
+        )
+        .unwrap();
+        let report = write_new_record_to_plugin(
+            &base,
+            "KYWD",
+            Some("NewKeyword"),
+            0,
+            &[OverrideField {
+                signature: "CNAM".to_owned(),
+                data: b"Tag\0".to_vec(),
+            }],
+            Some("ModSmith"),
+        )
+        .unwrap();
+        assert_eq!(report.signature, "KYWD");
+        assert_eq!(report.form_id, 0x0100_0001);
+        assert_eq!(report.total_records, 2);
+        assert_eq!(report.field_count, 2);
+        let header = modsmith_core::records::read_plugin_header(&base).unwrap();
+        assert_eq!(header.next_object_id, 2);
+        let records = modsmith_core::records::read_plugin_records(&base).unwrap();
+        let new_record = records
+            .iter()
+            .find(|(_, record)| record.signature == "KYWD")
+            .unwrap();
+        assert_eq!(new_record.1.raw_form_id, 0x0100_0001);
+        assert!(new_record.1.fields.iter().any(|field| {
+            field.signature == "EDID" && field.data == b"NewKeyword\0"
+        }));
+
+        let own_source = dir.join("Own.esp");
+        let own_bytes = Plugin::new(Game::Fallout4)
+            .master("Fallout4.esm")
+            .group(Group::top(b"KYWD").record(
+                Record::new(b"KYWD", 0x0100_0800).field(b"EDID", b"OwnKeyword\0"),
+            ))
+            .to_bytes()
+            .unwrap();
+        std::fs::write(&own_source, own_bytes).unwrap();
+        let (own_offset, _) =
+            modsmith_core::records::read_plugin_records(&own_source).unwrap()[0];
+        let error = append_record_override_plugin(
+            &base,
+            &own_source,
+            own_offset,
+            0,
+            &[OverrideField {
+                signature: "EDID".to_owned(),
+                data: b"OwnKeyword\0".to_vec(),
+            }],
+            Some("ModSmith"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("own/new records"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

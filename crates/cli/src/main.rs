@@ -659,6 +659,116 @@ enum PluginsCommand {
         #[arg(long)]
         loot_userlist: Option<PathBuf>,
     },
+    /// Browse every record of one active non-base Fallout 4 plugin (read-only)
+    Records {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        plugin: String,
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        #[arg(long)]
+        loot: bool,
+        #[arg(long)]
+        loot_masterlist: Option<PathBuf>,
+        #[arg(long)]
+        loot_userlist: Option<PathBuf>,
+        /// Filter by signature, FormID, EDID, FULL or record offset (case-insensitive)
+        #[arg(long)]
+        filter: Option<String>,
+        /// Maximum records to return (0 = all)
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Clean ITM + UDR records of one active Fallout 4 mod plugin (dry-run or write output / install PATCHES mod)
+    Clean {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        plugin: String,
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        #[arg(long)]
+        loot: bool,
+        #[arg(long)]
+        loot_masterlist: Option<PathBuf>,
+        #[arg(long)]
+        loot_userlist: Option<PathBuf>,
+        /// Write the cleaned plugin to this path
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Package the cleaned plugin as store mod `Cleaned <plugin>` in PATCHES, enabled last
+        #[arg(long)]
+        install_mod: bool,
+        /// Only report counts; write/install nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Create or append a single-record override (with optional field/flag edits) from a conflict
+    Override {
+        #[arg(long)]
+        profile: String,
+        /// Conflict key as shown by `plugins conflicts` (owner:XXXXXX)
+        #[arg(long, long = "key")]
+        record_key: String,
+        /// Source provider plugin to copy (default: winning/last provider)
+        #[arg(long)]
+        source_plugin: Option<String>,
+        /// Set/replace a field spec SIG:HEXBYTES, SIG:hex:BYTES or SIG:text:TEXT (repeatable)
+        #[arg(long = "set")]
+        field_sets: Vec<String>,
+        /// Remove all subrecords with this 4-byte signature (repeatable)
+        #[arg(long = "delete")]
+        field_deletes: Vec<String>,
+        /// Record flags override (hex, e.g. 0x00000000; default source flags)
+        #[arg(long)]
+        flags: Option<String>,
+        /// New plugin filename for --out/--install-mod (default <owner>_Override.esp)
+        #[arg(long)]
+        plugin_name: Option<String>,
+        /// Write a new plugin file to this path
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Package as a new `Override <plugin>` store mod in PATCHES, enabled last
+        #[arg(long)]
+        install_mod: bool,
+        /// Append/replace into the store base mod with this plugin filename (e.g. SlocumJoePatch.esp)
+        #[arg(long)]
+        base_plugin: Option<String>,
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        #[arg(long)]
+        loot: bool,
+        #[arg(long)]
+        loot_masterlist: Option<PathBuf>,
+        #[arg(long)]
+        loot_userlist: Option<PathBuf>,
+    },
+    /// Create a new record (allocated FormID) inside the store base mod for a plugin file
+    NewRecord {
+        #[arg(long)]
+        profile: String,
+        /// Active base plugin filename in a store mod `Base <plugin>`
+        #[arg(long)]
+        base_plugin: String,
+        /// 4-byte record signature (e.g. KYWD)
+        #[arg(long)]
+        signature: String,
+        /// Optional Editor ID (written as EDID zstring)
+        #[arg(long)]
+        editor_id: Option<String>,
+        /// Additional field specs SIG:HEXBYTES / SIG:hex:BYTES / SIG:text:TEXT (repeatable)
+        #[arg(long = "set")]
+        field_sets: Vec<String>,
+        #[arg(long)]
+        flags: Option<String>,
+    },
     /// List records provided by at least two active Fallout 4 plugins (read-only)
     Conflicts {
         #[arg(long)]
@@ -1667,6 +1777,99 @@ fn json_output<T: serde::Serialize>(value: &T) -> Result<Output, AppError> {
         .map_err(|e| CoreError::Other(format!("cannot serialize output: {e}")))?;
     let human = serde_json::to_string_pretty(&data).unwrap_or_default();
     Ok(Output { data, human })
+}
+
+fn parse_cli_override_field_spec(input: &str) -> Result<(String, Vec<u8>), CoreError> {
+    let trimmed = input.trim();
+    let Some((sig_raw, rest_raw)) = trimmed.split_once(':') else {
+        return Err(CoreError::Invalid(format!(
+            "invalid --set '{input}': expected SIG:HEXBYTES, SIG:hex:BYTES or SIG:text:TEXT"
+        )));
+    };
+    let sig = sig_raw.trim();
+    if sig.len() != 4
+        || !sig.is_ascii()
+        || !sig.bytes().all(|byte| (0x20..=0x7E).contains(&byte))
+    {
+        return Err(CoreError::Invalid(format!(
+            "invalid subrecord signature '{}'",
+            sig
+        )));
+    }
+    if sig.eq_ignore_ascii_case("XXXX") {
+        return Err(CoreError::Invalid(
+            "XXXX overflow subrecords are not supported".to_owned(),
+        ));
+    }
+    let rest = rest_raw.trim_start();
+    let data = if let Some(text) = rest.strip_prefix("text:") {
+        if !text.is_ascii() || text.bytes().any(|byte| !(0x20..=0x7E).contains(&byte)) {
+            return Err(CoreError::Invalid(
+                "text value must contain printable ASCII characters only".to_owned(),
+            ));
+        }
+        let mut data = text.as_bytes().to_vec();
+        data.push(0);
+        data
+    } else {
+        let hex = rest.strip_prefix("hex:").unwrap_or(rest);
+        let cleaned: String = hex.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if !cleaned.len().is_multiple_of(2) {
+            return Err(CoreError::Invalid(
+                "hex value must have an even number of digits".to_owned(),
+            ));
+        }
+        let mut data = Vec::with_capacity(cleaned.len() / 2);
+        for index in (0..cleaned.len()).step_by(2) {
+            let byte = u8::from_str_radix(&cleaned[index..index + 2], 16).map_err(|_| {
+                CoreError::Invalid("hex value contains non-hexadecimal characters".to_owned())
+            })?;
+            data.push(byte);
+        }
+        data
+    };
+    Ok((sig.to_owned(), data))
+}
+
+fn default_override_plugin_name(owner: &str) -> String {
+    let stem = owner.rsplit_once('.').map(|(name, _)| name).unwrap_or(owner);
+    let clean: String = stem
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut name = format!("{}_Override.esp", clean.trim_matches('_'));
+    if name.len() > 80 {
+        name.truncate(71);
+        name.push_str("_Override.esp");
+    }
+    if name.starts_with('_') {
+        name = format!("Record{name}");
+    }
+    name
+}
+
+fn clean_cli_plugin_name(name: &str) -> Result<&str, CoreError> {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 120
+        || trimmed.starts_with('.')
+        || !(lower.ends_with(".esp") || lower.ends_with(".esl"))
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(CoreError::Invalid(format!(
+            "plugin filename must be a plain name ending in .esp or .esl (got '{name}')"
+        )));
+    }
+    Ok(trimmed)
 }
 
 fn run(cli: &Cli) -> Result<Output, AppError> {
@@ -5036,6 +5239,682 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         if report.dry_run { "" } else { " written" }
                     );
                     let mut out = json_output(&report)?;
+                    out.human = human;
+                    Ok(out)
+                }
+                PluginsCommand::Records {
+                    profile,
+                    plugin: plugin_name,
+                    game_path,
+                    prefix_path,
+                    loot,
+                    loot_masterlist,
+                    loot_userlist,
+                    filter,
+                    limit,
+                } => {
+                    let loot_enabled =
+                        *loot || loot_masterlist.is_some() || loot_userlist.is_some();
+                    let index = modsmith_core::records::index_profile_plugins(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                        &plugins::PluginsSyncOptions {
+                            loot: loot_enabled,
+                            loot_masterlist: loot_masterlist.clone(),
+                            loot_userlist: loot_userlist.clone(),
+                        },
+                        |_| {},
+                    )?;
+                    let plugin = index
+                        .plugins
+                        .iter()
+                        .find(|candidate| candidate.name.eq_ignore_ascii_case(plugin_name))
+                        .cloned()
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "active plugin '{plugin_name}' not found in profile '{profile}'"
+                            ))
+                        })?;
+                    if plugin.base_game {
+                        return Err(CoreError::Invalid(format!(
+                            "record browser refuses official base plugin '{}' (choose a mod plugin)",
+                            plugin.name
+                        ))
+                        .into());
+                    }
+                    let all_records =
+                        modsmith_core::records::list_plugin_records(Path::new(&plugin.path))?;
+                    let needle = filter
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_ascii_lowercase);
+                    let matching: Vec<&modsmith_core::records::PluginRecordSummary> = all_records
+                        .iter()
+                        .filter(|record| {
+                            let Some(needle) = &needle else {
+                                return true;
+                            };
+                            record.signature.to_ascii_lowercase().contains(needle)
+                                || record
+                                    .editor_id
+                                    .as_deref()
+                                    .is_some_and(|value| value.to_ascii_lowercase().contains(needle))
+                                || record
+                                    .full_name
+                                    .as_deref()
+                                    .is_some_and(|value| value.to_ascii_lowercase().contains(needle))
+                                || format!("{:08X}", record.raw_form_id)
+                                    .to_ascii_lowercase()
+                                    .contains(needle)
+                                || format!("{:06X}", record.raw_form_id & 0x00FF_FFFF)
+                                    .to_ascii_lowercase()
+                                    .contains(needle)
+                                || record.offset.to_string().contains(needle)
+                        })
+                        .collect();
+                    let total_matching = matching.len();
+                    let shown: Vec<&modsmith_core::records::PluginRecordSummary> = if *limit == 0 {
+                        matching
+                    } else {
+                        matching.into_iter().take(*limit).collect()
+                    };
+                    let human_filter = filter
+                        .as_deref()
+                        .map(|value| format!(", {total_matching} matching '{value}'"))
+                        .unwrap_or_default();
+                    let mut human = format!(
+                        "'{}' ({} record(s){})",
+                        plugin.name, all_records.len(), human_filter
+                    );
+                    for record in &shown {
+                        human.push_str(&format!(
+                            "\n{} {:08X} {} @{}",
+                            record.signature,
+                            record.raw_form_id,
+                            record
+                                .editor_id
+                                .as_deref()
+                                .or(record.full_name.as_deref())
+                                .unwrap_or(""),
+                            record.offset
+                        ));
+                    }
+                    if shown.len() < total_matching {
+                        human.push_str(&format!(
+                            "\n... {} more record(s); use --filter/--limit",
+                            total_matching - shown.len()
+                        ));
+                    }
+                    let data = serde_json::json!({
+                        "profile": profile,
+                        "plugin": plugin,
+                        "total_records": all_records.len(),
+                        "matching_records": total_matching,
+                        "records": shown,
+                        "warnings": index.warnings,
+                    });
+                    let mut out = json_output(&data)?;
+                    out.human = human;
+                    Ok(out)
+                }
+                PluginsCommand::Clean {
+                    profile,
+                    plugin: plugin_name,
+                    game_path,
+                    prefix_path,
+                    loot,
+                    loot_masterlist,
+                    loot_userlist,
+                    out,
+                    install_mod,
+                    dry_run,
+                } => {
+                    let loot_enabled =
+                        *loot || loot_masterlist.is_some() || loot_userlist.is_some();
+                    let index = modsmith_core::records::index_profile_plugins(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                        &plugins::PluginsSyncOptions {
+                            loot: loot_enabled,
+                            loot_masterlist: loot_masterlist.clone(),
+                            loot_userlist: loot_userlist.clone(),
+                        },
+                        |_| {},
+                    )?;
+                    let plugin = index
+                        .plugins
+                        .iter()
+                        .find(|candidate| candidate.name.eq_ignore_ascii_case(plugin_name))
+                        .cloned()
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "active plugin '{plugin_name}' not found in profile '{profile}'"
+                            ))
+                        })?;
+                    if plugin.base_game {
+                        return Err(CoreError::Invalid(format!(
+                            "refusing to clean official base plugin '{}'",
+                            plugin.name
+                        ))
+                        .into());
+                    }
+                    let itm_offsets: std::collections::HashSet<u64> = index
+                        .conflicts
+                        .iter()
+                        .flat_map(|conflict| conflict.providers.iter())
+                        .filter(|provider| {
+                            provider.plugin_order == plugin.order && provider.itm
+                        })
+                        .map(|provider| provider.offset)
+                        .collect();
+                    let udr_offsets: std::collections::HashSet<u64> = index
+                        .udr_offsets
+                        .get(&plugin.order)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .collect();
+                    if itm_offsets.is_empty() && udr_offsets.is_empty() {
+                        return Err(CoreError::Invalid(format!(
+                            "no ITM or UDR records found for '{}'; nothing to clean",
+                            plugin.name
+                        ))
+                        .into());
+                    }
+                    if !*dry_run && out.is_none() && !*install_mod {
+                        return Err(CoreError::Invalid(
+                            "specify --out <path>, --install-mod, or --dry-run".to_owned(),
+                        )
+                        .into());
+                    }
+                    let temp_dir = std::env::temp_dir().join(format!(
+                        "modsmith-cli-clean-{}-{}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|duration| duration.as_nanos())
+                            .unwrap_or(0)
+                    ));
+                    let result = (|| -> Result<(serde_json::Value, String), CoreError> {
+                        std::fs::create_dir_all(&temp_dir)?;
+                        let cleaned = temp_dir.join(&plugin.name);
+                        let report = modsmith_core::records::clean_plugin_records(
+                            Path::new(&plugin.path),
+                            &cleaned,
+                            &itm_offsets,
+                            &udr_offsets,
+                        )?;
+                        let mut installed = serde_json::Value::Null;
+                        let mut wrote_out = None;
+                        if !*dry_run {
+                            if let Some(out_path) = out {
+                                if let Some(parent) = out_path.parent()
+                                    && !parent.as_os_str().is_empty()
+                                {
+                                    std::fs::create_dir_all(parent)?;
+                                }
+                                std::fs::copy(&cleaned, out_path)?;
+                                wrote_out = Some(out_path.display().to_string());
+                            }
+                            if *install_mod {
+                                let zip_path = temp_dir.join("cleaned.zip");
+                                let file = std::fs::File::create(&zip_path)?;
+                                let mut writer = zip::ZipWriter::new(file);
+                                let options = zip::write::SimpleFileOptions::default()
+                                    .compression_method(zip::CompressionMethod::Deflated);
+                                writer
+                                    .start_file(format!("Data/{}", plugin.name), options)
+                                    .map_err(|error| {
+                                        CoreError::Other(format!("zip error: {error}"))
+                                    })?;
+                                let mut source = std::fs::File::open(&cleaned)?;
+                                std::io::copy(&mut source, &mut writer)?;
+                                writer.finish().map_err(|error| {
+                                    CoreError::Other(format!("zip finish error: {error}"))
+                                })?;
+                                let outcome = store.add_archive(
+                                    &zip_path,
+                                    Some(&format!("Cleaned {}", plugin.name)),
+                                )?;
+                                let record = store
+                                    .set_category(&outcome.record.id, Some("PATCHES"))?;
+                                let _ = store.enable_mod_last(profile, &record.id)?;
+                                installed = serde_json::json!({
+                                    "mod_id": record.id,
+                                    "mod_name": record.name,
+                                    "category": record.category,
+                                    "enabled_last_in": profile,
+                                });
+                            }
+                        }
+                        let human = format!(
+                            "{}: {} ITM removed, {} UDR fixed, {} group(s) pruned, {} -> {} byte(s){}{}",
+                            plugin.name,
+                            report.removed_records,
+                            report.udr_fixed,
+                            report.removed_groups,
+                            report.bytes_before,
+                            report.bytes_after,
+                            wrote_out
+                                .as_deref()
+                                .map(|path| format!("; wrote {path}"))
+                                .unwrap_or_default(),
+                            if *dry_run { " (dry-run)" } else { "" }
+                        );
+                        Ok((
+                            serde_json::json!({
+                                "profile": profile,
+                                "report": report,
+                                "out": wrote_out,
+                                "installed": installed,
+                                "dry_run": dry_run,
+                            }),
+                            human,
+                        ))
+                    })();
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    let (data, human) = result?;
+                    let mut out = json_output(&data)?;
+                    out.human = human;
+                    Ok(out)
+                }
+                PluginsCommand::Override {
+                    profile,
+                    record_key,
+                    source_plugin,
+                    field_sets,
+                    field_deletes,
+                    flags,
+                    plugin_name,
+                    out,
+                    install_mod,
+                    base_plugin,
+                    game_path,
+                    prefix_path,
+                    loot,
+                    loot_masterlist,
+                    loot_userlist,
+                } => {
+                    if out.is_none() && !*install_mod && base_plugin.is_none() {
+                        return Err(CoreError::Invalid(
+                            "specify --out <path>, --install-mod, or --base-plugin <filename>"
+                                .to_owned(),
+                        )
+                        .into());
+                    }
+                    let loot_enabled =
+                        *loot || loot_masterlist.is_some() || loot_userlist.is_some();
+                    let index = modsmith_core::records::index_profile_plugins(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                        &plugins::PluginsSyncOptions {
+                            loot: loot_enabled,
+                            loot_masterlist: loot_masterlist.clone(),
+                            loot_userlist: loot_userlist.clone(),
+                        },
+                        |_| {},
+                    )?;
+                    let conflict = index
+                        .conflicts
+                        .iter()
+                        .find(|conflict| conflict.key.eq_ignore_ascii_case(record_key))
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "conflict record '{record_key}' not found"
+                            ))
+                        })?;
+                    let provider = if let Some(source) = source_plugin {
+                        conflict
+                            .providers
+                            .iter()
+                            .find(|provider| provider.plugin_name.eq_ignore_ascii_case(source))
+                            .ok_or_else(|| {
+                                CoreError::NotFound(format!(
+                                    "source plugin '{source}' does not provide record '{}'",
+                                    conflict.key
+                                ))
+                            })?
+                    } else {
+                        conflict.providers.last().ok_or_else(|| {
+                            CoreError::NotFound("conflict has no providers".to_owned())
+                        })?
+                    };
+                    let source_info = index
+                        .plugins
+                        .iter()
+                        .find(|plugin| plugin.order == provider.plugin_order)
+                        .ok_or_else(|| {
+                            CoreError::NotFound("source plugin not found in index".to_owned())
+                        })?;
+                    let source_path = PathBuf::from(&source_info.path);
+                    let raw = modsmith_core::records::read_raw_record(
+                        &source_path,
+                        provider.offset,
+                    )?;
+                    let mut field_values: Vec<plugin::OverrideField> = raw
+                        .fields
+                        .iter()
+                        .map(|field| plugin::OverrideField {
+                            signature: field.signature.clone(),
+                            data: field.data.clone(),
+                        })
+                        .collect();
+                    for spec in field_sets {
+                        let (signature, data) = parse_cli_override_field_spec(spec)?;
+                        if let Some(existing) = field_values
+                            .iter_mut()
+                            .find(|field| field.signature == signature)
+                        {
+                            existing.data = data;
+                        } else {
+                            field_values.push(plugin::OverrideField { signature, data });
+                        }
+                    }
+                    for signature in field_deletes {
+                        let trimmed = signature.trim();
+                        if trimmed.len() != 4
+                            || !trimmed.is_ascii()
+                            || !trimmed.bytes().all(|byte| (0x20..=0x7E).contains(&byte))
+                        {
+                            return Err(CoreError::Invalid(format!(
+                                "invalid --delete signature '{signature}'"
+                            ))
+                            .into());
+                        }
+                        field_values.retain(|field| field.signature != trimmed);
+                    }
+                    let flag_value = if let Some(raw_flags) = flags {
+                        let trimmed = raw_flags
+                            .trim()
+                            .trim_start_matches("0x")
+                            .trim_start_matches("0X");
+                        u32::from_str_radix(trimmed, 16).map_err(|_| {
+                            CoreError::Invalid(format!(
+                                "invalid --flags '{raw_flags}' (expected hex)"
+                            ))
+                        })?
+                    } else {
+                        raw.flags
+                    };
+                    let owner = conflict.key.split(':').next().unwrap_or("Record");
+                    let plugin_name = if let Some(name) = plugin_name {
+                        clean_cli_plugin_name(name)?.to_owned()
+                    } else {
+                        default_override_plugin_name(owner)
+                    };
+                    let temp_dir = std::env::temp_dir().join(format!(
+                        "modsmith-cli-override-{}-{}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|duration| duration.as_nanos())
+                            .unwrap_or(0)
+                    ));
+                    let result = (|| -> Result<(serde_json::Value, String), CoreError> {
+                        std::fs::create_dir_all(&temp_dir)?;
+                        let plugin_temp = temp_dir.join(&plugin_name);
+                        let report = plugin::write_record_override_plugin(
+                            &source_path,
+                            provider.offset,
+                            &plugin_temp,
+                            flag_value,
+                            &field_values,
+                            Some("ModSmith CLI"),
+                        )
+                        .map_err(|error| CoreError::Other(error.to_string()))?;
+                        let mut wrote_out = None;
+                        if let Some(out_path) = out {
+                            if let Some(parent) = out_path.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            std::fs::copy(&plugin_temp, out_path)?;
+                            wrote_out = Some(out_path.display().to_string());
+                        }
+                        let mut installed = serde_json::Value::Null;
+                        if *install_mod {
+                            let zip_path = temp_dir.join("override.zip");
+                            let file = std::fs::File::create(&zip_path)?;
+                            let mut writer = zip::ZipWriter::new(file);
+                            let options = zip::write::SimpleFileOptions::default()
+                                .compression_method(zip::CompressionMethod::Deflated);
+                            writer
+                                .start_file(format!("Data/{plugin_name}"), options)
+                                .map_err(|error| {
+                                    CoreError::Other(format!("zip error: {error}"))
+                                })?;
+                            let mut source =
+                                std::fs::File::open(&plugin_temp)?;
+                            std::io::copy(&mut source, &mut writer)?;
+                            writer.finish().map_err(|error| {
+                                CoreError::Other(format!("zip finish error: {error}"))
+                            })?;
+                            let outcome = store.add_archive(
+                                &zip_path,
+                                Some(&format!("Override {plugin_name}")),
+                            )?;
+                            let record = store
+                                .set_category(&outcome.record.id, Some("PATCHES"))?;
+                            let _ = store.enable_mod_last(profile, &record.id)?;
+                            installed = serde_json::json!({
+                                "mod_id": record.id,
+                                "mod_name": record.name,
+                                "category": record.category,
+                                "enabled_last_in": profile,
+                            });
+                        }
+                        let mut base_report = serde_json::Value::Null;
+                        if let Some(base_plugin_name) = base_plugin {
+                            let base_plugin_name = clean_cli_plugin_name(base_plugin_name)?;
+                            let base_record = store
+                                .list_mods()?
+                                .into_iter()
+                                .find(|record| {
+                                    record
+                                        .name
+                                        .eq_ignore_ascii_case(&format!("Base {base_plugin_name}"))
+                                        && record.files.iter().any(|file| {
+                                            file.path.eq_ignore_ascii_case(base_plugin_name)
+                                        })
+                                })
+                                .ok_or_else(|| {
+                                    CoreError::NotFound(format!(
+                                        "base mod 'Base {base_plugin_name}' with Data/{base_plugin_name} not found"
+                                    ))
+                                })?;
+                            let base_path =
+                                store.mod_content_path(&base_record.id, base_plugin_name);
+                            if !base_path.is_file() {
+                                return Err(CoreError::NotFound(format!(
+                                    "base plugin file {} not found",
+                                    base_path.display()
+                                )));
+                            }
+                            let working = temp_dir.join(format!("base-{base_plugin_name}"));
+                            std::fs::copy(&base_path, &working)?;
+                            let appended = plugin::append_record_override_plugin(
+                                &working,
+                                &source_path,
+                                provider.offset,
+                                flag_value,
+                                &field_values,
+                                Some("ModSmith CLI"),
+                            )
+                            .map_err(|error| CoreError::Other(error.to_string()))?;
+                            let bytes = std::fs::read(&working)?;
+                            let updated = store.write_mod_file(
+                                &base_record.id,
+                                base_plugin_name,
+                                &bytes,
+                            )?;
+                            base_report = serde_json::json!({
+                                "mod_id": updated.id,
+                                "mod_name": updated.name,
+                                "plugin": base_plugin_name,
+                                "replaced": appended.replaced,
+                                "total_records": appended.total_records,
+                                "bytes": appended.bytes,
+                            });
+                        }
+                        let human = format!(
+                            "override record {} from '{}' ({} field(s), flags 0x{:08X}){}{}{}",
+                            conflict.key,
+                            provider.plugin_name,
+                            report.field_count,
+                            flag_value,
+                            wrote_out
+                                .as_deref()
+                                .map(|path| format!("; wrote {path}"))
+                                .unwrap_or_default(),
+                            if *install_mod {
+                                format!("; installed store mod {}", installed["mod_id"])
+                            } else {
+                                String::new()
+                            },
+                            if base_plugin.is_some() {
+                                format!(
+                                    "; updated base mod {} ({} record(s))",
+                                    base_report["mod_id"], base_report["total_records"]
+                                )
+                            } else {
+                                String::new()
+                            }
+                        );
+                        Ok((
+                            serde_json::json!({
+                                "profile": profile,
+                                "conflict_key": conflict.key,
+                                "source_plugin": provider.plugin_name,
+                                "plugin_name": plugin_name,
+                                "flags": flag_value,
+                                "field_count": field_values.len(),
+                                "report": report,
+                                "out": wrote_out,
+                                "installed": installed,
+                                "base": base_report,
+                            }),
+                            human,
+                        ))
+                    })();
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    let (data, human) = result?;
+                    let mut out = json_output(&data)?;
+                    out.human = human;
+                    Ok(out)
+                }
+                PluginsCommand::NewRecord {
+                    profile,
+                    base_plugin,
+                    signature,
+                    editor_id,
+                    field_sets,
+                    flags,
+                } => {
+                    let base_plugin_name = clean_cli_plugin_name(base_plugin)?;
+                    let mut fields: Vec<plugin::OverrideField> = Vec::new();
+                    for spec in field_sets {
+                        let (field_signature, data) = parse_cli_override_field_spec(spec)?;
+                        fields.push(plugin::OverrideField {
+                            signature: field_signature,
+                            data,
+                        });
+                    }
+                    let flag_value = if let Some(raw_flags) = flags {
+                        let trimmed = raw_flags
+                            .trim()
+                            .trim_start_matches("0x")
+                            .trim_start_matches("0X");
+                        u32::from_str_radix(trimmed, 16).map_err(|_| {
+                            CoreError::Invalid(format!(
+                                "invalid --flags '{raw_flags}' (expected hex)"
+                            ))
+                        })?
+                    } else {
+                        0
+                    };
+                    let base_record = store
+                        .list_mods()?
+                        .into_iter()
+                        .find(|record| {
+                            record
+                                .name
+                                .eq_ignore_ascii_case(&format!("Base {base_plugin_name}"))
+                                && record.files.iter().any(|file| {
+                                    file.path.eq_ignore_ascii_case(base_plugin_name)
+                                })
+                        })
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "base mod 'Base {base_plugin_name}' with Data/{base_plugin_name} not found"
+                            ))
+                        })?;
+                    let temp_dir = std::env::temp_dir().join(format!(
+                        "modsmith-cli-new-record-{}-{}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|duration| duration.as_nanos())
+                            .unwrap_or(0)
+                    ));
+                    let result = (|| -> Result<(serde_json::Value, String), CoreError> {
+                        std::fs::create_dir_all(&temp_dir)?;
+                        let base_path =
+                            store.mod_content_path(&base_record.id, base_plugin_name);
+                        if !base_path.is_file() {
+                            return Err(CoreError::NotFound(format!(
+                                "base plugin file {} not found",
+                                base_path.display()
+                            )));
+                        }
+                        let working = temp_dir.join(base_plugin_name);
+                        std::fs::copy(&base_path, &working)?;
+                        let report = plugin::write_new_record_to_plugin(
+                            &working,
+                            signature,
+                            editor_id.as_deref(),
+                            flag_value,
+                            &fields,
+                            Some("ModSmith CLI"),
+                        )
+                        .map_err(|error| CoreError::Other(error.to_string()))?;
+                        let bytes = std::fs::read(&working)?;
+                        let updated =
+                            store.write_mod_file(&base_record.id, base_plugin_name, &bytes)?;
+                        let human = format!(
+                            "created new record {} {:08X} '{}' in base mod {} '{}' ({} record(s) total); run Deploy + Sync Plugins",
+                            report.signature,
+                            report.form_id,
+                            editor_id.as_deref().unwrap_or("-"),
+                            updated.id,
+                            updated.name,
+                            report.total_records
+                        );
+                        Ok((
+                            serde_json::json!({
+                                "profile": profile,
+                                "base_mod_id": updated.id,
+                                "base_mod_name": updated.name,
+                                "base_plugin": base_plugin_name,
+                                "signature": report.signature,
+                                "form_id": report.form_id,
+                                "field_count": report.field_count,
+                                "total_records": report.total_records,
+                                "report": report,
+                            }),
+                            human,
+                        ))
+                    })();
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    let (data, human) = result?;
+                    let mut out = json_output(&data)?;
                     out.human = human;
                     Ok(out)
                 }

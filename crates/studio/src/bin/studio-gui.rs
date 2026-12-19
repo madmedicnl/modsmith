@@ -106,6 +106,39 @@ fn valid_plugin_filename(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+fn conflict_mark_key(conflict: &records::ConflictRecord) -> String {
+    format!("{} {}", conflict.signature, conflict.key)
+}
+
+fn parse_new_record_spec(input: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = input.trim();
+    let (signature_raw, editor_raw) = match trimmed.split_once(':') {
+        Some((signature, editor)) => (signature.trim(), Some(editor.trim())),
+        None => (trimmed, None),
+    };
+    if signature_raw.len() != 4
+        || !signature_raw.is_ascii()
+        || !signature_raw
+            .bytes()
+            .all(|byte| (0x20..=0x7E).contains(&byte))
+    {
+        return Err("record signature must be exactly 4 printable ASCII bytes".to_owned());
+    }
+    if signature_raw.eq_ignore_ascii_case("XXXX") {
+        return Err("XXXX is reserved and cannot be a record signature".to_owned());
+    }
+    let signature = signature_raw.to_ascii_uppercase();
+    let editor_id = editor_raw
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(editor) = &editor_id
+        && (!editor.is_ascii() || editor.bytes().any(|byte| !(0x20..=0x7E).contains(&byte)))
+    {
+        return Err("Editor ID must contain printable ASCII characters only".to_owned());
+    }
+    Ok((signature, editor_id))
+}
+
 fn parse_added_override_field(input: &str) -> Result<(String, Vec<u8>, bool), String> {
     let trimmed = input.trim();
     let Some((signature_raw, rest_raw)) = trimmed.split_once(':') else {
@@ -148,7 +181,429 @@ fn parse_added_override_field(input: &str) -> Result<(String, Vec<u8>, bool), St
     Ok((signature.to_owned(), data, text_mode))
 }
 
-fn compare_field_preview(data: &[u8]) -> String {
+#[derive(Clone, Copy)]
+struct FlagSpec {
+    mask: u32,
+    name: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct EnumSpec {
+    value: u32,
+    name: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum FieldCodec {
+    Flags {
+        offset: usize,
+        width: usize,
+        flags: &'static [FlagSpec],
+    },
+    Enum {
+        offset: usize,
+        width: usize,
+        values: &'static [EnumSpec],
+    },
+}
+
+const CELL_DATA_FLAGS: &[FlagSpec] = &[
+    FlagSpec { mask: 0x0001, name: "Is Interior Cell" },
+    FlagSpec { mask: 0x0002, name: "Has Water" },
+    FlagSpec { mask: 0x0004, name: "Can't Travel From Here" },
+    FlagSpec { mask: 0x0008, name: "No LOD Water" },
+    FlagSpec { mask: 0x0010, name: "Unknown 5" },
+    FlagSpec { mask: 0x0020, name: "Public Area" },
+    FlagSpec { mask: 0x0040, name: "Hand Changed" },
+    FlagSpec { mask: 0x0080, name: "Show Sky" },
+    FlagSpec { mask: 0x0100, name: "Use Sky Lighting" },
+    FlagSpec { mask: 0x0800, name: "Sunlight Shadows" },
+    FlagSpec { mask: 0x1000, name: "Distant LOD only" },
+    FlagSpec { mask: 0x2000, name: "Player Followers Can't Travel Here" },
+];
+
+const WRLD_DATA_FLAGS: &[FlagSpec] = &[
+    FlagSpec { mask: 0x01, name: "Small World" },
+    FlagSpec { mask: 0x02, name: "Can't Fast Travel" },
+    FlagSpec { mask: 0x08, name: "No LOD Water" },
+    FlagSpec { mask: 0x10, name: "No Landscape" },
+    FlagSpec { mask: 0x20, name: "No Sky" },
+    FlagSpec { mask: 0x40, name: "Fixed Dimensions" },
+    FlagSpec { mask: 0x80, name: "No Grass" },
+];
+
+const REFR_FNAM_FLAGS: &[FlagSpec] = &[
+    FlagSpec { mask: 0x01, name: "Visible" },
+    FlagSpec { mask: 0x02, name: "Can Travel To" },
+    FlagSpec { mask: 0x04, name: "\"Show All\" Hidden" },
+    FlagSpec { mask: 0x08, name: "Use Location Name" },
+];
+
+const CONT_DATA_FLAGS: &[FlagSpec] = &[
+    FlagSpec { mask: 0x01, name: "Allow Sounds When Animation" },
+    FlagSpec { mask: 0x02, name: "Respawns" },
+    FlagSpec { mask: 0x04, name: "Show Owner" },
+];
+
+const FURN_FNAM_FLAGS: &[FlagSpec] = &[
+    FlagSpec { mask: 0x0001, name: "Unknown 0" },
+    FlagSpec { mask: 0x0002, name: "Ignored By Sandbox" },
+];
+
+const GLOB_FNAM_TYPES: &[EnumSpec] = &[
+    EnumSpec { value: b's' as u32, name: "Short" },
+    EnumSpec { value: b'l' as u32, name: "Long" },
+    EnumSpec { value: b'f' as u32, name: "Float" },
+    EnumSpec { value: b'b' as u32, name: "Boolean" },
+];
+
+const RECORD_FLAG_REFR: &[FlagSpec] = &[
+    FlagSpec { mask: 0x00000010, name: "Ground Piece" },
+    FlagSpec { mask: 0x00000100, name: "LOD Respects Enable State" },
+    FlagSpec { mask: 0x00000400, name: "Persistent" },
+    FlagSpec { mask: 0x00000800, name: "Initially Disabled" },
+    FlagSpec { mask: 0x00010000, name: "Is Full LOD" },
+    FlagSpec { mask: 0x04000000, name: "Filter (Collision Geometry)" },
+    FlagSpec { mask: 0x08000000, name: "Bounding Box (Collision Geometry)" },
+    FlagSpec { mask: 0x10000000, name: "Reflected By Auto Water" },
+    FlagSpec { mask: 0x40000000, name: "Ground" },
+    FlagSpec { mask: 0x80000000, name: "Multibound" },
+];
+
+const RECORD_FLAG_ACHR: &[FlagSpec] = &[
+    FlagSpec { mask: 0x00000200, name: "Starts Dead" },
+    FlagSpec { mask: 0x00000400, name: "Persistent" },
+    FlagSpec { mask: 0x00000800, name: "Initially Disabled" },
+    FlagSpec { mask: 0x00002000, name: "Starts Unconscious" },
+    FlagSpec { mask: 0x02000000, name: "No AI Acquire" },
+    FlagSpec { mask: 0x20000000, name: "Don't Havok Settle" },
+];
+
+const RECORD_FLAG_CELL: &[FlagSpec] = &[
+    FlagSpec { mask: 0x00000400, name: "Persistent / No Pre Vis" },
+    FlagSpec { mask: 0x00020000, name: "Off Limits" },
+    FlagSpec { mask: 0x00040000, name: "Compressed" },
+    FlagSpec { mask: 0x00080000, name: "Can't Wait" },
+];
+
+const RECORD_FLAG_WRLD: &[FlagSpec] = &[FlagSpec {
+    mask: 0x00080000,
+    name: "Can't Wait",
+}];
+
+const RECORD_FLAG_CONT: &[FlagSpec] = &[
+    FlagSpec { mask: 0x00008000, name: "Has Distant LOD" },
+    FlagSpec { mask: 0x00010000, name: "Random Anim Start" },
+    FlagSpec { mask: 0x02000000, name: "Obstacle" },
+    FlagSpec { mask: 0x04000000, name: "NavMesh Generation - Filter" },
+    FlagSpec { mask: 0x08000000, name: "NavMesh Generation - Bounding Box" },
+    FlagSpec { mask: 0x40000000, name: "NavMesh Generation - Ground" },
+];
+
+const RECORD_FLAG_FURN: &[FlagSpec] = &[
+    FlagSpec { mask: 0x00000080, name: "Is Perch" },
+    FlagSpec { mask: 0x00008000, name: "Has Distant LOD" },
+    FlagSpec { mask: 0x00010000, name: "Random Anim Start" },
+    FlagSpec { mask: 0x00800000, name: "Is Marker" },
+    FlagSpec { mask: 0x02000000, name: "Power Armor" },
+    FlagSpec { mask: 0x10000000, name: "Must Exit To Talk" },
+    FlagSpec { mask: 0x20000000, name: "Child Can Use" },
+];
+
+const RECORD_FLAG_ARMO: &[FlagSpec] = &[
+    FlagSpec { mask: 0x00000004, name: "Non-Playable" },
+    FlagSpec { mask: 0x00000040, name: "Shield" },
+];
+
+const RECORD_FLAG_ALCH: &[FlagSpec] = &[FlagSpec {
+    mask: 0x20000000,
+    name: "Medicine",
+}];
+
+const RECORD_FLAG_NPC: &[FlagSpec] = &[
+    FlagSpec { mask: 0x00000001, name: "Female" },
+    FlagSpec { mask: 0x00000002, name: "Essential" },
+    FlagSpec { mask: 0x00000004, name: "Is CharGen Face Preset" },
+    FlagSpec { mask: 0x00000008, name: "Respawn" },
+    FlagSpec { mask: 0x00000010, name: "Auto-calc stats" },
+    FlagSpec { mask: 0x00000020, name: "Unique" },
+    FlagSpec { mask: 0x00000040, name: "Doesn't affect stealth meter" },
+    FlagSpec { mask: 0x00000080, name: "PC Level Mult" },
+    FlagSpec { mask: 0x00000800, name: "Protected" },
+    FlagSpec { mask: 0x00004000, name: "Summonable" },
+    FlagSpec { mask: 0x00010000, name: "Doesn't bleed" },
+    FlagSpec { mask: 0x00040000, name: "Bleedout Override" },
+    FlagSpec { mask: 0x00080000, name: "Opposite Gender Anims" },
+    FlagSpec { mask: 0x00100000, name: "Simple Actor" },
+    FlagSpec { mask: 0x00800000, name: "No Activation/Hellos" },
+    FlagSpec { mask: 0x01000000, name: "Diffuse Alpha Test" },
+    FlagSpec { mask: 0x20000000, name: "Is Ghost" },
+    FlagSpec { mask: 0x80000000, name: "Invulnerable" },
+];
+
+fn field_codec(record_signature: &str, field_signature: &str, len: usize) -> Option<FieldCodec> {
+    match (record_signature, field_signature, len) {
+        ("CELL", "DATA", 2) => Some(FieldCodec::Flags {
+            offset: 0,
+            width: 2,
+            flags: CELL_DATA_FLAGS,
+        }),
+        ("WRLD", "DATA", 1) => Some(FieldCodec::Flags {
+            offset: 0,
+            width: 1,
+            flags: WRLD_DATA_FLAGS,
+        }),
+        ("REFR", "FNAM", 1) => Some(FieldCodec::Flags {
+            offset: 0,
+            width: 1,
+            flags: REFR_FNAM_FLAGS,
+        }),
+        ("CONT", "DATA", 5) => Some(FieldCodec::Flags {
+            offset: 0,
+            width: 1,
+            flags: CONT_DATA_FLAGS,
+        }),
+        ("FURN", "FNAM", 2) => Some(FieldCodec::Flags {
+            offset: 0,
+            width: 2,
+            flags: FURN_FNAM_FLAGS,
+        }),
+        ("GLOB", "FNAM", 1) => Some(FieldCodec::Enum {
+            offset: 0,
+            width: 1,
+            values: GLOB_FNAM_TYPES,
+        }),
+        _ => None,
+    }
+}
+
+fn record_flag_defs(record_signature: &str) -> &'static [FlagSpec] {
+    match record_signature {
+        "REFR" => RECORD_FLAG_REFR,
+        "ACHR" => RECORD_FLAG_ACHR,
+        "CELL" => RECORD_FLAG_CELL,
+        "WRLD" => RECORD_FLAG_WRLD,
+        "CONT" => RECORD_FLAG_CONT,
+        "FURN" => RECORD_FLAG_FURN,
+        "ARMO" => RECORD_FLAG_ARMO,
+        "ALCH" => RECORD_FLAG_ALCH,
+        "NPC_" => RECORD_FLAG_NPC,
+        _ => &[],
+    }
+}
+
+fn codec_value(data: &[u8], offset: usize, width: usize) -> u32 {
+    let mut value = 0u32;
+    for index in 0..width.min(4) {
+        if let Some(byte) = data.get(offset + index) {
+            value |= u32::from(*byte) << (index * 8);
+        }
+    }
+    value
+}
+
+fn format_flag_names(value: u32, flags: &[FlagSpec]) -> String {
+    let names: Vec<&str> = flags
+        .iter()
+        .filter(|flag| flag.mask != 0 && value & flag.mask == flag.mask)
+        .map(|flag| flag.name)
+        .collect();
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(" | ")
+    }
+}
+
+fn format_field_codec(codec: FieldCodec, data: &[u8]) -> String {
+    match codec {
+        FieldCodec::Flags { offset, width, flags } => {
+            format!(
+                "flags: {}",
+                format_flag_names(codec_value(data, offset, width), flags)
+            )
+        }
+        FieldCodec::Enum {
+            offset,
+            width,
+            values,
+        } => {
+            let value = codec_value(data, offset, width);
+            if let Some(found) = values.iter().find(|entry| entry.value == value) {
+                format!("enum: {}", found.name)
+            } else {
+                format!("enum: unknown (0x{value:X})")
+            }
+        }
+    }
+}
+
+fn parse_hex_exact(input: &str, expected_len: usize) -> Result<Vec<u8>, String> {
+    let cleaned: String = input
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    if cleaned.len() != expected_len * 2 {
+        return Err(format!(
+            "hex value must be exactly {} byte(s) ({} hex digits)",
+            expected_len,
+            expected_len * 2
+        ));
+    }
+    let mut data = Vec::with_capacity(expected_len);
+    for index in (0..cleaned.len()).step_by(2) {
+        let byte = u8::from_str_radix(&cleaned[index..index + 2], 16)
+            .map_err(|_| "hex value contains non-hexadecimal characters".to_owned())?;
+        data.push(byte);
+    }
+    Ok(data)
+}
+
+fn format_field_codec_edit(codec: FieldCodec, data: &[u8]) -> String {
+    match codec {
+        FieldCodec::Flags { offset, width, flags } => {
+            let value = codec_value(data, offset, width);
+            let known_mask = flags.iter().fold(0u32, |mask, flag| mask | flag.mask);
+            if value == 0 {
+                "none".to_owned()
+            } else if value & !known_mask != 0 {
+                // Preserve unknown bits as exact raw bytes when applying.
+                format!("hex: {}", override_field_hex(data))
+            } else {
+                format_flag_names(value, flags)
+            }
+        }
+        FieldCodec::Enum {
+            offset,
+            width,
+            values,
+        } => {
+            let value = codec_value(data, offset, width);
+            if let Some(found) = values.iter().find(|entry| entry.value == value) {
+                found.name.to_owned()
+            } else {
+                format!("hex: {}", override_field_hex(data))
+            }
+        }
+    }
+}
+
+fn parse_field_codec(
+    codec: FieldCodec,
+    input: &str,
+    expected_len: usize,
+) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim();
+    let trimmed = trimmed
+        .strip_prefix("flags:")
+        .or_else(|| trimmed.strip_prefix("enum:"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if let Some(hex) = trimmed
+        .strip_prefix("hex:")
+        .or_else(|| trimmed.strip_prefix("0x"))
+    {
+        return parse_hex_exact(hex, expected_len);
+    }
+    match codec {
+        FieldCodec::Flags {
+            offset,
+            width,
+            flags,
+        } => {
+            let mut value = 0u32;
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                for token in trimmed.split(['|', ',']) {
+                    let token = token.trim();
+                    if token.is_empty() {
+                        continue;
+                    }
+                    if let Some(flag) = flags
+                        .iter()
+                        .find(|flag| flag.name.eq_ignore_ascii_case(token))
+                    {
+                        value |= flag.mask;
+                    } else {
+                        let names: Vec<&str> = flags.iter().map(|flag| flag.name).collect();
+                        return Err(format!(
+                            "unknown flag '{}'; use names separated by | or comma (or 0x/hex: bytes): {}",
+                            token,
+                            names.join(" | ")
+                        ));
+                    }
+                }
+            }
+            if width < 4 && value >= (1u32 << (width * 8)) {
+                return Err(format!("flags value does not fit in {} byte(s)", width));
+            }
+            let mut data = vec![0u8; expected_len];
+            for index in 0..width {
+                data[offset + index] = ((value >> (index * 8)) & 0xFF) as u8;
+            }
+            Ok(data)
+        }
+        FieldCodec::Enum {
+            offset,
+            width,
+            values,
+        } => {
+            let value = if let Some(found) = values
+                .iter()
+                .find(|entry| entry.name.eq_ignore_ascii_case(trimmed))
+            {
+                found.value
+            } else if let Some(hex) = trimmed.strip_prefix("0x") {
+                u32::from_str_radix(hex, 16)
+                    .map_err(|_| format!("invalid enum value '{trimmed}'"))?
+            } else if let Ok(number) = trimmed.parse::<u32>() {
+                number
+            } else if trimmed.len() == 1 {
+                trimmed.as_bytes()[0] as u32
+            } else {
+                let names: Vec<&str> = values.iter().map(|entry| entry.name).collect();
+                return Err(format!(
+                    "unknown enum value '{}'; use: {} (or numeric/0x value)",
+                    trimmed,
+                    names.join(" | ")
+                ));
+            };
+            if width < 4 && value >= (1u32 << (width * 8)) {
+                return Err(format!("enum value does not fit in {} byte(s)", width));
+            }
+            let mut data = vec![0u8; expected_len];
+            for index in 0..width {
+                data[offset + index] = ((value >> (index * 8)) & 0xFF) as u8;
+            }
+            Ok(data)
+        }
+    }
+}
+
+fn format_record_flags(record_signature: &str, flags_hex: &str) -> String {
+    let defs = record_flag_defs(record_signature);
+    if defs.is_empty() {
+        return flags_hex.to_owned();
+    }
+    let trimmed = flags_hex.trim_start_matches("0x").trim_start_matches("0X");
+    let Ok(value) = u32::from_str_radix(trimmed, 16) else {
+        return flags_hex.to_owned();
+    };
+    let names: Vec<&str> = defs
+        .iter()
+        .filter(|flag| value & flag.mask != 0)
+        .map(|flag| flag.name)
+        .collect();
+    if names.is_empty() {
+        flags_hex.to_owned()
+    } else {
+        format!("{} [{}]", flags_hex, names.join(" | "))
+    }
+}
+
+fn compare_field_preview(record_signature: &str, field_signature: &str, data: &[u8]) -> String {
+    if let Some(codec) = field_codec(record_signature, field_signature, data.len()) {
+        return format_field_codec(codec, data);
+    }
     if override_field_is_text(data) {
         let text = override_field_text(data);
         let shown: String = text.chars().take(60).collect();
@@ -659,7 +1114,7 @@ fn override_row_label(dialog: &OverrideDialog, row: usize) -> (String, String, b
         }
         1 => (
             "Record flags".to_owned(),
-            dialog.flags_hex.clone(),
+            format_record_flags(&dialog.signature, &dialog.flags_hex),
             false,
         ),
         _ => {
@@ -1213,6 +1668,7 @@ enum PromptAction {
     ExportProfile,
     ImportProfile,
     NewRecordsBase,
+    NewRecordsRecord,
     SetWorkbenchArmor,
     SetNexusKey,
     SetFo4GamePath,
@@ -1332,33 +1788,76 @@ struct RecordsBaseTarget {
     plugin_name: String,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
+struct RecordsBaseStateFile {
+    #[serde(default)]
+    targets: Vec<RecordsBaseTarget>,
+    #[serde(default)]
+    active_mod_id: Option<String>,
+}
+
 fn records_base_state_path() -> Option<PathBuf> {
     Store::open_default()
         .ok()
         .map(|store| store.root().join("state").join("records_base.json"))
 }
 
-fn load_records_base_target() -> Option<RecordsBaseTarget> {
-    let path = records_base_state_path()?;
-    let bytes = std::fs::read(path).ok()?;
-    let target: RecordsBaseTarget = serde_json::from_slice(&bytes).ok()?;
-    let store = Store::open_default().ok()?;
-    let record = store.load_mod(&target.mod_id).ok()?;
-    if record
+fn valid_base_target(store: &Store, target: &RecordsBaseTarget) -> bool {
+    let Ok(record) = store.load_mod(&target.mod_id) else {
+        return false;
+    };
+    record
         .files
         .iter()
         .any(|file| file.path.eq_ignore_ascii_case(&target.plugin_name))
         && store
             .mod_content_path(&target.mod_id, &target.plugin_name)
             .is_file()
-    {
-        Some(target)
-    } else {
-        None
-    }
 }
 
-fn save_records_base_target(target: &RecordsBaseTarget) {
+fn load_records_base_state() -> (Vec<RecordsBaseTarget>, Option<RecordsBaseTarget>) {
+    let Some(path) = records_base_state_path() else {
+        return (Vec::new(), None);
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return (Vec::new(), None);
+    };
+    let Ok(store) = Store::open_default() else {
+        return (Vec::new(), None);
+    };
+    let state = match serde_json::from_slice::<RecordsBaseStateFile>(&bytes) {
+        Ok(state) => state,
+        Err(_) => match serde_json::from_slice::<RecordsBaseTarget>(&bytes) {
+            Ok(target) => RecordsBaseStateFile {
+                active_mod_id: Some(target.mod_id.clone()),
+                targets: vec![target],
+            },
+            Err(_) => return (Vec::new(), None),
+        },
+    };
+    let mut targets: Vec<RecordsBaseTarget> = Vec::new();
+    for target in state.targets {
+        if !valid_base_target(&store, &target) {
+            continue;
+        }
+        if targets
+            .iter()
+            .any(|existing| existing.mod_id == target.mod_id)
+        {
+            continue;
+        }
+        targets.push(target);
+    }
+    let active = state
+        .active_mod_id
+        .as_deref()
+        .and_then(|mod_id| targets.iter().find(|target| target.mod_id == mod_id))
+        .or_else(|| targets.first())
+        .cloned();
+    (targets, active)
+}
+
+fn save_records_base_state(targets: &[RecordsBaseTarget], active: Option<&RecordsBaseTarget>) {
     let Some(path) = records_base_state_path() else {
         return;
     };
@@ -1367,8 +1866,15 @@ fn save_records_base_target(target: &RecordsBaseTarget) {
     {
         return;
     }
-    if let Ok(bytes) = serde_json::to_vec_pretty(target) {
-        let _ = std::fs::write(path, bytes);
+    let state = RecordsBaseStateFile {
+        targets: targets.to_vec(),
+        active_mod_id: active.map(|target| target.mod_id.clone()),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
+        let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+        if std::fs::write(&temp, bytes).is_ok() {
+            let _ = std::fs::rename(&temp, &path);
+        }
     }
 }
 
@@ -4320,7 +4826,9 @@ struct App {
     records_browse: Option<PluginBrowseState>,
     records_browse_filtered: Vec<usize>,
     records_base: Option<RecordsBaseTarget>,
+    records_base_targets: Vec<RecordsBaseTarget>,
     records_batch_confirm: Option<(usize, usize)>,
+    records_marked: BTreeSet<String>,
     override_dialog: Option<OverrideDialog>,
 }
 
@@ -4808,9 +5316,12 @@ impl App {
             "    base game (R cycles the reference mod); EDIT* is the source column whose cells Enter/Space edits; differences are amber;".to_owned(),
             "    Enter on a missing source field copies it from REF/another provider; C copies the REF value over an existing field;".to_owned(),
             "    A adds a new subrecord (SIG:HEXBYTES, SIG:hex:BYTES or SIG:text:TEXT); Delete removes a source field; Ctrl+Z/Y undo/redo;".to_owned(),
+            "    decoded fields: CELL/WRLD/CONT DATA flags, REFR FNAM map flags, FURN FNAM, GLOB FNAM enum; Enter edits symbolically;".to_owned(),
             "    Ctrl+S saves the override from EDIT* into a new .esp/.esl mod in PATCHES or appends to the active Ctrl+N base".to_owned(),
             "    (base target persists across restarts; T toggles base/new mod; source plugins are never modified).".to_owned(),
-            "    P twice batch-appends the selected provider's plugin records for all filtered conflicts into the active base;".to_owned(),
+            "    P twice batch-appends the selected provider's plugin records for marked (Space) or filtered conflicts into the active base;".to_owned(),
+            "    Space marks/unmarks a conflict, M clears marks; F6 cycles saved Ctrl+N base targets; N creates a new record in the active base;".to_owned(),
+            "    batch errors go to state/batch_append_last.json; records/clean/override/new-record are also available via CLI plugins.".to_owned(),
             "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
             "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename; C also works in B browse mode).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
@@ -7347,6 +7858,7 @@ impl App {
         self.records_browse = None;
         self.records_browse_filtered.clear();
         self.records_batch_confirm = None;
+        self.records_marked.clear();
         if let Ok(mut progress) = self.records_progress.lock() {
             *progress = "Indexing plugins...".to_owned();
         }
@@ -7905,6 +8417,9 @@ impl App {
             Key::Named(NamedKey::F5) => {
                 self.start_records_index();
             }
+            Key::Named(NamedKey::F6) => {
+                self.cycle_records_base_target();
+            }
             Key::Named(NamedKey::Escape) => {
                 if self.records_search_active {
                     self.records_search_active = false;
@@ -7959,6 +8474,12 @@ impl App {
                 self.records_search.push_str(text);
                 self.refresh_records_filter();
             }
+            Key::Character(text) if !self.records_search_active && !alt && text == " " && self.records_browse.is_none() => {
+                self.toggle_selected_conflict_mark();
+            }
+            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("m") && self.records_browse.is_none() => {
+                self.clear_conflict_marks();
+            }
             Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("c") => {
                 self.clean_selected_plugin_itm();
             }
@@ -7976,6 +8497,21 @@ impl App {
                 } else {
                     self.records_status =
                         "click a mod plugin in the sidebar first, then press B to browse all its records"
+                            .to_owned();
+                }
+            }
+            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("n") => {
+                if self.records_base.is_some() {
+                    self.prompt = Some(Prompt {
+                        title: "New record in active base plugin".to_owned(),
+                        hint: "Format SIG:EditorID (e.g. KYWD:MyKeyword); allocates next FormID from base HEDR; master list must be final".to_owned(),
+                        value: "KYWD:NewKeyword".to_owned(),
+                        action: PromptAction::NewRecordsRecord,
+                        secret: false,
+                    });
+                } else {
+                    self.records_status =
+                        "no active base plugin; press Ctrl+N to create one or F6 to select a saved base"
                             .to_owned();
                 }
             }
@@ -8128,12 +8664,18 @@ impl App {
                 .as_ref()
                 .map(|base| format!(" | base: {}", base.plugin_name))
                 .unwrap_or_default();
+            let marked_note = if self.records_marked.is_empty() {
+                String::new()
+            } else {
+                format!(" | marked: {}", self.records_marked.len())
+            };
             format!(
-                "{} | {} conflicts shown of {} | winner = last provider{}",
+                "{} | {} conflicts shown of {} | winner = last provider{}{}",
                 self.records_status,
                 self.records_filtered.len(),
                 self.records_index.as_ref().map(|index| index.conflicts.len()).unwrap_or(0),
-                base_note
+                base_note,
+                marked_note
             )
         };
         let status = ui.fit_text(&status, (width - RECORDS_PLUGIN_W - 24.0).max(80.0), 0.86);
@@ -8268,7 +8810,7 @@ impl App {
         }
         let list_header = ui.fit_text(&format!("CONFLICTS ({})", self.records_filtered.len()), list_w * 0.48, 1.0);
         ui.text(&list_header, list_x, RECORDS_LIST_HEADER_Y, 1.0, [0.80, 0.88, 0.95], screen);
-        let legend = ui.fit_text("base -> mod -> last wins", list_w * 0.50, 1.0);
+        let legend = ui.fit_text("Space mark | P batch | last wins", list_w * 0.50, 1.0);
         let legend_w = ui.text_width(&legend, 1.0);
         ui.text(&legend, list_x + list_w - legend_w, RECORDS_LIST_HEADER_Y, 1.0, [0.56, 0.66, 0.74], screen);
         let visible = self.records_conflict_visible(height);
@@ -8300,8 +8842,10 @@ impl App {
             if winner_provider.is_some_and(|provider| provider.udr) {
                 markers.push_str(" [UDR]");
             }
+            let marked = self.records_marked.contains(&conflict_mark_key(conflict));
             let line = format!(
-                "{} {} {}  [{}]  -> {}{}",
+                "{} {} {} {}  [{}]  -> {}{}",
+                if marked { "[*]" } else { "[ ]" },
                 conflict.signature,
                 conflict.key,
                 label_text,
@@ -8436,23 +8980,17 @@ impl App {
                 }
                 if let Some(base) = &self.records_base {
                     let batch_count = self
-                        .records_filtered
-                        .iter()
-                        .filter(|&&conflict_index| {
-                            index
-                                .conflicts
-                                .get(conflict_index)
-                                .is_some_and(|entry| {
-                                    entry.providers.iter().any(|candidate| {
-                                        candidate.plugin_order == provider.plugin_order
-                                    })
-                                })
-                        })
-                        .count();
+                        .batch_conflict_indices_for_source(provider.plugin_order)
+                        .len();
+                    let scope = if self.records_marked.is_empty() {
+                        "filtered"
+                    } else {
+                        "marked"
+                    };
                     let hint = ui.fit_text(
                         &format!(
-                            "Press P twice: batch append '{}' for {} filtered conflict(s) into base '{}'",
-                            provider.plugin_name, batch_count, base.plugin_name
+                            "Press P twice: batch append '{}' for {} {} conflict(s) into base '{}' (M clears marks)",
+                            provider.plugin_name, batch_count, scope, base.plugin_name
                         ),
                         detail_w,
                         0.86,
@@ -8642,6 +9180,75 @@ impl App {
         }
     }
 
+    fn toggle_selected_conflict_mark(&mut self) {
+        if self.records_browse.is_some() {
+            self.records_status =
+                "marking (Space) works in the conflict view; press B or Esc to leave the record browser"
+                    .to_owned();
+            return;
+        }
+        let Some(index) = &self.records_index else {
+            return;
+        };
+        let Some(&conflict_index) = self.records_filtered.get(self.records_selected) else {
+            self.records_status = "select a conflict first".to_owned();
+            return;
+        };
+        let Some(conflict) = index.conflicts.get(conflict_index) else {
+            return;
+        };
+        let key = conflict_mark_key(conflict);
+        let label = format!("{} {}", conflict.signature, conflict.key);
+        if !self.records_marked.remove(&key) {
+            self.records_marked.insert(key);
+        }
+        self.records_batch_confirm = None;
+        self.records_status = format!(
+            "{} {} ({} marked; batch P uses marked conflicts when any are marked)",
+            if self.records_marked.contains(&format!("{} {}", conflict.signature, conflict.key)) {
+                "marked"
+            } else {
+                "unmarked"
+            },
+            label,
+            self.records_marked.len()
+        );
+    }
+
+    fn clear_conflict_marks(&mut self) {
+        let count = self.records_marked.len();
+        self.records_marked.clear();
+        self.records_batch_confirm = None;
+        self.records_status = if count == 0 {
+            "no conflict marks to clear".to_owned()
+        } else {
+            format!("cleared {count} conflict mark(s); batch P uses all filtered conflicts again")
+        };
+    }
+
+    fn batch_conflict_indices_for_source(&self, source_plugin_order: usize) -> Vec<usize> {
+        let Some(index) = &self.records_index else {
+            return Vec::new();
+        };
+        let use_marks = !self.records_marked.is_empty();
+        self.records_filtered
+            .iter()
+            .copied()
+            .filter(|&conflict_index| {
+                let Some(conflict) = index.conflicts.get(conflict_index) else {
+                    return false;
+                };
+                if use_marks && !self.records_marked.contains(&conflict_mark_key(conflict)) {
+                    return false;
+                }
+                conflict
+                    .providers
+                    .iter()
+                    .any(|provider| provider.plugin_order == source_plugin_order)
+            })
+            .collect()
+    }
+
     fn handle_batch_append_key(&mut self) {
         if self.records_browse.is_some() {
             self.records_batch_confirm = None;
@@ -8677,33 +9284,32 @@ impl App {
         };
         let source_order = provider.plugin_order;
         let source_name = provider.plugin_name.clone();
-        let count = self
-            .records_filtered
-            .iter()
-            .filter(|&&index_value| {
-                index
-                    .conflicts
-                    .get(index_value)
-                    .is_some_and(|entry| {
-                        entry
-                            .providers
-                            .iter()
-                            .any(|candidate| candidate.plugin_order == source_order)
-                    })
-            })
-            .count();
+        let selected_indices = self.batch_conflict_indices_for_source(source_order);
+        let count = selected_indices.len();
+        let marked_count = self.records_marked.len();
         if count == 0 {
             self.records_batch_confirm = None;
-            self.records_status = format!(
-                "no filtered conflicts provide a record from '{source_name}'"
-            );
+            self.records_status = if marked_count > 0 {
+                format!(
+                    "no marked conflicts in the current filter provide a record from '{source_name}' ({} marked; M clears marks)",
+                    marked_count
+                )
+            } else {
+                format!(
+                    "no filtered conflicts provide a record from '{source_name}'"
+                )
+            };
             return;
         }
         if self.records_batch_confirm != Some((source_order, count)) {
             self.records_batch_confirm = Some((source_order, count));
             self.records_status = format!(
-                "press P again to append/replace '{}' records from {} filtered conflict(s) into base '{}' (ITM providers skipped; base masters must be compatible)",
-                source_name, count, base.plugin_name
+                "press P again to append/replace '{}' records from {} {} conflict(s) into base '{}' ({} marked total; ITM providers skipped; base masters must be compatible)",
+                source_name,
+                count,
+                if marked_count > 0 { "marked" } else { "filtered" },
+                base.plugin_name,
+                marked_count
             );
             return;
         }
@@ -8736,8 +9342,8 @@ impl App {
                     .to_owned();
             return;
         }
-        let candidates: Vec<(u64, bool)> = self
-            .records_filtered
+        let selected_indices = self.batch_conflict_indices_for_source(source_plugin_order);
+        let candidates: Vec<(u64, bool, String)> = selected_indices
             .iter()
             .filter_map(|&conflict_index| {
                 let conflict = index.conflicts.get(conflict_index)?;
@@ -8745,12 +9351,18 @@ impl App {
                     .providers
                     .iter()
                     .find(|provider| provider.plugin_order == source_plugin_order)
-                    .map(|provider| (provider.offset, provider.itm))
+                    .map(|provider| {
+                        (
+                            provider.offset,
+                            provider.itm,
+                            format!("{} {}", conflict.signature, conflict.key),
+                        )
+                    })
             })
             .collect();
         if candidates.is_empty() {
             self.records_status = format!(
-                "no filtered conflicts provide a record from '{}'",
+                "no selected conflicts provide a record from '{}'",
                 plugin.name
             );
             return;
@@ -8782,8 +9394,9 @@ impl App {
             let mut skipped_itm = 0usize;
             let mut errors = 0usize;
             let mut first_error: Option<String> = None;
+            let mut error_entries: Vec<String> = Vec::new();
             let mut total_records = 0usize;
-            for (offset, is_itm) in candidates {
+            for (offset, is_itm, label) in candidates {
                 if is_itm {
                     skipped_itm += 1;
                     continue;
@@ -8792,7 +9405,9 @@ impl App {
                     Ok(raw) => raw,
                     Err(error) => {
                         errors += 1;
-                        first_error.get_or_insert_with(|| format!("offset {offset}: {error}"));
+                        let entry = format!("{label} @ {offset}: {error}");
+                        first_error.get_or_insert_with(|| entry.clone());
+                        error_entries.push(entry);
                         continue;
                     }
                 };
@@ -8823,13 +9438,36 @@ impl App {
                     }
                     Err(error) => {
                         errors += 1;
-                        first_error.get_or_insert_with(|| error.to_string());
+                        let entry = format!("{label} @ {offset}: {error}");
+                        first_error.get_or_insert_with(|| entry.clone());
+                        error_entries.push(entry);
                     }
                 }
             }
+            let report_path = store.root().join("state").join("batch_append_last.json");
+            if let Some(parent) = report_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let report = serde_json::json!({
+                "source_plugin": source_name,
+                "source_plugin_order": source_plugin_order,
+                "base_mod_id": base.mod_id,
+                "base_mod_name": base.mod_name,
+                "base_plugin": base.plugin_name,
+                "appended": appended,
+                "replaced": replaced,
+                "skipped_itm": skipped_itm,
+                "total_records": total_records,
+                "errors": error_entries,
+            });
+            let _ = std::fs::write(
+                &report_path,
+                serde_json::to_vec_pretty(&report).unwrap_or_default(),
+            );
+            let report_display = report_path.display().to_string();
             if appended + replaced == 0 {
                 return Err(format!(
-                    "nothing appended ({} ITM skipped, {} error(s){})",
+                    "nothing appended ({} ITM skipped, {} error(s){}); details: {report_display}",
                     skipped_itm,
                     errors,
                     first_error
@@ -8845,11 +9483,10 @@ impl App {
                 String::new()
             } else {
                 format!(
-                    ", {} error(s){}",
+                    ", {} error(s) (first: {}; details: {})",
                     errors,
-                    first_error
-                        .map(|error| format!(" (first: {error})"))
-                        .unwrap_or_default()
+                    first_error.unwrap_or_else(|| "?".to_owned()),
+                    report_display
                 )
             };
             Ok(format!(
@@ -8873,6 +9510,121 @@ impl App {
             }
             Err(error) => {
                 self.records_status = format!("batch append failed: {error}");
+            }
+        }
+    }
+
+    fn activate_records_base(&mut self, target: RecordsBaseTarget) {
+        if let Some(existing) = self
+            .records_base_targets
+            .iter_mut()
+            .find(|existing| existing.mod_id == target.mod_id)
+        {
+            *existing = target.clone();
+        } else {
+            self.records_base_targets.push(target.clone());
+        }
+        self.records_base = Some(target.clone());
+        save_records_base_state(&self.records_base_targets, Some(&target));
+    }
+
+    fn cycle_records_base_target(&mut self) {
+        if self.records_base_targets.is_empty() {
+            self.records_status =
+                "no saved base targets; press Ctrl+N to create an empty base".to_owned();
+            return;
+        }
+        let current_id = self.records_base.as_ref().map(|target| target.mod_id.clone());
+        let position = current_id
+            .as_deref()
+            .and_then(|mod_id| {
+                self.records_base_targets
+                    .iter()
+                    .position(|target| target.mod_id == mod_id)
+            })
+            .unwrap_or(0);
+        let next = (position + 1) % self.records_base_targets.len();
+        let target = self.records_base_targets[next].clone();
+        self.records_base = Some(target.clone());
+        save_records_base_state(&self.records_base_targets, Some(&target));
+        self.records_batch_confirm = None;
+        self.records_status = format!(
+            "active base target {}/{}: mod {} '{}' (Data/{}); O appends/edits, P batch appends",
+            next + 1,
+            self.records_base_targets.len(),
+            target.mod_id,
+            target.mod_name,
+            target.plugin_name
+        );
+    }
+
+    fn create_new_record_in_base(&mut self, raw_spec: &str) {
+        let Some(base) = self.records_base.clone() else {
+            self.records_status =
+                "no active base plugin; press Ctrl+N to create one or F6 to select a saved base"
+                    .to_owned();
+            return;
+        };
+        let (signature, editor_id) = match parse_new_record_spec(raw_spec) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.records_status = format!("new record: {error}");
+                return;
+            }
+        };
+        let temp_dir = std::env::temp_dir().join(format!(
+            "modsmith-gui-new-record-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let result = (|| -> Result<(String, String), String> {
+            std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let base_path = store.mod_content_path(&base.mod_id, &base.plugin_name);
+            if !base_path.is_file() {
+                return Err(format!(
+                    "base plugin file '{}' not found in mod {} '{}'",
+                    base.plugin_name, base.mod_id, base.mod_name
+                ));
+            }
+            let working = temp_dir.join(&base.plugin_name);
+            std::fs::copy(&base_path, &working).map_err(|error| error.to_string())?;
+            let report = plugin::write_new_record_to_plugin(
+                &working,
+                &signature,
+                editor_id.as_deref(),
+                0,
+                &[],
+                Some("ModSmith"),
+            )
+            .map_err(|error| error.to_string())?;
+            let bytes = std::fs::read(&working).map_err(|error| error.to_string())?;
+            let record = store
+                .write_mod_file(&base.mod_id, &base.plugin_name, &bytes)
+                .map_err(|error| error.to_string())?;
+            let message = format!(
+                "created new record {} {:08X} '{}' in base mod {} '{}' ({} record(s) total); run Deploy + Sync Plugins, F5; then B browse the base plugin and O to add fields",
+                report.signature,
+                report.form_id,
+                editor_id.as_deref().unwrap_or("-"),
+                record.id,
+                record.name,
+                report.total_records
+            );
+            Ok((record.id, message))
+        })();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        match result {
+            Ok((_id, message)) => {
+                self.refresh_mods();
+                self.records_status = message.clone();
+                self.mods_status = message;
+            }
+            Err(error) => {
+                self.records_status = format!("new record failed: {error}");
             }
         }
     }
@@ -8911,10 +9663,9 @@ impl App {
                     mod_name: existing.name.clone(),
                     plugin_name: plugin_name.to_owned(),
                 };
-                save_records_base_target(&target);
-                self.records_base = Some(target.clone());
+                self.activate_records_base(target.clone());
                 let message = format!(
-                    "resumed existing base mod {} '{}' with Data/{}; overrides (O) append/replace records here (T toggles new mod)",
+                    "resumed existing base mod {} '{}' with Data/{}; overrides (O) append/replace records here (T toggles new mod; F6 cycles saved bases)",
                     target.mod_id, target.mod_name, target.plugin_name
                 );
                 self.records_status = message.clone();
@@ -8997,11 +9748,10 @@ impl App {
                     mod_name: record_name.clone(),
                     plugin_name: plugin_name.to_owned(),
                 };
-                save_records_base_target(&target);
-                self.records_base = Some(target);
+                self.activate_records_base(target);
                 self.refresh_mods();
                 let message = format!(
-                    "created empty base mod {} '{}' with Data/{} ({} byte(s), 0 records) in category PATCHES{}; run Deploy + Sync Plugins, then F5; overrides (O) now append to this base (T toggles new mod)",
+                    "created empty base mod {} '{}' with Data/{} ({} byte(s), 0 records) in category PATCHES{}; run Deploy + Sync Plugins, then F5; overrides (O) append here (T toggles new mod; F6 cycles saved bases)",
                     mod_id, record_name, plugin_name, bytes, enabled_note
                 );
                 self.records_status = message.clone();
@@ -9252,11 +10002,16 @@ impl App {
             let Some(field) = dialog.fields.get(field_index) else {
                 return;
             };
-            dialog.edit_buffer = Some(if field.text_mode {
+            let buffer = if let Some(codec) =
+                field_codec(&dialog.signature, &field.signature, field.data.len())
+            {
+                format_field_codec_edit(codec, &field.data)
+            } else if field.text_mode {
                 override_field_text(&field.data)
             } else {
                 override_field_hex(&field.data)
-            });
+            };
+            dialog.edit_buffer = Some(buffer);
             return;
         }
         dialog.edit_buffer = Some(match dialog.selected {
@@ -9274,6 +10029,7 @@ impl App {
             return;
         };
         let snapshot = override_snapshot(dialog);
+        let record_signature = dialog.signature.clone();
         let mut error = None;
         match dialog.selected {
             0 => {
@@ -9306,7 +10062,14 @@ impl App {
                 let Some(field) = dialog.fields.get_mut(field_index) else {
                     return;
                 };
-                if field.text_mode {
+                if let Some(codec) =
+                    field_codec(&record_signature, &field.signature, field.data.len())
+                {
+                    match parse_field_codec(codec, &buffer, field.original.len()) {
+                        Ok(data) => field.data = data,
+                        Err(message) => error = Some(message),
+                    }
+                } else if field.text_mode {
                     if !buffer.is_ascii() || buffer.chars().any(char::is_control) {
                         error = Some("text fields accept ASCII printable characters only".to_owned());
                     } else {
@@ -10077,7 +10840,7 @@ impl App {
                     Some(data) => {
                         let same_reference =
                             reference_cell.as_ref().is_some_and(|reference| *reference == data);
-                        let mut preview = compare_field_preview(&data);
+                        let mut preview = compare_field_preview(&dialog.signature, &field_row.signature, &data);
                         if edited {
                             preview.push_str(" *");
                         }
@@ -10124,11 +10887,17 @@ impl App {
                     .and_then(|field_row| {
                         field_row.source_field.and_then(|index| {
                             dialog.fields.get(index).map(|field| {
-                                format!(
-                                    "{} ({})",
-                                    field.signature,
-                                    if field.text_mode { "text" } else { "hex bytes" }
-                                )
+                                let kind = match field_codec(
+                                    &dialog.signature,
+                                    &field.signature,
+                                    field.data.len(),
+                                ) {
+                                    Some(FieldCodec::Flags { .. }) => "flags",
+                                    Some(FieldCodec::Enum { .. }) => "enum",
+                                    None if field.text_mode => "text",
+                                    None => "hex bytes",
+                                };
+                                format!("{} ({})", field.signature, kind)
                             })
                         })
                     })
@@ -14267,6 +15036,7 @@ impl App {
             PromptAction::InstallMod => self.begin_install_mod_archive(&expand_path(&value)),
             PromptAction::NewProfile => self.create_profile_from_prompt(&value),
             PromptAction::NewRecordsBase => self.create_empty_base_plugin(&value),
+            PromptAction::NewRecordsRecord => self.create_new_record_in_base(&value),
             PromptAction::ExportProfile => {
                 let path = expand_path(&value);
                 self.export_profile_to(&path, false);
@@ -23168,6 +23938,7 @@ fn main() {
             .position(|preset| preset.name.eq_ignore_ascii_case(name))
     });
     let event_loop = EventLoop::new().expect("create event loop");
+    let (records_base_targets_init, records_base_init) = load_records_base_state();
     let mut app = App {
         args,
         session,
@@ -23320,8 +24091,10 @@ fn main() {
         records_detail_scroll: 0,
         records_browse: None,
         records_browse_filtered: Vec::new(),
-        records_base: load_records_base_target(),
+        records_base: records_base_init,
+        records_base_targets: records_base_targets_init,
         records_batch_confirm: None,
+        records_marked: BTreeSet::new(),
         override_dialog: None,
     };
     if app.workspace == Workspace::Mods {
@@ -24211,5 +24984,55 @@ mod tests {
         assert!(parse_added_override_field("TOOLONG:00").is_err());
         assert!(parse_added_override_field("DATA:xyz").is_err());
         assert!(parse_added_override_field("DATA").is_err());
+    }
+
+    #[test]
+    fn decodes_and_parses_field_codecs() {
+        let fnam = field_codec("REFR", "FNAM", 1).unwrap();
+        assert_eq!(
+            format_field_codec(fnam, &[0x03]),
+            "flags: Visible | Can Travel To"
+        );
+        assert_eq!(format_field_codec_edit(fnam, &[0x03]), "Visible | Can Travel To");
+        assert_eq!(
+            parse_field_codec(fnam, "Visible | Use Location Name", 1).unwrap(),
+            vec![0x09]
+        );
+        assert_eq!(parse_field_codec(fnam, "hex: 03", 1).unwrap(), vec![0x03]);
+        assert_eq!(parse_field_codec(fnam, "none", 1).unwrap(), vec![0x00]);
+        assert!(parse_field_codec(fnam, "NotAFlag", 1).is_err());
+
+        let glob = field_codec("GLOB", "FNAM", 1).unwrap();
+        assert_eq!(format_field_codec(glob, b"f"), "enum: Float");
+        assert_eq!(format_field_codec_edit(glob, b"f"), "Float");
+        assert_eq!(parse_field_codec(glob, "Float", 1).unwrap(), b"f");
+        assert_eq!(parse_field_codec(glob, "0x62", 1).unwrap(), b"b");
+
+        let cell = field_codec("CELL", "DATA", 2).unwrap();
+        let encoded =
+            parse_field_codec(cell, "Has Water | Show Sky", 2).unwrap();
+        assert_eq!(encoded, vec![0x82, 0x00]);
+        assert_eq!(
+            format_field_codec(cell, &encoded),
+            "flags: Has Water | Show Sky"
+        );
+        assert_eq!(
+            parse_field_codec(cell, &format_field_codec_edit(cell, &[0xA0, 0xFF]), 2).unwrap(),
+            vec![0xA0, 0xFF]
+        );
+
+        assert!(format_record_flags("REFR", "0x00000800").contains("Initially Disabled"));
+        assert_eq!(format_record_flags("COBJ", "0x00000020"), "0x00000020");
+
+        assert_eq!(
+            parse_new_record_spec("kywd:MyKeyword").unwrap(),
+            ("KYWD".to_owned(), Some("MyKeyword".to_owned()))
+        );
+        assert_eq!(
+            parse_new_record_spec("ARMO").unwrap(),
+            ("ARMO".to_owned(), None)
+        );
+        assert!(parse_new_record_spec("XXXX:Bad").is_err());
+        assert!(parse_new_record_spec("TOOLONG:Bad").is_err());
     }
 }

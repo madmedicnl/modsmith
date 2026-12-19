@@ -121,6 +121,16 @@ pub struct RawPluginHeader {
     pub masters: Vec<String>,
     pub is_master: bool,
     pub is_light: bool,
+    /// HEDR record count (0 when absent).
+    #[serde(default)]
+    pub record_count: u32,
+    /// HEDR next object ID used to allocate new records.
+    #[serde(default = "default_next_object_id")]
+    pub next_object_id: u32,
+}
+
+fn default_next_object_id() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -140,6 +150,8 @@ struct HeaderInfo {
     flags: u32,
     masters: Vec<String>,
     data_end: usize,
+    record_count: u32,
+    next_object_id: u32,
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -170,6 +182,8 @@ fn parse_header(bytes: &[u8]) -> Result<HeaderInfo> {
         .filter(|end| *end <= bytes.len())
         .ok_or_else(|| Error::Invalid("TES4 header extends past end of file".to_owned()))?;
     let mut masters = Vec::new();
+    let mut record_count = 0u32;
+    let mut next_object_id = 1u32;
     let mut offset = 24usize;
     while offset + 6 <= data_end {
         let kind = &bytes[offset..offset + 4];
@@ -183,6 +197,20 @@ fn parse_header(bytes: &[u8]) -> Result<HeaderInfo> {
         }
         if kind == b"MAST" {
             masters.push(cstr(&bytes[start..end]));
+        } else if kind == b"HEDR" && size >= 12 {
+            record_count = u32::from_le_bytes([
+                bytes[start + 4],
+                bytes[start + 5],
+                bytes[start + 6],
+                bytes[start + 7],
+            ]);
+            next_object_id = u32::from_le_bytes([
+                bytes[start + 8],
+                bytes[start + 9],
+                bytes[start + 10],
+                bytes[start + 11],
+            ])
+            .max(1);
         }
         offset = end;
     }
@@ -190,6 +218,8 @@ fn parse_header(bytes: &[u8]) -> Result<HeaderInfo> {
         flags,
         masters,
         data_end,
+        record_count,
+        next_object_id,
     })
 }
 
@@ -226,6 +256,31 @@ fn parse_subrecords(
             return false;
         };
         let size = u16::from_le_bytes([data[offset + 4], data[offset + 5]]) as usize;
+        if sig == b"XXXX" {
+            if size != 4 || offset + 10 + 6 > data.len() {
+                return false;
+            }
+            let real_size = u32::from_le_bytes([
+                data[offset + 6],
+                data[offset + 7],
+                data[offset + 8],
+                data[offset + 9],
+            ]) as usize;
+            let next = offset + 10;
+            let Ok(real_sig) = <&[u8; 4]>::try_from(&data[next..next + 4]) else {
+                return false;
+            };
+            let payload_start = next + 6;
+            let Some(payload_end) = payload_start.checked_add(real_size) else {
+                return false;
+            };
+            if payload_end > data.len() {
+                return false;
+            }
+            on_field(real_sig, &data[payload_start..payload_end]);
+            offset = payload_end;
+            continue;
+        }
         let start = offset + 6;
         let end = start.saturating_add(size);
         if end > data.len() {
@@ -745,6 +800,8 @@ pub fn read_plugin_header(plugin_path: &Path) -> Result<RawPluginHeader> {
         masters: header.masters,
         is_master: header.flags & 0x1 != 0,
         is_light: header.flags & 0x200 != 0,
+        record_count: header.record_count,
+        next_object_id: header.next_object_id,
     })
 }
 
