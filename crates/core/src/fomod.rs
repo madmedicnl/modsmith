@@ -8,6 +8,9 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FomodConfig {
     pub module_name: String,
+    /// Files/folders copied unconditionally (`requiredInstallFiles`).
+    #[serde(default)]
+    pub required_files: Vec<FomodEntry>,
     pub steps: Vec<FomodStep>,
     /// Conditional file install patterns (`conditionalFileInstalls`).
     pub patterns: Vec<FomodPattern>,
@@ -254,6 +257,9 @@ pub fn parse_config(xml: &str) -> Result<FomodConfig> {
         ));
     }
     let module_name = text_of(root, "moduleName");
+    let required_files = child(root, "requiredInstallFiles")
+        .map(parse_entries)
+        .unwrap_or_default();
     let mut steps = Vec::new();
     if let Some(install_steps) = child(root, "installSteps") {
         for step_node in install_steps
@@ -358,6 +364,7 @@ pub fn parse_config(xml: &str) -> Result<FomodConfig> {
 
     Ok(FomodConfig {
         module_name,
+        required_files,
         steps,
         patterns,
     })
@@ -804,6 +811,9 @@ pub fn build_root(
     std::fs::create_dir_all(dest_root)?;
     let options = selected_options(config, selected);
 
+    for entry in &config.required_files {
+        copy_entry(data_root, dest_root, entry)?;
+    }
     let mut flags: Vec<FomodFlag> = Vec::new();
     for option in &options {
         flags.extend(option.flags.iter().cloned());
@@ -835,6 +845,9 @@ mod tests {
     const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <config>
   <moduleName>Test FOMOD</moduleName>
+  <requiredInstallFiles>
+    <file source="Core\root.esp" destination="root.esp"/>
+  </requiredInstallFiles>
   <installSteps order="Explicit">
     <installStep name="Step One">
       <optionalFileGroups order="Explicit">
@@ -887,6 +900,8 @@ mod tests {
     fn temp_tree() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("raw");
+        std::fs::create_dir_all(root.join("Core")).unwrap();
+        std::fs::write(root.join("Core/root.esp"), b"root").unwrap();
         std::fs::create_dir_all(root.join("OptionA/sub")).unwrap();
         std::fs::write(root.join("OptionA/a.nif"), b"a").unwrap();
         std::fs::write(root.join("OptionA/sub/b.nif"), b"b").unwrap();
@@ -905,6 +920,8 @@ mod tests {
     fn parses_config_and_resolves_defaults() {
         let config = parse_config(XML).unwrap();
         assert_eq!(config.module_name, "Test FOMOD");
+        assert_eq!(config.required_files.len(), 1);
+        assert_eq!(config.required_files[0].source, "Core/root.esp");
         assert_eq!(config.steps.len(), 1);
         assert_eq!(config.steps[0].groups.len(), 2);
         assert_eq!(config.steps[0].groups[0].options.len(), 2);
@@ -977,6 +994,7 @@ mod tests {
         let out_a = dir.path().join("out_a");
         let selected_a = resolve_selection(&config, None).selected;
         build_root(&raw, &out_a, &config, &selected_a).unwrap();
+        assert_eq!(std::fs::read(out_a.join("root.esp")).unwrap(), b"root");
         assert_eq!(std::fs::read(out_a.join("meshes/a.nif")).unwrap(), b"a");
         assert_eq!(std::fs::read(out_a.join("meshes/sub/b.nif")).unwrap(), b"b");
         assert_eq!(std::fs::read(out_a.join("rec.txt")).unwrap(), b"rec");
@@ -989,6 +1007,7 @@ mod tests {
         let map = parse_choices_value(&serde_json::json!({"Step One/Variant": ["Option B"]})).unwrap();
         let selected_b = resolve_selection(&config, Some(&map)).selected;
         build_root(&raw, &out_b, &config, &selected_b).unwrap();
+        assert_eq!(std::fs::read(out_b.join("root.esp")).unwrap(), b"root");
         assert_eq!(std::fs::read(out_b.join("meshes/extra.nif")).unwrap(), b"extra");
         assert_eq!(std::fs::read(out_b.join("cond/b.txt")).unwrap(), b"condB");
         assert!(!out_b.join("cond/a.txt").exists());

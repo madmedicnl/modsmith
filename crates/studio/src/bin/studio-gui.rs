@@ -5398,6 +5398,11 @@ fn ini_editor_layout(width: f32, height: f32) -> IniEditorLayout {
 fn build_ini_rows() -> Vec<IniListRow> {
     let mut rows = Vec::new();
     for location in bethesda_ini::detect_games() {
+        // Starfield profiles are limited to mod management and collections in
+        // the GUI; collection INI tweaks are still applied automatically.
+        if location.game.eq_ignore_ascii_case("starfield") {
+            continue;
+        }
         rows.push(IniListRow {
             game: location.game.clone(),
             game_name: location.name.clone(),

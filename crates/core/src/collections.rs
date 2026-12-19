@@ -704,7 +704,7 @@ fn collection_game_install(
         return Ok(None);
     };
     let data_dir = std::fs::canonicalize(&install.data_dir)?;
-    let root = if game.eq_ignore_ascii_case("fo4")
+    let root = if matches!(game, "fo4" | "starfield")
         && data_dir
             .file_name()
             .and_then(|name| name.to_str())
@@ -733,13 +733,16 @@ fn looks_absolute_tool_path(text: &str) -> bool {
 }
 
 fn tool_path(raw: &str, game_root: Option<&Path>) -> PathBuf {
-    let path = Path::new(raw);
-    if path.is_absolute() || looks_absolute_tool_path(raw) {
-        path.to_path_buf()
-    } else if let Some(root) = game_root {
-        root.join(path)
-    } else {
-        path.to_path_buf()
+    let trimmed = raw.trim();
+    if Path::new(trimmed).is_absolute() || looks_absolute_tool_path(trimmed) {
+        return PathBuf::from(trimmed);
+    }
+    // Windows relative paths use backslashes; on Linux they must become real
+    // path separators before joining them under the game root.
+    let relative = trimmed.replace('\\', "/");
+    match game_root {
+        Some(root) => root.join(relative),
+        None => PathBuf::from(relative),
     }
 }
 
@@ -2284,6 +2287,23 @@ mod tests {
         assert!(is_hta_tool("Data\\StarUI Configurator.hta"));
         assert!(!is_batch_tool("Data\\StarUI Configurator.hta"));
         assert!(!is_windows_tool("tools/run.sh"));
+    }
+
+    #[test]
+    fn collection_tool_paths_use_game_root_and_normalize_backslashes() {
+        let root = Path::new("/games/Starfield");
+        assert_eq!(
+            tool_path("Data\\StarUI Configurator.hta", Some(root)),
+            root.join("Data/StarUI Configurator.hta")
+        );
+        assert_eq!(
+            tool_path("sfse_loader.exe", Some(root)),
+            root.join("sfse_loader.exe")
+        );
+        assert_eq!(
+            tool_path("C:\\Program Files\\LOOT\\LOOT.exe", Some(root)),
+            PathBuf::from("C:\\Program Files\\LOOT\\LOOT.exe")
+        );
     }
 
     #[test]

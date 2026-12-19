@@ -834,7 +834,7 @@ modsmith --json menumaker preview --profile fallout4 --item "fallout4.esm:23843b
 
 ## 7v. Bethesda INI Editor (Fallout, Skyrim, Starfield, ...)
 
-**File → Game INI Editor... (Bethesda)** opens a safe INI browser/editor for Bethesda games, independent of the selected profile (it also works for Cyberpunk/Starfield profiles, and for games that ModSmith does not manage as mod profiles). Supported game ids and default `Documents/My Games/<folder>` names:
+**File → Game INI Editor... (Bethesda)** opens a safe INI browser/editor for Bethesda games, independent of the selected FO4/CP2077 profile (it also works for games that ModSmith does not manage as mod profiles). Starfield profiles are limited to mod management and collections in the GUI, so Starfield is not listed in this editor; Starfield collection INI tweaks are still applied automatically on collection install/import, and the generic CLI `ini` commands remain available. Supported game ids and default `Documents/My Games/<folder>` names:
 - `fo4` — Fallout 4 (`Fallout4.ini`, `Fallout4Prefs.ini`, `Fallout4Custom.ini`)
 - `starfield` — Starfield (`Starfield.ini`, `StarfieldPrefs.ini`, `StarfieldCustom.ini`)
 - `skyrimse` — Skyrim Special Edition / AE (`Skyrim.ini`, `SkyrimPrefs.ini`, `SkyrimCustom.ini`; alias `skyrim`)
@@ -890,7 +890,7 @@ These are conservative built-in starter tweaks — not the full BethINI database
   - `modding-ready` — writes/creates `Fallout4Custom.ini` with `[Archive] bInvalidateOlderFiles=1` and `sResourceDataDirsFinal=` (loose Data files; creates the file if missing).
   - `performance` / `balanced` / `quality` — edits `Fallout4Prefs.ini`: `[Display] iShadowMapResolution` = `1024` / `2048` / `4096`, `fShadowDistance` and `fDirShadowDistance` = `6000.0000` / `12000.0000` / `20000.0000`, `[Grass] fGrassStartFadeDistance` and `fGrassMaxStartFadeDistance` = `3000.0000` / `5000.0000` / `7000.0000`, `fGrassMinStartFadeDistance=400.0000`.
 - `starfield`:
-  - `modding-ready` — writes/creates `StarfieldCustom.ini` with the same `[Archive]` loose-file keys.
+  - `modding-ready` — writes/creates `StarfieldCustom.ini` with the same `[Archive]` loose-file keys. Because Starfield profiles are limited to mod management/collections in the GUI, this preset is applied with the CLI (`modsmith ini apply-preset --game starfield --preset modding-ready [--dry-run]`) or via collection INI tweaks, not from the GUI preset picker.
 - `skyrimse` / `skyrimle`:
   - `performance` / `balanced` / `quality` — edits `SkyrimPrefs.ini`: `[Display] iShadowMapResolution` = `1024` / `2048` / `4096`, `fShadowDistance` = `2500.0000` / `4000.0000` / `8000.0000`, `[Grass] iMinGrassSize` = `80` / `60` / `40`.
 - Other supported games have no built-in presets yet (raw editing still works).
