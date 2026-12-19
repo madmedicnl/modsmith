@@ -276,7 +276,9 @@ fn apply_ini_tweaks_for_import(
     let Some(state) = state else {
         return Ok(());
     };
-    if !matches!(report.game.as_str(), "fo4" | "cp2077") || state.ini_tweaks.is_empty() {
+    if !matches!(report.game.as_str(), "fo4" | "cp2077" | "starfield")
+        || state.ini_tweaks.is_empty()
+    {
         return Ok(());
     }
     if !options.apply_ini_tweaks {
@@ -302,18 +304,36 @@ fn apply_ini_tweaks_for_import(
         }
         return Ok(());
     }
-    match games::detect_cp2077(None)? {
-        Some(install) => {
-            let (applied, tweak_warnings) = ini::apply_cp2077_tweaks(
-                std::path::Path::new(&install.data_dir),
-                &state.ini_tweaks,
-                false,
-            )?;
-            report.ini_tweaks_applied = applied;
-            report.warnings.extend(tweak_warnings);
+    if report.game == "cp2077" {
+        match games::detect_cp2077(None)? {
+            Some(install) => {
+                let (applied, tweak_warnings) = ini::apply_cp2077_tweaks(
+                    std::path::Path::new(&install.data_dir),
+                    &state.ini_tweaks,
+                    false,
+                )?;
+                report.ini_tweaks_applied = applied;
+                report.warnings.extend(tweak_warnings);
+            }
+            None => report.warnings.push(
+                "INI tweaks were stored in collection state but not applied: no Cyberpunk 2077 install detected"
+                    .to_owned(),
+            ),
+        }
+        return Ok(());
+    }
+    let prefix = match options.prefix_path {
+        Some(path) => Some(path.to_path_buf()),
+        None => games::detect_starfield(None)?
+            .and_then(|install| install.prefix_dir.map(PathBuf::from)),
+    };
+    match prefix {
+        Some(prefix) => {
+            let ini_dir = games::starfield_documents_dir(&prefix);
+            report.ini_tweaks_applied = ini::apply_tweaks(&ini_dir, &state.ini_tweaks, false)?;
         }
         None => report.warnings.push(
-            "INI tweaks were stored in collection state but not applied: no Cyberpunk 2077 install detected"
+            "INI tweaks were stored in collection state but not applied: no Starfield Proton prefix detected (pass --prefix-path or configure it in Settings)"
                 .to_owned(),
         ),
     }

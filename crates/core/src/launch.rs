@@ -12,6 +12,7 @@ use crate::store::Store;
 
 pub const FO4_STEAM_APP_ID: &str = games::FO4_APP_ID;
 pub const CP2077_STEAM_APP_ID: &str = games::CP2077_APP_ID;
+pub const STARFIELD_STEAM_APP_ID: &str = games::STARFIELD_APP_ID;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LaunchPlan {
@@ -55,12 +56,12 @@ pub fn resolve_game_root(game: &str, override_path: Option<&Path>) -> Result<Pat
         Error::NotFound(format!("game install not found for '{}'", game))
     })?;
     let data_dir = std::fs::canonicalize(&install.data_dir)?;
-    let is_fo4_data = game.eq_ignore_ascii_case("fo4")
+    let is_data_install = matches!(game, "fo4" | "starfield")
         && data_dir
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.eq_ignore_ascii_case("data"));
-    if is_fo4_data && let Some(parent) = data_dir.parent() {
+    if is_data_install && let Some(parent) = data_dir.parent() {
         return Ok(parent.to_path_buf());
     }
     Ok(data_dir)
@@ -83,6 +84,7 @@ pub fn build_launch_plan(
     let (app_id, supports_custom) = match game {
         "fo4" => (FO4_STEAM_APP_ID, true),
         "cp2077" => (CP2077_STEAM_APP_ID, false),
+        "starfield" => (STARFIELD_STEAM_APP_ID, false),
         other => return Err(Error::Invalid(format!("cannot launch unsupported game '{other}'"))),
     };
     let modded = game == "cp2077" && redmod_active;
@@ -275,6 +277,9 @@ mod tests {
         let blank = build_launch_plan("fo4", false, Some("   ")).unwrap();
         assert_eq!(blank.mode, "steam");
         assert_eq!(blank.display, "steam -applaunch 377160");
-        assert!(build_launch_plan("starfield", false, None).is_err());
+        let starfield = build_launch_plan("starfield", false, None).unwrap();
+        assert_eq!(starfield.mode, "steam");
+        assert_eq!(starfield.display, "steam -applaunch 1716740");
+        assert_eq!(starfield.fallback_url, "steam://rungameid/1716740");
     }
 }

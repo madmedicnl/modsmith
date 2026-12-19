@@ -4,7 +4,7 @@
 
 # ModSmith
 
-**Linux-native mod manager and integrated BodySlide / Outfit Studio replacement for Fallout 4**, with Cyberpunk 2077 mod/collection support and Starfield detection. Built in Rust, Wayland-native, Steam Deck-friendly, and fully scriptable through a headless JSON CLI.
+**Linux-native mod manager and integrated BodySlide / Outfit Studio replacement for Fallout 4**, with Cyberpunk 2077 mod/collection support and Starfield deploy/launch support. Built in Rust, Wayland-native, Steam Deck-friendly, and fully scriptable through a headless JSON CLI.
 
 > **Beta / pre-release:** core mod management, the Fallout 4 Studio and Material Swap flows are usable, but some features are still under in-game verification and some compatibility limits remain (see [Status & limits](#status--limits)).
 
@@ -161,7 +161,7 @@ AppImage packaging files are in [`packaging/`](packaging/). The release AppImage
 ## Status & limits
 
 - **Beta:** Fallout 4 mod/Studio/Material Swap workflows are feature-rich and covered by automated tests and local dry-runs; several features still need final in-game verification on a clean game install.
-- **Starfield:** detection and game-path management only; deploying Starfield mods and Starfield INI tweaks are not implemented yet.
+- **Starfield:** detection, game-path management, profile deploy/purge, Steam launch/`play`, and collection INI tweaks (`Documents/My Games/Starfield`) are supported; Starfield plugin load-order sync (Plugins.txt) is not implemented yet.
 - **Convert to Body:** CBBE-derived sets only; Fusion Girl/Atomic Girl are not supported. Separate BodySlide maps for 3BBB/TWB need the CBBE `ShapeData/CBBE` dependency (present when both mods are deployed into the same `Data/Tools/BodySlide` tree).
 - **Vortex import:** direct `state.v2` import, profile/mod/order/INI migration are implemented; Vortex dependency/conflict rules and collection-installer entries are skipped with warnings.
 - **Material Swap dynamic plugins:** validated structurally and by isolated-store installs; in-game verification of the generated Workbench/ARMO override records and 3BBB/TWB bodies is still recommended.

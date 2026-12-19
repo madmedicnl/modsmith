@@ -933,9 +933,9 @@ fn build_cp2077_generated_files(
 
 pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Result<OperationReport> {
     let profile = store.load_profile(profile_name)?;
-    if !matches!(profile.game.as_str(), "fo4" | "cp2077") {
+    if !matches!(profile.game.as_str(), "fo4" | "cp2077" | "starfield") {
         return Err(Error::Invalid(format!(
-            "game '{}' is not deployable yet (supported: fo4, cp2077)",
+            "game '{}' is not deployable yet (supported: fo4, cp2077, starfield)",
             profile.game
         )));
     }

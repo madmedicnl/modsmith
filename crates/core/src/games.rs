@@ -272,15 +272,26 @@ pub fn fo4_local_appdata_dir(prefix: &Path) -> PathBuf {
 
 /// Resolve `Documents/My Games/Fallout4` inside a Wine/Proton prefix.
 pub fn fo4_documents_dir(prefix: &Path) -> PathBuf {
+    documents_my_games_dir(prefix, "Fallout4")
+}
+
+/// Resolve `Documents/My Games/<folder>` inside a Wine/Proton prefix, preferring
+/// existing directories and Steam's `steamuser` account.
+pub fn documents_my_games_dir(prefix: &Path, folder: &str) -> PathBuf {
     for user in prefix_users(prefix) {
-        if let Some(found) = resolve_existing_ci(&user, &["Documents", "My Games", "Fallout4"]) {
+        if let Some(found) = resolve_existing_ci(&user, &["Documents", "My Games", folder]) {
             return found;
         }
     }
     prefix_fallback_user(prefix)
         .join("Documents")
         .join("My Games")
-        .join("Fallout4")
+        .join(folder)
+}
+
+/// Resolve `Documents/My Games/Starfield` inside a Wine/Proton prefix.
+pub fn starfield_documents_dir(prefix: &Path) -> PathBuf {
+    documents_my_games_dir(prefix, "Starfield")
 }
 
 fn detect_fo4_resolved(override_path: Option<&Path>) -> Result<Option<GameInstall>> {
@@ -533,7 +544,7 @@ pub fn game_registry() -> Result<Vec<GameRegistryEntry>> {
             id: id.to_owned(),
             name: display_name(id).to_owned(),
             managed: paths.is_game_managed(id),
-            deploy_supported: matches!(id, "fo4" | "cp2077"),
+            deploy_supported: matches!(id, "fo4" | "cp2077" | "starfield"),
             configured_path: paths
                 .configured_install_dir(id)
                 .map(|path| path.display().to_string()),
@@ -595,6 +606,11 @@ mod nexus_id_tests {
         std::fs::create_dir_all(user.join("Documents/My Games/Fallout4")).unwrap();
         assert_eq!(fo4_local_appdata_dir(&prefix), user.join("AppData/Local/Fallout4"));
         assert_eq!(fo4_documents_dir(&prefix), user.join("Documents/My Games/Fallout4"));
+        std::fs::create_dir_all(user.join("Documents/My Games/Starfield")).unwrap();
+        assert_eq!(
+            starfield_documents_dir(&prefix),
+            user.join("Documents/My Games/Starfield")
+        );
         // Missing dirs fall back to steamuser when no user exists yet.
         let empty = tmp.path().join("empty-prefix");
         assert_eq!(

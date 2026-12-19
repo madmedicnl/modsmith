@@ -707,7 +707,7 @@ pub fn import_profile(
         // this machine (best effort; a missing FO4 prefix/CP2077 install warns).
         if let Some(state) = collection_state.as_ref()
             && !state.ini_tweaks.is_empty()
-            && matches!(game, "fo4" | "cp2077")
+            && matches!(game, "fo4" | "cp2077" | "starfield")
         {
             if !options.apply_ini_tweaks {
                 report.warnings.push(
@@ -730,7 +730,7 @@ pub fn import_profile(
                             .to_owned(),
                     ),
                 }
-            } else {
+            } else if game == "cp2077" {
                 match games::detect_cp2077(None)? {
                     Some(install) => {
                         let (applied, tweak_warnings) = ini::apply_cp2077_tweaks(
@@ -743,6 +743,23 @@ pub fn import_profile(
                     }
                     None => report.warnings.push(
                         "collection INI tweaks were kept in collection state but not applied: no Cyberpunk 2077 install detected"
+                            .to_owned(),
+                    ),
+                }
+            } else {
+                let prefix = match options.prefix_path {
+                    Some(path) => Some(path.to_path_buf()),
+                    None => games::detect_starfield(None)?
+                        .and_then(|install| install.prefix_dir.map(PathBuf::from)),
+                };
+                match prefix {
+                    Some(prefix) => {
+                        let ini_dir = games::starfield_documents_dir(&prefix);
+                        report.ini_tweaks_applied =
+                            ini::apply_tweaks(&ini_dir, &state.ini_tweaks, false)?;
+                    }
+                    None => report.warnings.push(
+                        "collection INI tweaks were kept in collection state but not applied: no Starfield Proton prefix detected (pass --prefix-path or set it in Settings)"
                             .to_owned(),
                     ),
                 }

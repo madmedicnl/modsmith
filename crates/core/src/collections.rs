@@ -2004,6 +2004,29 @@ pub fn install_collection(
                             .to_owned(),
                     ),
                 },
+                "starfield" => {
+                    let prefix = match prefix_override {
+                        Some(path) => Some(path.to_path_buf()),
+                        None => games::detect_starfield(None)?.and_then(|install| {
+                            install.prefix_dir.map(PathBuf::from)
+                        }),
+                    };
+                    match prefix {
+                        Some(prefix) => {
+                            let ini_dir = games::starfield_documents_dir(&prefix);
+                            match ini::apply_tweaks(&ini_dir, &ini_tweaks, false) {
+                                Ok(applied) => report.ini_tweaks_applied = applied,
+                                Err(error) => report
+                                    .errors
+                                    .push(format!("applying Starfield INI tweaks failed: {error}")),
+                            }
+                        }
+                        None => report.errors.push(
+                            "INI tweaks not applied: Starfield Proton prefix not found (pass --prefix-path)"
+                                .to_owned(),
+                        ),
+                    }
+                }
                 other => report.ini_tweak_warnings.push(format!(
                     "INI tweaks not applied for game '{other}' yet"
                 )),

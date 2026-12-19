@@ -268,6 +268,38 @@ fn detection_accepts_install_or_data_dir_override() {
 }
 
 #[test]
+fn starfield_mods_deploy_to_data_and_purge() {
+    let f = fixture();
+    let archive = f.game.join("sfmod.zip");
+    make_zip(
+        &archive,
+        &[
+            ("Data/Textures/StarfieldTest.dds", b"sf-tex"),
+            ("Data/StarfieldTest.esm", b"sf-plugin"),
+        ],
+    );
+    let mod1 = f.store.add_archive(&archive, Some("Starfield Mod")).unwrap().record;
+    f.store.create_profile("sf", "starfield").unwrap();
+    f.store.enable_mod("sf", &mod1.id).unwrap();
+    let report = deploy(&f.store, "sf", opts(&f.game)).unwrap();
+    assert_eq!(report.game, "starfield");
+    assert_eq!(report.linked, 2);
+    assert_eq!(
+        std::fs::read(f.data.join("Textures/StarfieldTest.dds")).unwrap(),
+        b"sf-tex"
+    );
+    assert_eq!(
+        std::fs::read(f.data.join("StarfieldTest.esm")).unwrap(),
+        b"sf-plugin"
+    );
+    let purge_report = purge(&f.store, "sf", false, true).unwrap();
+    assert_eq!(purge_report.removed, 2);
+    assert!(!f.data.join("Textures/StarfieldTest.dds").exists());
+    assert!(!f.data.join("StarfieldTest.esm").exists());
+    assert!(load_manifest(&f.store, "sf").unwrap().is_none());
+}
+
+#[test]
 fn cp2077_mods_deploy_to_game_root_and_keep_archive_folder() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path().join("store")).unwrap();
