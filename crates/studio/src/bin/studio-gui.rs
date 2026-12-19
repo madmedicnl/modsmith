@@ -378,6 +378,139 @@ fn delete_override_field(
     ))
 }
 
+fn override_snapshot(dialog: &OverrideDialog) -> OverrideUndoSnapshot {
+    OverrideUndoSnapshot {
+        plugin_name: dialog.plugin_name.clone(),
+        new_plugin_name: dialog.new_plugin_name.clone(),
+        append_to_base: dialog.append_to_base,
+        flags_hex: dialog.flags_hex.clone(),
+        fields: dialog.fields.clone(),
+    }
+}
+
+fn push_override_undo(dialog: &mut OverrideDialog, snapshot: OverrideUndoSnapshot) {
+    dialog.undo_stack.push(snapshot);
+    if dialog.undo_stack.len() > 50 {
+        dialog.undo_stack.remove(0);
+    }
+    dialog.redo_stack.clear();
+}
+
+fn restore_override_snapshot(dialog: &mut OverrideDialog, snapshot: OverrideUndoSnapshot) {
+    dialog.plugin_name = snapshot.plugin_name;
+    dialog.new_plugin_name = snapshot.new_plugin_name;
+    dialog.append_to_base = snapshot.append_to_base;
+    dialog.flags_hex = snapshot.flags_hex;
+    dialog.fields = snapshot.fields;
+    dialog.edit_buffer = None;
+    sync_source_compare_fields(dialog);
+    let reference_col = dialog.reference_col;
+    let source_col = dialog.source_col;
+    dialog.field_rows = rebuild_compare_rows(&dialog.columns, reference_col, source_col);
+    let rows = override_row_count(dialog);
+    dialog.selected = dialog.selected.min(rows.saturating_sub(1));
+    if dialog.selected < 2 {
+        dialog.scroll = 0;
+    } else {
+        dialog.scroll = dialog
+            .scroll
+            .min(dialog.field_rows.len().saturating_sub(1));
+    }
+}
+
+fn undo_override(dialog: &mut OverrideDialog) -> bool {
+    let Some(previous) = dialog.undo_stack.pop() else {
+        return false;
+    };
+    let current = override_snapshot(dialog);
+    dialog.redo_stack.push(current);
+    restore_override_snapshot(dialog, previous);
+    true
+}
+
+fn redo_override(dialog: &mut OverrideDialog) -> bool {
+    let Some(next) = dialog.redo_stack.pop() else {
+        return false;
+    };
+    let current = override_snapshot(dialog);
+    dialog.undo_stack.push(current);
+    restore_override_snapshot(dialog, next);
+    true
+}
+
+fn copy_reference_field_to_source(
+    dialog: &mut OverrideDialog,
+    row_index: usize,
+) -> Result<(String, usize), String> {
+    let Some(row) = dialog.field_rows.get(row_index).cloned() else {
+        return Err("selected field row no longer exists".to_owned());
+    };
+    let reference_col = dialog.reference_col;
+    if reference_col == dialog.source_col {
+        return Err(
+            "reference and editable source are the same column; press Enter to edit the value"
+                .to_owned(),
+        );
+    }
+    let Some(field_index) = row.cells.get(reference_col).copied().flatten() else {
+        return Err(format!(
+            "reference column '{}' has no value for field {}",
+            dialog
+                .columns
+                .get(reference_col)
+                .map(|column| column.plugin_name.as_str())
+                .unwrap_or("?"),
+            row.label
+        ));
+    };
+    let reference_name = dialog
+        .columns
+        .get(reference_col)
+        .map(|column| column.plugin_name.clone())
+        .unwrap_or_else(|| "reference".to_owned());
+    let Some(data) = dialog
+        .columns
+        .get(reference_col)
+        .and_then(|column| column.fields.get(field_index))
+        .map(|field| field.data.clone())
+    else {
+        return Err("reference field index is out of range".to_owned());
+    };
+    let text_mode = override_field_is_text(&data);
+    if let Some(source_index) = row.source_field {
+        let Some(field) = dialog.fields.get_mut(source_index) else {
+            return Err("source field index is out of range".to_owned());
+        };
+        field.data = data;
+        field.text_mode = text_mode;
+    } else {
+        dialog.fields.push(OverrideFieldState {
+            signature: row.signature.clone(),
+            original: data.clone(),
+            data,
+            text_mode,
+            added: true,
+        });
+    }
+    sync_source_compare_fields(dialog);
+    let source_col = dialog.source_col;
+    dialog.field_rows = rebuild_compare_rows(&dialog.columns, reference_col, source_col);
+    let new_index = dialog
+        .field_rows
+        .iter()
+        .position(|field_row| {
+            field_row.signature == row.signature && field_row.occurrence == row.occurrence
+        })
+        .unwrap_or(row_index);
+    Ok((
+        format!(
+            "copied field {} from reference '{}' into editable source; Ctrl+S saves the change",
+            row.label, reference_name
+        ),
+        new_index,
+    ))
+}
+
 fn arrange_compare_columns(
     owner: &str,
     mut columns: Vec<CompareColumn>,
@@ -1227,6 +1360,15 @@ struct PluginBrowseState {
 }
 
 #[derive(Clone)]
+struct OverrideUndoSnapshot {
+    plugin_name: String,
+    new_plugin_name: String,
+    append_to_base: bool,
+    flags_hex: String,
+    fields: Vec<OverrideFieldState>,
+}
+
+#[derive(Clone)]
 struct OverrideDialog {
     source_plugin_order: usize,
     source_plugin_name: String,
@@ -1250,6 +1392,8 @@ struct OverrideDialog {
     scroll: usize,
     edit_buffer: Option<String>,
     message: String,
+    undo_stack: Vec<OverrideUndoSnapshot>,
+    redo_stack: Vec<OverrideUndoSnapshot>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -4617,7 +4761,8 @@ impl App {
             "    [ITM]/[UDR] mark cleanup candidates; detail pane shows provider chain (last = winner).".to_owned(),
             "    O opens xEdit-style side-by-side columns: REF column 1 is the master, or the selected mod when the master is".to_owned(),
             "    base game (R cycles the reference mod); EDIT* is the source column whose cells Enter/Space edits; differences are amber;".to_owned(),
-            "    Enter on a missing source field copies it from REF/another provider; Delete removes a source field from the override copy;".to_owned(),
+            "    Enter on a missing source field copies it from REF/another provider; C copies the REF value over an existing field;".to_owned(),
+            "    Delete removes a source field from the override copy; Ctrl+Z undoes and Ctrl+Y/Ctrl+Shift+Z redoes dialog edits;".to_owned(),
             "    Ctrl+S saves the override from EDIT* into a new .esp/.esl mod in PATCHES or appends to the active Ctrl+N base".to_owned(),
             "    (base target persists across restarts; T toggles base/new mod; source plugins are never modified).".to_owned(),
             "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
@@ -8735,6 +8880,8 @@ impl App {
             scroll: 0,
             edit_buffer: None,
             message: String::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         });
     }
 
@@ -8754,9 +8901,11 @@ impl App {
                 return;
             };
             let Some(field_index) = row.source_field else {
+                let snapshot = override_snapshot(dialog);
                 let result = add_missing_field_to_source(dialog, row_index);
                 match result {
                     Ok((message, new_index)) => {
+                        push_override_undo(dialog, snapshot);
                         dialog.selected = 2 + new_index;
                         dialog.scroll = dialog.scroll.min(new_index);
                         dialog.message = message;
@@ -8789,6 +8938,7 @@ impl App {
         let Some(buffer) = dialog.edit_buffer.clone() else {
             return;
         };
+        let snapshot = override_snapshot(dialog);
         let mut error = None;
         match dialog.selected {
             0 => {
@@ -8860,6 +9010,8 @@ impl App {
         if let Some(error) = error {
             dialog.message = error;
         } else {
+            sync_source_compare_fields(dialog);
+            push_override_undo(dialog, snapshot);
             dialog.edit_buffer = None;
             dialog.message.clear();
         }
@@ -9056,6 +9208,32 @@ impl App {
                 Key::Character(text) if text.eq_ignore_ascii_case("s") => {
                     self.save_override_dialog();
                 }
+                Key::Character(text) if text.eq_ignore_ascii_case("z") => {
+                    if let Some(dialog) = self.override_dialog.as_mut() {
+                        dialog.edit_buffer = None;
+                        if self.modifiers.shift_key() {
+                            if redo_override(dialog) {
+                                dialog.message = "redo applied".to_owned();
+                            } else {
+                                dialog.message = "nothing to redo".to_owned();
+                            }
+                        } else if undo_override(dialog) {
+                            dialog.message = "undo applied".to_owned();
+                        } else {
+                            dialog.message = "nothing to undo".to_owned();
+                        }
+                    }
+                }
+                Key::Character(text) if text.eq_ignore_ascii_case("y") => {
+                    if let Some(dialog) = self.override_dialog.as_mut() {
+                        dialog.edit_buffer = None;
+                        if redo_override(dialog) {
+                            dialog.message = "redo applied".to_owned();
+                        } else {
+                            dialog.message = "nothing to redo".to_owned();
+                        }
+                    }
+                }
                 Key::Character(text) if text.eq_ignore_ascii_case("q") => self.request_quit(),
                 _ => {}
             }
@@ -9068,6 +9246,7 @@ impl App {
         let mut toggle_target = false;
         let mut cycle_reference = false;
         let mut delete_field = false;
+        let mut copy_reference = false;
         if let Some(dialog) = self.override_dialog.as_mut() {
             let rows = override_row_count(dialog);
             match key {
@@ -9088,6 +9267,9 @@ impl App {
                 }
                 Key::Character(text) if text.eq_ignore_ascii_case("r") => {
                     cycle_reference = true;
+                }
+                Key::Character(text) if text.eq_ignore_ascii_case("c") => {
+                    copy_reference = true;
                 }
                 _ => {}
             }
@@ -9114,8 +9296,10 @@ impl App {
         {
             if dialog.selected >= 2 {
                 let row_index = dialog.selected - 2;
+                let snapshot = override_snapshot(dialog);
                 match delete_override_field(dialog, row_index) {
                     Ok((message, new_index)) => {
+                        push_override_undo(dialog, snapshot);
                         if dialog.field_rows.is_empty() {
                             dialog.selected = 1;
                             dialog.scroll = 0;
@@ -9136,13 +9320,15 @@ impl App {
         } else if toggle_target
             && let Some(dialog) = self.override_dialog.as_mut()
         {
-            if let Some(base) = &dialog.base {
+            if let Some(base_plugin_name) = dialog.base.as_ref().map(|base| base.plugin_name.clone()) {
+                let snapshot = override_snapshot(dialog);
                 dialog.append_to_base = !dialog.append_to_base;
                 dialog.plugin_name = if dialog.append_to_base {
-                    base.plugin_name.clone()
+                    base_plugin_name
                 } else {
                     dialog.new_plugin_name.clone()
                 };
+                push_override_undo(dialog, snapshot);
                 dialog.message.clear();
             } else {
                 dialog.message =
@@ -9195,6 +9381,26 @@ impl App {
                         dialog.columns[reference_col].plugin_name
                     );
                 }
+            }
+        } else if copy_reference
+            && let Some(dialog) = self.override_dialog.as_mut()
+        {
+            if dialog.selected >= 2 {
+                let row_index = dialog.selected - 2;
+                let snapshot = override_snapshot(dialog);
+                match copy_reference_field_to_source(dialog, row_index) {
+                    Ok((message, new_index)) => {
+                        push_override_undo(dialog, snapshot);
+                        let clamped = new_index.min(dialog.field_rows.len().saturating_sub(1));
+                        dialog.selected = 2 + clamped;
+                        dialog.scroll = dialog.scroll.min(clamped);
+                        dialog.message = message;
+                    }
+                    Err(message) => dialog.message = message,
+                }
+            } else {
+                dialog.message =
+                    "select a field row to copy its value from the REF column".to_owned();
             }
         }
     }
@@ -9268,7 +9474,7 @@ impl App {
         );
         ui.text(&title, x + 16.0, y + 10.0, 1.35, [0.96, 0.96, 0.96], screen);
         let hint = ui.fit_text(
-            "UP/DOWN ROW   ENTER EDIT/COPY   DEL REMOVE   R REF   T TARGET   CTRL+S SAVE   ESC CANCEL",
+            "UP/DOWN ROW  ENTER EDIT/COPY  C COPY-REF  DEL REMOVE  R REF  T TARGET  CTRL+Z/Y  CTRL+S  ESC",
             width - 32.0,
             0.86,
         );
@@ -23493,6 +23699,8 @@ mod tests {
             scroll: 0,
             edit_buffer: None,
             message: String::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         };
         let (message, new_index) = add_missing_field_to_source(&mut dialog, 1).unwrap();
         assert!(message.contains("copied missing field"));
@@ -23508,5 +23716,22 @@ mod tests {
         assert_eq!(dialog.fields.len(), 1);
         assert_eq!(dialog.columns[1].fields.len(), 1);
         assert_eq!(dialog.field_rows[1].source_field, None);
+
+        let (copy_message, copied_index) = copy_reference_field_to_source(&mut dialog, 1).unwrap();
+        assert!(copy_message.contains("copied field"));
+        assert_eq!(copied_index, 1);
+        assert_eq!(dialog.fields.len(), 2);
+        assert_eq!(dialog.fields[1].signature, "DATA");
+        assert_eq!(dialog.fields[1].data, b"\0");
+        assert!(dialog.fields[1].added);
+
+        let snapshot = override_snapshot(&dialog);
+        dialog.fields[0].data = b"Edited Settlement\0".to_vec();
+        dialog.undo_stack.push(snapshot);
+        dialog.redo_stack.clear();
+        assert!(undo_override(&mut dialog));
+        assert_eq!(dialog.fields[0].data, b"MySettlement\0");
+        assert!(redo_override(&mut dialog));
+        assert_eq!(dialog.fields[0].data, b"Edited Settlement\0");
     }
 }
