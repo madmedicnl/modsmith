@@ -4154,10 +4154,11 @@ impl App {
             "    Settings row 'Plugins: sort with LOOT masterlist' toggles LOOT sorting during Sync Plugins (on by default).".to_owned(),
             "  Records tab (Fallout 4): read-only plugin load order + record conflict browser; F5 refreshes, wheel/click scrolls,".to_owned(),
             "    click a plugin to filter, Ctrl+F or / searches FormID/EDID/FULL/signature/plugin, Up/Down/PageUp/PageDown selects;".to_owned(),
-            "    click a provider row or [ / ] selects the source provider; [ITM] marks identical-to-master records.".to_owned(),
+            "    click a provider row or [ / ] selects the source provider; [ITM]/[UDR] mark cleanup candidates.".to_owned(),
             "    detail pane shows provider chain (last = winner) and selected provider subrecords; O or CREATE OVERRIDE copies the".to_owned(),
             "    selected provider into a new .esp/.esl mod in category PATCHES with safe field/flags edits (source plugins untouched).".to_owned(),
-            "    C writes a cleaned copy of a mod plugin with ITM records removed (empty groups pruned; source untouched).".to_owned(),
+            "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
+            "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
             "    right-click > Open Nexus page opens the mod page in the browser for instructions (no API key needed).".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
@@ -7170,13 +7171,18 @@ impl App {
                     "mod"
                 };
                 let label = format!(
-                    "#{:03} {} [{}] {}{}{}",
+                    "#{:03} {} [{}] {}{}{}{}",
                     plugin.order + 1,
                     plugin.name,
                     marker,
                     plugin.record_count,
                     if plugin.itm_count > 0 {
                         format!(" itm:{}", plugin.itm_count)
+                    } else {
+                        String::new()
+                    },
+                    if plugin.udr_count > 0 {
+                        format!(" udr:{}", plugin.udr_count)
                     } else {
                         String::new()
                     },
@@ -7277,11 +7283,13 @@ impl App {
             let label_text = conflict.editor_id.as_deref().or(conflict.full_name.as_deref()).unwrap_or("");
             let winner_provider = conflict.providers.last();
             let winner = winner_provider.map(|provider| provider.plugin_name.as_str()).unwrap_or("?");
-            let itm_marker = if winner_provider.is_some_and(|provider| provider.itm) {
-                " [ITM]"
-            } else {
-                ""
-            };
+            let mut markers = String::new();
+            if winner_provider.is_some_and(|provider| provider.itm) {
+                markers.push_str(" [ITM]");
+            }
+            if winner_provider.is_some_and(|provider| provider.udr) {
+                markers.push_str(" [UDR]");
+            }
             let line = format!(
                 "{} {} {}  [{}]  -> {}{}",
                 conflict.signature,
@@ -7289,7 +7297,7 @@ impl App {
                 label_text,
                 conflict.providers.len(),
                 winner,
-                itm_marker
+                markers
             );
             let line = ui.fit_text(&line, list_w - 8.0, 0.86);
             ui.text(&line, list_x + 2.0, row_y + 3.0, 0.86, if selected { [1.0, 0.95, 0.78] } else { [0.84, 0.88, 0.93] }, screen);
@@ -7325,14 +7333,15 @@ impl App {
             .enumerate()
             .map(|(provider_index, provider)| {
                 format!(
-                    "{} {}. #{} {} (raw {:08X}){}{}",
+                    "{} {}. #{} {} (raw {:08X}){}{}{}",
                     if provider_index == selected_provider_index { ">" } else { " " },
                     provider_index + 1,
                     provider.plugin_order + 1,
                     provider.plugin_name,
                     provider.raw_form_id,
                     if provider_index + 1 == conflict.providers.len() { " [WINNER]" } else { "" },
-                    if provider.itm { " [ITM]" } else { "" }
+                    if provider.itm { " [ITM]" } else { "" },
+                    if provider.udr { " [UDR]" } else { "" }
                 )
             })
             .collect();
@@ -7372,26 +7381,49 @@ impl App {
                 screen,
             );
             detail_y += 18.0;
-            if let Some(provider) = selected_provider
-                && provider.itm
-            {
-                let plugin_itm = index
+            if let Some(provider) = selected_provider {
+                let plugin_clean = index
                     .plugins
                     .iter()
                     .find(|plugin| plugin.order == provider.plugin_order)
-                    .map(|plugin| plugin.itm_count)
-                    .unwrap_or(0);
-                ui.text(
-                    &format!(
-                        "ITM: identical to owner/master (no effect) - press C to clean {plugin_itm} ITM(s) in this plugin"
-                    ),
-                    detail_x,
-                    detail_y,
-                    0.88,
-                    [1.0, 0.74, 0.40],
-                    screen,
-                );
-                detail_y += 18.0;
+                    .map(|plugin| (plugin.itm_count, plugin.udr_count))
+                    .unwrap_or((0, 0));
+                if provider.itm {
+                    ui.text(
+                        "ITM: identical to owner/master (no effect)",
+                        detail_x,
+                        detail_y,
+                        0.88,
+                        [1.0, 0.74, 0.40],
+                        screen,
+                    );
+                    detail_y += 18.0;
+                }
+                if provider.udr {
+                    ui.text(
+                        "UDR: deleted reference record (Deleted flag 0x20)",
+                        detail_x,
+                        detail_y,
+                        0.88,
+                        [1.0, 0.62, 0.44],
+                        screen,
+                    );
+                    detail_y += 18.0;
+                }
+                if plugin_clean.0 > 0 || plugin_clean.1 > 0 {
+                    ui.text(
+                        &format!(
+                            "Press C to clean '{}': remove {} ITM, fix {} UDR (new PATCHES mod)",
+                            provider.plugin_name, plugin_clean.0, plugin_clean.1
+                        ),
+                        detail_x,
+                        detail_y,
+                        0.88,
+                        [0.72, 0.90, 1.0],
+                        screen,
+                    );
+                    detail_y += 18.0;
+                }
             }
             let start_field = self.records_detail_scroll.min(detail.fields.len());
             let max_lines = ((height - detail_y - 20.0) / 18.0).floor().max(0.0) as usize;
@@ -7462,16 +7494,23 @@ impl App {
             );
             return;
         }
-        let offsets: std::collections::HashSet<u64> = index
+        let itm_offsets: std::collections::HashSet<u64> = index
             .conflicts
             .iter()
             .flat_map(|conflict| conflict.providers.iter())
             .filter(|provider| provider.plugin_order == plugin.order && provider.itm)
             .map(|provider| provider.offset)
             .collect();
-        if offsets.is_empty() {
+        let udr_offsets: std::collections::HashSet<u64> = index
+            .udr_offsets
+            .get(&plugin.order)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        if itm_offsets.is_empty() && udr_offsets.is_empty() {
             self.records_status = format!(
-                "no ITM records found for '{}'; nothing to clean",
+                "no ITM or UDR records found for '{}'; nothing to clean",
                 plugin.name
             );
             return;
@@ -7491,8 +7530,13 @@ impl App {
         let result = (|| -> Result<String, String> {
             std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
             let cleaned_plugin = temp_dir.join(&plugin_name);
-            let report = records::clean_plugin_itm(&source_path, &cleaned_plugin, &offsets)
-                .map_err(|error| error.to_string())?;
+            let report = records::clean_plugin_records(
+                &source_path,
+                &cleaned_plugin,
+                &itm_offsets,
+                &udr_offsets,
+            )
+            .map_err(|error| error.to_string())?;
             let zip_path = temp_dir.join("cleaned.zip");
             let file = std::fs::File::create(&zip_path).map_err(|error| error.to_string())?;
             let mut writer = zip::ZipWriter::new(file);
@@ -7520,10 +7564,11 @@ impl App {
                 enabled_note = format!(", enabled last in '{profile_name}'");
             }
             Ok(format!(
-                "created cleaned mod {} '{}': removed {} ITM record(s) ({} byte(s) saved, {} group(s) pruned) from '{}'{}; run Deploy + Sync Plugins, then F5",
+                "created cleaned mod {} '{}': removed {} ITM record(s), fixed {} UDR reference(s) ({} byte(s) saved, {} group(s) pruned) from '{}'{}; run Deploy + Sync Plugins, then F5",
                 record.id,
                 record.name,
                 report.removed_records,
+                report.udr_fixed,
                 report.bytes_before.saturating_sub(report.bytes_after),
                 report.removed_groups,
                 plugin_name,

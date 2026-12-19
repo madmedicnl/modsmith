@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,15 @@ use crate::plugins::{self, PluginsSyncOptions};
 use crate::store::Store;
 
 const RECORD_FLAG_COMPRESSED: u32 = 0x0004_0000;
+const RECORD_FLAG_DELETED: u32 = 0x0000_0020;
+const RECORD_FLAG_INITIALLY_DISABLED: u32 = 0x0000_0800;
+
+fn is_reference_signature(sig: &[u8; 4]) -> bool {
+    matches!(
+        sig,
+        b"REFR" | b"ACHR" | b"ACRE" | b"PHZD" | b"PGRE" | b"PMIS"
+    )
+}
 const BASE_GAME_PLUGINS: [&str; 8] = [
     "Fallout4.esm",
     "DLCRobot.esm",
@@ -37,6 +46,9 @@ pub struct PluginFileInfo {
     /// Number of providers in this plugin flagged as identical-to-master.
     #[serde(default)]
     pub itm_count: usize,
+    /// Number of deleted reference records (UDR candidates) in this plugin.
+    #[serde(default)]
+    pub udr_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +67,9 @@ pub struct RecordProvider {
     /// provider of this record (an ITM / no-op override).
     #[serde(default)]
     pub itm: bool,
+    /// Deleted reference record (Deleted flag 0x20 on a reference signature).
+    #[serde(default)]
+    pub udr: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +131,9 @@ pub struct RecordsIndex {
     /// Total record headers scanned across active plugins.
     pub scanned_records: usize,
     pub warnings: Vec<String>,
+    /// File offsets of deleted reference records (UDR) per plugin order.
+    #[serde(default)]
+    pub udr_offsets: BTreeMap<usize, Vec<u64>>,
 }
 
 struct HeaderInfo {
@@ -511,6 +529,7 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
             size_bytes: *size,
             base_game,
             itm_count: 0,
+            udr_count: 0,
         });
     }
     // Scan mod plugins first to collect every record they touch, then scan the
@@ -550,6 +569,7 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
         plugin_infos[info_index].masters = header.masters.clone();
         let records_before = accum.len();
         let mut record_count = 0usize;
+        let mut udr_offsets_plugin: Vec<u64> = Vec::new();
         let mut on_record = |sig: &[u8; 4],
                              raw_form_id: u32,
                              flags: u32,
@@ -557,6 +577,9 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
                              data_size: u32,
                              data: &[u8]| {
                 record_count += 1;
+                if is_reference_signature(sig) && flags & RECORD_FLAG_DELETED != 0 {
+                    udr_offsets_plugin.push(offset as u64);
+                }
                 let key = normalized_record_key(
                     &mut owners,
                     &name,
@@ -613,6 +636,10 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
             }
         }
         plugin_infos[info_index].record_count = record_count;
+        plugin_infos[info_index].udr_count = udr_offsets_plugin.len();
+        if !udr_offsets_plugin.is_empty() {
+            index.udr_offsets.insert(*order, udr_offsets_plugin);
+        }
         index.scanned_records += record_count;
         let _ = records_before;
     }
@@ -653,6 +680,8 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
                 let itm = index != master_index
                     && Some(provider.signature) == master_signature
                     && Some(provider.content_hash) == master_hash;
+                let udr = is_reference_signature(&provider.signature)
+                    && provider.flags & RECORD_FLAG_DELETED != 0;
                 RecordProvider {
                     plugin_order: provider.plugin_order,
                     plugin_name: provider.plugin_name.clone(),
@@ -665,6 +694,7 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
                     editor_id: provider.editor_id.clone(),
                     full_name: provider.full_name.clone(),
                     itm,
+                    udr,
                 }
             })
             .collect();
@@ -812,19 +842,25 @@ pub struct CleanItmReport {
     pub removed_records: usize,
     pub removed_groups: usize,
     pub remaining_records: usize,
+    /// Deleted references converted to initially-disabled non-deleted refs.
+    #[serde(default)]
+    pub udr_fixed: usize,
 }
 
 struct CleanStats {
     removed_records: usize,
     removed_groups: usize,
     remaining_records: usize,
+    udr_fixed: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_clean_range(
     bytes: &[u8],
     start: usize,
     end: usize,
     remove_offsets: &HashSet<u64>,
+    udr_offsets: &HashSet<u64>,
     stats: &mut CleanStats,
     out: &mut Vec<u8>,
 ) -> Result<()> {
@@ -847,6 +883,7 @@ fn rewrite_clean_range(
                 pos + 24,
                 pos + group_size,
                 remove_offsets,
+                udr_offsets,
                 stats,
                 &mut children,
             )?;
@@ -876,6 +913,15 @@ fn rewrite_clean_range(
         }
         if remove_offsets.contains(&(pos as u64)) {
             stats.removed_records += 1;
+        } else if udr_offsets.contains(&(pos as u64)) {
+            let old_flags = u32_at(bytes, pos + 8).unwrap_or(0);
+            let new_flags =
+                (old_flags & !RECORD_FLAG_DELETED) | RECORD_FLAG_INITIALLY_DISABLED;
+            out.extend_from_slice(&bytes[pos..pos + 8]);
+            out.extend_from_slice(&new_flags.to_le_bytes());
+            out.extend_from_slice(&bytes[pos + 12..next]);
+            stats.udr_fixed += 1;
+            stats.remaining_records += 1;
         } else {
             out.extend_from_slice(&bytes[pos..next]);
             stats.remaining_records += 1;
@@ -885,14 +931,17 @@ fn rewrite_clean_range(
     Ok(())
 }
 
-/// Copy a plugin while removing records at `remove_offsets` (file offsets
-/// reported by [`index_profile_plugins`]) and pruning groups that become empty.
-/// The TES4 header, masters, flags and all kept records remain byte-identical;
-/// the HEDR record counter is reduced by the removed record count.
-pub fn clean_plugin_itm(
+/// Copy a plugin while applying cleanups at original file offsets:
+/// records in `remove_offsets` (ITM) are dropped, records in `udr_offsets`
+/// (deleted references) have the Deleted flag cleared and Initially Disabled
+/// set, and groups that become empty are pruned. Kept record bytes remain
+/// byte-identical except for the UDR flag word; HEDR's record counter is
+/// reduced by removed ITM records.
+pub fn clean_plugin_records(
     source_path: &Path,
     output_path: &Path,
     remove_offsets: &HashSet<u64>,
+    udr_offsets: &HashSet<u64>,
 ) -> Result<CleanItmReport> {
     let bytes = std::fs::read(source_path)?;
     let header = parse_header(&bytes)?;
@@ -900,6 +949,7 @@ pub fn clean_plugin_itm(
         removed_records: 0,
         removed_groups: 0,
         remaining_records: 0,
+        udr_fixed: 0,
     };
     let mut content = Vec::new();
     rewrite_clean_range(
@@ -907,6 +957,7 @@ pub fn clean_plugin_itm(
         header.data_end,
         bytes.len(),
         remove_offsets,
+        udr_offsets,
         &mut stats,
         &mut content,
     )?;
@@ -948,7 +999,23 @@ pub fn clean_plugin_itm(
         removed_records: stats.removed_records,
         removed_groups: stats.removed_groups,
         remaining_records: stats.remaining_records,
+        udr_fixed: stats.udr_fixed,
     })
+}
+
+/// Remove ITM records only (kept for API compatibility); see
+/// [`clean_plugin_records`] for ITM + UDR cleaning.
+pub fn clean_plugin_itm(
+    source_path: &Path,
+    output_path: &Path,
+    remove_offsets: &HashSet<u64>,
+) -> Result<CleanItmReport> {
+    clean_plugin_records(
+        source_path,
+        output_path,
+        remove_offsets,
+        &HashSet::new(),
+    )
 }
 
 #[cfg(test)]
@@ -1071,6 +1138,53 @@ mod tests {
                               _data: &[u8]| { found.push((*sig, form_id)); };
         scan_records(&cleaned, cleaned_header.data_end, cleaned.len(), &mut on_cleaned).unwrap();
         assert_eq!(found, vec![(*b"ARMO", 0x00222222)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleans_udr_deleted_reference_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "modsmith-clean-udr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("UdrSource.esp");
+        let mut bytes = build_plugin_in_groups(
+            &["Fallout4.esm"],
+            &[(
+                b"REFR",
+                vec![(b"REFR", 0x0012_3456, Some("DeletedRef"), None)],
+            )],
+        );
+        let header = parse_header(&bytes).unwrap();
+        let mut offsets = Vec::new();
+        let mut on_record = |_sig: &[u8; 4],
+                             _form_id: u32,
+                             _flags: u32,
+                             offset: usize,
+                             _data_size: u32,
+                             _data: &[u8]| {
+            offsets.push(offset as u64);
+        };
+        scan_records(&bytes, header.data_end, bytes.len(), &mut on_record).unwrap();
+        let record_offset = offsets[0] as usize;
+        bytes[record_offset + 8..record_offset + 12].copy_from_slice(&0x20u32.to_le_bytes());
+        std::fs::write(&source, &bytes).unwrap();
+        let out = dir.join("UdrCleaned.esp");
+        let udr: HashSet<u64> = [record_offset as u64].into_iter().collect();
+        let report =
+            clean_plugin_records(&source, &out, &HashSet::new(), &udr).unwrap();
+        assert_eq!(report.removed_records, 0);
+        assert_eq!(report.udr_fixed, 1);
+        let written =
+            read_raw_record(&out, record_offset as u64).unwrap();
+        assert_eq!(written.flags & RECORD_FLAG_DELETED, 0);
+        assert_ne!(written.flags & RECORD_FLAG_INITIALLY_DISABLED, 0);
+        assert!(written.fields.iter().any(|field| field.signature == "EDID"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
