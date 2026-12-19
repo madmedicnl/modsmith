@@ -560,6 +560,7 @@ enum PromptAction {
     SetCp2077GamePath,
     SetStarfieldGamePath,
     NewCategory,
+    RenameMod,
 }
 
 struct Prompt {
@@ -651,6 +652,22 @@ struct BatchDialog {
     profile: String,
     conflict: usize,
     message: String,
+    busy: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BatchUiProgress {
+    completed: usize,
+    total: usize,
+    current_set: Option<String>,
+    built: usize,
+    skipped: usize,
+    failed: usize,
+}
+
+struct BatchUiOutcome {
+    message: String,
+    installed_mod: bool,
 }
 
 const BATCH_FIELD_COUNT: usize = 10;
@@ -3437,6 +3454,8 @@ struct App {
     controls_scroll: usize,
     build_dialog: Option<BuildDialog>,
     batch_dialog: Option<BatchDialog>,
+    batch_progress: std::sync::Arc<Mutex<BatchUiProgress>>,
+    batch_result: std::sync::Arc<Mutex<Option<Result<BatchUiOutcome, String>>>>,
     convert_dialog: Option<ConvertDialog>,
     material_dialog: Option<MaterialSwapDialog>,
     material_preview_revision: u64,
@@ -3448,6 +3467,7 @@ struct App {
     selected_profile: usize,
     selected_mod: Option<String>,
     new_category_for_mod: Option<String>,
+    rename_mod_for: Option<String>,
     mod_scroll: usize,
     mods_status: String,
     mod_search: String,
@@ -3493,6 +3513,8 @@ struct App {
     nexus_dialog: Option<NexusDownloadDialog>,
     nexus_busy: bool,
     nexus_result: std::sync::Arc<Mutex<Option<Result<NexusUiResult, String>>>>,
+    mod_update_busy: bool,
+    mod_update_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
 }
 
 impl App {
@@ -3959,8 +3981,8 @@ impl App {
             "    Ctrl+F searches mods (name/id/category); type filters live, Enter selects first match, Esc clears;".to_owned(),
             "    click the [x] checkbox to enable/disable; drag an enabled mod row up/down within its category to".to_owned(),
             "    reorder load order (green drop line, Esc cancels); drag near the top/bottom of the window auto-scrolls the list;".to_owned(),
-            "    right-click a mod > Set category... > + New category... adds a custom category; hovering the".to_owned(),
-            "    mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
+            "    right-click a mod > Rename mod... edits its display title; right-click > Set category... > + New category... adds".to_owned(),
+            "    a custom category; hovering the mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
             "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus / Materials / Export / Import; (Export = ModSmith archive for Steam Deck; Import also accepts mo2:<instance>::<profile> and vortex:<state.json>::<profile>)".to_owned(),
             "    Add Mod on an ambiguous archive opens Select Data folder (multiple candidate roots; Up/Down, Enter installs, Esc cancels);".to_owned(),
             "    CLI: mods roots <archive> lists candidates, mods add <archive> --data-root \"<path>\" picks one.".to_owned(),
@@ -3969,7 +3991,9 @@ impl App {
             "      Check (dry-run) inspects collection without downloading; click a download to select,".to_owned(),
             "      Import selected / Delete selected (confirm), Refresh, Tools... (collection tools), wheel scrolls, Esc closes.".to_owned(),
             "    Nexus...: paste nxm:// link or Nexus mod URL; Enter/Fetch lists files, Download installs/enables in profile;".to_owned(),
-            "    Right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
+            "    right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
+            "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
+            "    right-click > Open Nexus page opens the mod page in the browser for instructions (no API key needed).".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
             "  Sidebar pin: click 'P' in the top-right corner of the sidebar to pin/unpin it;".to_owned(),
             "    unpinned collapses to a thin left bar — hover the left edge to peek (default pinned).".to_owned(),
@@ -4428,13 +4452,23 @@ impl App {
             profile: String::new(),
             conflict: 0,
             message: String::new(),
+            busy: false,
         });
+        if let Ok(mut progress) = self.batch_progress.lock() {
+            *progress = BatchUiProgress::default();
+        }
+        if let Ok(mut result) = self.batch_result.lock() {
+            *result = None;
+        }
     }
 
     fn execute_batch_dialog(&mut self) {
         let Some(dialog) = self.batch_dialog.clone() else {
             return;
         };
+        if dialog.busy {
+            return;
+        }
         let preset_input = dialog.preset.trim().to_owned();
         let filter = dialog.filter.trim().to_owned();
         let mod_name = dialog.mod_name.trim().to_owned();
@@ -4447,11 +4481,10 @@ impl App {
         };
         let first_person_raw = dialog.first_person_raw;
         let profile_name = dialog.profile.trim().to_owned();
-        let policy = BATCH_CONFLICT_POLICIES[dialog.conflict.min(3)];
+        let policy = BATCH_CONFLICT_POLICIES[dialog.conflict.min(3)].to_owned();
         if mod_name.is_empty() && output_raw.is_empty() {
             if let Some(dialog) = self.batch_dialog.as_mut() {
-                dialog.message =
-                    "provide a mod name and/or an output directory".to_owned();
+                dialog.message = "provide a mod name and/or an output directory".to_owned();
             }
             return;
         }
@@ -4470,7 +4503,7 @@ impl App {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ));
-        let result = (|| -> Result<(String, bool), String> {
+        let setup = (|| -> Result<(Vec<PathBuf>, Option<String>, String, PathBuf), String> {
             std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
             let mut preset_files = Vec::new();
             let mut preset_name: Option<String> = None;
@@ -4499,17 +4532,12 @@ impl App {
                             values,
                         };
                         let preset_path = temp_dir.join("batch-current-sliders.xml");
-                        slider::write_presets_file(
-                            &preset_path,
-                            std::slice::from_ref(&current),
-                        )
-                        .map_err(|error| error.to_string())?;
+                        slider::write_presets_file(&preset_path, std::slice::from_ref(&current))
+                            .map_err(|error| error.to_string())?;
                         preset_files.push(preset_path);
                         preset_name = Some(current.name.clone());
-                        preset_label = format!(
-                            "current Studio sliders ({} value(s))",
-                            current.values.len()
-                        );
+                        preset_label =
+                            format!("current Studio sliders ({} value(s))", current.values.len());
                     }
                 }
             } else {
@@ -4536,117 +4564,184 @@ impl App {
                 expand_path(&output_raw)
             };
             std::fs::create_dir_all(&build_root).map_err(|error| error.to_string())?;
-            let report = modsmith_studio::batch::batch_build(
-                &self.project_dir,
-                preset_name.as_deref(),
-                &preset_files,
-                &[],
-                (!filter.is_empty()).then_some(filter.as_str()),
-                &[],
-                &[],
-                policy,
-                &build_root,
-                first_person_source.as_deref(),
-                first_person_raw,
-            )
-            .map_err(|error| error.to_string())?;
-            if report.files.is_empty() {
-                return Err(format!(
-                    "batch built 0/{} set(s): {} skipped, {} failed, {} conflict group(s); try conflict policy 'first'/'last' or set filter",
-                    report.selected,
-                    report.skipped,
-                    report.failed,
-                    report.conflicts.len()
-                ));
-            }
-            let mut installed_note = String::new();
-            let mut installed_mod = false;
-            if !mod_name.is_empty() {
-                let zip_path = temp_dir.join("batch.zip");
-                let file = std::fs::File::create(&zip_path).map_err(|error| error.to_string())?;
-                let mut writer = zip::ZipWriter::new(file);
-                let options = zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated);
-                for rel in &report.files {
-                    writer
-                        .start_file(format!("Data/{rel}"), options)
-                        .map_err(|error| error.to_string())?;
-                    let source_path = build_root.join(rel);
-                    let mut source =
-                        std::fs::File::open(&source_path).map_err(|error| error.to_string())?;
-                    std::io::copy(&mut source, &mut writer).map_err(|error| error.to_string())?;
-                }
-                writer.finish().map_err(|error| error.to_string())?;
-                let store = Store::open_default().map_err(|error| error.to_string())?;
-                let outcome = store
-                    .add_archive(&zip_path, Some(&mod_name))
-                    .map_err(|error| error.to_string())?;
-                let record = store
-                    .set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))
-                    .map_err(|error| error.to_string())?;
-                if !profile_name.is_empty() {
-                    let profile = store
-                        .load_profile(&profile_name)
-                        .map_err(|error| error.to_string())?;
-                    if !matches!(profile.game.as_str(), "fo4" | "cp2077") {
-                        return Err(format!(
-                            "profile '{}' has unsupported game '{}' for batch build",
-                            profile_name, profile.game
-                        ));
-                    }
-                    store
-                        .enable_mod(&profile_name, &record.id)
-                        .map_err(|error| error.to_string())?;
-                    installed_note = format!(
-                        ", installed mod {} '{}' ({} file(s)), enabled in '{}'",
-                        record.id,
-                        record.name,
-                        record.files.len(),
-                        profile_name
-                    );
-                } else {
-                    installed_note = format!(
-                        ", installed mod {} '{}' ({} file(s))",
-                        record.id,
-                        record.name,
-                        record.files.len()
-                    );
-                }
-                installed_mod = true;
-            }
-            let output_note = if output_raw.is_empty() {
-                String::new()
-            } else {
-                format!(", output {}", build_root.display())
-            };
-            Ok((
-                format!(
-                    "batch built {}/{} set(s) with {}: {} file(s), {} skipped, {} failed, {} conflict group(s){}{}",
-                    report.built,
-                    report.selected,
-                    preset_label,
-                    report.files.len(),
-                    report.skipped,
-                    report.failed,
-                    report.conflicts.len(),
-                    installed_note,
-                    output_note
-                ),
-                installed_mod,
-            ))
+            Ok((preset_files, preset_name, preset_label, build_root))
         })();
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        match result {
-            Ok((message, installed_mod)) => {
-                self.batch_dialog = None;
-                if installed_mod {
-                    self.refresh_mods();
-                }
-                self.status = message;
-            }
+        let (preset_files, preset_name, preset_label, build_root) = match setup {
+            Ok(setup) => setup,
             Err(error) => {
+                let _ = std::fs::remove_dir_all(&temp_dir);
                 if let Some(dialog) = self.batch_dialog.as_mut() {
                     dialog.message = error;
+                }
+                return;
+            }
+        };
+        if let Some(dialog) = self.batch_dialog.as_mut() {
+            dialog.busy = true;
+            dialog.message.clear();
+        }
+        self.status = "batch build running...".to_owned();
+        if let Ok(mut progress) = self.batch_progress.lock() {
+            *progress = BatchUiProgress {
+                current_set: Some("project sets preparing...".to_owned()),
+                ..BatchUiProgress::default()
+            };
+        }
+        if let Ok(mut result) = self.batch_result.lock() {
+            *result = None;
+        }
+        let progress_slot = self.batch_progress.clone();
+        let result_slot = self.batch_result.clone();
+        let project_dir = self.project_dir.clone();
+        let filter_value = (!filter.is_empty()).then_some(filter.clone());
+        let output_raw_note = output_raw.clone();
+        std::thread::spawn(move || {
+            let outcome = (|| -> Result<BatchUiOutcome, String> {
+                let report = modsmith_studio::batch::batch_build_with_progress(
+                    &project_dir,
+                    preset_name.as_deref(),
+                    &preset_files,
+                    &[],
+                    filter_value.as_deref(),
+                    &[],
+                    &[],
+                    &policy,
+                    &build_root,
+                    first_person_source.as_deref(),
+                    first_person_raw,
+                    |progress| {
+                        if let Ok(mut state) = progress_slot.lock() {
+                            *state = BatchUiProgress {
+                                completed: progress.completed,
+                                total: progress.total,
+                                current_set: progress.current_set,
+                                built: progress.built,
+                                skipped: progress.skipped,
+                                failed: progress.failed,
+                            };
+                        }
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+                if report.files.is_empty() {
+                    return Err(format!(
+                        "batch built 0/{} set(s): {} skipped, {} failed, {} conflict group(s); try conflict policy 'first'/'last' or set filter",
+                        report.selected,
+                        report.skipped,
+                        report.failed,
+                        report.conflicts.len()
+                    ));
+                }
+                let mut installed_note = String::new();
+                let mut installed_mod = false;
+                if !mod_name.is_empty() {
+                    if let Ok(mut state) = progress_slot.lock() {
+                        state.completed = state.total;
+                        state.current_set = Some("packaging and adding mod to store...".to_owned());
+                    }
+                    let zip_path = temp_dir.join("batch.zip");
+                    let file =
+                        std::fs::File::create(&zip_path).map_err(|error| error.to_string())?;
+                    let mut writer = zip::ZipWriter::new(file);
+                    let options = zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated);
+                    for rel in &report.files {
+                        writer
+                            .start_file(format!("Data/{rel}"), options)
+                            .map_err(|error| error.to_string())?;
+                        let source_path = build_root.join(rel);
+                        let mut source =
+                            std::fs::File::open(&source_path).map_err(|error| error.to_string())?;
+                        std::io::copy(&mut source, &mut writer)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    writer.finish().map_err(|error| error.to_string())?;
+                    let store = Store::open_default().map_err(|error| error.to_string())?;
+                    let outcome = store
+                        .add_archive(&zip_path, Some(&mod_name))
+                        .map_err(|error| error.to_string())?;
+                    let record = store
+                        .set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))
+                        .map_err(|error| error.to_string())?;
+                    if !profile_name.is_empty() {
+                        let profile = store
+                            .load_profile(&profile_name)
+                            .map_err(|error| error.to_string())?;
+                        if !matches!(profile.game.as_str(), "fo4" | "cp2077") {
+                            return Err(format!(
+                                "profile '{}' has unsupported game '{}' for batch build",
+                                profile_name, profile.game
+                            ));
+                        }
+                        store
+                            .enable_mod_last(&profile_name, &record.id)
+                            .map_err(|error| error.to_string())?;
+                        installed_note = format!(
+                            ", installed mod {} '{}' ({} file(s)), enabled last in OUTFITS & APPEARANCE of '{}'",
+                            record.id,
+                            record.name,
+                            record.files.len(),
+                            profile_name
+                        );
+                    } else {
+                        installed_note = format!(
+                            ", installed mod {} '{}' ({} file(s))",
+                            record.id,
+                            record.name,
+                            record.files.len()
+                        );
+                    }
+                    installed_mod = true;
+                }
+                let output_note = if output_raw_note.is_empty() {
+                    String::new()
+                } else {
+                    format!(", output {}", build_root.display())
+                };
+                Ok(BatchUiOutcome {
+                    message: format!(
+                        "batch built {}/{} set(s) with {}: {} file(s), {} skipped, {} failed, {} conflict group(s){}{}",
+                        report.built,
+                        report.selected,
+                        preset_label,
+                        report.files.len(),
+                        report.skipped,
+                        report.failed,
+                        report.conflicts.len(),
+                        installed_note,
+                        output_note
+                    ),
+                    installed_mod,
+                })
+            })();
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            if let Ok(mut slot) = result_slot.lock() {
+                *slot = Some(outcome);
+            }
+        });
+    }
+
+    fn poll_batch_result(&mut self) {
+        let result = self
+            .batch_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(result) = result {
+            match result {
+                Ok(outcome) => {
+                    self.batch_dialog = None;
+                    if outcome.installed_mod {
+                        self.refresh_mods();
+                    }
+                    self.status = outcome.message;
+                }
+                Err(error) => {
+                    if let Some(dialog) = self.batch_dialog.as_mut() {
+                        dialog.busy = false;
+                        dialog.message = error;
+                    }
+                    self.status = "batch build failed".to_owned();
                 }
             }
         }
@@ -4659,6 +4754,13 @@ impl App {
         state_width: f32,
         state_height: f32,
     ) {
+        if self
+            .batch_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.busy)
+        {
+            return;
+        }
         let width = (state_width - 80.0)
             .clamp(440.0, 800.0)
             .min((state_width - 12.0).max(300.0));
@@ -4703,7 +4805,7 @@ impl App {
                 .map(|profile| profile.game.as_str())
                 .unwrap_or("?");
             let message = format!(
-                "Material Swap is alleen beschikbaar voor Fallout 4-profielen (geselecteerd profiel is '{game}')"
+                "Material Swap is only available for Fallout 4 profiles (selected profile is '{game}')"
             );
             if self.workspace == Workspace::Mods {
                 self.mods_status = message.clone();
@@ -5976,7 +6078,7 @@ impl App {
     fn mod_context_main_origin(&self, state_width: f32, state_height: f32) -> Option<(f32, f32)> {
         let context = self.mod_context.as_ref()?;
         let x = context.x.clamp(4.0, (state_width - MOD_CONTEXT_W - 4.0).max(4.0));
-        let height = 7.0 * MOD_CONTEXT_ITEM_H + 8.0;
+        let height = 10.0 * MOD_CONTEXT_ITEM_H + 8.0;
         let y = context.y.clamp(4.0, (state_height - height - 4.0).max(4.0));
         Some((x, y))
     }
@@ -6042,6 +6144,24 @@ impl App {
         };
     }
 
+    fn rename_mod_from_prompt(&mut self, name: &str) {
+        let Some(mod_id) = self.rename_mod_for.take() else {
+            return;
+        };
+        let result = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let record = store
+                .rename_mod(&mod_id, name)
+                .map_err(|error| error.to_string())?;
+            Ok(format!("renamed mod {} to '{}'", record.id, record.name))
+        })();
+        self.refresh_mods();
+        self.mods_status = match result {
+            Ok(message) => message,
+            Err(error) => format!("rename mod failed: {error}"),
+        };
+    }
+
     fn set_mod_category_from_menu(&mut self, mod_id: &str, category: Option<&str>) {
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
@@ -6065,32 +6185,60 @@ impl App {
         let mod_id = context.mod_id.clone();
         let submenu = context.category_submenu;
         if let Some((mx, my)) = self.mod_context_main_origin(state_width, state_height) {
-            let height = 7.0 * MOD_CONTEXT_ITEM_H + 8.0;
+            let height = 10.0 * MOD_CONTEXT_ITEM_H + 8.0;
             if x >= mx && x <= mx + MOD_CONTEXT_W && y >= my && y <= my + height {
                 let row = ((y - my - 4.0) / MOD_CONTEXT_ITEM_H).floor() as isize;
                 match row {
                     1 => {
                         self.mod_context = None;
-                        self.toggle_mod(&mod_id);
+                        let current = self
+                            .mods
+                            .iter()
+                            .find(|record| record.id == mod_id)
+                            .map(|record| record.name.clone())
+                            .unwrap_or_default();
+                        self.rename_mod_for = Some(mod_id);
+                        self.prompt = Some(Prompt {
+                            title: "Rename mod".to_owned(),
+                            hint: "Display title in the mod list; Enter saves the new name"
+                                .to_owned(),
+                            value: current,
+                            action: PromptAction::RenameMod,
+                            secret: false,
+                        });
+                        self.mods_status =
+                            "rename mod: type a recognizable title and press Enter".to_owned();
                     }
                     2 => {
+                        self.mod_context = None;
+                        self.toggle_mod(&mod_id);
+                    }
+                    3 => {
                         if let Some(context) = &mut self.mod_context {
                             context.category_submenu = true;
                         }
                     }
-                    3 => {
+                    4 => {
                         self.mod_context = None;
                         self.move_mod_in_display_order(&mod_id, -1);
                     }
-                    4 => {
+                    5 => {
                         self.mod_context = None;
                         self.move_mod_in_display_order(&mod_id, 1);
                     }
-                    5 => {
+                    6 => {
                         self.mod_context = None;
                         self.open_fomod_dialog(&mod_id);
                     }
-                    6 => {
+                    7 => {
+                        self.mod_context = None;
+                        self.check_mod_update(&mod_id);
+                    }
+                    8 => {
+                        self.mod_context = None;
+                        self.open_mod_nexus_page(&mod_id);
+                    }
+                    9 => {
                         self.mod_context = None;
                         self.mods_confirm = Some(ModsConfirm::RemoveMod(mod_id));
                     }
@@ -6214,6 +6362,132 @@ impl App {
                     dialog.message = message.clone();
                 }
                 self.mods_status = message;
+            }
+        }
+    }
+
+    fn poll_mod_update_result(&mut self) {
+        let result = self
+            .mod_update_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(result) = result {
+            self.mod_update_busy = false;
+            self.mods_status = match result {
+                Ok(message) => message,
+                Err(error) => format!("Nexus update check failed: {error}"),
+            };
+        }
+    }
+
+    fn check_mod_update(&mut self, mod_id: &str) {
+        let Some(record) = self
+            .mods
+            .iter()
+            .find(|record| record.id == mod_id)
+            .cloned()
+        else {
+            self.mods_status = format!("mod '{mod_id}' not found");
+            return;
+        };
+        let Some(nexus_ref) = record.nexus.clone() else {
+            self.mods_status =
+                format!("'{}' has no Nexus ID; cannot check for updates", record.name);
+            return;
+        };
+        if self.mod_update_busy {
+            self.mods_status = "Nexus update check already running...".to_owned();
+            return;
+        }
+        if nexus::read_api_key().is_err() {
+            self.mods_status =
+                "Nexus API key not set (File > Settings > Nexus API key); cannot check updates"
+                    .to_owned();
+            return;
+        }
+        self.mod_update_busy = true;
+        self.mods_status = format!("checking Nexus update for '{}'...", record.name);
+        let slot = self.mod_update_result.clone();
+        let display_name = record.name.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let client = NexusClient::from_config().map_err(|error| error.to_string())?;
+                let status = client
+                    .mod_update_status(&nexus_ref.game, nexus_ref.mod_id, nexus_ref.file_id)
+                    .map_err(|error| error.to_string())?;
+                if status.update_available {
+                    let latest_id = status
+                        .latest_file_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "?".to_owned());
+                    let latest_name = status
+                        .latest_file_name
+                        .clone()
+                        .unwrap_or_else(|| "?".to_owned());
+                    let version = status
+                        .latest_version
+                        .as_deref()
+                        .map(|version| format!(" v{version}"))
+                        .unwrap_or_default();
+                    let mut message = format!(
+                        "Nexus update available for '{}': {}{} [file {}]",
+                        display_name, latest_name, version, latest_id
+                    );
+                    if let Some(installed) = status.installed_file_name.as_deref() {
+                        message.push_str(&format!("; installed: {installed}"));
+                    }
+                    Ok(message)
+                } else {
+                    let latest_id = status
+                        .latest_file_id
+                        .unwrap_or(status.installed_file_id);
+                    let version = status
+                        .latest_version
+                        .as_deref()
+                        .map(|version| format!(" v{version}"))
+                        .unwrap_or_default();
+                    Ok(format!(
+                        "'{}' is up to date with Nexus (file {}{})",
+                        display_name, latest_id, version
+                    ))
+                }
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+    }
+
+    fn open_mod_nexus_page(&mut self, mod_id: &str) {
+        let Some(record) = self.mods.iter().find(|record| record.id == mod_id) else {
+            self.mods_status = format!("mod '{mod_id}' not found");
+            return;
+        };
+        let Some(nexus_ref) = record.nexus.as_ref() else {
+            self.mods_status =
+                format!("'{}' has no Nexus ID; cannot open the Nexus page", record.name);
+            return;
+        };
+        let Some(url) = nexus::mod_page_url(&nexus_ref.game, nexus_ref.mod_id) else {
+            self.mods_status = format!(
+                "'{}' has an unsupported Nexus game '{}'",
+                record.name, nexus_ref.game
+            );
+            return;
+        };
+        match std::process::Command::new("xdg-open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => {
+                self.mods_status = format!("opened Nexus page for '{}': {}", record.name, url);
+            }
+            Err(error) => {
+                self.mods_status = format!("could not open browser for {url}: {error}");
             }
         }
     }
@@ -7982,7 +8256,7 @@ impl App {
             .map(|profile| profile.game.as_str())
             .unwrap_or("?");
         self.mods_status = format!(
-            "Studio en Materials zijn alleen beschikbaar voor Fallout 4-profielen (geselecteerd profiel is '{game}')"
+            "Studio and Materials are only available for Fallout 4 profiles (selected profile is '{game}')"
         );
         true
     }
@@ -9946,7 +10220,7 @@ impl App {
                         .map(|profile| profile.game.as_str())
                         .unwrap_or("?");
                     self.mods_status = format!(
-                        "Studio en Materials zijn alleen beschikbaar voor Fallout 4-profielen (geselecteerd profiel is '{game}')"
+                        "Studio and Materials are only available for Fallout 4 profiles (selected profile is '{game}')"
                     );
                 }
             }
@@ -10278,6 +10552,7 @@ impl App {
             PromptAction::SetCp2077GamePath => self.apply_game_path_prompt("cp2077", &value),
             PromptAction::SetStarfieldGamePath => self.apply_game_path_prompt("starfield", &value),
             PromptAction::NewCategory => self.create_custom_category_from_prompt(&value),
+            PromptAction::RenameMod => self.rename_mod_from_prompt(&value),
             PromptAction::SetFo4PrefixPath => {
                 if value.is_empty() {
                     self.game_paths.fo4_prefix_path = None;
@@ -11968,7 +12243,7 @@ impl App {
                     .get(self.selected_profile)
                     .is_some_and(|profile| profile.mods.iter().any(|id| id == &mod_id));
                 if let Some((mx, my)) = self.mod_context_main_origin(state.width, state.height) {
-                    let menu_height = 7.0 * MOD_CONTEXT_ITEM_H + 8.0;
+                    let menu_height = 10.0 * MOD_CONTEXT_ITEM_H + 8.0;
                     ui.rect(mx, my, MOD_CONTEXT_W, menu_height, [0.10, 0.12, 0.16], screen);
                     ui.rect(mx, my, MOD_CONTEXT_W, 1.0, [0.34, 0.40, 0.48], screen);
                     let title: String = record.name.chars().take(28).collect();
@@ -11978,12 +12253,24 @@ impl App {
                         .as_ref()
                         .and_then(|fomod| fomod.config.as_ref())
                         .is_some();
+                    let has_nexus = record.nexus.is_some();
                     let actions = [
+                        "Rename mod...",
                         if enabled { "Disable mod" } else { "Enable mod" },
                         "Set category...  >",
                         "Move earlier in load order",
                         "Move later in load order",
                         "Configure FOMOD...",
+                        if has_nexus {
+                            "Check Nexus update"
+                        } else {
+                            "Check Nexus update (no Nexus ID)"
+                        },
+                        if has_nexus {
+                            "Open Nexus page"
+                        } else {
+                            "Open Nexus page (no Nexus ID)"
+                        },
                         "Remove mod from store...",
                     ];
                     for (offset, label) in actions.iter().enumerate() {
@@ -11995,10 +12282,14 @@ impl App {
                         if hovered {
                             ui.rect(mx + 2.0, row_y, MOD_CONTEXT_W - 4.0, MOD_CONTEXT_ITEM_H - 1.0, [0.20, 0.26, 0.34], screen);
                         }
-                        let color = if offset == 4 && !fomod_available {
+                        let color = if (offset == 5 && !fomod_available)
+                            || ((offset == 6 || offset == 7) && !has_nexus)
+                        {
                             [0.45, 0.50, 0.55]
-                        } else if offset == 5 {
+                        } else if offset == 8 {
                             [0.96, 0.80, 0.76]
+                        } else if offset == 0 {
+                            [0.78, 0.92, 0.98]
                         } else {
                             [0.92, 0.94, 0.96]
                         };
@@ -12329,7 +12620,7 @@ impl App {
                 ui.rect(wx, wy, ww, wh, [0.22, 0.14, 0.06], screen);
                 ui.rect(wx, wy, 3.0, wh, [1.0, 0.72, 0.24], screen);
                 let header = format!(
-                    "! COLLECTION WARNINGS ({}) - regels van betrokken mods genegeerd; rest/loadorder toegepast",
+                    "! COLLECTION WARNINGS ({}) - rules from involved mods ignored; remaining/load order applied",
                     warnings.len()
                 );
                 let header: String =
@@ -14612,18 +14903,26 @@ impl App {
             let title_chars = (((width - 32.0) / (1.35 * DIALOG_FONT_SCALE * 6.3)).floor()
                 as usize)
                 .max(12);
-            let title: String = "Batch Build (all/filtered BodySlide sets in project)"
-                .chars()
-                .take(title_chars)
-                .collect();
+            let title: String = if dialog.busy {
+                "Batch Build - running (progress updates live below)"
+            } else {
+                "Batch Build (all/filtered BodySlide sets in project)"
+            }
+            .chars()
+            .take(title_chars)
+            .collect();
             ui.text(&title, x + 16.0, y + 12.0, 1.35, [0.96, 0.96, 0.96], screen);
             let hint_chars = (((width - 32.0) / (0.86 * DIALOG_FONT_SCALE * 6.3)).floor()
                 as usize)
                 .max(12);
-            let hint: String = "UP/DOWN FIELD   TYPE EDIT   ENTER NEXT/CYCLE/BUILD   LEFT/RIGHT PROFILE OR POLICY   ESC CANCEL"
-                .chars()
-                .take(hint_chars)
-                .collect();
+            let hint: String = if dialog.busy {
+                "BATCH BUILD RUNNING   BUILDING SETS   PROGRESS BELOW"
+            } else {
+                "UP/DOWN FIELD   TYPE EDIT   ENTER NEXT/CYCLE/BUILD   LEFT/RIGHT PROFILE OR POLICY   ESC CANCEL"
+            }
+            .chars()
+            .take(hint_chars)
+            .collect();
             ui.text(&hint, x + 16.0, y + 34.0, 0.86, [0.65, 0.72, 0.80], screen);
             let row_height = 29.0f32;
             for index in 0..BATCH_FIELD_COUNT {
@@ -14644,11 +14943,39 @@ impl App {
                     / (0.95 * DIALOG_FONT_SCALE * 6.3))
                     .floor() as usize)
                     .max(10);
-                let label: String = BatchDialog::field_label(index)
-                    .chars()
-                    .take(label_chars)
-                    .collect();
-                let label_color = if selected {
+                let label_source = if index == 8 && dialog.busy {
+                    "BUILDING...".to_owned()
+                } else {
+                    BatchDialog::field_label(index)
+                };
+                let label: String = label_source.chars().take(label_chars).collect();
+                if index >= 8 {
+                    let (button_bg, button_edge) = if index == 8 {
+                        if dialog.busy {
+                            ([0.13, 0.16, 0.20], [0.27, 0.31, 0.36])
+                        } else {
+                            ([0.14, 0.34, 0.50], [0.48, 0.76, 0.98])
+                        }
+                    } else if dialog.busy {
+                        ([0.13, 0.15, 0.18], [0.25, 0.28, 0.32])
+                    } else {
+                        ([0.25, 0.27, 0.31], [0.48, 0.52, 0.58])
+                    };
+                    ui.rect(
+                        x + 16.0,
+                        row_y - 2.0,
+                        width - 32.0,
+                        row_height - 3.0,
+                        button_bg,
+                        screen,
+                    );
+                    ui.rect(x + 16.0, row_y - 2.0, 3.0, row_height - 3.0, button_edge, screen);
+                }
+                let label_color = if index == 8 && !dialog.busy {
+                    [1.0, 0.96, 0.82]
+                } else if dialog.busy {
+                    [0.52, 0.56, 0.60]
+                } else if selected {
                     [1.0, 0.92, 0.72]
                 } else {
                     [0.75, 0.82, 0.88]
@@ -14729,7 +15056,85 @@ impl App {
                     );
                 }
             }
-            if !dialog.message.is_empty() {
+            if dialog.busy {
+                let progress = self
+                    .batch_progress
+                    .lock()
+                    .map(|state| state.clone())
+                    .unwrap_or_default();
+                let completed = progress.built + progress.skipped + progress.failed;
+                let percent = if progress.total == 0 {
+                    0.0
+                } else if let Some(current) = progress.current_set.as_deref() {
+                    if current.starts_with("packaging") {
+                        100.0
+                    } else if completed < progress.total {
+                        ((progress.completed as f32 + 0.5) / progress.total as f32) * 100.0
+                    } else {
+                        (progress.completed as f32 / progress.total as f32) * 100.0
+                    }
+                } else {
+                    (progress.completed as f32 / progress.total.max(1) as f32) * 100.0
+                }
+                .clamp(0.0, 100.0);
+                let status_line = if progress.total == 0 {
+                    progress
+                        .current_set
+                        .clone()
+                        .unwrap_or_else(|| "Batch build starting...".to_owned())
+                } else if let Some(current) = progress.current_set.as_deref() {
+                    if current.starts_with("packaging") {
+                        format!(
+                            "Batch build {:.0}%: {} ({} sets)",
+                            percent, current, progress.total
+                        )
+                    } else {
+                        format!(
+                            "Batch build {:.0}%: set {}/{} - {} | built {}, skipped {}, failed {}",
+                            percent,
+                            (progress.completed + 1).min(progress.total),
+                            progress.total,
+                            current,
+                            progress.built,
+                            progress.skipped,
+                            progress.failed
+                        )
+                    }
+                } else {
+                    format!(
+                        "Batch build {:.0}%: {}/{} sets | built {}, skipped {}, failed {}",
+                        percent,
+                        progress.completed,
+                        progress.total,
+                        progress.built,
+                        progress.skipped,
+                        progress.failed
+                    )
+                };
+                let status_chars = (((width - 32.0)
+                    / (0.95 * DIALOG_FONT_SCALE * 6.3))
+                    .floor() as usize)
+                    .max(12);
+                let status_line: String = status_line.chars().take(status_chars).collect();
+                ui.text(
+                    &status_line,
+                    x + 16.0,
+                    y + height - 66.0,
+                    0.95,
+                    [0.86, 0.95, 1.0],
+                    screen,
+                );
+                let bar_x = x + 16.0;
+                let bar_y = y + height - 42.0;
+                let bar_w = width - 32.0;
+                let bar_h = 14.0;
+                ui.rect(bar_x, bar_y, bar_w, bar_h, [0.055, 0.07, 0.09], screen);
+                let fill_w = bar_w * (percent / 100.0);
+                if fill_w > 0.0 {
+                    ui.rect(bar_x, bar_y, fill_w, bar_h, [0.20, 0.62, 0.88], screen);
+                }
+                ui.rect(bar_x, bar_y, bar_w, 1.0, [0.32, 0.40, 0.48], screen);
+            } else if !dialog.message.is_empty() {
                 let error_chars = (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor()
                     as usize)
                     .max(12);
@@ -15749,8 +16154,14 @@ impl App {
             return;
         }
         if self.batch_dialog.is_some() {
-            self.batch_dialog = None;
-            self.status = "batch build cancelled".to_owned();
+            if !self
+                .batch_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.busy)
+            {
+                self.batch_dialog = None;
+                self.status = "batch build cancelled".to_owned();
+            }
             return;
         }
         if self.convert_dialog.is_some() {
@@ -16142,6 +16553,8 @@ impl ApplicationHandler for App {
         self.poll_collections_result();
         self.poll_collection_tool_result();
         self.poll_nexus_result();
+        self.poll_mod_update_result();
+        self.poll_batch_result();
         let now = Instant::now();
         let over_mod_list = if let Some(state) = &self.state {
             self.workspace == Workspace::Mods
@@ -16191,11 +16604,17 @@ impl ApplicationHandler for App {
                 .collection_tools_dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.busy);
-        event_loop.set_control_flow(if collection_tool_active || mod_drag_autoscroll {
-            winit::event_loop::ControlFlow::Poll
-        } else {
-            winit::event_loop::ControlFlow::Wait
-        });
+        let batch_active = self
+            .batch_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.busy);
+        event_loop.set_control_flow(
+            if collection_tool_active || mod_drag_autoscroll || batch_active || self.mod_update_busy {
+                winit::event_loop::ControlFlow::Poll
+            } else {
+                winit::event_loop::ControlFlow::Wait
+            },
+        );
         if let Some(state) = &self.state {
             state.window.request_redraw();
         }
@@ -17605,6 +18024,13 @@ impl App {
                     return;
                 }
                 if self.batch_dialog.is_some() {
+                    if self
+                        .batch_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.busy)
+                    {
+                        return;
+                    }
                     let mut run_build = false;
                     let mut cancel_build = false;
                     let profile_names: Vec<String> =
@@ -19021,6 +19447,8 @@ fn main() {
         controls_scroll: 0,
         build_dialog: None,
         batch_dialog: None,
+        batch_progress: std::sync::Arc::new(Mutex::new(BatchUiProgress::default())),
+        batch_result: std::sync::Arc::new(Mutex::new(None)),
         convert_dialog: None,
         material_dialog: None,
         material_preview_revision: 0,
@@ -19032,6 +19460,7 @@ fn main() {
         selected_profile: 0,
         selected_mod: None,
         new_category_for_mod: None,
+        rename_mod_for: None,
         mod_scroll: 0,
         mods_status: String::new(),
         mod_search: String::new(),
@@ -19077,6 +19506,8 @@ fn main() {
         nexus_dialog: None,
         nexus_busy: false,
         nexus_result: std::sync::Arc::new(Mutex::new(None)),
+        mod_update_busy: false,
+        mod_update_result: std::sync::Arc::new(Mutex::new(None)),
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();

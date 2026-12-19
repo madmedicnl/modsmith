@@ -257,6 +257,32 @@ impl Store {
         Ok(())
     }
 
+    /// Change the display title of a mod in the store. Only metadata changes;
+    /// record IDs, files, profiles, categories and deploy manifests stay valid.
+    pub fn rename_mod(&self, mod_id: &str, name: &str) -> Result<ModRecord> {
+        validate_mod_id(mod_id)?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Invalid("mod title is empty".to_owned()));
+        }
+        if trimmed.chars().count() > 120 {
+            return Err(Error::Invalid(
+                "mod title is too long (max 120 characters)".to_owned(),
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(Error::Invalid(
+                "mod title contains control characters".to_owned(),
+            ));
+        }
+        let mut record = self.load_mod(mod_id)?;
+        if record.name != trimmed {
+            record.name = trimmed.to_owned();
+            write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
+        }
+        Ok(record)
+    }
+
     /// Delete a mod's content and metadata from the store. Callers are
     /// responsible for checking that no profile/deploy manifest references it.
     pub fn remove_mod(&self, mod_id: &str) -> Result<ModRecord> {
@@ -1031,6 +1057,20 @@ impl Store {
             }
         }
         if !profile.mods.iter().any(|m| m == mod_id) {
+            profile.mods.push(mod_id.to_owned());
+            self.save_profile(&profile)?;
+        }
+        Ok(profile)
+    }
+
+    /// Like [`Store::enable_mod`], but also moves the mod to the end of the
+    /// profile's enable order. Within a load-order category the profile order
+    /// is the tiebreaker, so this makes generated override mods win over older
+    /// outfit mods in the same category.
+    pub fn enable_mod_last(&self, profile_name: &str, mod_id: &str) -> Result<Profile> {
+        let mut profile = self.enable_mod(profile_name, mod_id)?;
+        if profile.mods.last().map(String::as_str) != Some(mod_id) {
+            profile.mods.retain(|existing| existing != mod_id);
             profile.mods.push(mod_id.to_owned());
             self.save_profile(&profile)?;
         }
@@ -1865,6 +1905,20 @@ mod game_scope_tests {
     }
 
     #[test]
+    fn rename_mod_updates_only_the_display_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let id = "0123456789abcdef";
+        std::fs::create_dir_all(store.mods_dir().join(id)).unwrap();
+        write_json_atomic(&store.mod_meta_path(id), &fake_mod(id)).unwrap();
+        let renamed = store.rename_mod(id, "  Recognizable Mod Title  ").unwrap();
+        assert_eq!(renamed.name, "Recognizable Mod Title");
+        assert_eq!(store.load_mod(id).unwrap().name, "Recognizable Mod Title");
+        assert!(store.rename_mod(id, "   ").is_err());
+        assert!(store.rename_mod(id, "bad\ntitle").is_err());
+    }
+
+    #[test]
     fn enable_assigns_game_and_rejects_wrong_profile_game() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -1875,6 +1929,12 @@ mod game_scope_tests {
         write_json_atomic(&store.mod_meta_path(id), &fake_mod(id)).unwrap();
         store.enable_mod("fo", id).unwrap();
         assert_eq!(store.load_mod(id).unwrap().game.as_deref(), Some("fo4"));
+        let later_id = "fedcba9876543210";
+        std::fs::create_dir_all(store.mods_dir().join(later_id)).unwrap();
+        write_json_atomic(&store.mod_meta_path(later_id), &fake_mod(later_id)).unwrap();
+        store.enable_mod("fo", later_id).unwrap();
+        let profile = store.enable_mod_last("fo", id).unwrap();
+        assert_eq!(profile.mods, vec![later_id.to_owned(), id.to_owned()]);
         let err = store.enable_mod("cp", id).unwrap_err();
         assert!(matches!(err, Error::Invalid(_)));
         store.set_mod_game(id, "cp2077").unwrap();

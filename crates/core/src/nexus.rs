@@ -71,6 +71,126 @@ pub struct NexusFileInfo {
     pub category_name: Option<String>,
     #[serde(default)]
     pub is_primary: Option<bool>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub uploaded_timestamp: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NexusUpdateStatus {
+    pub domain: String,
+    pub mod_id: u64,
+    pub installed_file_id: u64,
+    pub installed_file_name: Option<String>,
+    pub installed_version: Option<String>,
+    pub latest_file_id: Option<u64>,
+    pub latest_file_name: Option<String>,
+    pub latest_version: Option<String>,
+    pub latest_category: Option<String>,
+    pub latest_uploaded_timestamp: Option<u64>,
+    pub update_available: bool,
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn file_display_name(file: &NexusFileInfo) -> Option<String> {
+    non_empty(Some(file.name.as_str())).or_else(|| non_empty(Some(file.file_name.as_str())))
+}
+
+fn file_version(file: &NexusFileInfo) -> Option<String> {
+    non_empty(file.version.as_deref()).or_else(|| non_empty(file.mod_version.as_deref()))
+}
+
+/// Compare the installed Nexus file with the latest main file from
+/// `files.json`. Optional/secondary files never hide a newer main file, and
+/// sibling MAIN variants with the same version (e.g. ESL vs ESP) do not count
+/// as an update.
+pub fn update_status_from_files(
+    domain: &str,
+    mod_id: u64,
+    installed_file_id: u64,
+    files: &[NexusFileInfo],
+) -> NexusUpdateStatus {
+    let installed = files.iter().find(|file| file.file_id == installed_file_id);
+    let main_exists = files.iter().any(|file| {
+        file.category_name
+            .as_deref()
+            .is_some_and(|category| category.trim().eq_ignore_ascii_case("MAIN"))
+    });
+    let primary_exists = files.iter().any(|file| file.is_primary == Some(true));
+    let latest = files
+        .iter()
+        .filter(|file| {
+            if main_exists {
+                file.category_name
+                    .as_deref()
+                    .is_some_and(|category| category.trim().eq_ignore_ascii_case("MAIN"))
+            } else if primary_exists {
+                file.is_primary == Some(true)
+            } else {
+                true
+            }
+        })
+        .max_by_key(|file| {
+            (
+                file.uploaded_timestamp.unwrap_or(0),
+                file.is_primary == Some(true),
+                file.file_id,
+            )
+        });
+    let update_available = latest.is_some_and(|latest| {
+        if latest.file_id == installed_file_id {
+            return false;
+        }
+        let Some(installed) = installed else {
+            return true;
+        };
+        let latest_version = file_version(latest);
+        let installed_version = file_version(installed);
+        match (latest_version, installed_version) {
+            (Some(latest_version), Some(installed_version)) => {
+                if latest_version.eq_ignore_ascii_case(&installed_version) {
+                    false
+                } else {
+                    match (latest.uploaded_timestamp, installed.uploaded_timestamp) {
+                        (Some(latest_ts), Some(installed_ts)) => latest_ts > installed_ts,
+                        _ => true,
+                    }
+                }
+            }
+            _ => match (latest.uploaded_timestamp, installed.uploaded_timestamp) {
+                (Some(latest_ts), Some(installed_ts)) => latest_ts > installed_ts,
+                _ => false,
+            },
+        }
+    });
+    NexusUpdateStatus {
+        domain: domain.to_owned(),
+        mod_id,
+        installed_file_id,
+        installed_file_name: installed.and_then(file_display_name),
+        installed_version: installed.and_then(file_version),
+        latest_file_id: latest.map(|file| file.file_id),
+        latest_file_name: latest.and_then(file_display_name),
+        latest_version: latest.and_then(file_version),
+        latest_category: latest.and_then(|file| non_empty(file.category_name.as_deref())),
+        latest_uploaded_timestamp: latest.and_then(|file| file.uploaded_timestamp),
+        update_available,
+    }
+}
+
+/// Canonical Nexus mod page URL for a game id (`fo4`, `cp2077`, `starfield`)
+/// or domain (`fallout4`, `cyberpunk2077`).
+pub fn mod_page_url(game: &str, mod_id: u64) -> Option<String> {
+    let domain = crate::games::canonical_game(game)
+        .and_then(crate::games::nexus_domain)?;
+    Some(format!("https://www.nexusmods.com/{domain}/mods/{mod_id}"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -371,6 +491,26 @@ impl NexusClient {
             })
     }
 
+    /// Check whether a newer file is available for a mod. `game` accepts both
+    /// ModSmith ids (`fo4`, `cp2077`, `starfield`) and Nexus domains.
+    pub fn mod_update_status(
+        &self,
+        game: &str,
+        mod_id: u64,
+        installed_file_id: u64,
+    ) -> Result<NexusUpdateStatus, NexusError> {
+        let domain = crate::games::canonical_game(game)
+            .and_then(crate::games::nexus_domain)
+            .ok_or_else(|| NexusError::Api(format!("unsupported game '{game}' for Nexus update check")))?;
+        let files = self.mod_files(domain, mod_id)?;
+        if files.is_empty() {
+            return Err(NexusError::Api(format!(
+                "Nexus returned no files for {domain} mod {mod_id}"
+            )));
+        }
+        Ok(update_status_from_files(domain, mod_id, installed_file_id, &files))
+    }
+
     /// Resolve a CDN download link for a mod file. `key`/`expires`/`user_id` are the
     /// parameters from an `nxm://` link and are needed for free accounts.
     pub fn download_links(
@@ -572,5 +712,76 @@ mod usage_tests {
         assert_eq!(usage.daily_remaining, Some(1234));
         assert_eq!(usage.daily_reset, Some(1_700_086_400));
         assert!(!apply_usage_headers(&headers, &mut usage));
+    }
+
+    fn test_file(
+        file_id: u64,
+        name: &str,
+        version: &str,
+        uploaded_timestamp: u64,
+        is_primary: bool,
+    ) -> NexusFileInfo {
+        NexusFileInfo {
+            file_id,
+            name: name.to_owned(),
+            file_name: format!("{name}-{file_id}.zip"),
+            mod_version: Some(version.to_owned()),
+            size: Some(1024),
+            size_kb: Some(1),
+            md5: None,
+            category_name: Some(if is_primary { "MAIN" } else { "OPTIONAL" }.to_owned()),
+            is_primary: Some(is_primary),
+            version: Some(version.to_owned()),
+            uploaded_timestamp: Some(uploaded_timestamp),
+        }
+    }
+
+    #[test]
+    fn update_status_compares_against_latest_primary_file() {
+        let files = vec![
+            test_file(100, "Main 1.0", "1.0", 1000, true),
+            test_file(200, "Main 1.1", "1.1", 2000, true),
+            test_file(300, "Optional patch", "9.0", 3000, false),
+        ];
+        let available = update_status_from_files("fallout4", 42, 100, &files);
+        assert!(available.update_available);
+        assert_eq!(available.latest_file_id, Some(200));
+        assert_eq!(available.latest_version.as_deref(), Some("1.1"));
+        assert_eq!(available.installed_version.as_deref(), Some("1.0"));
+
+        let current = update_status_from_files("fallout4", 42, 200, &files);
+        assert!(!current.update_available);
+        assert_eq!(current.latest_file_id, Some(200));
+
+        let removed_old_file = update_status_from_files("fallout4", 42, 999, &files);
+        assert!(removed_old_file.update_available);
+        assert_eq!(removed_old_file.installed_file_name, None);
+
+        let optional_only = vec![test_file(400, "Optional", "1", 4000, false)];
+        let no_primary = update_status_from_files("fallout4", 42, 100, &optional_only);
+        assert!(no_primary.update_available);
+        assert_eq!(no_primary.latest_file_id, Some(400));
+
+        // ESL/ESP sibling main files with the same version are not an update.
+        let mut esl = test_file(131403, "Loot Detector (ESL)", "3800", 1528349792, false);
+        esl.category_name = Some("MAIN".to_owned());
+        let esp = test_file(131404, "Loot Detector (ESP)", "3800", 1528349839, true);
+        let siblings = vec![esl, esp];
+        let same_version = update_status_from_files("fallout4", 4380, 131403, &siblings);
+        assert!(!same_version.update_available);
+        assert_eq!(same_version.latest_file_id, Some(131404));
+    }
+
+    #[test]
+    fn mod_page_url_uses_nexus_domain() {
+        assert_eq!(
+            mod_page_url("fo4", 12345).as_deref(),
+            Some("https://www.nexusmods.com/fallout4/mods/12345")
+        );
+        assert_eq!(
+            mod_page_url("cyberpunk2077", 7780).as_deref(),
+            Some("https://www.nexusmods.com/cyberpunk2077/mods/7780")
+        );
+        assert_eq!(mod_page_url("unknown", 1), None);
     }
 }

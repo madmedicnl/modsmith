@@ -835,6 +835,8 @@ enum ModsCommand {
         #[arg(long)]
         clear: bool,
     },
+    /// Change the display title of a mod in the mod list
+    Rename { mod_id: String, name: String },
     /// Add a custom load-order category (use its name with `mods categorize`)
     AddCategory { name: String },
     /// List built-in and custom load-order categories
@@ -1980,6 +1982,10 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         .into());
                     }
                     let record = store.set_category(mod_id, value)?;
+                    json_output(&record)
+                }
+                ModsCommand::Rename { mod_id, name } => {
+                    let record = store.rename_mod(mod_id, name)?;
                     json_output(&record)
                 }
                 ModsCommand::AddCategory { name } => {
@@ -4359,7 +4365,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             ))
                             .into());
                         }
-                        store.enable_mod(profile_name, &record.id)?;
+                        store.enable_mod_last(profile_name, &record.id)?;
                         enabled_in = Some(profile_name.clone());
                     }
                     installed_json = serde_json::json!({

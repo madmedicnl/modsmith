@@ -44,6 +44,21 @@ pub struct BatchReport {
     pub files: Vec<String>,
 }
 
+/// Incremental progress emitted while a batch build runs.
+///
+/// `completed` counts sets whose result is already known (built, skipped or
+/// failed). While a set is being processed, `current_set` names it and
+/// `completed` is its zero-based index.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BatchProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub current_set: Option<String>,
+    pub built: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
 fn normalized_output_key(set: &SliderSet) -> String {
     let dir = set
         .output_path
@@ -151,6 +166,39 @@ pub fn batch_build(
     output_root: &Path,
     first_person_nif: Option<&Path>,
     first_person_raw: bool,
+) -> Result<BatchReport, StudioError> {
+    batch_build_with_progress(
+        dir,
+        preset,
+        preset_files,
+        values,
+        filter,
+        selected_sets,
+        excludes,
+        on_conflict,
+        output_root,
+        first_person_nif,
+        first_person_raw,
+        |_| {},
+    )
+}
+
+/// Like [`batch_build`], calling `on_progress` after each processed set so
+/// front-ends can display live progress without blocking their event loop.
+#[allow(clippy::too_many_arguments)]
+pub fn batch_build_with_progress(
+    dir: &Path,
+    preset: Option<&str>,
+    preset_files: &[PathBuf],
+    values: &[String],
+    filter: Option<&str>,
+    selected_sets: &[String],
+    excludes: &[String],
+    on_conflict: &str,
+    output_root: &Path,
+    first_person_nif: Option<&Path>,
+    first_person_raw: bool,
+    mut on_progress: impl FnMut(BatchProgress),
 ) -> Result<BatchReport, StudioError> {
     let policy = on_conflict.to_ascii_lowercase();
     if !matches!(policy.as_str(), "skip" | "first" | "last" | "error") {
@@ -307,8 +355,36 @@ pub fn batch_build(
     let mut built_count = 0usize;
     let mut skipped_count = 0usize;
     let mut failed_count = 0usize;
+    let total = selected.len();
+    on_progress(BatchProgress {
+        completed: 0,
+        total,
+        current_set: None,
+        built: 0,
+        skipped: 0,
+        failed: 0,
+    });
 
     for (index, set) in selected.iter().enumerate() {
+        let progress = |current_set: Option<String>,
+                        completed: usize,
+                        built: usize,
+                        skipped: usize,
+                        failed: usize| BatchProgress {
+            completed,
+            total,
+            current_set,
+            built,
+            skipped,
+            failed,
+        };
+        on_progress(progress(
+            Some(set.name.clone()),
+            index,
+            built_count,
+            skipped_count,
+            failed_count,
+        ));
         let output_key = normalized_output_key(set);
         let output_key_for_item = output_key.clone();
         if let Some(reason) = skip_reasons.get(&index) {
@@ -324,6 +400,13 @@ pub fn batch_build(
                 error: None,
                 first_person: None,
             });
+            on_progress(progress(
+                None,
+                index + 1,
+                built_count,
+                skipped_count,
+                failed_count,
+            ));
             continue;
         }
         let mut big_values = preset_big.clone();
@@ -503,6 +586,13 @@ pub fn batch_build(
                 });
             }
         }
+        on_progress(progress(
+            None,
+            index + 1,
+            built_count,
+            skipped_count,
+            failed_count,
+        ));
     }
     all_files.sort();
 
@@ -575,6 +665,45 @@ mod tests {
         assert_eq!(report.skipped, 1);
         assert_eq!(report.failed, 1);
         assert_eq!(report.conflicts[0].winner.as_deref(), Some("Outfit A"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_reports_total_and_each_processed_set() {
+        let dir = temp_dir("progress");
+        write_set(&dir, "Outfit B", "OutB");
+        write_set(&dir, "Outfit A", "OutA");
+        let out = dir.join("out");
+        let mut events = Vec::new();
+        let report = batch_build_with_progress(
+            &dir,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            "skip",
+            &out,
+            None,
+            false,
+            |progress| events.push(progress),
+        )
+        .unwrap();
+        assert_eq!(report.selected, 2);
+        assert_eq!(report.failed, 2);
+        assert_eq!(events.first().unwrap().total, 2);
+        assert_eq!(events.first().unwrap().current_set, None);
+        let active: Vec<String> = events
+            .iter()
+            .filter_map(|progress| progress.current_set.clone())
+            .collect();
+        assert_eq!(active, vec!["Outfit A".to_owned(), "Outfit B".to_owned()]);
+        let last = events.last().unwrap();
+        assert_eq!(last.completed, 2);
+        assert_eq!(last.total, 2);
+        assert_eq!(last.failed, 2);
+        assert_eq!(last.current_set, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
