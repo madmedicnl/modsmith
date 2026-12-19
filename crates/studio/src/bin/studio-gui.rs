@@ -4810,7 +4810,7 @@ impl App {
             "    Ctrl+S saves the override from EDIT* into a new .esp/.esl mod in PATCHES or appends to the active Ctrl+N base".to_owned(),
             "    (base target persists across restarts; T toggles base/new mod; source plugins are never modified).".to_owned(),
             "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
-            "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename).".to_owned(),
+            "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename; C also works in B browse mode).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
             "    right-click > Open Nexus page opens the mod page in the browser for instructions (no API key needed).".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
@@ -7677,7 +7677,6 @@ impl App {
         }
         match records::list_plugin_records(Path::new(&plugin.path)) {
             Ok(records_list) => {
-                let count = records_list.len();
                 self.records_browse = Some(PluginBrowseState {
                     plugin_order: plugin.order,
                     plugin_name: plugin.name.clone(),
@@ -7691,10 +7690,7 @@ impl App {
                 self.records_detail_scroll = 0;
                 self.records_detail = None;
                 self.refresh_records_filter();
-                self.records_status = format!(
-                    "record browser: '{}' ({} record(s)); / searches, O edits an override, B or Esc returns to conflicts",
-                    plugin.name, count
-                );
+                self.records_status = "all plugin records loaded".to_owned();
             }
             Err(error) => {
                 self.records_status = format!(
@@ -7949,12 +7945,7 @@ impl App {
                 self.refresh_records_filter();
             }
             Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("c") => {
-                if self.records_browse.is_some() {
-                    self.records_status =
-                        "clean (C) works in the conflict view; press B or Esc to leave the record browser".to_owned();
-                } else {
-                    self.clean_selected_plugin_itm();
-                }
+                self.clean_selected_plugin_itm();
             }
             Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("o") => {
                 self.open_override_dialog();
@@ -8106,7 +8097,8 @@ impl App {
                 .map(|base| format!(" | base: {}", base.plugin_name))
                 .unwrap_or_default();
             format!(
-                "record browser '{}': {} shown of {} | O edit/override | / search | B or Esc conflicts{}",
+                "{} | browser '{}': {} of {} | O edit/override | C clean | / search | B/Esc conflicts{}",
+                self.records_status,
                 browse.plugin_name,
                 self.records_browse_filtered.len(),
                 browse.records.len(),
@@ -8459,12 +8451,21 @@ impl App {
     }
 
     fn clean_selected_plugin_itm(&mut self) {
+        if let Some(browse) = self.records_browse.clone() {
+            self.clean_plugin_by_order(browse.plugin_order);
+            return;
+        }
         let Some(index) = &self.records_index else {
             self.records_status = "no Records index loaded".to_owned();
             return;
         };
         let Some(&conflict_index) = self.records_filtered.get(self.records_selected) else {
-            self.records_status = "select a conflict first".to_owned();
+            if let Some(order) = self.records_plugin_filter {
+                self.clean_plugin_by_order(order);
+            } else {
+                self.records_status =
+                    "select a conflict/provider or filter a plugin first".to_owned();
+            }
             return;
         };
         let Some(conflict) = index.conflicts.get(conflict_index) else {
@@ -8479,10 +8480,19 @@ impl App {
         let Some(provider) = conflict.providers.get(provider_index) else {
             return;
         };
+        self.clean_plugin_by_order(provider.plugin_order);
+    }
+
+    fn clean_plugin_by_order(&mut self, plugin_order: usize) {
+        let Some(index) = &self.records_index else {
+            self.records_status = "no Records index loaded".to_owned();
+            return;
+        };
         let Some(plugin) = index
             .plugins
             .iter()
-            .find(|plugin| plugin.order == provider.plugin_order)
+            .find(|plugin| plugin.order == plugin_order)
+            .cloned()
         else {
             self.records_status = "selected provider plugin not found in index".to_owned();
             return;
