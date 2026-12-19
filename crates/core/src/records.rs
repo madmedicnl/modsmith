@@ -49,6 +49,9 @@ pub struct PluginFileInfo {
     /// Number of deleted reference records (UDR candidates) in this plugin.
     #[serde(default)]
     pub udr_count: usize,
+    /// Deleted NAVM records (cannot be auto-undeleted safely; manual CK/NAVI repair).
+    #[serde(default)]
+    pub deleted_navmesh_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -605,6 +608,7 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
             base_game,
             itm_count: 0,
             udr_count: 0,
+            deleted_navmesh_count: 0,
         });
     }
     // Scan mod plugins first to collect every record they touch, then scan the
@@ -645,6 +649,7 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
         let records_before = accum.len();
         let mut record_count = 0usize;
         let mut udr_offsets_plugin: Vec<u64> = Vec::new();
+        let mut deleted_navmesh_count = 0usize;
         let mut on_record = |sig: &[u8; 4],
                              raw_form_id: u32,
                              flags: u32,
@@ -654,6 +659,9 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
                 record_count += 1;
                 if is_reference_signature(sig) && flags & RECORD_FLAG_DELETED != 0 {
                     udr_offsets_plugin.push(offset as u64);
+                }
+                if sig == b"NAVM" && flags & RECORD_FLAG_DELETED != 0 {
+                    deleted_navmesh_count += 1;
                 }
                 let key = normalized_record_key(
                     &mut owners,
@@ -712,6 +720,7 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
         }
         plugin_infos[info_index].record_count = record_count;
         plugin_infos[info_index].udr_count = udr_offsets_plugin.len();
+        plugin_infos[info_index].deleted_navmesh_count = deleted_navmesh_count;
         if !udr_offsets_plugin.is_empty() {
             index.udr_offsets.insert(*order, udr_offsets_plugin);
         }

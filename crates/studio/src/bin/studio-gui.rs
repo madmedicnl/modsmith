@@ -8584,7 +8584,7 @@ impl App {
                     "mod"
                 };
                 let label = format!(
-                    "#{:03} {} [{}] {}{}{}{}",
+                    "#{:03} {} [{}] {}{}{}{}{}",
                     plugin.order + 1,
                     plugin.name,
                     marker,
@@ -8596,6 +8596,11 @@ impl App {
                     },
                     if plugin.udr_count > 0 {
                         format!(" udr:{}", plugin.udr_count)
+                    } else {
+                        String::new()
+                    },
+                    if plugin.deleted_navmesh_count > 0 {
+                        format!(" navm:{}", plugin.deleted_navmesh_count)
                     } else {
                         String::new()
                     },
@@ -8974,6 +8979,15 @@ impl App {
                     );
                     detail_y += 18.0;
                 }
+                if provider.signature == "NAVM" && provider.flags & 0x20 != 0 {
+                    let line = ui.fit_text(
+                        "DELETED NAVM: manual CK/NAVI repair required; C leaves it untouched",
+                        detail_w,
+                        0.88,
+                    );
+                    ui.text(&line, detail_x, detail_y, 0.88, [1.0, 0.55, 0.45], screen);
+                    detail_y += 18.0;
+                }
                 if plugin_clean.0 > 0 || plugin_clean.1 > 0 {
                     let hint = ui.fit_text(
                         &format!(
@@ -9335,8 +9349,16 @@ impl App {
                     .map_err(|error| error.to_string())?;
                 enabled_note = format!(", enabled last in '{profile_name}'");
             }
+            let navm_note = if plugin.deleted_navmesh_count > 0 {
+                format!(
+                    "; warning: {} deleted NAVM record(s) left untouched (manual CK/NAVI repair required)",
+                    plugin.deleted_navmesh_count
+                )
+            } else {
+                String::new()
+            };
             Ok(format!(
-                "created cleaned mod {} '{}': removed {} ITM record(s), fixed {} UDR reference(s) ({} byte(s) saved, {} group(s) pruned) from '{}'{}; run Deploy + Sync Plugins, then F5",
+                "created cleaned mod {} '{}': removed {} ITM record(s), fixed {} UDR reference(s) ({} byte(s) saved, {} group(s) pruned) from '{}'{}{}; run Deploy + Sync Plugins, then F5",
                 record.id,
                 record.name,
                 report.removed_records,
@@ -9344,7 +9366,8 @@ impl App {
                 report.bytes_before.saturating_sub(report.bytes_after),
                 report.removed_groups,
                 plugin_name,
-                enabled_note
+                enabled_note,
+                navm_note
             ))
         })();
         let _ = std::fs::remove_dir_all(&temp_dir);

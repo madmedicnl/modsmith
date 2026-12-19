@@ -1544,13 +1544,22 @@ fn known_formid_offsets(record_signature: &str, field_signature: &str, data: &[u
     };
     match field_signature {
         "KWDA" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
-        "EFID" => single_if(true),
+        "EFID" | "FIMD" => single_if(true),
         "LNAM" if record_signature == "FLST" => single_if(true),
         _ => match record_signature {
             "COBJ" => match field_signature {
                 "FVPA" if len.is_multiple_of(8) => (0..len).step_by(8).collect(),
                 "FNAM" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
                 "YNAM" | "ZNAM" | "CNAM" | "BNAM" | "ANAM" => single_if(true),
+                _ => Vec::new(),
+            },
+            "MISC" => match field_signature {
+                "YNAM" | "ZNAM" => single_if(true),
+                "CVPA" if len.is_multiple_of(8) => (0..len).step_by(8).collect(),
+                _ => Vec::new(),
+            },
+            "BOOK" => match field_signature {
+                "YNAM" | "ZNAM" | "INAM" => single_if(true),
                 _ => Vec::new(),
             },
             "ALCH" => match field_signature {
@@ -1568,6 +1577,37 @@ fn known_formid_offsets(record_signature: &str, field_signature: &str, data: &[u
                 "KWDA" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
                 _ => Vec::new(),
             },
+            "ARMA" => match field_signature {
+                "RNAM" | "NAM0" | "NAM1" | "NAM2" | "NAM3" | "SNDD" | "ONAM" | "MODL" => {
+                    single_if(true)
+                }
+                _ => Vec::new(),
+            },
+            "WEAP" => match field_signature {
+                "BIDS" | "BAMT" | "INRD" | "NNAM" | "WAMD" | "WZMD" | "CNAM" | "LNAM"
+                | "INAM" => single_if(true),
+                _ => Vec::new(),
+            },
+            "STAT" => match field_signature {
+                "DNAM" if len >= 8 => vec![4],
+                _ => Vec::new(),
+            },
+            "LVLI" => match field_signature {
+                "LVLG" => single_if(true),
+                _ => Vec::new(),
+            },
+            "ACTI" => match field_signature {
+                "SNAM" | "VNAM" | "WNAM" | "KNAM" => single_if(true),
+                _ => Vec::new(),
+            },
+            "NPC_" => match field_signature {
+                "RNAM" | "WNAM" | "ANAM" | "ATKR" | "SPOR" | "OCOR" | "GWOR" | "ECOR"
+                | "FCPL" | "RCLR" | "CNAM" | "HCLF" | "BCLF" | "ZNAM" | "GNAM" | "CSCR"
+                | "PFRN" | "DOFT" | "SOFT" | "DPLT" | "CRIF" | "FTST" | "INAM" | "VTCK"
+                | "TPLT" | "LTPT" | "LTPC" => single_if(true),
+                "PKID" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
+                _ => Vec::new(),
+            },
             "REFR" | "ACHR" => match field_signature {
                 "NAME" | "XLCN" | "XLRL" | "XOWN" | "XEMI" | "XMBR" | "XLYR" | "XRFG"
                 | "XLTW" | "XTNM" | "XASP" | "XMSP" | "XSPC" | "XLIB" | "XEZN" => single_if(true),
@@ -1581,7 +1621,7 @@ fn known_formid_offsets(record_signature: &str, field_signature: &str, data: &[u
                 _ => Vec::new(),
             },
             "WRLD" => match field_signature {
-                "LTMP" | "XEZN" | "XLCN" | "CNAM" | "NAM2" | "NAM3" => single_if(true),
+                "LTMP" | "XEZN" | "XLCN" | "CNAM" | "NAM2" | "NAM3" | "WNAM" => single_if(true),
                 _ => Vec::new(),
             },
             "CELL" => match field_signature {

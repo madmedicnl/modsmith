@@ -5515,8 +5515,16 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 });
                             }
                         }
+                        let navm_warning = if plugin.deleted_navmesh_count > 0 {
+                            format!(
+                                "; warning: {} deleted NAVM record(s) left untouched (manual CK/NAVI repair required)",
+                                plugin.deleted_navmesh_count
+                            )
+                        } else {
+                            String::new()
+                        };
                         let human = format!(
-                            "{}: {} ITM removed, {} UDR fixed, {} group(s) pruned, {} -> {} byte(s){}{}",
+                            "{}: {} ITM removed, {} UDR fixed, {} group(s) pruned, {} -> {} byte(s){}{}{}",
                             plugin.name,
                             report.removed_records,
                             report.udr_fixed,
@@ -5527,12 +5535,14 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 .as_deref()
                                 .map(|path| format!("; wrote {path}"))
                                 .unwrap_or_default(),
+                            navm_warning,
                             if *dry_run { " (dry-run)" } else { "" }
                         );
                         Ok((
                             serde_json::json!({
                                 "profile": profile,
                                 "report": report,
+                                "deleted_navmesh_count": plugin.deleted_navmesh_count,
                                 "out": wrote_out,
                                 "installed": installed,
                                 "dry_run": dry_run,
