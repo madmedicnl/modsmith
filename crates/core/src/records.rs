@@ -794,6 +794,75 @@ pub fn read_raw_record(plugin_path: &Path, offset: u64) -> Result<RawRecord> {
     })
 }
 
+/// Lightweight metadata for browsing all records of one plugin (including
+/// records that are not conflicts), without keeping raw subrecords in memory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginRecordSummary {
+    pub offset: u64,
+    pub signature: String,
+    pub raw_form_id: u32,
+    pub flags: u32,
+    pub stored_size: u32,
+    pub compressed: bool,
+    pub editor_id: Option<String>,
+    pub full_name: Option<String>,
+}
+
+fn summary_text(payload: &[u8]) -> Option<String> {
+    if payload.is_empty() || payload.last() != Some(&0) {
+        return None;
+    }
+    let text_bytes = &payload[..payload.len() - 1];
+    if text_bytes
+        .iter()
+        .any(|byte| !((*byte >= 0x20 && *byte < 0x7F) || *byte >= 0xA0))
+    {
+        return None;
+    }
+    Some(decode_bethesda_string(text_bytes))
+}
+
+/// Scan one plugin and return metadata for every record in it (file order).
+/// Record data is decompressed only to find EDID/FULL; raw subrecords are not
+/// returned. Use [`read_raw_record`] for details/editing of a selected offset.
+pub fn list_plugin_records(plugin_path: &Path) -> Result<Vec<PluginRecordSummary>> {
+    let bytes = std::fs::read(plugin_path)?;
+    let header = parse_header(&bytes)?;
+    let mut out = Vec::new();
+    let mut on_record = |sig: &[u8; 4],
+                         raw_form_id: u32,
+                         flags: u32,
+                         offset: usize,
+                         stored_size: u32,
+                         data: &[u8]| {
+        let compressed = flags & RECORD_FLAG_COMPRESSED != 0;
+        let mut editor_id = None;
+        let mut full_name = None;
+        let mut owned = None;
+        if let Some(view) = record_data_view(data, compressed, &mut owned) {
+            let _ = parse_subrecords(view, |subsig, payload| {
+                if subsig == b"EDID" && editor_id.is_none() {
+                    editor_id = summary_text(payload);
+                } else if subsig == b"FULL" && full_name.is_none() {
+                    full_name = summary_text(payload);
+                }
+            });
+        }
+        out.push(PluginRecordSummary {
+            offset: offset as u64,
+            signature: String::from_utf8_lossy(sig).into_owned(),
+            raw_form_id,
+            flags,
+            stored_size,
+            compressed,
+            editor_id,
+            full_name,
+        });
+    };
+    scan_records(&bytes, header.data_end, bytes.len(), &mut on_record)?;
+    Ok(out)
+}
+
 /// Read every record in a plugin together with its file offset. Compressed
 /// record data is returned decompressed through [`read_raw_record`].
 pub fn read_plugin_records(plugin_path: &Path) -> Result<Vec<(u64, RawRecord)>> {
@@ -1290,5 +1359,38 @@ mod tests {
         };
         scan_records(&bytes, header.data_end, bytes.len(), &mut on_record).unwrap();
         assert!(seen);
+    }
+
+    #[test]
+    fn lists_plugin_records_with_identifiers() {
+        let bytes = build_plugin(
+            &["Fallout4.esm"],
+            &[
+                (b"ARMO", 0x00123456, Some("TestArmor"), Some("Test Armor")),
+                (b"COBJ", 0x01000800, Some("Recipe"), None),
+            ],
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "modsmith-list-records-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plugin = dir.join("Listed.esp");
+        std::fs::write(&plugin, bytes).unwrap();
+        let records = list_plugin_records(&plugin).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].signature, "ARMO");
+        assert_eq!(records[0].raw_form_id, 0x00123456);
+        assert_eq!(records[0].editor_id.as_deref(), Some("TestArmor"));
+        assert_eq!(records[0].full_name.as_deref(), Some("Test Armor"));
+        assert_eq!(records[1].signature, "COBJ");
+        assert_eq!(records[1].raw_form_id, 0x01000800);
+        assert_eq!(records[1].editor_id.as_deref(), Some("Recipe"));
+        assert!(records[1].offset > records[0].offset);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

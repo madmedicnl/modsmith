@@ -106,13 +106,227 @@ fn valid_plugin_filename(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-fn override_row_count(dialog: &OverrideDialog) -> usize {
-    2 + dialog.fields.len()
+fn compare_field_preview(data: &[u8]) -> String {
+    if override_field_is_text(data) {
+        let text = override_field_text(data);
+        let shown: String = text.chars().take(60).collect();
+        format!("text: {shown}")
+    } else {
+        let hex: String = data.iter().take(32).map(|byte| format!("{byte:02X}")).collect();
+        if data.len() > 32 {
+            format!("hex: {hex}...")
+        } else {
+            format!("hex: {hex}")
+        }
+    }
 }
+
+fn compare_columns_from_fields(
+    conflict: &records::ConflictRecord,
+    raw_fields: Vec<Vec<records::RawSubrecord>>,
+    plugins: &[records::PluginFileInfo],
+) -> Vec<CompareColumn> {
+    conflict
+        .providers
+        .iter()
+        .zip(raw_fields)
+        .map(|(provider, fields)| {
+            let is_base_game = plugins
+                .iter()
+                .find(|plugin| plugin.order == provider.plugin_order)
+                .is_some_and(|plugin| plugin.base_game);
+            CompareColumn {
+                plugin_order: provider.plugin_order,
+                plugin_name: provider.plugin_name.clone(),
+                is_base_game,
+                fields: fields
+                    .into_iter()
+                    .map(|field| CompareFieldData {
+                        signature: field.signature,
+                        data: field.data,
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn reorder_compare_columns(
+    columns: &mut Vec<CompareColumn>,
+    reference_order: usize,
+    source_order: usize,
+) -> (usize, usize) {
+    // Reference first, then mod providers in load order, then base-game
+    // columns in load order. Sorting by plugin order keeps other columns
+    // stable when the reference cycles.
+    columns.sort_by_key(|column| {
+        let group = if column.plugin_order == reference_order {
+            0
+        } else if !column.is_base_game {
+            1
+        } else {
+            2
+        };
+        (group, column.plugin_order)
+    });
+    let reference_col = columns
+        .iter()
+        .position(|column| column.plugin_order == reference_order)
+        .unwrap_or(0);
+    if reference_col != 0 {
+        let reference = columns.remove(reference_col);
+        columns.insert(0, reference);
+    }
+    let source_col = columns
+        .iter()
+        .position(|column| column.plugin_order == source_order)
+        .unwrap_or(0);
+    (0, source_col)
+}
+
+fn rebuild_compare_rows(
+    columns: &[CompareColumn],
+    reference_col: usize,
+    source_col: usize,
+) -> Vec<CompareFieldRow> {
+    use std::collections::HashSet;
+    let mut maps: Vec<HashMap<(String, usize), usize>> = Vec::with_capacity(columns.len());
+    let mut column_keys: Vec<Vec<(String, usize)>> = Vec::with_capacity(columns.len());
+    let mut signature_max: HashMap<String, usize> = HashMap::new();
+    for column in columns {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut map: HashMap<(String, usize), usize> = HashMap::new();
+        let mut keys = Vec::with_capacity(column.fields.len());
+        for (index, field) in column.fields.iter().enumerate() {
+            let occurrence = *counts.entry(field.signature.clone()).or_insert(0);
+            counts.insert(field.signature.clone(), occurrence + 1);
+            let key = (field.signature.clone(), occurrence);
+            map.insert(key.clone(), index);
+            keys.push(key);
+        }
+        for (signature, count) in counts {
+            signature_max
+                .entry(signature)
+                .and_modify(|max| *max = (*max).max(count))
+                .or_insert(count);
+        }
+        maps.push(map);
+        column_keys.push(keys);
+    }
+    let mut priority_cols = Vec::with_capacity(columns.len());
+    priority_cols.push(reference_col);
+    if source_col != reference_col {
+        priority_cols.push(source_col);
+    }
+    for col in 0..columns.len() {
+        if !priority_cols.contains(&col) {
+            priority_cols.push(col);
+        }
+    }
+    let mut seen: HashSet<(String, usize)> = HashSet::new();
+    let mut keys: Vec<(String, usize)> = Vec::new();
+    for col in priority_cols {
+        for key in &column_keys[col] {
+            if seen.insert(key.clone()) {
+                keys.push(key.clone());
+            }
+        }
+    }
+    keys.into_iter()
+        .map(|key| {
+            let cells: Vec<Option<usize>> = maps
+                .iter()
+                .map(|map| map.get(&key).copied())
+                .collect();
+            let multi = signature_max.get(&key.0).copied().unwrap_or(1) > 1;
+            let label = if multi {
+                format!("{}[{}]", key.0, key.1 + 1)
+            } else {
+                key.0.clone()
+            };
+            let source_field = cells.get(source_col).copied().flatten();
+            CompareFieldRow {
+                label,
+                cells,
+                source_field,
+            }
+        })
+        .collect()
+}
+
+fn arrange_compare_columns(
+    owner: &str,
+    mut columns: Vec<CompareColumn>,
+    source_order: usize,
+    chosen_reference: Option<usize>,
+) -> (Vec<CompareColumn>, usize, usize, bool) {
+    let owner_is_base = records::is_official_base_plugin(owner);
+    let source_is_base = columns
+        .iter()
+        .find(|column| column.plugin_order == source_order)
+        .is_some_and(|column| column.is_base_game);
+    let non_base_orders: Vec<usize> = columns
+        .iter()
+        .filter(|column| !column.is_base_game)
+        .map(|column| column.plugin_order)
+        .collect();
+    let reference_order = if !owner_is_base {
+        columns
+            .iter()
+            .find(|column| column.plugin_name.eq_ignore_ascii_case(owner))
+            .map(|column| column.plugin_order)
+            .or_else(|| columns.first().map(|column| column.plugin_order))
+            .unwrap_or(source_order)
+    } else {
+        chosen_reference
+            .filter(|order| non_base_orders.contains(order))
+            .or_else(|| (!source_is_base && non_base_orders.contains(&source_order)).then_some(source_order))
+            .or_else(|| non_base_orders.last().copied())
+            .unwrap_or(source_order)
+    };
+    let (reference_col, source_col) =
+        reorder_compare_columns(&mut columns, reference_order, source_order);
+    (columns, reference_col, source_col, !owner_is_base)
+}
+
+fn compare_cell_state(
+    dialog: &OverrideDialog,
+    row: &CompareFieldRow,
+    col: usize,
+) -> (Option<Vec<u8>>, bool, bool) {
+    // Returns (data, is_source, edited_vs_source_original).
+    let field_index = row.cells.get(col).copied().flatten();
+    let source_index = row.source_field;
+    if col == dialog.source_col {
+        if let Some(index) = source_index
+            && let Some(field) = dialog.fields.get(index)
+        {
+            return (Some(field.data.clone()), true, field.data != field.original);
+        }
+        return (None, true, false);
+    }
+    let Some(index) = field_index else {
+        return (None, false, false);
+    };
+    let Some(column) = dialog.columns.get(col) else {
+        return (None, false, false);
+    };
+    let data = column.fields.get(index).map(|field| field.data.clone());
+    (data, false, false)
+}
+
+fn override_row_count(dialog: &OverrideDialog) -> usize {
+    2 + dialog.field_rows.len()
+}
+
+const OVERRIDE_TOP_ROWS_OFFSET: f32 = 80.0;
+const OVERRIDE_FIELDS_TOP_OFFSET: f32 = 146.0;
 
 fn override_visible_rows(height: f32) -> usize {
     let (_, _, _, h) = override_dialog_layout(800.0, height);
-    ((h - 80.0 - 112.0) / 20.0).floor().max(3.0) as usize
+    ((h - OVERRIDE_FIELDS_TOP_OFFSET - 112.0) / 20.0)
+        .floor()
+        .max(2.0) as usize
 }
 
 fn override_row_label(dialog: &OverrideDialog, row: usize) -> (String, String, bool) {
@@ -814,6 +1028,34 @@ struct RecordsBaseTarget {
 }
 
 #[derive(Clone)]
+struct CompareFieldData {
+    signature: String,
+    data: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct CompareColumn {
+    plugin_order: usize,
+    plugin_name: String,
+    is_base_game: bool,
+    fields: Vec<CompareFieldData>,
+}
+
+#[derive(Clone)]
+struct CompareFieldRow {
+    label: String,
+    cells: Vec<Option<usize>>,
+    source_field: Option<usize>,
+}
+
+#[derive(Clone)]
+struct PluginBrowseState {
+    plugin_order: usize,
+    plugin_name: String,
+    records: Vec<records::PluginRecordSummary>,
+}
+
+#[derive(Clone)]
 struct OverrideDialog {
     source_plugin_order: usize,
     source_plugin_name: String,
@@ -821,14 +1063,18 @@ struct OverrideDialog {
     source_offset: u64,
     record_key: String,
     signature: String,
-    raw_form_id: u32,
-    form_version: u16,
     flags_hex: String,
     plugin_name: String,
     base: Option<RecordsBaseTarget>,
     append_to_base: bool,
     new_plugin_name: String,
     fields: Vec<OverrideFieldState>,
+    owner_name: String,
+    columns: Vec<CompareColumn>,
+    field_rows: Vec<CompareFieldRow>,
+    reference_col: usize,
+    reference_locked: bool,
+    source_col: usize,
     selected: usize,
     scroll: usize,
     edit_buffer: Option<String>,
@@ -3712,6 +3958,8 @@ struct App {
     records_plugin_filter: Option<usize>,
     records_detail: Option<(String, records::RecordDetail)>,
     records_detail_scroll: usize,
+    records_browse: Option<PluginBrowseState>,
+    records_browse_filtered: Vec<usize>,
     records_base: Option<RecordsBaseTarget>,
     override_dialog: Option<OverrideDialog>,
 }
@@ -4193,12 +4441,13 @@ impl App {
             "    right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
             "    Settings row 'Plugins: sort with LOOT masterlist' toggles LOOT sorting during Sync Plugins (on by default).".to_owned(),
             "  Records tab (Fallout 4): read-only plugin load order + record conflict browser; F5 refreshes, wheel/click scrolls,".to_owned(),
-            "    click a plugin to filter, Ctrl+F or / searches FormID/EDID/FULL/signature/plugin, Up/Down/PageUp/PageDown selects;".to_owned(),
-            "    click a provider row or [ / ] selects the source provider; [ITM]/[UDR] mark cleanup candidates.".to_owned(),
-            "    detail pane shows provider chain (last = winner) and selected provider subrecords; O or CREATE OVERRIDE copies the".to_owned(),
-            "    selected provider into a new .esp/.esl mod in category PATCHES with safe field/flags edits (source plugins untouched).".to_owned(),
-            "    Ctrl+N creates an empty base .esp/.esl PATCHES mod enabled last; O overrides then append/replace records in that base".to_owned(),
-            "    (T in the override dialog toggles between the base target and a new single-record mod).".to_owned(),
+            "    click a plugin to filter, B browses all records of that mod plugin (not only conflicts), Ctrl+F or / searches;".to_owned(),
+            "    Up/Down/PageUp/PageDown selects; click a provider row or [ / ] selects the editable source provider;".to_owned(),
+            "    [ITM]/[UDR] mark cleanup candidates; detail pane shows provider chain (last = winner).".to_owned(),
+            "    O opens xEdit-style side-by-side columns: REF column 1 is the master, or the selected mod when the master is".to_owned(),
+            "    base game (R cycles the reference mod); EDIT* is the source column whose cells Enter/Space edits; differences are amber.".to_owned(),
+            "    Ctrl+S saves the override from EDIT* into a new .esp/.esl mod in PATCHES or appends to the active Ctrl+N base".to_owned(),
+            "    (T toggles base/new mod; source plugins are never modified).".to_owned(),
             "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
             "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
@@ -6732,6 +6981,8 @@ impl App {
         self.records_plugin_filter = None;
         self.records_detail = None;
         self.records_detail_scroll = 0;
+        self.records_browse = None;
+        self.records_browse_filtered.clear();
         if let Ok(mut progress) = self.records_progress.lock() {
             *progress = "Indexing plugins...".to_owned();
         }
@@ -6788,6 +7039,8 @@ impl App {
                 );
                 self.records_error = None;
                 self.records_index = Some(index);
+                self.records_browse = None;
+                self.records_browse_filtered.clear();
                 self.records_plugin_filter = None;
                 self.refresh_records_filter();
             }
@@ -6798,7 +7051,50 @@ impl App {
         }
     }
 
+    fn records_list_len(&self) -> usize {
+        if self.records_browse.is_some() {
+            self.records_browse_filtered.len()
+        } else {
+            self.records_filtered.len()
+        }
+    }
+
     fn refresh_records_filter(&mut self) {
+        if self.records_browse.is_some() {
+            let needle = self.records_search.trim().to_ascii_lowercase();
+            let mut filtered = Vec::new();
+            if let Some(browse) = &self.records_browse {
+                for (record_index, record) in browse.records.iter().enumerate() {
+                    if needle.is_empty()
+                        || record.signature.to_ascii_lowercase().contains(&needle)
+                        || record
+                            .editor_id
+                            .as_deref()
+                            .is_some_and(|value| value.to_ascii_lowercase().contains(&needle))
+                        || record
+                            .full_name
+                            .as_deref()
+                            .is_some_and(|value| value.to_ascii_lowercase().contains(&needle))
+                        || format!("{:08X}", record.raw_form_id)
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                        || format!("{:06X}", record.raw_form_id & 0x00FF_FFFF)
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                        || browse.plugin_name.to_ascii_lowercase().contains(&needle)
+                    {
+                        filtered.push(record_index);
+                    }
+                }
+            }
+            self.records_browse_filtered = filtered;
+            self.records_selected = 0;
+            self.records_provider_selected = usize::MAX;
+            self.records_scroll = 0;
+            self.records_detail_scroll = 0;
+            self.load_records_detail();
+            return;
+        }
         let Some(index) = &self.records_index else {
             self.records_filtered.clear();
             self.records_detail = None;
@@ -6846,6 +7142,9 @@ impl App {
     }
 
     fn select_records_provider(&mut self, row: usize) {
+        if self.records_browse.is_some() {
+            return;
+        }
         let Some(index) = &self.records_index else {
             return;
         };
@@ -6863,6 +7162,58 @@ impl App {
     }
 
     fn load_records_detail(&mut self) {
+        if let Some(browse) = &self.records_browse {
+            let summary = self
+                .records_browse_filtered
+                .get(self.records_selected)
+                .and_then(|&record_index| browse.records.get(record_index))
+                .cloned();
+            let Some(summary) = summary else {
+                self.records_detail = None;
+                return;
+            };
+            let Some(index) = &self.records_index else {
+                self.records_detail = None;
+                return;
+            };
+            let Some(plugin) = index
+                .plugins
+                .iter()
+                .find(|plugin| plugin.order == browse.plugin_order)
+                .cloned()
+            else {
+                self.records_detail = None;
+                return;
+            };
+            let cache_key = format!("browse:{}:{}", plugin.order, summary.offset);
+            if self
+                .records_detail
+                .as_ref()
+                .is_some_and(|(key, _)| key == &cache_key)
+            {
+                return;
+            }
+            match records::read_record_detail(Path::new(&plugin.path), summary.offset) {
+                Ok(detail) => self.records_detail = Some((cache_key, detail)),
+                Err(error) => {
+                    self.records_detail = Some((
+                        cache_key,
+                        records::RecordDetail {
+                            signature: summary.signature.clone(),
+                            raw_form_id: summary.raw_form_id,
+                            flags: summary.flags,
+                            compressed: summary.compressed,
+                            fields: vec![records::RecordFieldDetail {
+                                signature: "ERR".to_owned(),
+                                size: 0,
+                                preview: format!("could not read record: {error}"),
+                            }],
+                        },
+                    ));
+                }
+            }
+            return;
+        }
         let Some(index) = &self.records_index else {
             self.records_detail = None;
             return;
@@ -6928,7 +7279,8 @@ impl App {
     }
 
     fn select_records_row(&mut self, row: usize, height: f32) {
-        if row >= self.records_filtered.len() {
+        let len = self.records_list_len();
+        if row >= len {
             return;
         }
         self.records_selected = row;
@@ -6940,13 +7292,89 @@ impl App {
         } else if self.records_selected >= self.records_scroll + visible {
             self.records_scroll = self.records_selected + 1 - visible;
         }
-        let max_scroll = self.records_filtered.len().saturating_sub(visible);
+        let max_scroll = len.saturating_sub(visible);
         self.records_scroll = self.records_scroll.min(max_scroll);
         self.load_records_detail();
     }
 
+    fn start_plugin_browse(&mut self, order: usize) {
+        let Some(plugin) = self
+            .records_index
+            .as_ref()
+            .and_then(|index| index.plugins.iter().find(|plugin| plugin.order == order))
+            .cloned()
+        else {
+            self.records_status = "select a plugin first".to_owned();
+            return;
+        };
+        if plugin.base_game {
+            self.records_status = format!(
+                "record browser refuses official base plugin '{}' (select a mod plugin)",
+                plugin.name
+            );
+            return;
+        }
+        match records::list_plugin_records(Path::new(&plugin.path)) {
+            Ok(records_list) => {
+                let count = records_list.len();
+                self.records_browse = Some(PluginBrowseState {
+                    plugin_order: plugin.order,
+                    plugin_name: plugin.name.clone(),
+                    records: records_list,
+                });
+                self.records_plugin_filter = Some(plugin.order);
+                self.records_search.clear();
+                self.records_search_active = false;
+                self.records_selected = 0;
+                self.records_scroll = 0;
+                self.records_detail_scroll = 0;
+                self.records_detail = None;
+                self.refresh_records_filter();
+                self.records_status = format!(
+                    "record browser: '{}' ({} record(s)); / searches, O edits an override, B or Esc returns to conflicts",
+                    plugin.name, count
+                );
+            }
+            Err(error) => {
+                self.records_status = format!(
+                    "could not browse records of '{}': {error}",
+                    plugin.name
+                );
+            }
+        }
+    }
+
+    fn close_plugin_browse(&mut self) {
+        self.records_browse = None;
+        self.records_browse_filtered.clear();
+        self.records_search.clear();
+        self.records_search_active = false;
+        self.records_selected = 0;
+        self.records_scroll = 0;
+        self.records_detail_scroll = 0;
+        self.records_detail = None;
+        self.refresh_records_filter();
+        let plugin_name = self
+            .records_plugin_filter
+            .and_then(|order| {
+                self.records_index
+                    .as_ref()
+                    .and_then(|index| index.plugins.iter().find(|plugin| plugin.order == order))
+            })
+            .map(|plugin| plugin.name.clone());
+        if let Some(plugin_name) = plugin_name {
+            self.records_status = format!(
+                "conflict view filtered to '{}'; press B for all records of this mod plugin",
+                plugin_name
+            );
+        }
+    }
+
     fn set_records_plugin_filter(&mut self, order: Option<usize>) {
+        self.records_browse = None;
+        self.records_browse_filtered.clear();
         self.records_plugin_filter = order;
+        self.records_detail = None;
         self.refresh_records_filter();
         self.records_search_active = false;
     }
@@ -6999,7 +7427,7 @@ impl App {
             && x <= override_button.0 + override_button.2
             && y >= override_button.1
             && y <= override_button.1 + override_button.3
-            && !self.records_filtered.is_empty()
+            && self.records_list_len() > 0
         {
             self.open_override_dialog();
             return;
@@ -7038,7 +7466,7 @@ impl App {
         let list_w = records_list_width(width);
         if x >= list_x && x <= list_x + list_w && y >= RECORDS_LIST_TOP {
             let visible = self.records_conflict_visible(height);
-            let max_scroll = self.records_filtered.len().saturating_sub(visible);
+            let max_scroll = self.records_list_len().saturating_sub(visible);
             if dy < 0.0 {
                 self.records_scroll = (self.records_scroll + 3).min(max_scroll);
             } else if dy > 0.0 {
@@ -7110,6 +7538,8 @@ impl App {
                     self.records_search_active = false;
                     self.records_search.clear();
                     self.refresh_records_filter();
+                } else if self.records_browse.is_some() {
+                    self.close_plugin_browse();
                 } else if self.records_plugin_filter.is_some() {
                     self.set_records_plugin_filter(None);
                 } else {
@@ -7122,7 +7552,7 @@ impl App {
                 }
             }
             Key::Named(NamedKey::ArrowDown) => {
-                if self.records_selected + 1 < self.records_filtered.len() {
+                if self.records_selected + 1 < self.records_list_len() {
                     self.select_records_row(self.records_selected + 1, state_height);
                 }
             }
@@ -7133,16 +7563,17 @@ impl App {
             }
             Key::Named(NamedKey::PageDown) => {
                 let visible = self.records_conflict_visible(state_height);
-                if !self.records_filtered.is_empty() {
-                    let next = (self.records_selected + visible)
-                        .min(self.records_filtered.len() - 1);
+                let len = self.records_list_len();
+                if len > 0 {
+                    let next = (self.records_selected + visible).min(len - 1);
                     self.select_records_row(next, state_height);
                 }
             }
             Key::Named(NamedKey::Home) => self.select_records_row(0, state_height),
             Key::Named(NamedKey::End) => {
-                if !self.records_filtered.is_empty() {
-                    self.select_records_row(self.records_filtered.len() - 1, state_height);
+                let len = self.records_list_len();
+                if len > 0 {
+                    self.select_records_row(len - 1, state_height);
                 }
             }
             Key::Named(NamedKey::Backspace) if self.records_search_active => {
@@ -7157,18 +7588,38 @@ impl App {
                 self.refresh_records_filter();
             }
             Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("c") => {
-                self.clean_selected_plugin_itm();
+                if self.records_browse.is_some() {
+                    self.records_status =
+                        "clean (C) works in the conflict view; press B or Esc to leave the record browser".to_owned();
+                } else {
+                    self.clean_selected_plugin_itm();
+                }
             }
             Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("o") => {
                 self.open_override_dialog();
             }
+            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("b") => {
+                if self.records_browse.is_some() {
+                    self.close_plugin_browse();
+                } else if let Some(order) = self.records_plugin_filter {
+                    self.start_plugin_browse(order);
+                } else {
+                    self.records_status =
+                        "click a mod plugin in the sidebar first, then press B to browse all its records"
+                            .to_owned();
+                }
+            }
             Key::Character(text) if !self.records_search_active && !alt && text == "[" => {
-                let next = self.records_provider_selected.saturating_sub(1);
-                self.select_records_provider(next);
+                if self.records_browse.is_none() {
+                    let next = self.records_provider_selected.saturating_sub(1);
+                    self.select_records_provider(next);
+                }
             }
             Key::Character(text) if !self.records_search_active && !alt && text == "]" => {
-                let next = self.records_provider_selected.saturating_add(1);
-                self.select_records_provider(next);
+                if self.records_browse.is_none() {
+                    let next = self.records_provider_selected.saturating_add(1);
+                    self.select_records_provider(next);
+                }
             }
             Key::Character(text) if text == "/" && !alt => {
                 self.records_search_active = true;
@@ -7199,7 +7650,7 @@ impl App {
         ui.rect(0.0, MENU_HEIGHT + 1.0, RECORDS_PLUGIN_W - 2.0, height - MENU_HEIGHT, [0.065, 0.075, 0.10], screen);
         ui.rect(RECORDS_PLUGIN_W - 2.0, MENU_HEIGHT + 1.0, 2.0, height - MENU_HEIGHT, [0.20, 0.24, 0.30], screen);
         ui.text("PLUGINS  (load order)", 12.0, 40.0, 1.05, [0.78, 0.86, 0.93], screen);
-        ui.text("click to filter conflicts", 12.0, 55.0, 0.82, [0.52, 0.60, 0.68], screen);
+        ui.text("click = filter conflicts | B = all records", 12.0, 55.0, 0.82, [0.52, 0.60, 0.68], screen);
         let plugin_visible = self.records_plugin_visible(height);
         if let Some(index) = &self.records_index {
             let max_scroll = index.plugins.len().saturating_sub(plugin_visible);
@@ -7265,6 +7716,8 @@ impl App {
         let search_label = if self.records_search.is_empty() {
             if self.records_search_active {
                 "Search FormID / EDID / FULL / signature / plugin... _".to_owned()
+            } else if self.records_browse.is_some() {
+                "Search plugin records (Ctrl+F or /)".to_owned()
             } else {
                 "Search conflicts (Ctrl+F or /)".to_owned()
             }
@@ -7285,6 +7738,19 @@ impl App {
             if progress_state.is_empty() { "Indexing plugins...".to_owned() } else { progress_state }
         } else if let Some(error) = &self.records_error {
             format!("Error: {error}")
+        } else if let Some(browse) = &self.records_browse {
+            let base_note = self
+                .records_base
+                .as_ref()
+                .map(|base| format!(" | base: {}", base.plugin_name))
+                .unwrap_or_default();
+            format!(
+                "record browser '{}': {} shown of {} | O edit/override | / search | B or Esc conflicts{}",
+                browse.plugin_name,
+                self.records_browse_filtered.len(),
+                browse.records.len(),
+                base_note
+            )
         } else {
             let base_note = self
                 .records_base
@@ -7313,6 +7779,122 @@ impl App {
         let list_w = records_list_width(width);
         let detail_x = list_x + list_w + 10.0;
         let detail_w = (width - detail_x - 12.0).max(160.0);
+        if let Some(browse) = &self.records_browse {
+            let list_header = ui.fit_text(
+                &format!("RECORDS ({})", self.records_browse_filtered.len()),
+                list_w * 0.48,
+                1.0,
+            );
+            ui.text(&list_header, list_x, RECORDS_LIST_HEADER_Y, 1.0, [0.80, 0.88, 0.95], screen);
+            let legend = ui.fit_text("all records of mod plugin; B = conflicts", list_w * 0.50, 1.0);
+            let legend_w = ui.text_width(&legend, 1.0);
+            ui.text(&legend, list_x + list_w - legend_w, RECORDS_LIST_HEADER_Y, 1.0, [0.56, 0.66, 0.74], screen);
+            let visible = self.records_conflict_visible(height);
+            let max_scroll = self.records_browse_filtered.len().saturating_sub(visible);
+            let start = self.records_scroll.min(max_scroll);
+            if self.records_browse_filtered.is_empty() {
+                ui.text("No matching records.", list_x, RECORDS_LIST_TOP, 0.95, [0.68, 0.74, 0.80], screen);
+            }
+            for row in 0..visible {
+                let position = start + row;
+                let Some(&record_index) = self.records_browse_filtered.get(position) else {
+                    break;
+                };
+                let Some(record) = browse.records.get(record_index) else {
+                    continue;
+                };
+                let row_y = RECORDS_LIST_TOP + row as f32 * RECORDS_ROW_H;
+                let selected = position == self.records_selected;
+                if selected {
+                    ui.rect(list_x - 2.0, row_y - 1.0, list_w + 4.0, RECORDS_ROW_H - 1.0, [0.18, 0.26, 0.36], screen);
+                }
+                let name = record.editor_id.as_deref().or(record.full_name.as_deref()).unwrap_or("");
+                let line = format!(
+                    "{} {:08X} {}  @{}{}",
+                    record.signature,
+                    record.raw_form_id,
+                    name,
+                    record.offset,
+                    if record.compressed { " [Z]" } else { "" }
+                );
+                let line = ui.fit_text(&line, list_w - 8.0, 0.86);
+                ui.text(&line, list_x + 2.0, row_y + 3.0, 0.86, if selected { [1.0, 0.95, 0.78] } else { [0.84, 0.88, 0.93] }, screen);
+            }
+            ui.rect(detail_x - 6.0, RECORDS_LIST_TOP - 4.0, 1.0, height - RECORDS_LIST_TOP - 20.0, [0.20, 0.24, 0.30], screen);
+            let Some(&record_index) = self.records_browse_filtered.get(self.records_selected) else {
+                return;
+            };
+            let Some(summary) = browse.records.get(record_index) else {
+                return;
+            };
+            let label_text = summary.editor_id.as_deref().or(summary.full_name.as_deref()).unwrap_or("(no name)");
+            let heading = format!("{} {:08X}  {}", summary.signature, summary.raw_form_id, label_text);
+            let heading = ui.fit_text(&heading, (detail_w - 160.0).max(80.0), 1.02);
+            ui.text(&heading, detail_x, RECORDS_LIST_HEADER_Y, 1.02, [1.0, 0.94, 0.78], screen);
+            let obx = detail_x + (detail_w - 152.0).max(0.0);
+            let oby = RECORDS_LIST_HEADER_Y - 2.0;
+            let ob_hover = self.cursor.x as f32 >= obx
+                && self.cursor.x as f32 <= obx + 152.0
+                && self.cursor.y as f32 >= oby
+                && self.cursor.y as f32 <= oby + 20.0;
+            ui.rect(obx, oby, 152.0, 20.0, if ob_hover { [0.18, 0.38, 0.52] } else { [0.14, 0.28, 0.40] }, screen);
+            ui.rect(obx, oby, 3.0, 20.0, [0.48, 0.76, 0.98], screen);
+            ui.text("EDIT OVERRIDE (O)", obx + 9.0, oby + 4.5, 0.82, [1.0, 0.96, 0.82], screen);
+            let mut detail_y = RECORDS_LIST_TOP;
+            ui.text(
+                &format!(
+                    "PLUGIN #{} {}  |  record @{} ({} stored byte(s), flags 0x{:08X}{})",
+                    browse.plugin_order + 1,
+                    browse.plugin_name,
+                    summary.offset,
+                    summary.stored_size,
+                    summary.flags,
+                    if summary.compressed { ", compressed" } else { "" }
+                ),
+                detail_x,
+                detail_y,
+                0.86,
+                [0.72, 0.84, 0.92],
+                screen,
+            );
+            detail_y += 18.0;
+            ui.text(
+                &format!(
+                    "EDID: {}   FULL: {}  |  O opens reference/edit columns (base-game master -> you pick the mod source)",
+                    summary.editor_id.as_deref().unwrap_or("-"),
+                    summary.full_name.as_deref().unwrap_or("-")
+                ),
+                detail_x,
+                detail_y,
+                0.86,
+                [0.72, 0.84, 0.92],
+                screen,
+            );
+            detail_y += 22.0;
+            if let Some((_, detail)) = &self.records_detail {
+                let start_field = self.records_detail_scroll.min(detail.fields.len());
+                let max_lines = ((height - detail_y - 20.0) / 18.0).floor().max(0.0) as usize;
+                if detail.fields.is_empty() {
+                    ui.text("(no subrecords)", detail_x, detail_y, 0.88, [0.72, 0.64, 0.52], screen);
+                }
+                for field in detail.fields.iter().skip(start_field).take(max_lines) {
+                    let line = format!("{} [{}]  {}", field.signature, field.size, field.preview);
+                    let line = ui.fit_text(&line, detail_w, 0.88);
+                    ui.text(&line, detail_x, detail_y, 0.88, [0.86, 0.90, 0.94], screen);
+                    detail_y += 18.0;
+                }
+                if start_field > 0 || detail.fields.len() > start_field + max_lines {
+                    let range = format!(
+                        "fields {}-{} / {}  (wheel to scroll)",
+                        start_field + 1,
+                        (start_field + max_lines).min(detail.fields.len()),
+                        detail.fields.len()
+                    );
+                    ui.text(&range, detail_x, height - 20.0, 0.82, [0.58, 0.68, 0.76], screen);
+                }
+            }
+            return;
+        }
         let list_header = ui.fit_text(&format!("CONFLICTS ({})", self.records_filtered.len()), list_w * 0.48, 1.0);
         ui.text(&list_header, list_x, RECORDS_LIST_HEADER_Y, 1.0, [0.80, 0.88, 0.95], screen);
         let legend = ui.fit_text("base -> mod -> last wins", list_w * 0.50, 1.0);
@@ -7753,6 +8335,10 @@ impl App {
     }
 
     fn open_override_dialog(&mut self) {
+        if self.records_browse.is_some() {
+            self.open_override_dialog_for_browse();
+            return;
+        }
         let Some(index) = &self.records_index else {
             self.records_status = "no Records index loaded".to_owned();
             return;
@@ -7761,7 +8347,7 @@ impl App {
             self.records_status = "select a conflict first".to_owned();
             return;
         };
-        let Some(conflict) = index.conflicts.get(conflict_index) else {
+        let Some(conflict) = index.conflicts.get(conflict_index).cloned() else {
             return;
         };
         if conflict.providers.is_empty() {
@@ -7770,26 +8356,122 @@ impl App {
         let provider_index = self
             .records_provider_selected
             .min(conflict.providers.len() - 1);
-        let Some(provider) = conflict.providers.get(provider_index) else {
+        self.open_override_dialog_for(conflict, provider_index);
+    }
+
+    fn open_override_dialog_for_browse(&mut self) {
+        let Some(browse) = self.records_browse.clone() else {
             return;
         };
-        let Some(plugin) = index
+        let Some(&record_index) = self.records_browse_filtered.get(self.records_selected) else {
+            self.records_status = "select a record first".to_owned();
+            return;
+        };
+        let Some(summary) = browse.records.get(record_index).cloned() else {
+            return;
+        };
+        let Some(index) = &self.records_index else {
+            self.records_status = "no Records index loaded".to_owned();
+            return;
+        };
+        let existing = index.conflicts.iter().find_map(|conflict| {
+            conflict
+                .providers
+                .iter()
+                .position(|provider| {
+                    provider.plugin_order == browse.plugin_order
+                        && provider.offset == summary.offset
+                })
+                .map(|provider_index| (conflict.clone(), provider_index))
+        });
+        if let Some((conflict, provider_index)) = existing {
+            self.open_override_dialog_for(conflict, provider_index);
+            return;
+        }
+        let conflict = records::ConflictRecord {
+            key: format!(
+                "{}:{:06X}",
+                browse.plugin_name,
+                summary.raw_form_id & 0x00FF_FFFF
+            ),
+            signature: summary.signature.clone(),
+            editor_id: summary.editor_id.clone(),
+            full_name: summary.full_name.clone(),
+            providers: vec![records::RecordProvider {
+                plugin_order: browse.plugin_order,
+                plugin_name: browse.plugin_name.clone(),
+                signature: summary.signature,
+                raw_form_id: summary.raw_form_id,
+                offset: summary.offset,
+                stored_size: summary.stored_size,
+                flags: summary.flags,
+                compressed: summary.compressed,
+                editor_id: summary.editor_id,
+                full_name: summary.full_name,
+                itm: false,
+                udr: false,
+            }],
+        };
+        self.open_override_dialog_for(conflict, 0);
+    }
+
+    fn open_override_dialog_for(&mut self, conflict: records::ConflictRecord, provider_index: usize) {
+        let Some(index) = &self.records_index else {
+            self.records_status = "no Records index loaded".to_owned();
+            return;
+        };
+        if conflict.providers.is_empty() {
+            return;
+        }
+        let provider_index = provider_index.min(conflict.providers.len() - 1);
+        let Some(source_provider) = conflict.providers.get(provider_index) else {
+            return;
+        };
+        let Some(source_plugin) = index
             .plugins
             .iter()
-            .find(|plugin| plugin.order == provider.plugin_order)
+            .find(|plugin| plugin.order == source_provider.plugin_order)
         else {
             self.records_status = "source plugin not found in index".to_owned();
             return;
         };
-        let raw = match records::read_raw_record(Path::new(&plugin.path), provider.offset) {
-            Ok(raw) => raw,
-            Err(error) => {
-                self.records_status = format!("could not read source record: {error}");
+        let mut raw_records = Vec::with_capacity(conflict.providers.len());
+        for provider in &conflict.providers {
+            let Some(plugin) = index
+                .plugins
+                .iter()
+                .find(|plugin| plugin.order == provider.plugin_order)
+            else {
+                self.records_status = "provider plugin not found in index".to_owned();
                 return;
+            };
+            match records::read_raw_record(Path::new(&plugin.path), provider.offset) {
+                Ok(raw) => raw_records.push(raw),
+                Err(error) => {
+                    self.records_status = format!(
+                        "could not read record from '{}' for comparison: {error}",
+                        provider.plugin_name
+                    );
+                    return;
+                }
             }
-        };
-        let owner = conflict.key.split(':').next().unwrap_or("Record");
-        let stem = owner.rsplit_once('.').map(|(name, _)| name).unwrap_or(owner);
+        }
+        let raw = raw_records[provider_index].clone();
+        let fields_raw: Vec<Vec<records::RawSubrecord>> = raw_records
+            .iter()
+            .map(|record| record.fields.clone())
+            .collect();
+        let columns = compare_columns_from_fields(&conflict, fields_raw, &index.plugins);
+        let owner = conflict.key.split(':').next().unwrap_or("Record").to_owned();
+        let source_order = source_provider.plugin_order;
+        let (columns, reference_col, source_col, reference_locked) =
+            arrange_compare_columns(&owner, columns, source_order, None);
+        let field_rows = rebuild_compare_rows(&columns, reference_col, source_col);
+        let source_plugin_path = source_plugin.path.clone();
+        let source_plugin_name = source_plugin.name.clone();
+        let source_plugin_order = source_provider.plugin_order;
+        let source_offset = source_provider.offset;
+        let stem = owner.rsplit_once('.').map(|(name, _)| name).unwrap_or(&owner);
         let clean: String = stem
             .chars()
             .map(|ch| {
@@ -7829,20 +8511,24 @@ impl App {
             .collect();
         self.records_search_active = false;
         self.override_dialog = Some(OverrideDialog {
-            source_plugin_order: plugin.order,
-            source_plugin_name: plugin.name.clone(),
-            source_plugin_path: plugin.path.clone(),
-            source_offset: provider.offset,
+            source_plugin_order,
+            source_plugin_name,
+            source_plugin_path,
+            source_offset,
             record_key: conflict.key.clone(),
             signature: raw.signature,
-            raw_form_id: raw.raw_form_id,
-            form_version: raw.form_version,
             flags_hex: format!("0x{:08X}", raw.flags),
             plugin_name,
             base,
             append_to_base,
             new_plugin_name,
             fields,
+            owner_name: owner,
+            columns,
+            field_rows,
+            reference_col,
+            reference_locked,
+            source_col,
             selected: 0,
             scroll: 0,
             edit_buffer: None,
@@ -7860,19 +8546,31 @@ impl App {
                 "press T to target a new mod instead of appending to the base plugin".to_owned();
             return;
         }
+        if dialog.selected >= 2 {
+            let Some(row) = dialog.field_rows.get(dialog.selected - 2) else {
+                return;
+            };
+            let Some(field_index) = row.source_field else {
+                dialog.message = format!(
+                    "field {} is not present in editable source '{}'; adding new subrecords is not supported yet",
+                    row.label, dialog.source_plugin_name
+                );
+                return;
+            };
+            let Some(field) = dialog.fields.get(field_index) else {
+                return;
+            };
+            dialog.edit_buffer = Some(if field.text_mode {
+                override_field_text(&field.data)
+            } else {
+                override_field_hex(&field.data)
+            });
+            return;
+        }
         dialog.edit_buffer = Some(match dialog.selected {
             0 => dialog.plugin_name.clone(),
             1 => dialog.flags_hex.clone(),
-            row => {
-                let Some(field) = dialog.fields.get(row - 2) else {
-                    return;
-                };
-                if field.text_mode {
-                    override_field_text(&field.data)
-                } else {
-                    override_field_hex(&field.data)
-                }
-            }
+            _ => return,
         });
     }
 
@@ -7905,7 +8603,14 @@ impl App {
                 }
             }
             row => {
-                let Some(field) = dialog.fields.get_mut(row - 2) else {
+                let Some(field_index) = dialog
+                    .field_rows
+                    .get(row - 2)
+                    .and_then(|field_row| field_row.source_field)
+                else {
+                    return;
+                };
+                let Some(field) = dialog.fields.get_mut(field_index) else {
                     return;
                 };
                 if field.text_mode {
@@ -8153,6 +8858,7 @@ impl App {
         let mut close = false;
         let mut edit = false;
         let mut toggle_target = false;
+        let mut cycle_reference = false;
         if let Some(dialog) = self.override_dialog.as_mut() {
             let rows = override_row_count(dialog);
             match key {
@@ -8170,15 +8876,23 @@ impl App {
                 Key::Character(text) if text.eq_ignore_ascii_case("t") => {
                     toggle_target = true;
                 }
+                Key::Character(text) if text.eq_ignore_ascii_case("r") => {
+                    cycle_reference = true;
+                }
                 _ => {}
             }
-            if dialog.selected < dialog.scroll {
-                dialog.scroll = dialog.selected;
-            } else if dialog.selected >= dialog.scroll + visible {
-                dialog.scroll = dialog.selected + 1 - visible;
+            if dialog.selected >= 2 {
+                let field_selected = dialog.selected - 2;
+                if field_selected < dialog.scroll {
+                    dialog.scroll = field_selected;
+                } else if field_selected >= dialog.scroll + visible {
+                    dialog.scroll = field_selected + 1 - visible;
+                }
+                let max_scroll = dialog.field_rows.len().saturating_sub(visible);
+                dialog.scroll = dialog.scroll.min(max_scroll);
+            } else {
+                dialog.scroll = 0;
             }
-            let max_scroll = rows.saturating_sub(visible);
-            dialog.scroll = dialog.scroll.min(max_scroll);
         }
         if close {
             self.override_dialog = None;
@@ -8200,6 +8914,54 @@ impl App {
                 dialog.message =
                     "no base plugin active; press Ctrl+N in Records to create one".to_owned();
             }
+        } else if cycle_reference
+            && let Some(dialog) = self.override_dialog.as_mut()
+        {
+            if dialog.reference_locked {
+                dialog.message = format!(
+                    "reference is locked to master '{}' (not a base-game master)",
+                    dialog.owner_name
+                );
+            } else {
+                let mut candidates: Vec<(usize, String)> = dialog
+                    .columns
+                    .iter()
+                    .filter(|column| !column.is_base_game)
+                    .map(|column| (column.plugin_order, column.plugin_name.clone()))
+                    .collect();
+                candidates.sort_by_key(|(order, _)| *order);
+                if candidates.len() < 2 {
+                    dialog.message =
+                        "only one non-base mod column; reference cannot change".to_owned();
+                } else {
+                    let current_order = dialog
+                        .columns
+                        .get(dialog.reference_col)
+                        .map(|column| column.plugin_order);
+                    let next = current_order
+                        .and_then(|order| candidates.iter().position(|(item, _)| *item == order))
+                        .map(|index| (index + 1) % candidates.len())
+                        .unwrap_or(0);
+                    let next_order = candidates[next].0;
+                    let source_order = dialog
+                        .columns
+                        .get(dialog.source_col)
+                        .map(|column| column.plugin_order)
+                        .unwrap_or(dialog.source_plugin_order);
+                    let (reference_col, source_col) =
+                        reorder_compare_columns(&mut dialog.columns, next_order, source_order);
+                    dialog.reference_col = reference_col;
+                    dialog.source_col = source_col;
+                    dialog.field_rows =
+                        rebuild_compare_rows(&dialog.columns, reference_col, source_col);
+                    dialog.selected = 0;
+                    dialog.scroll = 0;
+                    dialog.message = format!(
+                        "reference column 1: {}",
+                        dialog.columns[reference_col].plugin_name
+                    );
+                }
+            }
         }
     }
 
@@ -8216,19 +8978,27 @@ impl App {
             self.save_override_dialog();
             return;
         }
-        let rows_top = py + 80.0;
-        if x >= px + 8.0
-            && x <= px + pw - 8.0
-            && y >= rows_top
-            && y < py + ph - 112.0
-        {
-            let row = dialog.scroll + ((y - rows_top) / 20.0).floor() as usize;
-            let rows = override_row_count(dialog);
-            if row < rows
-                && let Some(dialog) = self.override_dialog.as_mut()
-            {
-                dialog.selected = row;
-                dialog.message.clear();
+        let rows_top = py + OVERRIDE_TOP_ROWS_OFFSET;
+        let fields_top = py + OVERRIDE_FIELDS_TOP_OFFSET;
+        if x >= px + 8.0 && x <= px + pw - 8.0 {
+            if y >= rows_top && y < rows_top + 40.0 {
+                let row = ((y - rows_top) / 20.0).floor() as usize;
+                if row < 2
+                    && let Some(dialog) = self.override_dialog.as_mut()
+                {
+                    dialog.selected = row;
+                    dialog.scroll = 0;
+                    dialog.message.clear();
+                }
+            } else if y >= fields_top && y < py + ph - 112.0 {
+                let field_row =
+                    dialog.scroll + ((y - fields_top) / 20.0).floor() as usize;
+                if field_row < dialog.field_rows.len()
+                    && let Some(dialog) = self.override_dialog.as_mut()
+                {
+                    dialog.selected = 2 + field_row;
+                    dialog.message.clear();
+                }
             }
         }
     }
@@ -8264,43 +9034,45 @@ impl App {
         );
         ui.text(&title, x + 16.0, y + 10.0, 1.35, [0.96, 0.96, 0.96], screen);
         let hint = ui.fit_text(
-            "UP/DOWN SELECT   ENTER EDIT   T TARGET   CTRL+S SAVE   ESC CANCEL",
+            "UP/DOWN ROW   ENTER EDIT SOURCE   R REFERENCE   T TARGET   CTRL+S SAVE   ESC CANCEL",
             width - 32.0,
             0.86,
         );
         ui.text(&hint, x + 16.0, y + 32.0, 0.86, [0.65, 0.72, 0.80], screen);
+        let reference_name = dialog
+            .columns
+            .get(dialog.reference_col)
+            .map(|column| column.plugin_name.as_str())
+            .unwrap_or("-");
+        let reference_note = if dialog.reference_locked {
+            "master"
+        } else {
+            "column 1; R cycles mod"
+        };
         let target_note = if dialog.append_to_base {
             dialog
                 .base
                 .as_ref()
-                .map(|base| format!("appends to base mod '{}' ({})", base.mod_name, base.plugin_name))
-                .unwrap_or_else(|| "appends to base mod".to_owned())
+                .map(|base| format!("appends to base '{}'", base.plugin_name))
+                .unwrap_or_else(|| "appends to base".to_owned())
         } else {
-            "copied into a new store mod in category PATCHES".to_owned()
+            "new PATCHES mod".to_owned()
         };
         let source = format!(
-            "source: #{} {} @ offset {} (raw {:08X}, form version {}) - {}",
+            "edit source: #{} {} @ {} | ref: {} ({}) | {}",
             dialog.source_plugin_order + 1,
             dialog.source_plugin_name,
             dialog.source_offset,
-            dialog.raw_form_id,
-            dialog.form_version,
+            reference_name,
+            reference_note,
             target_note
         );
         let source = ui.fit_text(&source, width - 32.0, 0.84);
         ui.text(&source, x + 16.0, y + 54.0, 0.84, [0.72, 0.80, 0.88], screen);
         ui.rect(x + 12.0, y + 72.0, width - 24.0, 1.0, [0.28, 0.33, 0.40], screen);
-        let rows_top = y + 80.0;
-        let visible = override_visible_rows(state.height);
-        let rows = override_row_count(dialog);
-        let max_scroll = rows.saturating_sub(visible);
-        let start = dialog.scroll.min(max_scroll);
-        for line in 0..visible {
-            let row = start + line;
-            if row >= rows {
-                break;
-            }
-            let row_y = rows_top + line as f32 * 20.0;
+        let rows_top = y + OVERRIDE_TOP_ROWS_OFFSET;
+        for row in 0..2usize {
+            let row_y = rows_top + row as f32 * 20.0;
             let selected = row == dialog.selected;
             if selected {
                 ui.rect(x + 8.0, row_y - 1.0, width - 16.0, 19.0, [0.20, 0.26, 0.34], screen);
@@ -8325,6 +9097,121 @@ impl App {
                 screen,
             );
         }
+        // xEdit-style side-by-side subrecord columns. Column 1 is the
+        // reference (master, or selected mod when the master is base game).
+        let table_x = x + 16.0;
+        let table_w = width - 32.0;
+        let label_w = (table_w * 0.18).clamp(76.0, 132.0);
+        let col_count = dialog.columns.len().max(1) as f32;
+        let col_w = ((table_w - label_w) / col_count).max(1.0);
+        let table_header_y = rows_top + 44.0;
+        let fields_top = y + OVERRIDE_FIELDS_TOP_OFFSET;
+        ui.rect(
+            table_x,
+            table_header_y - 2.0,
+            table_w,
+            20.0,
+            [0.085, 0.10, 0.13],
+            screen,
+        );
+        ui.text(
+            "FIELD",
+            table_x + 2.0,
+            table_header_y + 3.0,
+            0.82,
+            [0.72, 0.80, 0.88],
+            screen,
+        );
+        for (column_index, column) in dialog.columns.iter().enumerate() {
+            let cx = table_x + label_w + column_index as f32 * col_w;
+            let is_reference = column_index == dialog.reference_col;
+            let is_source = column_index == dialog.source_col;
+            let background = if is_reference && is_source {
+                [0.20, 0.30, 0.24]
+            } else if is_reference {
+                [0.15, 0.28, 0.20]
+            } else if is_source {
+                [0.16, 0.26, 0.38]
+            } else {
+                [0.12, 0.15, 0.19]
+            };
+            ui.rect(cx, table_header_y - 2.0, (col_w - 2.0).max(12.0), 20.0, background, screen);
+            let prefix = match (is_reference, is_source) {
+                (true, true) => "REF* ",
+                (true, false) => "REF ",
+                (false, true) => "EDIT* ",
+                (false, false) => "",
+            };
+            let header = ui.fit_text(
+                &format!("{prefix}{}", column.plugin_name),
+                (col_w - 6.0).max(12.0),
+                0.82,
+            );
+            ui.text(
+                &header,
+                cx + 2.0,
+                table_header_y + 3.0,
+                0.82,
+                if is_reference || is_source {
+                    [1.0, 0.95, 0.78]
+                } else {
+                    [0.72, 0.80, 0.86]
+                },
+                screen,
+            );
+        }
+        let visible = override_visible_rows(state.height);
+        let max_scroll = dialog.field_rows.len().saturating_sub(visible);
+        let start = dialog.scroll.min(max_scroll);
+        for line in 0..visible {
+            let field_row_index = start + line;
+            let Some(field_row) = dialog.field_rows.get(field_row_index) else {
+                break;
+            };
+            let row_y = fields_top + line as f32 * 20.0;
+            let selected = dialog.selected == 2 + field_row_index;
+            if selected {
+                ui.rect(table_x - 2.0, row_y - 1.0, table_w + 4.0, 19.0, [0.20, 0.26, 0.34], screen);
+            }
+            let label = ui.fit_text(&field_row.label, (label_w - 6.0).max(20.0), 0.82);
+            ui.text(
+                &label,
+                table_x + 2.0,
+                row_y + 2.0,
+                0.82,
+                if selected { [1.0, 0.94, 0.76] } else { [0.78, 0.84, 0.90] },
+                screen,
+            );
+            let reference_cell = compare_cell_state(dialog, field_row, dialog.reference_col).0;
+            for column_index in 0..dialog.columns.len() {
+                let cx = table_x + label_w + column_index as f32 * col_w;
+                let (cell, is_source, edited) =
+                    compare_cell_state(dialog, field_row, column_index);
+                let (text, color) = match cell {
+                    None => ("—".to_owned(), [0.42, 0.48, 0.54]),
+                    Some(data) => {
+                        let same_reference =
+                            reference_cell.as_ref().is_some_and(|reference| *reference == data);
+                        let mut preview = compare_field_preview(&data);
+                        if edited {
+                            preview.push_str(" *");
+                        }
+                        let color = if is_source && edited {
+                            [0.55, 0.95, 1.0]
+                        } else if column_index == dialog.reference_col {
+                            [0.74, 0.95, 0.78]
+                        } else if same_reference {
+                            [0.68, 0.76, 0.82]
+                        } else {
+                            [1.0, 0.76, 0.42]
+                        };
+                        (preview, color)
+                    }
+                };
+                let preview = ui.fit_text(&text, (col_w - 6.0).max(12.0), 0.82);
+                ui.text(&preview, cx + 2.0, row_y + 2.0, 0.82, color, screen);
+            }
+        }
         if !dialog.message.is_empty() {
             let message = ui.fit_text(&dialog.message, width - 32.0, 0.88);
             ui.text(&message, x + 16.0, y + height - 102.0, 0.88, [1.0, 0.62, 0.48], screen);
@@ -8336,14 +9223,18 @@ impl App {
                 0 => "Plugin file".to_owned(),
                 1 => "Flags (hex)".to_owned(),
                 row => dialog
-                    .fields
+                    .field_rows
                     .get(row - 2)
-                    .map(|field| {
-                        format!(
-                            "{} ({})",
-                            field.signature,
-                            if field.text_mode { "text" } else { "hex bytes" }
-                        )
+                    .and_then(|field_row| {
+                        field_row.source_field.and_then(|index| {
+                            dialog.fields.get(index).map(|field| {
+                                format!(
+                                    "{} ({})",
+                                    field.signature,
+                                    if field.text_mode { "text" } else { "hex bytes" }
+                                )
+                            })
+                        })
                     })
                     .unwrap_or_else(|| "Field".to_owned()),
             };
@@ -8382,9 +9273,9 @@ impl App {
             ui.text(&save_label, sx + 10.0, sy + 7.0, 0.92, [1.0, 0.96, 0.82], screen);
             let note = ui.fit_text(
                 if dialog.append_to_base {
-                    "adds or replaces 1 record in the base plugin; text edits or exact-length hex edits (T toggles new mod)"
+                    "adds/replaces 1 record in base; edited cells come from the EDIT* source column; REF = column 1; R cycles reference (base-game master)"
                 } else {
-                    "writes 1 override record into a new PATCHES mod; copies source fields; text edits or exact-length hex edits"
+                    "writes 1 override from the EDIT* source column; REF = column 1; amber cells differ from reference; R cycles reference (base-game master)"
                 },
                 width - 190.0,
                 0.82,
@@ -21531,6 +22422,8 @@ fn main() {
         records_plugin_filter: None,
         records_detail: None,
         records_detail_scroll: 0,
+        records_browse: None,
+        records_browse_filtered: Vec::new(),
         records_base: None,
         override_dialog: None,
     };
@@ -22248,5 +23141,69 @@ mod tests {
         assert!(small.x + small.width <= 400.0);
         assert!(small.y + small.height <= 300.0);
         assert!(small.apply.0 >= small.x && small.cancel.0 + small.cancel.2 <= small.x + small.width);
+    }
+
+    #[test]
+    fn compare_columns_follow_reference_rules() {
+        let field = |signature: &str, data: &[u8]| CompareFieldData {
+            signature: signature.to_owned(),
+            data: data.to_vec(),
+        };
+        let columns = vec![
+            CompareColumn {
+                plugin_order: 1,
+                plugin_name: "Fallout4.esm".to_owned(),
+                is_base_game: true,
+                fields: vec![field("EDID", b"Vanilla\0")],
+            },
+            CompareColumn {
+                plugin_order: 2,
+                plugin_name: "SettlementMod.esp".to_owned(),
+                is_base_game: false,
+                fields: vec![field("EDID", b"MySettlement\0"), field("DATA", b"\0")],
+            },
+            CompareColumn {
+                plugin_order: 3,
+                plugin_name: "Tweaks.esp".to_owned(),
+                is_base_game: false,
+                fields: vec![field("EDID", b"MySettlement\0"), field("DATA", b"\x01")],
+            },
+        ];
+
+        // Base-game master: the selected source (last mod) is column 1/reference by default.
+        let (ordered, reference_col, source_col, locked) =
+            arrange_compare_columns("Fallout4.esm", columns.clone(), 3, None);
+        assert!(!locked);
+        assert_eq!(reference_col, 0);
+        assert_eq!(source_col, 0);
+        let names: Vec<&str> = ordered.iter().map(|column| column.plugin_name.as_str()).collect();
+        assert_eq!(names, vec!["Tweaks.esp", "SettlementMod.esp", "Fallout4.esm"]);
+        let rows = rebuild_compare_rows(&ordered, reference_col, source_col);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cells, vec![Some(0), Some(0), Some(0)]);
+        assert_eq!(rows[1].cells, vec![Some(1), Some(1), None]);
+        assert_eq!(rows[1].source_field, Some(1));
+
+        // Base-game master with an explicit reference mod: reference moves to column 1,
+        // while the editable source stays in its own column.
+        let (ordered, reference_col, source_col, locked) =
+            arrange_compare_columns("Fallout4.esm", columns.clone(), 3, Some(2));
+        assert!(!locked);
+        assert_eq!(reference_col, 0);
+        assert_eq!(ordered[0].plugin_name, "SettlementMod.esp");
+        assert_eq!(ordered[1].plugin_name, "Tweaks.esp");
+        assert_eq!(source_col, 1);
+
+        // Non-base-game master: reference is always the master and cannot be cycled.
+        let mut custom = columns;
+        custom[0].plugin_name = "CustomMaster.esm".to_owned();
+        custom[0].is_base_game = false;
+        let (ordered, reference_col, source_col, locked) =
+            arrange_compare_columns("CustomMaster.esm", custom, 3, Some(2));
+        assert!(locked);
+        assert_eq!(reference_col, 0);
+        assert_eq!(ordered[0].plugin_name, "CustomMaster.esm");
+        assert_eq!(ordered[2].plugin_name, "Tweaks.esp");
+        assert_eq!(source_col, 2);
     }
 }
