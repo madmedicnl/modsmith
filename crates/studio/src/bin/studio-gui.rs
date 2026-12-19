@@ -247,11 +247,135 @@ fn rebuild_compare_rows(
             let source_field = cells.get(source_col).copied().flatten();
             CompareFieldRow {
                 label,
+                signature: key.0.clone(),
+                occurrence: key.1,
                 cells,
                 source_field,
             }
         })
         .collect()
+}
+
+fn sync_source_compare_fields(dialog: &mut OverrideDialog) {
+    let fields: Vec<CompareFieldData> = dialog
+        .fields
+        .iter()
+        .map(|field| CompareFieldData {
+            signature: field.signature.clone(),
+            data: field.data.clone(),
+        })
+        .collect();
+    if let Some(column) = dialog.columns.get_mut(dialog.source_col) {
+        column.fields = fields;
+    }
+}
+
+fn add_missing_field_to_source(
+    dialog: &mut OverrideDialog,
+    row_index: usize,
+) -> Result<(String, usize), String> {
+    let Some(row) = dialog.field_rows.get(row_index).cloned() else {
+        return Err("selected field row no longer exists".to_owned());
+    };
+    if row.source_field.is_some() {
+        return Err(format!(
+            "field {} already exists in editable source '{}'",
+            row.label, dialog.source_plugin_name
+        ));
+    }
+    let mut chosen: Option<(usize, Vec<u8>)> = None;
+    let reference_col = dialog.reference_col;
+    if reference_col != dialog.source_col
+        && let Some(field_index) = row.cells.get(reference_col).copied().flatten()
+        && let Some(column) = dialog.columns.get(reference_col)
+        && let Some(field) = column.fields.get(field_index)
+    {
+        chosen = Some((reference_col, field.data.clone()));
+    }
+    if chosen.is_none() {
+        for (column_index, column) in dialog.columns.iter().enumerate() {
+            if column_index == dialog.source_col {
+                continue;
+            }
+            if let Some(field_index) = row.cells.get(column_index).copied().flatten()
+                && let Some(field) = column.fields.get(field_index)
+            {
+                chosen = Some((column_index, field.data.clone()));
+                break;
+            }
+        }
+    }
+    let Some((from_col, data)) = chosen else {
+        return Err(format!("no other provider has field {}", row.label));
+    };
+    let from_name = dialog
+        .columns
+        .get(from_col)
+        .map(|column| column.plugin_name.clone())
+        .unwrap_or_else(|| "provider".to_owned());
+    let text_mode = override_field_is_text(&data);
+    dialog.fields.push(OverrideFieldState {
+        signature: row.signature.clone(),
+        original: data.clone(),
+        data,
+        text_mode,
+        added: true,
+    });
+    sync_source_compare_fields(dialog);
+    let reference_col = dialog.reference_col;
+    let source_col = dialog.source_col;
+    dialog.field_rows = rebuild_compare_rows(&dialog.columns, reference_col, source_col);
+    let new_index = dialog
+        .field_rows
+        .iter()
+        .position(|field_row| {
+            field_row.signature == row.signature && field_row.occurrence == row.occurrence
+        })
+        .unwrap_or(row_index);
+    Ok((
+        format!(
+            "copied missing field {} from '{}' into editable source; press Enter again to edit",
+            row.label, from_name
+        ),
+        new_index,
+    ))
+}
+
+fn delete_override_field(
+    dialog: &mut OverrideDialog,
+    row_index: usize,
+) -> Result<(String, usize), String> {
+    let Some(row) = dialog.field_rows.get(row_index).cloned() else {
+        return Err("selected field row no longer exists".to_owned());
+    };
+    let Some(source_field) = row.source_field else {
+        return Err(format!(
+            "field {} is not present in editable source '{}'",
+            row.label, dialog.source_plugin_name
+        ));
+    };
+    if source_field >= dialog.fields.len() {
+        return Err("source field index is out of range".to_owned());
+    }
+    dialog.fields.remove(source_field);
+    sync_source_compare_fields(dialog);
+    let reference_col = dialog.reference_col;
+    let source_col = dialog.source_col;
+    dialog.field_rows = rebuild_compare_rows(&dialog.columns, reference_col, source_col);
+    let new_index = dialog
+        .field_rows
+        .iter()
+        .position(|field_row| {
+            field_row.signature == row.signature && field_row.occurrence == row.occurrence
+        })
+        .unwrap_or_else(|| row_index.min(dialog.field_rows.len().saturating_sub(1)));
+    Ok((
+        format!(
+            "removed field {} from editable override copy (source plugin untouched; Ctrl+S saves the deletion)",
+            row.label
+        ),
+        new_index,
+    ))
 }
 
 fn arrange_compare_columns(
@@ -301,7 +425,11 @@ fn compare_cell_state(
         if let Some(index) = source_index
             && let Some(field) = dialog.fields.get(index)
         {
-            return (Some(field.data.clone()), true, field.data != field.original);
+            return (
+                Some(field.data.clone()),
+                true,
+                field.added || field.data != field.original,
+            );
         }
         return (None, true, false);
     }
@@ -1018,13 +1146,54 @@ struct OverrideFieldState {
     original: Vec<u8>,
     data: Vec<u8>,
     text_mode: bool,
+    added: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct RecordsBaseTarget {
     mod_id: String,
     mod_name: String,
     plugin_name: String,
+}
+
+fn records_base_state_path() -> Option<PathBuf> {
+    Store::open_default()
+        .ok()
+        .map(|store| store.root().join("state").join("records_base.json"))
+}
+
+fn load_records_base_target() -> Option<RecordsBaseTarget> {
+    let path = records_base_state_path()?;
+    let bytes = std::fs::read(path).ok()?;
+    let target: RecordsBaseTarget = serde_json::from_slice(&bytes).ok()?;
+    let store = Store::open_default().ok()?;
+    let record = store.load_mod(&target.mod_id).ok()?;
+    if record
+        .files
+        .iter()
+        .any(|file| file.path.eq_ignore_ascii_case(&target.plugin_name))
+        && store
+            .mod_content_path(&target.mod_id, &target.plugin_name)
+            .is_file()
+    {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn save_records_base_target(target: &RecordsBaseTarget) {
+    let Some(path) = records_base_state_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(target) {
+        let _ = std::fs::write(path, bytes);
+    }
 }
 
 #[derive(Clone)]
@@ -1044,6 +1213,8 @@ struct CompareColumn {
 #[derive(Clone)]
 struct CompareFieldRow {
     label: String,
+    signature: String,
+    occurrence: usize,
     cells: Vec<Option<usize>>,
     source_field: Option<usize>,
 }
@@ -4445,9 +4616,10 @@ impl App {
             "    Up/Down/PageUp/PageDown selects; click a provider row or [ / ] selects the editable source provider;".to_owned(),
             "    [ITM]/[UDR] mark cleanup candidates; detail pane shows provider chain (last = winner).".to_owned(),
             "    O opens xEdit-style side-by-side columns: REF column 1 is the master, or the selected mod when the master is".to_owned(),
-            "    base game (R cycles the reference mod); EDIT* is the source column whose cells Enter/Space edits; differences are amber.".to_owned(),
+            "    base game (R cycles the reference mod); EDIT* is the source column whose cells Enter/Space edits; differences are amber;".to_owned(),
+            "    Enter on a missing source field copies it from REF/another provider; Delete removes a source field from the override copy;".to_owned(),
             "    Ctrl+S saves the override from EDIT* into a new .esp/.esl mod in PATCHES or appends to the active Ctrl+N base".to_owned(),
-            "    (T toggles base/new mod; source plugins are never modified).".to_owned(),
+            "    (base target persists across restarts; T toggles base/new mod; source plugins are never modified).".to_owned(),
             "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
             "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
@@ -8245,6 +8417,33 @@ impl App {
             self.records_status = "no profile selected".to_owned();
             return;
         };
+        if let Ok(store) = Store::open_default()
+            && let Ok(mods) = store.list_mods()
+        {
+            let base_mod_name = format!("Base {plugin_name}");
+            if let Some(existing) = mods.iter().find(|record| {
+                record.name.eq_ignore_ascii_case(&base_mod_name)
+                    && record
+                        .files
+                        .iter()
+                        .any(|file| file.path.eq_ignore_ascii_case(plugin_name))
+            }) {
+                let target = RecordsBaseTarget {
+                    mod_id: existing.id.clone(),
+                    mod_name: existing.name.clone(),
+                    plugin_name: plugin_name.to_owned(),
+                };
+                save_records_base_target(&target);
+                self.records_base = Some(target.clone());
+                let message = format!(
+                    "resumed existing base mod {} '{}' with Data/{}; overrides (O) append/replace records here (T toggles new mod)",
+                    target.mod_id, target.mod_name, target.plugin_name
+                );
+                self.records_status = message.clone();
+                self.mods_status = message;
+                return;
+            }
+        }
         if let Some(index) = &self.records_index
             && let Some(existing) = index
                 .plugins
@@ -8315,11 +8514,13 @@ impl App {
         let _ = std::fs::remove_dir_all(&temp_dir);
         match result {
             Ok((mod_id, record_name, bytes, enabled_note)) => {
-                self.records_base = Some(RecordsBaseTarget {
+                let target = RecordsBaseTarget {
                     mod_id: mod_id.clone(),
                     mod_name: record_name.clone(),
                     plugin_name: plugin_name.to_owned(),
-                });
+                };
+                save_records_base_target(&target);
+                self.records_base = Some(target);
                 self.refresh_mods();
                 let message = format!(
                     "created empty base mod {} '{}' with Data/{} ({} byte(s), 0 records) in category PATCHES{}; run Deploy + Sync Plugins, then F5; overrides (O) now append to this base (T toggles new mod)",
@@ -8506,6 +8707,7 @@ impl App {
                     original: field.data.clone(),
                     data: field.data,
                     text_mode,
+                    added: false,
                 }
             })
             .collect();
@@ -8547,14 +8749,20 @@ impl App {
             return;
         }
         if dialog.selected >= 2 {
-            let Some(row) = dialog.field_rows.get(dialog.selected - 2) else {
+            let row_index = dialog.selected - 2;
+            let Some(row) = dialog.field_rows.get(row_index) else {
                 return;
             };
             let Some(field_index) = row.source_field else {
-                dialog.message = format!(
-                    "field {} is not present in editable source '{}'; adding new subrecords is not supported yet",
-                    row.label, dialog.source_plugin_name
-                );
+                let result = add_missing_field_to_source(dialog, row_index);
+                match result {
+                    Ok((message, new_index)) => {
+                        dialog.selected = 2 + new_index;
+                        dialog.scroll = dialog.scroll.min(new_index);
+                        dialog.message = message;
+                    }
+                    Err(message) => dialog.message = message,
+                }
                 return;
             };
             let Some(field) = dialog.fields.get(field_index) else {
@@ -8859,6 +9067,7 @@ impl App {
         let mut edit = false;
         let mut toggle_target = false;
         let mut cycle_reference = false;
+        let mut delete_field = false;
         if let Some(dialog) = self.override_dialog.as_mut() {
             let rows = override_row_count(dialog);
             match key {
@@ -8872,6 +9081,7 @@ impl App {
                 Key::Named(NamedKey::Home) => dialog.selected = 0,
                 Key::Named(NamedKey::End) => dialog.selected = rows.saturating_sub(1),
                 Key::Named(NamedKey::Enter) => edit = true,
+                Key::Named(NamedKey::Delete) => delete_field = true,
                 Key::Character(text) if text == " " => edit = true,
                 Key::Character(text) if text.eq_ignore_ascii_case("t") => {
                     toggle_target = true;
@@ -8899,6 +9109,30 @@ impl App {
             self.records_status = "override dialog cancelled".to_owned();
         } else if edit {
             self.start_override_edit();
+        } else if delete_field
+            && let Some(dialog) = self.override_dialog.as_mut()
+        {
+            if dialog.selected >= 2 {
+                let row_index = dialog.selected - 2;
+                match delete_override_field(dialog, row_index) {
+                    Ok((message, new_index)) => {
+                        if dialog.field_rows.is_empty() {
+                            dialog.selected = 1;
+                            dialog.scroll = 0;
+                        } else {
+                            let clamped = new_index.min(dialog.field_rows.len() - 1);
+                            dialog.selected = 2 + clamped;
+                            dialog.scroll = dialog.scroll.min(clamped);
+                        }
+                        dialog.message = message;
+                    }
+                    Err(message) => dialog.message = message,
+                }
+            } else {
+                dialog.message =
+                    "select a field row (not target/flags) to delete it from the override copy"
+                        .to_owned();
+            }
         } else if toggle_target
             && let Some(dialog) = self.override_dialog.as_mut()
         {
@@ -9034,7 +9268,7 @@ impl App {
         );
         ui.text(&title, x + 16.0, y + 10.0, 1.35, [0.96, 0.96, 0.96], screen);
         let hint = ui.fit_text(
-            "UP/DOWN ROW   ENTER EDIT SOURCE   R REFERENCE   T TARGET   CTRL+S SAVE   ESC CANCEL",
+            "UP/DOWN ROW   ENTER EDIT/COPY   DEL REMOVE   R REF   T TARGET   CTRL+S SAVE   ESC CANCEL",
             width - 32.0,
             0.86,
         );
@@ -9273,9 +9507,9 @@ impl App {
             ui.text(&save_label, sx + 10.0, sy + 7.0, 0.92, [1.0, 0.96, 0.82], screen);
             let note = ui.fit_text(
                 if dialog.append_to_base {
-                    "adds/replaces 1 record in base; edited cells come from the EDIT* source column; REF = column 1; R cycles reference (base-game master)"
+                    "appends/replaces 1 record in base; Enter edits or copies a missing field from REF; Del removes; R cycles reference (base-game master)"
                 } else {
-                    "writes 1 override from the EDIT* source column; REF = column 1; amber cells differ from reference; R cycles reference (base-game master)"
+                    "writes 1 override from EDIT*; Enter edits/copies missing fields; Del removes; amber differs from REF; R cycles reference (base-game master)"
                 },
                 width - 190.0,
                 0.82,
@@ -22424,7 +22658,7 @@ fn main() {
         records_detail_scroll: 0,
         records_browse: None,
         records_browse_filtered: Vec::new(),
-        records_base: None,
+        records_base: load_records_base_target(),
         override_dialog: None,
     };
     if app.workspace == Workspace::Mods {
@@ -23205,5 +23439,74 @@ mod tests {
         assert_eq!(ordered[0].plugin_name, "CustomMaster.esm");
         assert_eq!(ordered[2].plugin_name, "Tweaks.esp");
         assert_eq!(source_col, 2);
+    }
+
+    #[test]
+    fn compare_dialog_copies_and_removes_fields_on_override_copy() {
+        let field = |signature: &str, data: &[u8]| CompareFieldData {
+            signature: signature.to_owned(),
+            data: data.to_vec(),
+        };
+        let columns = vec![
+            CompareColumn {
+                plugin_order: 1,
+                plugin_name: "Fallout4.esm".to_owned(),
+                is_base_game: true,
+                fields: vec![field("EDID", b"Vanilla\0"), field("DATA", b"\0")],
+            },
+            CompareColumn {
+                plugin_order: 2,
+                plugin_name: "Mod.esp".to_owned(),
+                is_base_game: false,
+                fields: vec![field("EDID", b"MySettlement\0")],
+            },
+        ];
+        let field_rows = rebuild_compare_rows(&columns, 0, 1);
+        assert_eq!(field_rows.len(), 2);
+        assert_eq!(field_rows[1].source_field, None);
+        let mut dialog = OverrideDialog {
+            source_plugin_order: 2,
+            source_plugin_name: "Mod.esp".to_owned(),
+            source_plugin_path: String::new(),
+            source_offset: 0,
+            record_key: "Fallout4.esm:001234".to_owned(),
+            signature: "CELL".to_owned(),
+            flags_hex: "0x00000000".to_owned(),
+            plugin_name: "Mod_Override.esp".to_owned(),
+            base: None,
+            append_to_base: false,
+            new_plugin_name: "Mod_Override.esp".to_owned(),
+            fields: vec![OverrideFieldState {
+                signature: "EDID".to_owned(),
+                original: b"MySettlement\0".to_vec(),
+                data: b"MySettlement\0".to_vec(),
+                text_mode: true,
+                added: false,
+            }],
+            owner_name: "Fallout4.esm".to_owned(),
+            columns,
+            field_rows,
+            reference_col: 0,
+            reference_locked: false,
+            source_col: 1,
+            selected: 2,
+            scroll: 0,
+            edit_buffer: None,
+            message: String::new(),
+        };
+        let (message, new_index) = add_missing_field_to_source(&mut dialog, 1).unwrap();
+        assert!(message.contains("copied missing field"));
+        assert_eq!(new_index, 1);
+        assert_eq!(dialog.fields.len(), 2);
+        assert_eq!(dialog.fields[1].signature, "DATA");
+        assert!(dialog.fields[1].added);
+        assert_eq!(dialog.fields[1].data, b"\0");
+        assert_eq!(dialog.columns[1].fields.len(), 2);
+        assert_eq!(dialog.field_rows[1].source_field, Some(1));
+        let (_, after_delete) = delete_override_field(&mut dialog, 1).unwrap();
+        assert_eq!(after_delete, 1);
+        assert_eq!(dialog.fields.len(), 1);
+        assert_eq!(dialog.columns[1].fields.len(), 1);
+        assert_eq!(dialog.field_rows[1].source_field, None);
     }
 }
