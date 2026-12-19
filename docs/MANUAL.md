@@ -73,6 +73,7 @@ WINEDLLOVERRIDES="winhttp=n,b" bash -c 'args=("$@"); for i in "${!args[@]}"; do 
    modsmith --json plugins sync --profile fallout4 --dry-run
    modsmith --json plugins sync --profile fallout4
    ```
+   - Optional LOOT masterlist sorting (also enabled in the GUI Settings row `Plugins: sort with LOOT masterlist`): add `--loot` (or `--loot-masterlist <path>` / `--loot-userlist <path>`). See section 7s.
    - Writes `Plugins.txt` (exactly that capitalization; the game ignores lowercase on Linux). Only mods from this profile's deploy manifest are managed; unmanaged lines and comments are preserved. Backup: `Plugins.txt.modsmith.bak`.
    - Also writes `UserDownloadedContent.txt`: DLC lines are preserved, Creation Club lines are present with `*` as long as the CC mod is deployed, and the remaining plugins reflect `Plugins.txt`. Backup: `UserDownloadedContent.txt.modsmith.bak`.
 8. **Play** via the F4SE launch option. After a change in the game (e.g. the in-game Mod menu that rewrites `Plugins.txt`), simply run `deploy` and `plugins sync` again.
@@ -666,6 +667,46 @@ On conflicts, the same confirmation dialog appears (`Y/Enter` = overwrite); afte
 - MO2 FOMOD choices have already been applied by MO2; the original MO2 archives/`raw/` directory are not included. MO2 categories are not mapped (all `UNCATEGORIZED`) to preserve the exact MO2 priority.
 - Vortex live `state.v2` is read directly via the underlying LevelDB files (DuckDB's `level_pivot` extension); a JSON export remains usable as an alternative. Vortex dependency/conflict `rules` and collection installer entries are not imported (warnings). Vortex profile-specific saves/INI backups outside the state are not included.
 - No deploy or `plugins sync` during import; afterward, run **Deploy** and, for Fallout 4, **Sync Plugins**. Both imports were tested locally with synthetic fixtures and dry-runs on real MO2 instances; a full large-scale MO2/Vortex import on a clean Steam Deck has not yet been performed in practice.
+
+## 7s. LOOT masterlist plugin sorting (Fallout 4)
+
+`plugins sync` can sort the managed Fallout 4 plugins using a LOOT `masterlist.yaml` (and an optional `userlist.yaml`). The existing deploy/base order remains the stable tie-breaker. Sorting never removes or disables plugins.
+
+**CLI**
+```sh
+# Preview LOOT-sorted Plugins.txt without writing
+modsmith --json plugins sync --profile fallout4 --dry-run --loot
+
+# Apply; explicit files override auto-detection
+modsmith --json plugins sync --profile fallout4 --loot \
+    [--loot-masterlist /path/to/masterlist.yaml] \
+    [--loot-userlist /path/to/userlist.yaml]
+```
+
+**GUI**
+- **Settings** has the row **Plugins: sort with LOOT masterlist (Sync Plugins)** (default `on`; press `Enter`/`Left`/`Right` to toggle and save). Clicking **Sync Plugins** then uses the same masterlist/userlist logic. Status and JSON `report.loot` show how many plugins moved, how many constraints were applied, and any warnings. Set it to `off` (or omit `--loot` on the CLI) to keep the plain category/collection order.
+
+**Masterlist and userlist discovery**
+- Masterlist, highest precedence first: explicit `--loot-masterlist`; `MODSMITH_LOOT_MASTERLIST`; `<config>/loot/fallout4/masterlist.yaml` (or `fallout4-masterlist.yaml`); the LOOT cache in the game prefix (`.../drive_c/users/<user>/AppData/Local/LOOT/games/Fallout4/masterlist.yaml`); then the default Steam Fallout 4 prefix, `~/Faugus/*` and `~/.wine` prefixes.
+- Userlist (optional): explicit `--loot-userlist`; `MODSMITH_LOOT_USERLIST`; `<config>/loot/fallout4/userlist.yaml`; or `userlist.yaml` next to the masterlist. A userlist entry with `group` overrides the masterlist group; its `after`/`req`/`inc` entries add user rules. Example:
+  ```yaml
+  groups:
+    - name: UserLate
+      after: [Late Fixes & Changes]
+  plugins:
+    - name: MyOverride.esp
+      group: UserLate
+  ```
+- **User has the final say**: the toggle/`--loot` chooses whether LOOT sorting runs; unconstrained plugins keep their existing order; `userlist.yaml` overrides masterlist groups and adds rules; invalid/conditional rules and cycles are reported as warnings and ignored instead of breaking sync.
+
+**What is used from LOOT metadata**
+- `groups[].after` chains and transitive group membership (including `default`), with cycles ignored + warning.
+- Per-plugin `group`, `after`, `req`, and `inc` (incompatibilities produce warnings); regex plugin names and literal names are both matched case-insensitively.
+- Plugin master dependencies (`MAST` subrecords from the deployed `TES4` header) are added as hard load-after edges.
+- Masterlist/userlist `msg`, `dirty`, `clean`, `tag`, `url` and file/version conditions are not evaluated; entries carrying a `condition` are skipped with a warning. Unknown groups fall back to `default` with a warning.
+- If LOOT sorting is enabled but no masterlist is found, sync keeps the normal order and reports a warning (`LOOT sorting skipped...`).
+- The report (`report.loot`) contains `applied`, `masterlist`, `userlist`, `groups`, `metadata_entries`, `constraints_applied`, `plugins_moved`, and `warnings`.
+
 ## 8. Command overview
 
 ```sh
@@ -694,7 +735,7 @@ modsmith --json profiles import-vortex <state.v2|Vortex-path|state.json> [--vort
 modsmith --json deploy --profile <profile> [--dry-run] [--force --yes]
 modsmith --json play --profile <profile> [--game-path <path>] [--prefix-path <prefix>] [--dry-run]
 modsmith --json purge --profile <profile> [--dry-run] [--yes]
-modsmith --json plugins sync --profile <profile> [--dry-run]
+modsmith --json plugins sync --profile <profile> [--dry-run] [--loot] [--loot-masterlist <path>] [--loot-userlist <path>]
 modsmith --json collections inspect <slug> [--domain <domain>] [--revision N]
 modsmith --json collections install <slug> --profile <profile> [--include-optional] [--revision N] [--dry-run]
 modsmith --json collections rules --profile <profile> [--dry-run]

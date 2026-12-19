@@ -125,6 +125,7 @@ struct Settings {
     mods_font_px: f32,
     mods_group_by_category: bool,
     confirm_on_quit: bool,
+    loot_sort: bool,
     last_profile: Option<String>,
     #[serde(default)]
     collapsed_categories: Vec<String>,
@@ -158,6 +159,7 @@ impl Default for Settings {
             mods_font_px: 14.0,
             mods_group_by_category: true,
             confirm_on_quit: true,
+            loot_sort: true,
             last_profile: None,
             collapsed_categories: Vec::new(),
             settings_version: Some(3),
@@ -248,7 +250,7 @@ impl Settings {
     }
 
     fn row_count() -> usize {
-        ACTION_COUNT + 12
+        ACTION_COUNT + 13
     }
 
     fn row_label(index: usize) -> String {
@@ -267,7 +269,8 @@ impl Settings {
                 8 => "Fallout 4 install path (Enter to set)".to_owned(),
                 9 => "Fallout 4 Proton/Wine prefix path".to_owned(),
                 10 => "Fallout 4 launch command (optional)".to_owned(),
-                _ => "Games: add/manage installed games (Enter)".to_owned(),
+                11 => "Games: add/manage installed games (Enter)".to_owned(),
+                _ => "Plugins: sort with LOOT masterlist (Sync Plugins)".to_owned(),
             }
         }
     }
@@ -285,6 +288,7 @@ impl Settings {
                 5 => if self.confirm_on_quit { "on" } else { "off" }.to_owned(),
                 6 => String::new(),
                 7 => if self.mods_group_by_category { "on" } else { "off" }.to_owned(),
+                11 => if self.loot_sort { "on" } else { "off" }.to_owned(),
                 _ => String::new(),
             }
         }
@@ -297,6 +301,10 @@ impl Settings {
             return;
         }
         if offset == 6 {
+            return;
+        }
+        if offset == 12 {
+            self.loot_sort = !self.loot_sort;
             return;
         }
         if offset >= 8 {
@@ -3992,6 +4000,7 @@ impl App {
             "      Import selected / Delete selected (confirm), Refresh, Tools... (collection tools), wheel scrolls, Esc closes.".to_owned(),
             "    Nexus...: paste nxm:// link or Nexus mod URL; Enter/Fetch lists files, Download installs/enables in profile;".to_owned(),
             "    right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
+            "    Settings row 'Plugins: sort with LOOT masterlist' toggles LOOT sorting during Sync Plugins (on by default).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
             "    right-click > Open Nexus page opens the mod page in the browser for instructions (no API key needed).".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
@@ -8872,10 +8881,22 @@ impl App {
             self.mods_status = "no profile selected".to_owned();
             return;
         };
+        let loot_enabled = self.settings.loot_sort;
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
-            let report = core_plugins::sync_plugins(&store, &profile_name, None, None, false)
-                .map_err(|e| e.to_string())?;
+            let report = core_plugins::sync_plugins_with_options(
+                &store,
+                &profile_name,
+                None,
+                None,
+                false,
+                &core_plugins::PluginsSyncOptions {
+                    loot: loot_enabled,
+                    loot_masterlist: None,
+                    loot_userlist: None,
+                },
+            )
+            .map_err(|e| e.to_string())?;
             let mut message = format!(
                 "plugins synced for '{profile_name}': {} managed plugin(s) -> {}",
                 report.managed.len(),
@@ -8887,6 +8908,18 @@ impl App {
                     report.plugin_rules_applied,
                     report.plugin_rule_warnings.len()
                 ));
+            }
+            if let Some(loot) = &report.loot {
+                if loot.applied {
+                    message.push_str(&format!(
+                        "; LOOT ordered plugins ({} moved, {} constraints, {} warning(s))",
+                        loot.plugins_moved,
+                        loot.constraints_applied,
+                        loot.warnings.len()
+                    ));
+                } else if let Some(warning) = loot.warnings.first() {
+                    message.push_str(&format!("; {warning}"));
+                }
             }
             Ok(message)
         })();
@@ -18334,6 +18367,9 @@ impl App {
                                 self.save_settings();
                                 self.settings_open = false;
                                 self.open_games_dialog();
+                            } else if self.settings_selected == ACTION_COUNT + 12 {
+                                self.settings.loot_sort = !self.settings.loot_sort;
+                                self.save_settings();
                             }
                         }
                         Key::Named(NamedKey::ArrowLeft) => {

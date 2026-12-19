@@ -649,6 +649,15 @@ enum PluginsCommand {
         /// Show the planned plugins.txt without writing it
         #[arg(long)]
         dry_run: bool,
+        /// Sort managed plugins with the Fallout 4 LOOT masterlist before writing
+        #[arg(long)]
+        loot: bool,
+        /// Explicit LOOT masterlist YAML (implies --loot)
+        #[arg(long)]
+        loot_masterlist: Option<PathBuf>,
+        /// Explicit LOOT userlist YAML (implies --loot; overrides masterlist rules)
+        #[arg(long)]
+        loot_userlist: Option<PathBuf>,
     },
 }
 
@@ -4936,15 +4945,25 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     game_path,
                     prefix_path,
                     dry_run,
-                },
+                    loot,
+                    loot_masterlist,
+                    loot_userlist,
+                }
         } => {
             let store = Store::open_default()?;
-            let report = plugins::sync_plugins(
+            let loot_enabled =
+                *loot || loot_masterlist.is_some() || loot_userlist.is_some();
+            let report = plugins::sync_plugins_with_options(
                 &store,
                 profile,
                 game_path.as_deref(),
                 prefix_path.as_deref(),
                 *dry_run,
+                &plugins::PluginsSyncOptions {
+                    loot: loot_enabled,
+                    loot_masterlist: loot_masterlist.clone(),
+                    loot_userlist: loot_userlist.clone(),
+                },
             )?;
             let rule_note = if report.plugin_rules_applied > 0 || !report.plugin_rule_warnings.is_empty() {
                 format!(
@@ -4959,13 +4978,30 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
             } else {
                 String::new()
             };
+            let loot_note = match &report.loot {
+                Some(loot) if loot.applied => format!(
+                    ", LOOT applied ({} plugin(s) moved, {} constraint(s), {} warning(s)){}",
+                    loot.plugins_moved,
+                    loot.constraints_applied,
+                    loot.warnings.len(),
+                    loot.warnings
+                        .first()
+                        .map(|warning| format!(": {warning}"))
+                        .unwrap_or_default()
+                ),
+                Some(loot) if !loot.warnings.is_empty() => {
+                    format!(", LOOT skipped: {}", loot.warnings.join(" | "))
+                }
+                _ => String::new(),
+            };
             let human = format!(
-                "{}plugins.txt {}: {} managed plugin(s), {} preserved line(s){}{}",
+                "{}plugins.txt {}: {} managed plugin(s), {} preserved line(s){}{}{}",
                 if report.dry_run { "(dry-run) " } else { "" },
                 report.plugins_txt,
                 report.managed.len(),
                 report.preserved.len(),
                 rule_note,
+                loot_note,
                 if report.dry_run { "" } else { " written" }
             );
             let mut out = json_output(&report)?;

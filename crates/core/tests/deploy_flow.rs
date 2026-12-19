@@ -1441,3 +1441,82 @@ fn cp2077_redmod_deploy_runs_fake_proton_and_reports_status() {
     assert!(skipped.success);
     assert!(skipped.warnings.iter().any(|w| w.contains("not installed")));
 }
+
+fn minimal_tes4(masters: &[&str]) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut add_sub = |kind: &[u8; 4], payload: &[u8]| {
+        data.extend_from_slice(kind);
+        data.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        data.extend_from_slice(payload);
+    };
+    add_sub(b"HEDR", &[0u8; 12]);
+    for master in masters {
+        let mut payload = master.as_bytes().to_vec();
+        payload.push(0);
+        add_sub(b"MAST", &payload);
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"TES4");
+    bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(&data);
+    bytes
+}
+
+#[test]
+fn plugins_sync_applies_loot_masterlist_and_userlist() {
+    let f = fixture();
+    let prefix = f.game.join("pfx");
+    let plugins_dir = prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    f.store.create_profile("main", "fo4").unwrap();
+    for plugin in ["Zeta.esp", "Alpha.esp", "Beta.esp"] {
+        let archive = f.game.join(format!("{plugin}.zip"));
+        let entry = format!("Data/{plugin}");
+        let bytes = minimal_tes4(&["Fallout4.esm"]);
+        make_zip(&archive, &[(entry.as_str(), bytes.as_slice())]);
+        let record = f.store.add_archive(&archive, Some(plugin)).unwrap().record;
+        f.store.set_category(&record.id, Some("GAMEPLAY")).unwrap();
+        f.store.enable_mod("main", &record.id).unwrap();
+    }
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+
+    let masterlist = f.game.join("masterlist.yaml");
+    std::fs::write(
+        &masterlist,
+        "groups:\n  - name: Early\n  - name: default\n    after: [Early]\n  - name: Late\n    after: [default]\nplugins:\n  - name: Zeta.esp\n    group: Late\n  - name: Alpha.esp\n    group: Early\n",
+    )
+    .unwrap();
+    let userlist = f.game.join("userlist.yaml");
+    std::fs::write(
+        &userlist,
+        "plugins:\n  - name: Beta.esp\n    group: Late\n",
+    )
+    .unwrap();
+    let report = modsmith_core::plugins::sync_plugins_with_options(
+        &f.store,
+        "main",
+        Some(&f.game),
+        Some(&prefix),
+        false,
+        &modsmith_core::plugins::PluginsSyncOptions {
+            loot: true,
+            loot_masterlist: Some(masterlist.clone()),
+            loot_userlist: Some(userlist.clone()),
+        },
+    )
+    .unwrap();
+    let names: Vec<&str> = report.managed.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["Alpha.esp", "Zeta.esp", "Beta.esp"]);
+    let loot = report.loot.expect("loot report");
+    assert!(loot.applied);
+    assert_eq!(loot.masterlist.as_deref(), Some(masterlist.to_string_lossy().as_ref()));
+    assert_eq!(loot.userlist.as_deref(), Some(userlist.to_string_lossy().as_ref()));
+    assert!(loot.plugins_moved > 0);
+    assert!(loot.constraints_applied > 0);
+    let text = std::fs::read_to_string(plugins_dir.join("Plugins.txt")).unwrap();
+    let alpha = text.find("*Alpha.esp").unwrap();
+    let zeta = text.find("*Zeta.esp").unwrap();
+    let beta = text.find("*Beta.esp").unwrap();
+    assert!(alpha < zeta && zeta < beta);
+}

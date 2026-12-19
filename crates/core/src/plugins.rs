@@ -75,6 +75,19 @@ pub struct PluginsSyncReport {
     pub plugin_rules_applied: usize,
     #[serde(default)]
     pub plugin_rule_warnings: Vec<String>,
+    /// LOOT masterlist/userlist sorting result, when LOOT sorting was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loot: Option<crate::loot::LootSortReport>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PluginsSyncOptions {
+    /// Apply the Fallout 4 LOOT masterlist (and optional userlist) to managed plugins.
+    pub loot: bool,
+    /// Explicit masterlist path; overrides auto-detection.
+    pub loot_masterlist: Option<PathBuf>,
+    /// Explicit LOOT userlist path; overrides auto-detection.
+    pub loot_userlist: Option<PathBuf>,
 }
 
 /// Fallout 4 reads and rewrites `Plugins.txt` (capital P) in the prefix. Linux is
@@ -131,6 +144,25 @@ pub fn sync_plugins(
     prefix_override: Option<&Path>,
     dry_run: bool,
 ) -> Result<PluginsSyncReport> {
+    sync_plugins_with_options(
+        store,
+        profile_name,
+        game_path,
+        prefix_override,
+        dry_run,
+        &PluginsSyncOptions::default(),
+    )
+}
+
+/// Like [`sync_plugins`], with optional LOOT masterlist/userlist sorting.
+pub fn sync_plugins_with_options(
+    store: &Store,
+    profile_name: &str,
+    game_path: Option<&Path>,
+    prefix_override: Option<&Path>,
+    dry_run: bool,
+    options: &PluginsSyncOptions,
+) -> Result<PluginsSyncReport> {
     let profile = store.load_profile(profile_name)?;
     if profile.game != "fo4" {
         return Err(Error::Invalid(format!(
@@ -140,6 +172,7 @@ pub fn sync_plugins(
     }
     let install = games::detect_fo4(game_path)?
         .ok_or_else(|| Error::NotFound("Fallout 4 install not found".to_owned()))?;
+    let data_dir = PathBuf::from(&install.data_dir);
     let prefix = match prefix_override {
         Some(path) => {
             if !path.is_dir() {
@@ -277,6 +310,74 @@ pub fn sync_plugins(
         state.plugin_rule_warnings = plugin_rule_warnings.clone();
         collections::save_collection_state(store, state)?;
     }
+    let mut loot_report = None;
+    if options.loot || options.loot_masterlist.is_some() {
+        let masterlist_path = crate::loot::find_masterlist(
+            options.loot_masterlist.as_deref(),
+            Some(&prefix),
+        )?;
+        if let Some(masterlist_path) = masterlist_path {
+            let masterlist = crate::loot::load_loot_metadata(&masterlist_path)?;
+            let userlist_path = crate::loot::find_userlist(
+                options.loot_userlist.as_deref(),
+                Some(&masterlist_path),
+            )?;
+            let userlist = match &userlist_path {
+                Some(path) => Some(crate::loot::load_loot_metadata(path)?),
+                None => None,
+            };
+            let mut root_files = std::collections::HashMap::new();
+            if let Ok(entries) = std::fs::read_dir(&data_dir) {
+                for entry in entries.flatten() {
+                    if entry.path().is_file()
+                        && let Ok(name) = entry.file_name().into_string()
+                    {
+                        root_files
+                            .entry(name.to_ascii_lowercase())
+                            .or_insert_with(|| entry.path());
+                    }
+                }
+            }
+            let mut plugin_masters: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            let mut master_warnings = Vec::new();
+            for plugin in &managed {
+                let lower = plugin.name.to_ascii_lowercase();
+                if let Some(path) = root_files.get(&lower) {
+                    match crate::loot::read_plugin_masters(path) {
+                        Ok(masters) => {
+                            plugin_masters.insert(lower, masters);
+                        }
+                        Err(error) => master_warnings.push(format!(
+                            "could not read plugin masters for '{}': {error}",
+                            plugin.name
+                        )),
+                    }
+                }
+            }
+            let mut report = crate::loot::apply_loot_order(
+                &mut managed,
+                &masterlist,
+                userlist.as_ref(),
+                &plugin_masters,
+            );
+            for warning in master_warnings {
+                if !report.warnings.contains(&warning) {
+                    report.warnings.push(warning);
+                }
+            }
+            report.masterlist = Some(masterlist_path.display().to_string());
+            report.userlist = userlist_path.map(|path| path.display().to_string());
+            loot_report = Some(report);
+        } else {
+            loot_report = Some(crate::loot::LootSortReport {
+                warnings: vec![
+                    "LOOT sorting skipped: no Fallout 4 masterlist found (place one in ~/.config/modsmith/loot/fallout4/masterlist.yaml, set MODSMITH_LOOT_MASTERLIST, or pass --loot-masterlist)".to_owned(),
+                ],
+                ..crate::loot::LootSortReport::default()
+            });
+        }
+    }
     let managed_names: std::collections::BTreeSet<String> = managed
         .iter()
         .map(|p| p.name.to_ascii_lowercase())
@@ -358,6 +459,7 @@ pub fn sync_plugins(
         cc_plugins: Vec::new(),
         plugin_rules_applied,
         plugin_rule_warnings,
+        loot: loot_report,
     };
     let user_content_path = sync_user_downloaded_content(
         &prefix,
