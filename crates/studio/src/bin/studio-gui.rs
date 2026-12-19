@@ -59,10 +59,10 @@ const RECORDS_PLUGIN_W: f32 = 276.0;
 const RECORDS_SEARCH_Y: f32 = 32.0;
 const RECORDS_SEARCH_H: f32 = 24.0;
 const RECORDS_PLUGIN_TOP: f32 = 76.0;
-const RECORDS_PLUGIN_ROW_H: f32 = 18.0;
+const RECORDS_PLUGIN_ROW_H: f32 = 20.0;
 const RECORDS_LIST_HEADER_Y: f32 = 84.0;
 const RECORDS_LIST_TOP: f32 = 106.0;
-const RECORDS_ROW_H: f32 = 20.0;
+const RECORDS_ROW_H: f32 = 22.0;
 
 fn override_dialog_layout(width: f32, height: f32) -> (f32, f32, f32, f32) {
     let w = (width - 70.0)
@@ -75,7 +75,7 @@ fn override_dialog_layout(width: f32, height: f32) -> (f32, f32, f32, f32) {
 }
 
 fn override_save_rect(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
-    (x + w - 154.0, y + h - 76.0, 138.0, 26.0)
+    (x + w - 196.0, y + h - 76.0, 180.0, 26.0)
 }
 
 fn override_field_is_text(data: &[u8]) -> bool {
@@ -8550,9 +8550,8 @@ impl App {
         let width = state.width;
         let height = state.height;
         ui.text("Records & Conflicts", WORKSPACE_TITLE_X, 6.0, 1.15, [0.90, 0.94, 0.98], screen);
-        // Readability floor: never render Records workspace text below 12 px
-        // (BodySlide/plugin data is dense; scales below ~0.82 at 1.0 become <10 px).
-        ui.font_scale = 1.22;
+        // Readability: Records text stays >= ~14 px at the 0.82 scale floor.
+        ui.font_scale = 1.42;
         let progress_state = self
             .records_progress
             .lock()
@@ -8561,7 +8560,8 @@ impl App {
         ui.rect(0.0, MENU_HEIGHT + 1.0, RECORDS_PLUGIN_W - 2.0, height - MENU_HEIGHT, [0.065, 0.075, 0.10], screen);
         ui.rect(RECORDS_PLUGIN_W - 2.0, MENU_HEIGHT + 1.0, 2.0, height - MENU_HEIGHT, [0.20, 0.24, 0.30], screen);
         ui.text("PLUGINS  (load order)", 12.0, 40.0, 1.05, [0.78, 0.86, 0.93], screen);
-        ui.text("click = filter conflicts | B = all records", 12.0, 55.0, 0.82, [0.52, 0.60, 0.68], screen);
+        let subtitle = ui.fit_text("click=filter | B=all records", RECORDS_PLUGIN_W - 16.0, 0.82);
+        ui.text(&subtitle, 12.0, 55.0, 0.82, [0.52, 0.60, 0.68], screen);
         let plugin_visible = self.records_plugin_visible(height);
         if let Some(index) = &self.records_index {
             let max_scroll = index.plugins.len().saturating_sub(plugin_visible);
@@ -8925,7 +8925,7 @@ impl App {
             let source = selected_provider
                 .map(|provider| format!("#{} {}", provider.plugin_order + 1, provider.plugin_name))
                 .unwrap_or_else(|| "?".to_owned());
-            ui.text(
+            let selected_line = ui.fit_text(
                 &format!(
                     "SELECTED RECORD ({source})  {}  raw {:08X}  flags 0x{:08X}{}",
                     detail.signature,
@@ -8933,6 +8933,11 @@ impl App {
                     detail.flags,
                     if detail.compressed { "  compressed" } else { "" }
                 ),
+                detail_w,
+                0.88,
+            );
+            ui.text(
+                &selected_line,
                 detail_x,
                 detail_y,
                 0.88,
@@ -8970,11 +8975,16 @@ impl App {
                     detail_y += 18.0;
                 }
                 if plugin_clean.0 > 0 || plugin_clean.1 > 0 {
-                    ui.text(
+                    let hint = ui.fit_text(
                         &format!(
                             "Press C to clean '{}': remove {} ITM, fix {} UDR (new PATCHES mod)",
                             provider.plugin_name, plugin_clean.0, plugin_clean.1
                         ),
+                        detail_w,
+                        0.88,
+                    );
+                    ui.text(
+                        &hint,
                         detail_x,
                         detail_y,
                         0.88,
@@ -10830,8 +10840,8 @@ impl App {
         let Some(dialog) = &self.override_dialog else {
             return;
         };
-        // Dialog font floor: scales down to 0.82 stay >= 12 px.
-        ui.font_scale = 1.24;
+        // Dialog font floor: scales down to 0.82 stay >= ~13.8 px.
+        ui.font_scale = 1.40;
         let (x, y, width, height) = override_dialog_layout(state.width, state.height);
         ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
         ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
@@ -11006,7 +11016,7 @@ impl App {
                 let (cell, is_source, edited) =
                     compare_cell_state(dialog, field_row, column_index);
                 let (text, color) = match cell {
-                    None => ("—".to_owned(), [0.42, 0.48, 0.54]),
+                    None => ("-".to_owned(), [0.42, 0.48, 0.54]),
                     Some(data) => {
                         let same_reference =
                             reference_cell.as_ref().is_some_and(|reference| *reference == data);
@@ -11108,11 +11118,11 @@ impl App {
             ui.text(&save_label, sx + 10.0, sy + 7.0, 0.92, [1.0, 0.96, 0.82], screen);
             let note = ui.fit_text(
                 if dialog.append_to_base {
-                    "appends/replaces 1 record in base; Enter edits or copies a missing field from REF; Del removes; R cycles reference (base-game master)"
+                    "appends to base; Enter copy/edit; Del remove; amber differs from REF; R cycles reference"
                 } else {
-                    "writes 1 override from EDIT*; Enter edits/copies missing fields; Del removes; amber differs from REF; R cycles reference (base-game master)"
+                    "writes override from EDIT*; Enter copy/edit; Del remove; amber differs from REF; R cycles reference"
                 },
-                width - 190.0,
+                width - 224.0,
                 0.82,
             );
             ui.text(&note, x + 16.0, y + height - 38.0, 0.82, [0.60, 0.68, 0.76], screen);
