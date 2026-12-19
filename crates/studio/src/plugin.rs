@@ -1603,6 +1603,10 @@ fn known_formid_offsets(record_signature: &str, field_signature: &str, data: &[u
     }
     match field_signature {
         "KWDA" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
+        "APPR" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
+        "CNTO" if len.is_multiple_of(8) => (0..len).step_by(8).collect(),
+        "DAMC" if len.is_multiple_of(8) => (0..len).step_by(8).collect(),
+        "COED" if len >= 4 => vec![0],
         "EFID" | "FIMD" => single_if(true),
         "LNAM" if record_signature == "FLST" => single_if(true),
         _ => match record_signature {
@@ -1619,6 +1623,7 @@ fn known_formid_offsets(record_signature: &str, field_signature: &str, data: &[u
             },
             "BOOK" => match field_signature {
                 "YNAM" | "ZNAM" | "INAM" => single_if(true),
+                "DNAM" if len >= 13 => vec![1],
                 _ => Vec::new(),
             },
             "ALCH" => match field_signature {
@@ -1644,7 +1649,11 @@ fn known_formid_offsets(record_signature: &str, field_signature: &str, data: &[u
             },
             "WEAP" => match field_signature {
                 "BIDS" | "BAMT" | "INRD" | "NNAM" | "WAMD" | "WZMD" | "CNAM" | "LNAM"
-                | "INAM" => single_if(true),
+                | "INAM" | "YNAM" | "ZNAM" => single_if(true),
+                "DNAM" if len >= 132 => vec![0, 40, 44, 73, 77, 81, 85, 89, 93, 97, 101],
+                "FNAM" if len >= 41 => vec![29],
+                "CRDT" if len >= 12 => vec![8],
+                "DAMA" if len.is_multiple_of(8) => (0..len).step_by(8).collect(),
                 _ => Vec::new(),
             },
             "STAT" => match field_signature {
@@ -3036,6 +3045,17 @@ mod tests {
         ctda[0] = 0;
         ctda[8..10].copy_from_slice(&60u16.to_le_bytes()); // param1 FormID + param2 ref-like
         assert_eq!(known_formid_offsets("COBJ", "CTDA", &ctda), vec![12, 16, 24]);
+
+        assert_eq!(known_formid_offsets("BOOK", "DNAM", &[0; 13]), vec![1]);
+        assert_eq!(
+            known_formid_offsets("WEAP", "DNAM", &[0; 132]),
+            vec![0, 40, 44, 73, 77, 81, 85, 89, 93, 97, 101]
+        );
+        assert_eq!(known_formid_offsets("WEAP", "FNAM", &[0; 41]), vec![29]);
+        assert_eq!(known_formid_offsets("WEAP", "CRDT", &[0; 12]), vec![8]);
+        assert_eq!(known_formid_offsets("ARMO", "CNTO", &[0; 16]), vec![0, 8]);
+        assert_eq!(known_formid_offsets("ARMO", "DAMC", &[0; 16]), vec![0, 8]);
+        assert_eq!(known_formid_offsets("ARMO", "APPR", &[0; 12]), vec![0, 4, 8]);
     }
 
     #[test]
