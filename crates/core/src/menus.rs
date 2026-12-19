@@ -66,7 +66,7 @@ pub struct MenuMakerItem {
 pub struct CustomMenu {
     pub id: String,
     pub name: String,
-    /// Editor ID root used for generated records (`KYWD`/`FLST`).
+    /// Editor ID root used for generated records (`KYWD`/`ARTO`).
     pub editor_id: String,
     pub created_at: u64,
     #[serde(default)]
@@ -265,9 +265,6 @@ pub struct MenuCatalogReport {
     /// Direct masters keyed by lowercase plugin filename.
     #[serde(skip)]
     pub plugin_masters: HashMap<String, Vec<String>>,
-    /// Whether each plugin header has the ESM/master flag, keyed lowercase.
-    #[serde(skip)]
-    pub plugin_is_master: HashMap<String, bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -794,7 +791,6 @@ pub fn catalog_from_plugins(
     let mut workshop_main: Option<WorkshopMainRecord> = None;
     let mut plugin_order: Vec<String> = Vec::new();
     let mut plugin_masters: HashMap<String, Vec<String>> = HashMap::new();
-    let mut plugin_is_master: HashMap<String, bool> = HashMap::new();
     let mut scanned = 0usize;
 
     // Pass 1: winning COBJ and FLST records, plus referenced FormID keys.
@@ -812,7 +808,7 @@ pub fn catalog_from_plugins(
                 continue;
             }
         };
-        let Some((flags, localized, masters, data_end)) = parse_header(&bytes) else {
+        let Some((_flags, localized, masters, data_end)) = parse_header(&bytes) else {
             warnings.push(format!(
                 "plugin '{}' is not a readable TES4 plugin; skipped",
                 plugin.path.display()
@@ -822,7 +818,6 @@ pub fn catalog_from_plugins(
         scanned += 1;
         plugin_order.push(plugin.name.clone());
         plugin_masters.insert(plugin.name.to_ascii_lowercase(), masters.clone());
-        plugin_is_master.insert(plugin.name.to_ascii_lowercase(), flags & 0x1 != 0);
         let mut on_record =
             |sig: &[u8; 4], flags: u32, raw_fid: u32, offset: u64, stored: &[u8]| {
                 if sig != b"COBJ" && sig != b"FLST" {
@@ -1150,7 +1145,6 @@ pub fn catalog_from_plugins(
         workshop_main,
         plugin_order,
         plugin_masters,
-        plugin_is_master,
     })
 }
 

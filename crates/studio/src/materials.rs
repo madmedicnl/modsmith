@@ -516,6 +516,13 @@ fn parse_material_bytes(data: &[u8], format: &str) -> (Option<String>, Option<St
     }
 }
 
+/// Extract the normalized diffuse texture path from raw `.bgsm`/`.bgem`
+/// (binary or Material Editor JSON) material bytes.
+pub fn diffuse_texture_from_material_bytes(data: &[u8], format_hint: &str) -> Option<String> {
+    let (diffuse, _, _, _) = parse_material_bytes(data, format_hint);
+    diffuse
+}
+
 fn parse_material_file(path: &Path, label: &str, root: &Path) -> Result<MaterialEntry, StudioError> {
     let bytes = std::fs::read(path)?;
     let raw_format = path

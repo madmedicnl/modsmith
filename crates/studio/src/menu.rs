@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::PathBuf;
 
 use modsmith_core::menus::{
     self, CustomMenu, MenuCatalogReport, MenuItemCatalogEntry, MenuMakerField, MenuMakerItem,
@@ -310,12 +310,6 @@ fn build_plugin(
         if modsmith_core::records::is_official_base_plugin(master) {
             continue;
         }
-        if catalog.plugin_is_master.get(&lower) == Some(&false) {
-            warnings.push(format!(
-                "master '{}' is a regular ESP; if Fallout 4 refuses it as a master, ESM-flag it or use an ESL/ESM version",
-                master
-            ));
-        }
         if !order_index.contains_key(&lower) {
             warnings.push(format!(
                 "master '{}' was not found in the active plugin scan; generated plugin may fail to load",
@@ -351,18 +345,23 @@ fn build_plugin(
 
     // ---- records ----
     let mut kywd_records = Vec::new();
+    let mut arto_records = Vec::new();
+    // Only the WorkshopMenuMain override lives in the FLST group; each custom
+    // menu is a top-level recipe-filter KYWD appended directly to it (plus an
+    // ARTO preview icon), which avoids the formlist first-keyword display trap
+    // in Fallout 4 Next-Gen.
     let mut flst_records = Vec::new();
     let mut cobj_records = Vec::new();
     let mut used_edids: HashSet<String> = HashSet::new();
     used_edids.insert("workshopmenumain".to_owned());
-    let mut menu_flst_fids = Vec::new();
+    let mut menu_keyword_fids = Vec::new();
 
     for menu in &state.menus {
         let filter_fid = allocate()?;
-        let flst_fid = allocate()?;
-        menu_flst_fids.push(flst_fid);
+        let arto_fid = allocate()?;
+        menu_keyword_fids.push(filter_fid);
 
-        let filter_edid = unique_edid(&format!("{}_Filter", menu.editor_id), "", &mut used_edids);
+        let filter_edid = unique_edid(&menu.editor_id, "", &mut used_edids);
         let mut filter = Record::new(b"KYWD", filter_fid);
         filter = filter.field(b"EDID", zstring(&filter_edid)?);
         filter = filter.field(b"CNAM", [0xFF, 0xFF, 0xFF, 0x00]);
@@ -370,11 +369,38 @@ fn build_plugin(
         filter = filter.field(b"FULL", zstring(menu.name.trim())?);
         kywd_records.push(filter);
 
-        let mut flst = Record::new(b"FLST", flst_fid);
-        flst = flst.field(b"EDID", zstring(menu.editor_id.trim())?);
-        flst = flst.field(b"FULL", zstring(menu.name.trim())?);
-        flst = flst.field(b"LNAM", filter_fid.to_le_bytes());
-        flst_records.push(flst);
+        // ARTO preview icon shown for this top-level menu tile. Use the first
+        // item's model when one is known, otherwise the vanilla generic
+        // workshop icon (always present in the base game).
+        let icon_model = menu
+            .items
+            .iter()
+            .find_map(|item| by_key.get(&item.key.to_ascii_lowercase()))
+            .and_then(|entry| entry.model_path.as_deref())
+            .map(|model| {
+                let normalized = model.replace('/', "\\");
+                let lower = normalized.to_ascii_lowercase();
+                if lower.starts_with("meshes\\") {
+                    normalized[7..].to_owned()
+                } else {
+                    normalized
+                }
+            })
+            .filter(|model| !model.is_empty() && model.is_ascii())
+            .unwrap_or_else(|| "Interface\\Workshop\\Icon_Resources.nif".to_owned());
+        let arto_edid = unique_edid(&format!("{}_Icon", menu.editor_id), "", &mut used_edids);
+        let mut arto = Record::new(b"ARTO", arto_fid);
+        arto = arto.field(b"EDID", zstring(&arto_edid)?);
+        arto = arto.field(b"OBND", [0u8; 12]);
+        arto = arto.field(b"KSIZ", 1u32.to_le_bytes());
+        arto = arto.field(b"KWDA", filter_fid.to_le_bytes());
+        arto = arto.field(b"MODL", zstring(&icon_model)?);
+        // Vanilla ARTO records carry the 20-byte default material block.
+        let mut default_modt = vec![0u8; 20];
+        default_modt[0] = 4;
+        arto = arto.field(b"MODT", default_modt);
+        arto = arto.field(b"DNAM", 0u32.to_le_bytes());
+        arto_records.push(arto);
 
         let mut item_in_menu = 0usize;
         for item in &menu.items {
@@ -443,7 +469,7 @@ fn build_plugin(
     }
 
     // Override WorkshopMenuMain: preserve the current winning list, append our
-    // custom menu FLSTs.
+    // custom top-level menu keywords.
     let root_def = catalog.workshop_main.as_ref().ok_or_else(|| {
         StudioError::Invalid(
             "WorkshopMenuMain (Fallout4.esm 00106DA2) was not found in active plugins; cannot create a workshop menu".to_owned(),
@@ -469,7 +495,7 @@ fn build_plugin(
         };
         root_lnams.push(((index as u32) << 24) | (low_value & 0x00FF_FFFF));
     }
-    for fid in &menu_flst_fids {
+    for fid in &menu_keyword_fids {
         if !root_lnams.contains(fid) {
             root_lnams.push(*fid);
         }
@@ -511,6 +537,11 @@ fn build_plugin(
         cobj_group = cobj_group.record(record);
     }
     groups.insert("COBJ", cobj_group);
+    let mut arto_group = Group::top(b"ARTO");
+    for record in arto_records {
+        arto_group = arto_group.record(record);
+    }
+    groups.insert("ARTO", arto_group);
     for group in groups.into_values() {
         plugin = plugin.group(group);
     }
@@ -812,19 +843,209 @@ pub fn ensure_menu_plugin_current(
     Ok(None)
 }
 
-/// Resolve the NIF model for an item from loose game/store files or BA2
-/// archives. Returns the Data-relative model path and raw NIF bytes.
-pub fn read_item_model_bytes(
+pub fn preview_asset_resolver(
     store: &Store,
     profile_name: &str,
-    model_path: &str,
-) -> Result<Option<(String, Vec<u8>)>, StudioError> {
+) -> Result<std::sync::Arc<crate::assets::LazyAssetResolver>, StudioError> {
     let profile = store.load_profile(profile_name).map_err(core_error)?;
     if !profile.game.eq_ignore_ascii_case("fo4") {
         return Err(StudioError::Invalid(
             "MenuMaker previews require a Fallout 4 profile".to_owned(),
         ));
     }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut mod_ba2_paths: Vec<PathBuf> = Vec::new();
+    let mut mod_ba2_names: HashSet<String> = HashSet::new();
+    let ordered = modsmith_core::loadorder::sort_mod_ids(&profile.mods, |id| {
+        store.load_mod(id).ok().and_then(|record| record.category)
+    });
+    // Loose files: later enabled mods first, then game Data.
+    for mod_id in ordered.into_iter().rev() {
+        let Ok(record) = store.load_mod(&mod_id) else {
+            continue;
+        };
+        if record
+            .game
+            .as_deref()
+            .is_some_and(|game| !game.eq_ignore_ascii_case("fo4"))
+        {
+            continue;
+        }
+        let root = store.mod_root(&mod_id);
+        let mut mod_ba2 = Vec::new();
+        for candidate in [root.clone(), root.join("Data")] {
+            if let Ok(entries) = std::fs::read_dir(&candidate) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file()
+                        && path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("ba2"))
+                    {
+                        mod_ba2.push(path);
+                    }
+                }
+            }
+        }
+        mod_ba2.sort();
+        for path in mod_ba2 {
+            let Some(name) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_ascii_lowercase)
+            else {
+                continue;
+            };
+            if mod_ba2_names.insert(name) {
+                mod_ba2_paths.push(path);
+            }
+        }
+        dirs.push(root);
+    }
+    let mut base_ba2_paths: Vec<PathBuf> = Vec::new();
+    if let Ok(Some(install)) = modsmith_core::games::detect_fo4(None) {
+        let data = PathBuf::from(install.data_dir);
+        dirs.push(data.clone());
+        let mut data_ba2 = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&data) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("ba2"))
+                {
+                    data_ba2.push(path);
+                }
+            }
+        }
+        data_ba2.sort();
+        for path in data_ba2 {
+            let Some(name) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_ascii_lowercase)
+            else {
+                continue;
+            };
+            // Archives from active store mods are already in mod_ba2_paths;
+            // Data-only archives are base game/DLC/CC content. Searching the
+            // base archives first keeps MenuMaker previews responsive while
+            // active mod BA2s still cover custom assets after them.
+            if !mod_ba2_names.contains(&name) {
+                base_ba2_paths.push(path);
+            }
+        }
+    }
+    let mut ba2_paths = base_ba2_paths;
+    ba2_paths.extend(mod_ba2_paths);
+    Ok(std::sync::Arc::new(crate::assets::LazyAssetResolver::new(
+        dirs, ba2_paths,
+    )))
+}
+
+fn read_preview_asset(
+    resolver: &crate::assets::LazyAssetResolver,
+    rel: &str,
+) -> Result<Option<Vec<u8>>, StudioError> {
+    if let Some(bytes) = resolver.read(rel)? {
+        return Ok(Some(bytes));
+    }
+    let normalized = rel.replace('\\', "/");
+    for prefix in ["meshes/", "textures/"] {
+        if normalized
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && let Some(bytes) = resolver.read(&normalized[prefix.len()..])?
+        {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+fn preview_texture_candidates(
+    material_diffuse: Option<String>,
+    embedded_paths: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |path: String| {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".dds")
+            && !out
+                .iter()
+                .any(|existing: &String| existing.to_ascii_lowercase() == lower)
+        {
+            out.push(path);
+        }
+    };
+    if let Some(diffuse) = material_diffuse
+        && let Some(normalized) = crate::materials::normalize_texture_path(&diffuse)
+    {
+        push(normalized);
+    }
+    let embedded: Vec<String> = embedded_paths
+        .iter()
+        .filter_map(|path| crate::materials::normalize_texture_path(path))
+        .collect();
+    for path in &embedded {
+        if path.to_ascii_lowercase().ends_with("_d.dds") {
+            push(path.clone());
+        }
+    }
+    for path in &embedded {
+        let lower = path.to_ascii_lowercase();
+        if !lower.ends_with("_n.dds") && !lower.ends_with("_s.dds") {
+            push(path.clone());
+        }
+    }
+    out
+}
+
+fn material_diffuse_for_shape(
+    nif: &crate::nif::NifFile,
+    shape_index: u32,
+    resolver: &crate::assets::LazyAssetResolver,
+) -> Option<String> {
+    let material = nif.shape_material(shape_index).ok()?;
+    let material_rel = crate::materials::normalize_material_data_path(&material)?;
+    let bytes = read_preview_asset(resolver, &material_rel).ok().flatten()?;
+    let format_hint = material_rel
+        .rsplit('.')
+        .next()
+        .unwrap_or("bgsm")
+        .to_ascii_lowercase();
+    crate::materials::diffuse_texture_from_material_bytes(&bytes, &format_hint)
+}
+
+/// Resolved MenuMaker preview model plus per-shape diffuse texture.
+pub struct MenuPreviewModel {
+    pub rel: String,
+    pub meshes: Vec<crate::render::TexturedMesh>,
+}
+
+/// Load the NIF model and diffuse textures for an item from loose profile
+/// files and BA2 archives. The NIF bytes are written to a short-lived temp file
+/// because the NIF C shim loads from disk; texture bytes are decoded directly.
+pub fn load_item_preview_model(
+    store: &Store,
+    profile_name: &str,
+    model_path: &str,
+) -> Result<Option<MenuPreviewModel>, StudioError> {
+    let resolver = preview_asset_resolver(store, profile_name)?;
+    load_item_preview_model_with_resolver(store, &resolver, model_path)
+}
+
+/// Like [`load_item_preview_model`], reusing a caller-owned resolver. GUI
+/// MenuMaker previews keep one resolver per profile so BA2 indexes are opened
+/// once across selections.
+pub fn load_item_preview_model_with_resolver(
+    store: &Store,
+    resolver: &crate::assets::LazyAssetResolver,
+    model_path: &str,
+) -> Result<Option<MenuPreviewModel>, StudioError> {
     let normalized = model_path
         .replace('\\', "/")
         .trim_start_matches('/')
@@ -837,97 +1058,7 @@ pub fn read_item_model_bytes(
     } else {
         format!("meshes/{normalized}")
     };
-    // Build a resolver with enabled store mod roots (later mods first) and the
-    // game Data directory, plus BA2 archives in Data.
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    let data_dir = modsmith_core::games::detect_fo4(None)
-        .ok()
-        .flatten()
-        .map(|install| std::path::PathBuf::from(install.data_dir));
-    let ordered = modsmith_core::loadorder::sort_mod_ids(&profile.mods, |id| {
-        store.load_mod(id).ok().and_then(|record| record.category)
-    });
-    for mod_id in ordered.into_iter().rev() {
-        let Ok(record) = store.load_mod(&mod_id) else {
-            continue;
-        };
-        if record
-            .game
-            .as_deref()
-            .is_some_and(|game| !game.eq_ignore_ascii_case("fo4"))
-        {
-            continue;
-        }
-        dirs.push(store.mod_root(&mod_id));
-    }
-    let mut ba2_paths = Vec::new();
-    if let Some(data) = &data_dir {
-        dirs.push(data.clone());
-        if let Ok(entries) = std::fs::read_dir(data) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ba2"))
-                {
-                    ba2_paths.push(path);
-                }
-            }
-        }
-    }
-    // Try loose files first (cheap) before reading BA2 archives.
-    for dir in &dirs {
-        if let Some(found) = resolve_case_insensitive(dir, &rel)
-            && let Ok(bytes) = std::fs::read(&found)
-        {
-            return Ok(Some((rel, bytes)));
-        }
-    }
-    ba2_paths.sort();
-    for archive in ba2_paths {
-        if let Some(bytes) = crate::assets::read_asset_from_ba2(&archive, &rel)? {
-            return Ok(Some((rel, bytes)));
-        }
-        // BA2 entries may omit the Meshes/ prefix (model paths relative to
-        // Meshes in records, but archive entries often include Meshes/).
-        let without = rel
-            .strip_prefix("meshes/")
-            .or_else(|| rel.strip_prefix("Meshes/"));
-        if let Some(without) = without
-            && let Some(bytes) = crate::assets::read_asset_from_ba2(&archive, without)?
-        {
-            return Ok(Some((without.to_owned(), bytes)));
-        }
-    }
-    let _ = profile_name;
-    Ok(None)
-}
-
-fn resolve_case_insensitive(base: &Path, rel: &str) -> Option<std::path::PathBuf> {
-    let mut current = base.to_path_buf();
-    for part in rel.split('/').filter(|part| !part.is_empty()) {
-        let mut entries = std::fs::read_dir(&current).ok()?.flatten();
-        let found = entries.find(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(part))
-        })?;
-        current = found.path();
-    }
-    current.is_file().then_some(current)
-}
-
-/// Load a NIF model for the item from loose files/BA2 and return its meshes.
-/// The NIF bytes are written to a short-lived temp file because the NIF C shim
-/// loads from disk.
-pub fn load_item_model_meshes(
-    store: &Store,
-    profile_name: &str,
-    model_path: &str,
-) -> Result<Option<(String, Vec<crate::nif::Mesh>)>, StudioError> {
-    let Some((rel, bytes)) = read_item_model_bytes(store, profile_name, model_path)? else {
+    let Some(bytes) = read_preview_asset(resolver, &rel)? else {
         return Ok(None);
     };
     let stamp = std::time::SystemTime::now()
@@ -939,16 +1070,45 @@ pub fn load_item_model_meshes(
         .join(format!("menu-preview-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir)?;
     let tmp = tmp_dir.join("preview.nif");
-    let result = (|| -> Result<Vec<crate::nif::Mesh>, StudioError> {
+    let result = (|| -> Result<Vec<crate::render::TexturedMesh>, StudioError> {
         std::fs::write(&tmp, &bytes)?;
         let nif = crate::nif::NifFile::open(&tmp)?;
         let mut meshes = Vec::new();
+        let mut texture_cache: HashMap<String, Option<std::sync::Arc<crate::render::TextureImage>>> =
+            HashMap::new();
         for index in 0..nif.shape_count() {
-            if let Ok(mesh) = nif.shape_mesh(index)
-                && !mesh.indices.is_empty()
-            {
-                meshes.push(mesh);
+            let Ok(mesh) = nif.shape_mesh(index) else {
+                continue;
+            };
+            if mesh.indices.is_empty() {
+                continue;
             }
+            let material_diffuse = material_diffuse_for_shape(&nif, index, resolver);
+            let embedded = nif.shape_texture_paths(index).unwrap_or_default();
+            let mut texture = None;
+            for texture_rel in preview_texture_candidates(material_diffuse, &embedded) {
+                let key = texture_rel.to_ascii_lowercase();
+                if let Some(cached) = texture_cache.get(&key).cloned() {
+                    if cached.is_some() {
+                        texture = cached;
+                        break;
+                    }
+                    continue;
+                }
+                let loaded = match read_preview_asset(resolver, &texture_rel) {
+                    Ok(Some(bytes)) => crate::dds::decode_dds(&bytes).ok().map(|(width, height, rgba)| {
+                        std::sync::Arc::new(crate::render::TextureImage { width, height, rgba })
+                    }),
+                    _ => None,
+                };
+                let found = loaded.is_some();
+                texture_cache.insert(key, loaded.clone());
+                if found {
+                    texture = loaded;
+                    break;
+                }
+            }
+            meshes.push(crate::render::TexturedMesh { mesh, texture });
         }
         Ok(meshes)
     })();
@@ -957,7 +1117,7 @@ pub fn load_item_model_meshes(
     if meshes.is_empty() {
         Ok(None)
     } else {
-        Ok(Some((rel, meshes)))
+        Ok(Some(MenuPreviewModel { rel, meshes }))
     }
 }
 
@@ -965,6 +1125,7 @@ pub fn load_item_model_meshes(
 mod tests {
     use super::*;
     use modsmith_core::store::Store;
+    use std::path::Path;
 
     fn push_sub(build: &mut Vec<u8>, sig: &[u8; 4], data: &[u8]) {
         build.extend_from_slice(sig);
@@ -1093,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_menu_plugin_with_flst_keyword_and_cobj() {
+    fn builds_menu_plugin_with_top_level_keyword_and_icon() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = catalog_fixture(dir.path());
         let mut state = MenuMakerState::default();
@@ -1116,21 +1277,59 @@ mod tests {
                 *acc.entry(rec.signature.clone()).or_insert(0) += 1;
                 acc
             });
-        assert_eq!(signatures.get("FLST"), Some(&2));
+        assert_eq!(signatures.get("FLST"), Some(&1));
         assert_eq!(signatures.get("KYWD"), Some(&1));
+        assert_eq!(signatures.get("ARTO"), Some(&1));
         assert_eq!(signatures.get("COBJ"), Some(&1));
         let root = records
             .iter()
             .find(|(_, rec)| rec.signature == "FLST" && rec.raw_form_id == 0x0010_6DA2)
             .map(|(_, rec)| rec)
             .unwrap();
+        let lnam_fids: Vec<u32> = root
+            .fields
+            .iter()
+            .filter(|field| field.signature == "LNAM")
+            .map(|field| u32::from_le_bytes(field.data[..4].try_into().unwrap()))
+            .collect();
+        assert_eq!(lnam_fids, vec![0x0000_2001, 0x0100_0800]);
+        let keyword = records
+            .iter()
+            .find(|(_, rec)| rec.signature == "KYWD")
+            .map(|(_, rec)| rec)
+            .unwrap();
+        assert_eq!(keyword.raw_form_id, lnam_fids[1]);
+        let keyword_edid = keyword
+            .fields
+            .iter()
+            .find(|field| field.signature == "EDID")
+            .map(|field| {
+                String::from_utf8_lossy(&field.data)
+                    .trim_end_matches('\0')
+                    .to_owned()
+            })
+            .unwrap();
+        assert_eq!(keyword_edid, "ModSmithMenu_My_Chairs");
+        let arto = records
+            .iter()
+            .find(|(_, rec)| rec.signature == "ARTO")
+            .map(|(_, rec)| rec)
+            .unwrap();
+        let kwda = arto
+            .fields
+            .iter()
+            .find(|field| field.signature == "KWDA")
+            .unwrap();
         assert_eq!(
-            root.fields
-                .iter()
-                .filter(|field| field.signature == "LNAM")
-                .count(),
-            2
+            u32::from_le_bytes(kwda.data[..4].try_into().unwrap()),
+            keyword.raw_form_id
         );
+        let modl = arto
+            .fields
+            .iter()
+            .find(|field| field.signature == "MODL")
+            .unwrap();
+        assert_eq!(modl.data, zstr("Furniture\\Chairs\\Nice.nif"));
         let cobj = records
             .iter()
             .find(|(_, rec)| rec.signature == "COBJ")
@@ -1141,7 +1340,115 @@ mod tests {
             .iter()
             .find(|field| field.signature == "FNAM")
             .unwrap();
-        assert_eq!(fnam.data.len(), 4);
+        assert_eq!(
+            u32::from_le_bytes(fnam.data[..4].try_into().unwrap()),
+            keyword.raw_form_id
+        );
+    }
+
+    #[test]
+    fn builds_multiple_custom_menus_as_direct_root_keywords() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = catalog_fixture(dir.path());
+        let mut state = MenuMakerState::default();
+        state.menus.push(CustomMenu {
+            id: "aaa11111".to_owned(),
+            name: "My Chairs".to_owned(),
+            editor_id: "ModSmithMenu_My_Chairs".to_owned(),
+            created_at: 0,
+            items: vec![catalog.items[0].into_item()],
+        });
+        state.menus.push(CustomMenu {
+            id: "bbb22222".to_owned(),
+            name: "Empty Menu".to_owned(),
+            editor_id: "ModSmithMenu_Empty_Menu".to_owned(),
+            created_at: 0,
+            items: Vec::new(),
+        });
+        let (bytes, _masters, active, inactive) = build_menu_plugin_bytes(&state, &catalog).unwrap();
+        assert_eq!(active, 1);
+        assert_eq!(inactive, 0);
+        let out = dir.path().join("MenuMaker.esp");
+        std::fs::write(&out, &bytes).unwrap();
+        let records = modsmith_core::records::read_plugin_records(&out).unwrap();
+        let root = records
+            .iter()
+            .find(|(_, rec)| rec.signature == "FLST" && rec.raw_form_id == 0x0010_6DA2)
+            .map(|(_, rec)| rec)
+            .unwrap();
+        let lnam_fids: Vec<u32> = root
+            .fields
+            .iter()
+            .filter(|field| field.signature == "LNAM")
+            .map(|field| u32::from_le_bytes(field.data[..4].try_into().unwrap()))
+            .collect();
+        assert_eq!(lnam_fids.len(), 3);
+        assert_eq!(lnam_fids[0], 0x0000_2001);
+        let keyword_fids: BTreeSet<u32> = records
+            .iter()
+            .filter(|(_, rec)| rec.signature == "KYWD")
+            .map(|(_, rec)| rec.raw_form_id)
+            .collect();
+        assert_eq!(keyword_fids.len(), 2);
+        assert_eq!(
+            lnam_fids[1..].iter().copied().collect::<BTreeSet<_>>(),
+            keyword_fids
+        );
+        let fallback = zstr("Interface\\Workshop\\Icon_Resources.nif");
+        let mut fallback_icons = 0usize;
+        for (_, arto) in records.iter().filter(|(_, rec)| rec.signature == "ARTO") {
+            let kwda = arto
+                .fields
+                .iter()
+                .find(|field| field.signature == "KWDA")
+                .unwrap();
+            let target = u32::from_le_bytes(kwda.data[..4].try_into().unwrap());
+            assert!(keyword_fids.contains(&target));
+            let modl = arto
+                .fields
+                .iter()
+                .find(|field| field.signature == "MODL")
+                .unwrap();
+            if modl.data == fallback {
+                fallback_icons += 1;
+            }
+        }
+        assert_eq!(fallback_icons, 1);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|(_, rec)| rec.signature == "ARTO")
+                .count(),
+            2
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|(_, rec)| rec.signature == "COBJ")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn preview_texture_candidates_prefer_material_diffuse_and_d_maps() {
+        let candidates = preview_texture_candidates(
+            Some("Textures\\Armor\\Coat_d.dds".to_owned()),
+            &[
+                "Textures\\Armor\\Coat_n.dds".to_owned(),
+                "Textures\\Armor\\Coat_s.dds".to_owned(),
+                "Textures\\Armor\\Extra_d.dds".to_owned(),
+                "Textures\\Armor\\Coat_d.dds".to_owned(),
+            ],
+        );
+        assert_eq!(candidates[0], "Textures/Armor/Coat_d.dds");
+        assert_eq!(candidates[1], "Textures/Armor/Extra_d.dds");
+        assert!(!candidates.iter().any(|path| path.ends_with("_n.dds")));
+        let material = crate::materials::diffuse_texture_from_material_bytes(
+            br#"{"sDiffuseTexture":"Textures\\Armor\\Coat_d.dds"}"#,
+            "bgsm",
+        );
+        assert_eq!(material.as_deref(), Some("Textures/Armor/Coat_d.dds"));
     }
 
     #[test]

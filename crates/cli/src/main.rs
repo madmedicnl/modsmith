@@ -1110,7 +1110,7 @@ enum MenuMakerCommand {
         #[arg(long)]
         profile: Option<String>,
     },
-    /// Render a preview PNG for one catalog item
+    /// Render a textured front-view preview PNG for one catalog item
     Preview {
         #[arg(long)]
         item: String,
@@ -3018,8 +3018,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         ))
                         .into());
                     };
-                    let Some((rel, meshes)) =
-                        menu::load_item_model_meshes(&store, &profile_name, model_path)
+                    let Some(model) =
+                        menu::load_item_preview_model(&store, &profile_name, model_path)
                             .map_err(|error| CoreError::Other(error.to_string()))?
                     else {
                         return Err(CoreError::NotFound(format!(
@@ -3028,27 +3028,43 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         ))
                         .into());
                     };
+                    let mesh_count = model.meshes.len();
+                    let textured_count = model
+                        .meshes
+                        .iter()
+                        .filter(|mesh| mesh.texture.is_some())
+                        .count();
+                    let rel = model.rel;
                     if let Some(parent) = out.parent() {
                         std::fs::create_dir_all(parent).map_err(CoreError::from)?;
                     }
-                    render::render_meshes_to_png(&meshes, *width, *height, out)
-                        .map_err(|error| CoreError::Other(error.to_string()))?;
+                    render::render_textured_meshes_to_png(
+                        &model.meshes,
+                        *width,
+                        *height,
+                        render::CameraView::Front,
+                        out,
+                    )
+                    .map_err(|error| CoreError::Other(error.to_string()))?;
                     let data = serde_json::json!({
                         "item": entry.key,
                         "name": entry.name,
                         "model_path": model_path,
                         "resolved_asset": rel,
-                        "meshes": meshes.len(),
+                        "meshes": mesh_count,
+                        "textured_meshes": textured_count,
+                        "view": "front",
                         "out": out.display().to_string(),
                         "width": width,
                         "height": height,
                     });
                     Ok(Output {
                         human: format!(
-                            "rendered preview for {} '{}' ({} mesh(es), {}x{}) to {}",
+                            "rendered preview for {} '{}' ({} mesh(es), {} textured, {}x{}) to {}",
                             entry.key,
                             entry.name,
-                            meshes.len(),
+                            mesh_count,
+                            textured_count,
                             width,
                             height,
                             out.display()

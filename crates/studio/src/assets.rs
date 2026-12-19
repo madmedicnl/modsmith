@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
 use ba2::fo4::{Archive, ArchiveKey, FileWriteOptions};
 use ba2::prelude::*;
@@ -110,6 +111,61 @@ impl AssetResolver {
         }
         for source in &self.ba2 {
             if let Some(bytes) = source.read_bytes(rel)? {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Lazily-opened variant of [`AssetResolver`] for interactive previews. BA2
+/// archive indexes are opened on first lookup and cached, so repeated previews
+/// do not re-read every archive header while still honouring loose-file and
+/// archive priority order. Corrupt/unreadable archives are skipped on lookup.
+pub struct LazyAssetResolver {
+    dirs: Vec<PathBuf>,
+    ba2_paths: Vec<PathBuf>,
+    opened: Mutex<HashMap<PathBuf, Option<Ba2Source>>>,
+}
+
+impl LazyAssetResolver {
+    pub fn new(dirs: Vec<PathBuf>, ba2_paths: Vec<PathBuf>) -> Self {
+        Self {
+            dirs,
+            ba2_paths,
+            opened: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn read(&self, rel: &str) -> Result<Option<Vec<u8>>, StudioError> {
+        let normalized = rel.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches('/');
+        let rel = if trimmed
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("data/"))
+        {
+            &trimmed[5..]
+        } else {
+            trimmed
+        };
+        if rel.is_empty() {
+            return Ok(None);
+        }
+        if let Some(path) = self.dirs.iter().find_map(|dir| resolve_ci(dir, rel)) {
+            return Ok(Some(std::fs::read(path)?));
+        }
+        for path in &self.ba2_paths {
+            let mut guard = self
+                .opened
+                .lock()
+                .map_err(|_| StudioError::Invalid("preview asset cache lock poisoned".to_owned()))?;
+            if !guard.contains_key(path) {
+                let source = Ba2Source::open(path).ok();
+                guard.insert(path.clone(), source);
+            }
+            if let Some(source) = guard.get(path).and_then(Option::as_ref)
+                && let Some(bytes) = source.read_bytes(rel)?
+            {
                 return Ok(Some(bytes));
             }
         }

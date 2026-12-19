@@ -21,7 +21,7 @@ use modsmith_core::portability::{self, ImportProfileOptions};
 use modsmith_core::records;
 use modsmith_core::store::{ModRecord, Profile, Store};
 use modsmith_core::{deploy, plugins as core_plugins};
-use modsmith_studio::assets::{self, AssetMergeReport, AssetResolver};
+use modsmith_studio::assets::{self, AssetMergeReport, AssetResolver, LazyAssetResolver};
 use modsmith_studio::dds;
 use modsmith_studio::font::{BASE_PX, FontAtlas};
 use modsmith_studio::materials;
@@ -5627,6 +5627,7 @@ struct App {
     menu_preview_pending: Option<String>,
     menu_preview_result: std::sync::Arc<Mutex<Option<MenuPreviewResult>>>,
     menu_preview_cache: HashMap<String, Option<MenuPreviewImage>>,
+    menu_preview_resolver: Option<(String, Arc<LazyAssetResolver>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -9592,6 +9593,7 @@ impl App {
         self.menu_catalog_profile = Some(profile.clone());
         self.menu_catalog = None;
         self.menu_filtered.clear();
+        self.menu_preview_resolver = None;
         self.menu_preview_key = None;
         self.menu_preview_rgba = None;
         self.menu_status = format!("scanning workshop menu items for profile '{profile}'...");
@@ -9688,19 +9690,43 @@ impl App {
             self.menu_preview_revision = self.menu_preview_revision.wrapping_add(1).max(1);
             return;
         };
+        let resolver = if let Some((cached_profile, resolver)) = &self.menu_preview_resolver
+            && cached_profile == &profile
+        {
+            Arc::clone(resolver)
+        } else {
+            let Ok(store) = Store::open_default() else {
+                self.menu_preview_revision = self.menu_preview_revision.wrapping_add(1).max(1);
+                return;
+            };
+            let Ok(resolver) = studio_menu::preview_asset_resolver(&store, &profile) else {
+                self.menu_preview_revision = self.menu_preview_revision.wrapping_add(1).max(1);
+                return;
+            };
+            self.menu_preview_resolver = Some((profile.clone(), Arc::clone(&resolver)));
+            resolver
+        };
         self.menu_preview_pending = Some(key.clone());
         let slot = self.menu_preview_result.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<Option<(u32, u32, Vec<u8>)>, String> {
                 let store = Store::open_default().map_err(|error| error.to_string())?;
-                let Some((_rel, meshes)) =
-                    studio_menu::load_item_model_meshes(&store, &profile, &model_path)
-                        .map_err(|error| error.to_string())?
+                let Some(model) = studio_menu::load_item_preview_model_with_resolver(
+                    &store,
+                    &resolver,
+                    &model_path,
+                )
+                .map_err(|error| error.to_string())?
                 else {
                     return Ok(None);
                 };
-                let rgba = studio_render::render_meshes_to_rgba(&meshes, 320, 240)
-                    .map_err(|error| error.to_string())?;
+                let rgba = studio_render::render_textured_meshes_to_rgba(
+                    &model.meshes,
+                    320,
+                    240,
+                    studio_render::CameraView::Front,
+                )
+                .map_err(|error| error.to_string())?;
                 Ok(Some((320, 240, rgba)))
             })();
             if let Ok(mut guard) = slot.lock() {
@@ -31230,6 +31256,7 @@ fn main() {
         menu_preview_pending: None,
         menu_preview_result: std::sync::Arc::new(Mutex::new(None)),
         menu_preview_cache: HashMap::new(),
+        menu_preview_resolver: None,
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
