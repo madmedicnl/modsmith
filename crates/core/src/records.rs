@@ -47,6 +47,10 @@ pub struct RecordProvider {
     pub compressed: bool,
     pub editor_id: Option<String>,
     pub full_name: Option<String>,
+    /// Record data (after decompression) is byte-identical to the owner/master
+    /// provider of this record (an ITM / no-op override).
+    #[serde(default)]
+    pub itm: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,6 +295,23 @@ fn scan_records(
     Ok(())
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn record_content_hash(data: &[u8], compressed: bool) -> u64 {
+    let mut owned = None;
+    match record_data_view(data, compressed, &mut owned) {
+        Some(view) => fnv1a64(view),
+        None => 0,
+    }
+}
+
 fn is_base_game_plugin(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     BASE_GAME_PLUGINS
@@ -326,6 +347,7 @@ struct ProviderInternal {
     stored_size: u32,
     flags: u32,
     compressed: bool,
+    content_hash: u64,
     editor_id: Option<String>,
     full_name: Option<String>,
 }
@@ -545,6 +567,7 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
                 } else {
                     parse_identifiers(data, compressed)
                 };
+                let content_hash = record_content_hash(data, compressed);
                 let provider_index = providers.len();
                 providers.push(ProviderInternal {
                     plugin_order: *order,
@@ -555,6 +578,7 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
                     stored_size: data_size,
                     flags,
                     compressed,
+                    content_hash,
                     editor_id: editor_id.clone(),
                     full_name: full_name.clone(),
                 });
@@ -595,24 +619,50 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
         }
         let (owner_id, low) = key_owner_low(key);
         let key_text = format!("{}:{:06X}", owners.name(owner_id), low);
-        let mut record_providers: Vec<RecordProvider> = entry
+        let owner_lower = key_text
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut resolved: Vec<&ProviderInternal> = entry
             .provider_indices
             .iter()
             .filter_map(|index| providers.get(*index))
-            .map(|provider| RecordProvider {
-                plugin_order: provider.plugin_order,
-                plugin_name: provider.plugin_name.clone(),
-                signature: String::from_utf8_lossy(&provider.signature).into_owned(),
-                raw_form_id: provider.raw_form_id,
-                offset: provider.offset,
-                stored_size: provider.stored_size,
-                flags: provider.flags,
-                compressed: provider.compressed,
-                editor_id: provider.editor_id.clone(),
-                full_name: provider.full_name.clone(),
+            .collect();
+        resolved.sort_by_key(|provider| provider.plugin_order);
+        let master_index = resolved
+            .iter()
+            .position(|provider| provider.plugin_name.eq_ignore_ascii_case(&owner_lower))
+            .unwrap_or(0);
+        let master_signature = resolved
+            .get(master_index)
+            .map(|provider| provider.signature);
+        let master_hash = resolved
+            .get(master_index)
+            .map(|provider| provider.content_hash);
+        let record_providers: Vec<RecordProvider> = resolved
+            .iter()
+            .enumerate()
+            .map(|(index, provider)| {
+                let signature = String::from_utf8_lossy(&provider.signature).into_owned();
+                let itm = index != master_index
+                    && Some(provider.signature) == master_signature
+                    && Some(provider.content_hash) == master_hash;
+                RecordProvider {
+                    plugin_order: provider.plugin_order,
+                    plugin_name: provider.plugin_name.clone(),
+                    signature,
+                    raw_form_id: provider.raw_form_id,
+                    offset: provider.offset,
+                    stored_size: provider.stored_size,
+                    flags: provider.flags,
+                    compressed: provider.compressed,
+                    editor_id: provider.editor_id.clone(),
+                    full_name: provider.full_name.clone(),
+                    itm,
+                }
             })
             .collect();
-        record_providers.sort_by_key(|provider| provider.plugin_order);
         conflicts.push(ConflictRecord {
             key: key_text,
             signature: String::from_utf8_lossy(&entry.signature).into_owned(),

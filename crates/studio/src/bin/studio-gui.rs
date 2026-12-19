@@ -3667,6 +3667,7 @@ struct App {
     records_search_active: bool,
     records_filtered: Vec<usize>,
     records_selected: usize,
+    records_provider_selected: usize,
     records_scroll: usize,
     records_plugin_scroll: usize,
     records_plugin_filter: Option<usize>,
@@ -4153,8 +4154,9 @@ impl App {
             "    Settings row 'Plugins: sort with LOOT masterlist' toggles LOOT sorting during Sync Plugins (on by default).".to_owned(),
             "  Records tab (Fallout 4): read-only plugin load order + record conflict browser; F5 refreshes, wheel/click scrolls,".to_owned(),
             "    click a plugin to filter, Ctrl+F or / searches FormID/EDID/FULL/signature/plugin, Up/Down/PageUp/PageDown selects;".to_owned(),
-            "    detail pane shows provider chain (last = winner) and winner subrecords; O or CREATE OVERRIDE copies the winner".to_owned(),
-            "    into a new .esp/.esl mod in category PATCHES with safe field/flags edits (source plugins stay untouched).".to_owned(),
+            "    click a provider row or [ / ] selects the source provider; [ITM] marks identical-to-master records.".to_owned(),
+            "    detail pane shows provider chain (last = winner) and selected provider subrecords; O or CREATE OVERRIDE copies the".to_owned(),
+            "    selected provider into a new .esp/.esl mod in category PATCHES with safe field/flags edits (source plugins untouched).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
             "    right-click > Open Nexus page opens the mod page in the browser for instructions (no API key needed).".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
@@ -6793,9 +6795,27 @@ impl App {
         }
         self.records_filtered = filtered;
         self.records_selected = 0;
+        self.records_provider_selected = usize::MAX;
         self.records_scroll = 0;
         self.records_detail_scroll = 0;
         self.load_records_detail();
+    }
+
+    fn select_records_provider(&mut self, row: usize) {
+        let Some(index) = &self.records_index else {
+            return;
+        };
+        let Some(&conflict_index) = self.records_filtered.get(self.records_selected) else {
+            return;
+        };
+        let Some(conflict) = index.conflicts.get(conflict_index) else {
+            return;
+        };
+        if row < conflict.providers.len() {
+            self.records_provider_selected = row;
+            self.records_detail_scroll = 0;
+            self.load_records_detail();
+        }
     }
 
     fn load_records_detail(&mut self) {
@@ -6811,13 +6831,21 @@ impl App {
             self.records_detail = None;
             return;
         };
-        let Some(provider) = conflict.providers.last() else {
+        if conflict.providers.is_empty() {
+            self.records_detail = None;
+            return;
+        }
+        let provider_index = self
+            .records_provider_selected
+            .min(conflict.providers.len() - 1);
+        self.records_provider_selected = provider_index;
+        let Some(provider) = conflict.providers.get(provider_index) else {
             self.records_detail = None;
             return;
         };
         let cache_key = format!(
-            "{}:{}:{}",
-            conflict.key, provider.plugin_order, provider.offset
+            "{}:{}:{}:{}",
+            conflict.key, provider_index, provider.plugin_order, provider.offset
         );
         if self
             .records_detail
@@ -6860,6 +6888,7 @@ impl App {
             return;
         }
         self.records_selected = row;
+        self.records_provider_selected = usize::MAX;
         self.records_detail_scroll = 0;
         let visible = self.records_conflict_visible(height);
         if self.records_selected < self.records_scroll {
@@ -6935,6 +6964,11 @@ impl App {
             let row = ((y - RECORDS_LIST_TOP) / RECORDS_ROW_H).floor() as usize;
             let position = self.records_scroll + row;
             self.select_records_row(position, height);
+            return;
+        }
+        if x >= detail_x && y >= RECORDS_LIST_TOP + 18.0 {
+            let provider_row = ((y - (RECORDS_LIST_TOP + 18.0)) / 18.0).floor() as usize;
+            self.select_records_provider(provider_row);
         }
     }
 
@@ -7071,6 +7105,14 @@ impl App {
             }
             Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("o") => {
                 self.open_override_dialog();
+            }
+            Key::Character(text) if !self.records_search_active && !alt && text == "[" => {
+                let next = self.records_provider_selected.saturating_sub(1);
+                self.select_records_provider(next);
+            }
+            Key::Character(text) if !self.records_search_active && !alt && text == "]" => {
+                let next = self.records_provider_selected.saturating_add(1);
+                self.select_records_provider(next);
             }
             Key::Character(text) if text == "/" && !alt => {
                 self.records_search_active = true;
@@ -7224,14 +7266,21 @@ impl App {
                 ui.rect(list_x - 2.0, row_y - 1.0, list_w + 4.0, RECORDS_ROW_H - 1.0, [0.18, 0.26, 0.36], screen);
             }
             let label_text = conflict.editor_id.as_deref().or(conflict.full_name.as_deref()).unwrap_or("");
-            let winner = conflict.providers.last().map(|provider| provider.plugin_name.as_str()).unwrap_or("?");
+            let winner_provider = conflict.providers.last();
+            let winner = winner_provider.map(|provider| provider.plugin_name.as_str()).unwrap_or("?");
+            let itm_marker = if winner_provider.is_some_and(|provider| provider.itm) {
+                " [ITM]"
+            } else {
+                ""
+            };
             let line = format!(
-                "{} {} {}  [{}]  -> {}",
+                "{} {} {}  [{}]  -> {}{}",
                 conflict.signature,
                 conflict.key,
                 label_text,
                 conflict.providers.len(),
-                winner
+                winner,
+                itm_marker
             );
             let line = ui.fit_text(&line, list_w - 8.0, 0.86);
             ui.text(&line, list_x + 2.0, row_y + 3.0, 0.86, if selected { [1.0, 0.95, 0.78] } else { [0.84, 0.88, 0.93] }, screen);
@@ -7258,37 +7307,50 @@ impl App {
         ui.rect(obx, oby, 3.0, 20.0, [0.48, 0.76, 0.98], screen);
         ui.text("CREATE OVERRIDE (O)", obx + 9.0, oby + 4.5, 0.82, [1.0, 0.96, 0.82], screen);
         let mut detail_y = RECORDS_LIST_TOP;
+        let selected_provider_index = self
+            .records_provider_selected
+            .min(conflict.providers.len().saturating_sub(1));
         let provider_lines: Vec<String> = conflict
             .providers
             .iter()
             .enumerate()
             .map(|(provider_index, provider)| {
                 format!(
-                    "{}. #{} {} (raw {:08X}){}",
+                    "{} {}. #{} {} (raw {:08X}){}{}",
+                    if provider_index == selected_provider_index { ">" } else { " " },
                     provider_index + 1,
                     provider.plugin_order + 1,
                     provider.plugin_name,
                     provider.raw_form_id,
-                    if provider_index + 1 == conflict.providers.len() { "  [WINNER]" } else { "" }
+                    if provider_index + 1 == conflict.providers.len() { " [WINNER]" } else { "" },
+                    if provider.itm { " [ITM]" } else { "" }
                 )
             })
             .collect();
-        ui.text("PROVIDERS (load order; last wins)", detail_x, detail_y, 0.88, [0.72, 0.84, 0.92], screen);
+        ui.text("PROVIDERS (click or [ ] select; last wins)", detail_x, detail_y, 0.88, [0.72, 0.84, 0.92], screen);
         detail_y += 18.0;
         for (provider_index, line) in provider_lines.iter().enumerate() {
-            if detail_y + 16.0 > height - 20.0 {
+            if detail_y + 17.0 > height - 20.0 {
                 break;
+            }
+            let selected_provider = provider_index == selected_provider_index;
+            if selected_provider {
+                ui.rect(detail_x - 2.0, detail_y - 1.0, detail_w + 4.0, 17.0, [0.18, 0.25, 0.34], screen);
             }
             let is_winner = provider_index + 1 == provider_lines.len();
             let line = ui.fit_text(line, detail_w, 0.88);
-            ui.text(&line, detail_x, detail_y, 0.88, if is_winner { [0.72, 0.96, 0.78] } else { [0.80, 0.86, 0.92] }, screen);
-            detail_y += 16.0;
+            ui.text(&line, detail_x, detail_y, 0.88, if selected_provider { [1.0, 0.95, 0.78] } else if is_winner { [0.72, 0.96, 0.78] } else { [0.80, 0.86, 0.92] }, screen);
+            detail_y += 18.0;
         }
         detail_y += 6.0;
         if let Some((_, detail)) = &self.records_detail {
+            let selected_provider = conflict.providers.get(selected_provider_index);
+            let source = selected_provider
+                .map(|provider| format!("#{} {}", provider.plugin_order + 1, provider.plugin_name))
+                .unwrap_or_else(|| "?".to_owned());
             ui.text(
                 &format!(
-                    "WINNER RECORD  {}  raw {:08X}  flags 0x{:08X}{}",
+                    "SELECTED RECORD ({source})  {}  raw {:08X}  flags 0x{:08X}{}",
                     detail.signature,
                     detail.raw_form_id,
                     detail.flags,
@@ -7301,8 +7363,21 @@ impl App {
                 screen,
             );
             detail_y += 18.0;
+            if let Some(provider) = selected_provider
+                && provider.itm
+            {
+                ui.text(
+                    "ITM: identical to the owner/master record (no effective change)",
+                    detail_x,
+                    detail_y,
+                    0.88,
+                    [1.0, 0.74, 0.40],
+                    screen,
+                );
+                detail_y += 18.0;
+            }
             let start_field = self.records_detail_scroll.min(detail.fields.len());
-            let max_lines = ((height - detail_y - 18.0) / 16.0).floor().max(0.0) as usize;
+            let max_lines = ((height - detail_y - 20.0) / 18.0).floor().max(0.0) as usize;
             if detail.fields.is_empty() {
                 ui.text(
                     "(no subrecords: empty or deleted override record)",
@@ -7320,7 +7395,7 @@ impl App {
                 );
                 let line = ui.fit_text(&line, detail_w, 0.88);
                 ui.text(&line, detail_x, detail_y, 0.88, [0.86, 0.90, 0.94], screen);
-                detail_y += 16.0;
+                detail_y += 18.0;
             }
             if start_field > 0 || detail.fields.len() > start_field + max_lines {
                 let range = format!(
@@ -7346,7 +7421,13 @@ impl App {
         let Some(conflict) = index.conflicts.get(conflict_index) else {
             return;
         };
-        let Some(provider) = conflict.providers.last() else {
+        if conflict.providers.is_empty() {
+            return;
+        }
+        let provider_index = self
+            .records_provider_selected
+            .min(conflict.providers.len() - 1);
+        let Some(provider) = conflict.providers.get(provider_index) else {
             return;
         };
         let Some(plugin) = index
@@ -20991,6 +21072,7 @@ fn main() {
         records_search_active: false,
         records_filtered: Vec::new(),
         records_selected: 0,
+        records_provider_selected: 0,
         records_scroll: 0,
         records_plugin_scroll: 0,
         records_plugin_filter: None,

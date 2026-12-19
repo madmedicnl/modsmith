@@ -1568,6 +1568,7 @@ fn records_index_reports_overridden_records_and_detail() {
     for (name, editor, full) in [
         ("A.esp", "OverrideA", "Override A"),
         ("B.esp", "OverrideB", "Override B"),
+        ("C.esp", "OverrideA", "Override A"),
     ] {
         let archive = f.game.join(format!("{name}.zip"));
         let plugin = minimal_plugin_with_record(b"ARMO", 0x00123456, editor, full);
@@ -1597,7 +1598,9 @@ fn records_index_reports_overridden_records_and_detail() {
         .iter()
         .map(|provider| provider.plugin_name.as_str())
         .collect();
-    assert_eq!(providers, vec!["A.esp", "B.esp"]);
+    assert_eq!(providers, vec!["A.esp", "B.esp", "C.esp"]);
+    assert!(!conflict.providers[1].itm, "B differs from the master record");
+    assert!(conflict.providers[2].itm, "C is identical to the master record (ITM)");
     let winner = conflict.providers.last().unwrap();
     let detail = modsmith_core::records::read_record_detail(
         &f.data.join(&winner.plugin_name),
@@ -1605,5 +1608,5 @@ fn records_index_reports_overridden_records_and_detail() {
     )
     .unwrap();
     assert_eq!(detail.signature, "ARMO");
-    assert!(detail.fields.iter().any(|field| field.signature == "EDID" && field.preview == "OverrideB"));
+    assert!(detail.fields.iter().any(|field| field.signature == "EDID" && field.preview == "OverrideA"));
 }
