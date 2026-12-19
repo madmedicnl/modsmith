@@ -659,6 +659,32 @@ enum PluginsCommand {
         #[arg(long)]
         loot_userlist: Option<PathBuf>,
     },
+    /// List records provided by at least two active Fallout 4 plugins (read-only)
+    Conflicts {
+        #[arg(long)]
+        profile: String,
+        /// Override the game install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Override the Proton prefix directory (contains drive_c)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        /// Apply LOOT masterlist/userlist order before resolving conflicts
+        #[arg(long)]
+        loot: bool,
+        /// Explicit LOOT masterlist YAML (implies --loot)
+        #[arg(long)]
+        loot_masterlist: Option<PathBuf>,
+        /// Explicit LOOT userlist YAML (implies --loot)
+        #[arg(long)]
+        loot_userlist: Option<PathBuf>,
+        /// Filter by FormID, editor ID, name, signature or plugin name (case-insensitive)
+        #[arg(long)]
+        filter: Option<String>,
+        /// Maximum number of conflicts returned in JSON/human output (0 = all)
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4938,8 +4964,9 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 Ok(out)
             }
         },
-        Command::Plugins {
-            command:
+        Command::Plugins { command } => {
+            let store = Store::open_default()?;
+            match command {
                 PluginsCommand::Sync {
                     profile,
                     game_path,
@@ -4948,65 +4975,176 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     loot,
                     loot_masterlist,
                     loot_userlist,
-                }
-        } => {
-            let store = Store::open_default()?;
-            let loot_enabled =
-                *loot || loot_masterlist.is_some() || loot_userlist.is_some();
-            let report = plugins::sync_plugins_with_options(
-                &store,
-                profile,
-                game_path.as_deref(),
-                prefix_path.as_deref(),
-                *dry_run,
-                &plugins::PluginsSyncOptions {
-                    loot: loot_enabled,
-                    loot_masterlist: loot_masterlist.clone(),
-                    loot_userlist: loot_userlist.clone(),
-                },
-            )?;
-            let rule_note = if report.plugin_rules_applied > 0 || !report.plugin_rule_warnings.is_empty() {
-                format!(
-                    ", {} plugin rule(s) applied{}",
-                    report.plugin_rules_applied,
-                    if report.plugin_rule_warnings.is_empty() {
-                        String::new()
+                } => {
+                    let loot_enabled =
+                        *loot || loot_masterlist.is_some() || loot_userlist.is_some();
+                    let report = plugins::sync_plugins_with_options(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                        *dry_run,
+                        &plugins::PluginsSyncOptions {
+                            loot: loot_enabled,
+                            loot_masterlist: loot_masterlist.clone(),
+                            loot_userlist: loot_userlist.clone(),
+                        },
+                    )?;
+                    let rule_note = if report.plugin_rules_applied > 0
+                        || !report.plugin_rule_warnings.is_empty()
+                    {
+                        format!(
+                            ", {} plugin rule(s) applied{}",
+                            report.plugin_rules_applied,
+                            if report.plugin_rule_warnings.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    ", {} warning(s): {}",
+                                    report.plugin_rule_warnings.len(),
+                                    report.plugin_rule_warnings.join(" | ")
+                                )
+                            }
+                        )
                     } else {
-                        format!(", {} warning(s): {}", report.plugin_rule_warnings.len(), report.plugin_rule_warnings.join(" | "))
-                    }
-                )
-            } else {
-                String::new()
-            };
-            let loot_note = match &report.loot {
-                Some(loot) if loot.applied => format!(
-                    ", LOOT applied ({} plugin(s) moved, {} constraint(s), {} warning(s)){}",
-                    loot.plugins_moved,
-                    loot.constraints_applied,
-                    loot.warnings.len(),
-                    loot.warnings
-                        .first()
-                        .map(|warning| format!(": {warning}"))
-                        .unwrap_or_default()
-                ),
-                Some(loot) if !loot.warnings.is_empty() => {
-                    format!(", LOOT skipped: {}", loot.warnings.join(" | "))
+                        String::new()
+                    };
+                    let loot_note = match &report.loot {
+                        Some(loot) if loot.applied => format!(
+                            ", LOOT applied ({} plugin(s) moved, {} constraint(s), {} warning(s)){}",
+                            loot.plugins_moved,
+                            loot.constraints_applied,
+                            loot.warnings.len(),
+                            loot.warnings
+                                .first()
+                                .map(|warning| format!(": {warning}"))
+                                .unwrap_or_default()
+                        ),
+                        Some(loot) if !loot.warnings.is_empty() => {
+                            format!(", LOOT skipped: {}", loot.warnings.join(" | "))
+                        }
+                        _ => String::new(),
+                    };
+                    let human = format!(
+                        "{}plugins.txt {}: {} managed plugin(s), {} preserved line(s){}{}{}",
+                        if report.dry_run { "(dry-run) " } else { "" },
+                        report.plugins_txt,
+                        report.managed.len(),
+                        report.preserved.len(),
+                        rule_note,
+                        loot_note,
+                        if report.dry_run { "" } else { " written" }
+                    );
+                    let mut out = json_output(&report)?;
+                    out.human = human;
+                    Ok(out)
                 }
-                _ => String::new(),
-            };
-            let human = format!(
-                "{}plugins.txt {}: {} managed plugin(s), {} preserved line(s){}{}{}",
-                if report.dry_run { "(dry-run) " } else { "" },
-                report.plugins_txt,
-                report.managed.len(),
-                report.preserved.len(),
-                rule_note,
-                loot_note,
-                if report.dry_run { "" } else { " written" }
-            );
-            let mut out = json_output(&report)?;
-            out.human = human;
-            Ok(out)
+                PluginsCommand::Conflicts {
+                    profile,
+                    game_path,
+                    prefix_path,
+                    loot,
+                    loot_masterlist,
+                    loot_userlist,
+                    filter,
+                    limit,
+                } => {
+                    let loot_enabled =
+                        *loot || loot_masterlist.is_some() || loot_userlist.is_some();
+                    let index = modsmith_core::records::index_profile_plugins(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                        &plugins::PluginsSyncOptions {
+                            loot: loot_enabled,
+                            loot_masterlist: loot_masterlist.clone(),
+                            loot_userlist: loot_userlist.clone(),
+                        },
+                        |_| {},
+                    )?;
+                    let needle = filter
+                        .as_deref()
+                        .map(|value| value.trim().to_ascii_lowercase())
+                        .filter(|value| !value.is_empty());
+                    let matches: Vec<&modsmith_core::records::ConflictRecord> = index
+                        .conflicts
+                        .iter()
+                        .filter(|conflict| {
+                            let Some(needle) = &needle else {
+                                return true;
+                            };
+                            conflict.key.to_ascii_lowercase().contains(needle)
+                                || conflict.signature.to_ascii_lowercase().contains(needle)
+                                || conflict
+                                    .editor_id
+                                    .as_deref()
+                                    .is_some_and(|value| value.to_ascii_lowercase().contains(needle))
+                                || conflict
+                                    .full_name
+                                    .as_deref()
+                                    .is_some_and(|value| value.to_ascii_lowercase().contains(needle))
+                                || conflict.providers.iter().any(|provider| {
+                                    provider
+                                        .plugin_name
+                                        .to_ascii_lowercase()
+                                        .contains(needle)
+                                })
+                        })
+                        .collect();
+                    let total_matches = matches.len();
+                    let shown: Vec<&modsmith_core::records::ConflictRecord> =
+                        if *limit == 0 { matches } else { matches.into_iter().take(*limit).collect() };
+                    let mut human = format!(
+                        "{} active plugin(s), {} record(s) scanned, {} conflict(s){}",
+                        index.plugins.len(),
+                        index.scanned_records,
+                        total_matches,
+                        filter
+                            .as_deref()
+                            .map(|value| format!(" matching '{value}'"))
+                            .unwrap_or_default()
+                    );
+                    for conflict in &shown {
+                        let label = conflict
+                            .editor_id
+                            .as_deref()
+                            .or(conflict.full_name.as_deref())
+                            .unwrap_or("(no name)");
+                        let winner = conflict
+                            .providers
+                            .last()
+                            .map(|provider| provider.plugin_name.as_str())
+                            .unwrap_or("?");
+                        human.push_str(&format!(
+                            "\n{} {} {}  [{} provider(s), winner: {}]",
+                            conflict.signature,
+                            conflict.key,
+                            label,
+                            conflict.providers.len(),
+                            winner
+                        ));
+                    }
+                    if shown.len() < total_matches {
+                        human.push_str(&format!(
+                            "\n... {} more conflict(s); use --filter/--limit",
+                            total_matches - shown.len()
+                        ));
+                    }
+                    let data = serde_json::json!({
+                        "profile": index.profile,
+                        "plugins": index.plugins,
+                        "scanned_records": index.scanned_records,
+                        "total_conflicts": index.conflicts.len(),
+                        "matching_conflicts": total_matches,
+                        "conflicts": shown,
+                        "warnings": index.warnings,
+                    });
+                    let mut out = json_output(&data)?;
+                    out.human = human;
+                    Ok(out)
+                }
+            }
         }
         Command::Nxm { command } => match command {
             NxmCommand::Handle { url, profile } => {

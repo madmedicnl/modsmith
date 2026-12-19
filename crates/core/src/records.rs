@@ -1,0 +1,753 @@
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use flate2::read::ZlibDecoder;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::games;
+use crate::plugins::{self, PluginsSyncOptions};
+use crate::store::Store;
+
+const RECORD_FLAG_COMPRESSED: u32 = 0x0004_0000;
+const BASE_GAME_PLUGINS: [&str; 8] = [
+    "Fallout4.esm",
+    "DLCRobot.esm",
+    "DLCworkshop01.esm",
+    "DLCCoast.esm",
+    "DLCworkshop02.esm",
+    "DLCworkshop03.esm",
+    "DLCNukaWorld.esm",
+    "DLCUltraHighResolution.esm",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginFileInfo {
+    pub order: usize,
+    pub name: String,
+    pub path: String,
+    pub is_master: bool,
+    pub is_light: bool,
+    pub masters: Vec<String>,
+    pub record_count: usize,
+    pub size_bytes: u64,
+    pub base_game: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordProvider {
+    pub plugin_order: usize,
+    pub plugin_name: String,
+    pub signature: String,
+    pub raw_form_id: u32,
+    pub offset: u64,
+    pub stored_size: u32,
+    pub flags: u32,
+    pub compressed: bool,
+    pub editor_id: Option<String>,
+    pub full_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictRecord {
+    /// Canonical record key (`owner:XXXXXX`), master/light/ESL independent.
+    pub key: String,
+    pub signature: String,
+    pub editor_id: Option<String>,
+    pub full_name: Option<String>,
+    /// Providers in effective load order; the last entry is the winner.
+    pub providers: Vec<RecordProvider>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordFieldDetail {
+    pub signature: String,
+    pub size: usize,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordDetail {
+    pub signature: String,
+    pub raw_form_id: u32,
+    pub flags: u32,
+    pub compressed: bool,
+    pub fields: Vec<RecordFieldDetail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RecordsIndex {
+    pub profile: String,
+    pub plugins: Vec<PluginFileInfo>,
+    pub conflicts: Vec<ConflictRecord>,
+    /// Total record headers scanned across active plugins.
+    pub scanned_records: usize,
+    pub warnings: Vec<String>,
+}
+
+struct HeaderInfo {
+    flags: u32,
+    masters: Vec<String>,
+    data_end: usize,
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn cstr(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    decode_bethesda_string(&bytes[..end])
+}
+
+fn decode_bethesda_string(bytes: &[u8]) -> String {
+    // Fallout 4 strings are usually UTF-8/ASCII; cp1252 bytes are preserved
+    // lossily for display without failing the index.
+    String::from_utf8_lossy(bytes).trim().to_owned()
+}
+
+fn parse_header(bytes: &[u8]) -> Result<HeaderInfo> {
+    if bytes.len() < 24 || &bytes[0..4] != b"TES4" {
+        return Err(Error::Invalid("file is not a TES4 plugin".to_owned()));
+    }
+    let flags = u32_at(bytes, 8).ok_or_else(|| Error::Invalid("truncated TES4 header".to_owned()))?;
+    let data_size = u32_at(bytes, 4).ok_or_else(|| Error::Invalid("truncated TES4 header".to_owned()))?
+        as usize;
+    let data_end = 24usize
+        .checked_add(data_size)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| Error::Invalid("TES4 header extends past end of file".to_owned()))?;
+    let mut masters = Vec::new();
+    let mut offset = 24usize;
+    while offset + 6 <= data_end {
+        let kind = &bytes[offset..offset + 4];
+        let size = u16::from_le_bytes([bytes[offset + 4], bytes[offset + 5]]) as usize;
+        let start = offset + 6;
+        let Some(end) = start.checked_add(size) else {
+            break;
+        };
+        if end > data_end {
+            break;
+        }
+        if kind == b"MAST" {
+            masters.push(cstr(&bytes[start..end]));
+        }
+        offset = end;
+    }
+    Ok(HeaderInfo {
+        flags,
+        masters,
+        data_end,
+    })
+}
+
+fn decompress_record_data(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() <= 4 {
+        return None;
+    }
+    let mut decoder = ZlibDecoder::new(&data[4..]);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn record_data_view<'a>(
+    stored: &'a [u8],
+    compressed: bool,
+    decompressed: &'a mut Option<Vec<u8>>,
+) -> Option<&'a [u8]> {
+    if compressed {
+        *decompressed = decompress_record_data(stored);
+        decompressed.as_deref()
+    } else {
+        Some(stored)
+    }
+}
+
+fn parse_subrecords(
+    data: &[u8],
+    mut on_field: impl FnMut(&[u8; 4], &[u8]),
+) -> bool {
+    let mut offset = 0usize;
+    while offset + 6 <= data.len() {
+        let Ok(sig) = <&[u8; 4]>::try_from(&data[offset..offset + 4]) else {
+            return false;
+        };
+        let size = u16::from_le_bytes([data[offset + 4], data[offset + 5]]) as usize;
+        let start = offset + 6;
+        let end = start.saturating_add(size);
+        if end > data.len() {
+            return false;
+        }
+        on_field(sig, &data[start..end]);
+        offset = end;
+    }
+    true
+}
+
+fn parse_identifiers(data: &[u8], compressed: bool) -> (Option<String>, Option<String>) {
+    let mut owned = None;
+    let Some(view) = record_data_view(data, compressed, &mut owned) else {
+        return (None, None);
+    };
+    let mut editor_id = None;
+    let mut full_name = None;
+    parse_subrecords(view, |sig, payload| {
+        if sig == b"EDID" && editor_id.is_none() {
+            let value = cstr(payload);
+            if !value.is_empty() {
+                editor_id = Some(value);
+            }
+        } else if sig == b"FULL" && full_name.is_none() {
+            let value = cstr(payload);
+            if !value.is_empty() {
+                full_name = Some(value);
+            }
+        }
+    });
+    (editor_id, full_name)
+}
+
+type RecordVisitor<'a> = &'a mut dyn FnMut(&[u8; 4], u32, u32, usize, u32, &[u8]);
+
+fn scan_records(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    on_record: RecordVisitor<'_>,
+) -> Result<()> {
+    let limit = end.min(bytes.len());
+    let mut offset = start;
+    while offset + 4 <= limit {
+        let sig = &bytes[offset..offset + 4];
+        if sig == b"GRUP" {
+            if offset + 24 > limit {
+                return Err(Error::Invalid("truncated GRUP header".to_owned()));
+            }
+            let group_size =
+                u32_at(bytes, offset + 4).ok_or_else(|| Error::Invalid("bad GRUP size".to_owned()))?
+                    as usize;
+            if group_size < 24 || offset + group_size > limit {
+                return Err(Error::Invalid("GRUP extends past end of plugin".to_owned()));
+            }
+            scan_records(bytes, offset + 24, offset + group_size, on_record)?;
+            offset += group_size;
+            continue;
+        }
+        if offset + 24 > limit {
+            break;
+        }
+        let data_size =
+            u32_at(bytes, offset + 4).ok_or_else(|| Error::Invalid("bad record size".to_owned()))?;
+        let flags =
+            u32_at(bytes, offset + 8).ok_or_else(|| Error::Invalid("bad record flags".to_owned()))?;
+        let form_id =
+            u32_at(bytes, offset + 12).ok_or_else(|| Error::Invalid("bad record FormID".to_owned()))?;
+        let stored_size = data_size as usize;
+        let data_start = offset + 24;
+        let Some(data_end) = data_start.checked_add(stored_size) else {
+            break;
+        };
+        if data_end > limit {
+            return Err(Error::Invalid("record extends past end of plugin".to_owned()));
+        }
+        let sig_array: [u8; 4] = sig.try_into().unwrap_or(*b"????");
+        on_record(
+            &sig_array,
+            form_id,
+            flags,
+            offset,
+            data_size,
+            &bytes[data_start..data_end],
+        );
+        offset = data_end;
+    }
+    Ok(())
+}
+
+fn is_base_game_plugin(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    BASE_GAME_PLUGINS
+        .iter()
+        .any(|base| base.eq_ignore_ascii_case(&lower))
+        || plugins::is_cc_plugin_name(name)
+}
+
+fn is_plugin_file(name: &str) -> bool {
+    name.rsplit_once('.')
+        .map(|(_, ext)| {
+            ext.eq_ignore_ascii_case("esp")
+                || ext.eq_ignore_ascii_case("esm")
+                || ext.eq_ignore_ascii_case("esl")
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Default)]
+struct Accum {
+    signature: [u8; 4],
+    provider_indices: Vec<usize>,
+    editor_id: Option<String>,
+    full_name: Option<String>,
+}
+
+struct ProviderInternal {
+    plugin_order: usize,
+    plugin_name: String,
+    signature: [u8; 4],
+    raw_form_id: u32,
+    offset: u64,
+    stored_size: u32,
+    flags: u32,
+    compressed: bool,
+    editor_id: Option<String>,
+    full_name: Option<String>,
+}
+
+struct OwnerTable {
+    ids: HashMap<String, u32>,
+    names: Vec<String>,
+}
+
+impl OwnerTable {
+    fn new() -> Self {
+        Self {
+            ids: HashMap::new(),
+            names: Vec::new(),
+        }
+    }
+
+    fn id(&mut self, owner: &str) -> u32 {
+        let key = owner.to_ascii_lowercase();
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(owner.to_owned());
+        self.ids.insert(key, id);
+        id
+    }
+
+    fn name(&self, id: u32) -> &str {
+        self.names.get(id as usize).map(String::as_str).unwrap_or("?")
+    }
+}
+
+fn normalized_record_key(
+    owners: &mut OwnerTable,
+    plugin_name: &str,
+    masters: &[String],
+    raw_form_id: u32,
+) -> u64 {
+    let high = (raw_form_id >> 24) as usize;
+    let low = raw_form_id & 0x00FF_FFFF;
+    let owner = if high == 0xFE {
+        plugin_name.to_owned()
+    } else if high < masters.len() {
+        masters[high].clone()
+    } else {
+        plugin_name.to_owned()
+    };
+    ((owners.id(&owner) as u64) << 32) | low as u64
+}
+
+fn key_owner_low(key: u64) -> (u32, u32) {
+    ((key >> 32) as u32, (key & 0xFFFF_FFFF) as u32)
+}
+
+/// Index deployed/active Fallout 4 plugins in effective load order and return
+/// all records provided by at least two plugins (overrides/conflicts). The
+/// last provider is the winning record. Read-only: no files or plugin orders
+/// are modified.
+pub fn index_profile_plugins<F: FnMut(&str)>(
+    store: &Store,
+    profile_name: &str,
+    game_path: Option<&Path>,
+    prefix_override: Option<&Path>,
+    sync_options: &PluginsSyncOptions,
+    mut progress: F,
+) -> Result<RecordsIndex> {
+    let report = plugins::sync_plugins_with_options(
+        store,
+        profile_name,
+        game_path,
+        prefix_override,
+        true,
+        sync_options,
+    )?;
+    let install = games::detect_fo4(game_path)?
+        .ok_or_else(|| Error::NotFound("Fallout 4 install not found".to_owned()))?;
+    let data_dir = PathBuf::from(install.data_dir);
+    let mut available: HashMap<String, (String, PathBuf, u64)> = HashMap::new();
+    if let Ok(entries) = std::fs::read_dir(&data_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !is_plugin_file(name) {
+                continue;
+            }
+            let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            available.insert(name.to_ascii_lowercase(), (name.to_owned(), path, size));
+        }
+    }
+    let mut index = RecordsIndex {
+        profile: profile_name.to_owned(),
+        ..RecordsIndex::default()
+    };
+    let mut active_names: Vec<String> = Vec::new();
+    let mut push_active = |wanted: &str, index: &mut RecordsIndex| {
+        let key = wanted.to_ascii_lowercase();
+        if active_names.iter().any(|name| name.eq_ignore_ascii_case(wanted)) {
+            return;
+        }
+        if let Some((actual, _, _)) = available.get(&key) {
+            active_names.push(actual.clone());
+        } else {
+            let warning = format!("active plugin '{wanted}' was not found in {}", data_dir.display());
+            if !index.warnings.contains(&warning) {
+                index.warnings.push(warning);
+            }
+        }
+    };
+    for base in BASE_GAME_PLUGINS {
+        push_active(base, &mut index);
+    }
+    for cc in &report.cc_plugins {
+        push_active(cc, &mut index);
+    }
+    for line in &report.final_lines {
+        let trimmed = line.trim();
+        let Some(name) = trimmed.strip_prefix('*') else {
+            continue;
+        };
+        if is_plugin_file(name) {
+            push_active(name, &mut index);
+        }
+    }
+
+    let mut owners = OwnerTable::new();
+    let mut accum: HashMap<u64, Accum> = HashMap::new();
+    let mut providers: Vec<ProviderInternal> = Vec::new();
+    let mut plugin_infos: Vec<PluginFileInfo> = Vec::new();
+    let total_plugins = active_names.len();
+    let mut mod_order: Vec<usize> = Vec::new();
+    let mut base_order: Vec<usize> = Vec::new();
+    for (order, name) in active_names.iter().enumerate() {
+        let lower = name.to_ascii_lowercase();
+        let Some((_, path, size)) = available.get(&lower) else {
+            continue;
+        };
+        let base_game = is_base_game_plugin(name);
+        if base_game {
+            base_order.push(order);
+        } else {
+            mod_order.push(order);
+        }
+        plugin_infos.push(PluginFileInfo {
+            order,
+            name: name.clone(),
+            path: path.display().to_string(),
+            is_master: false,
+            is_light: false,
+            masters: Vec::new(),
+            record_count: 0,
+            size_bytes: *size,
+            base_game,
+        });
+    }
+    // Scan mod plugins first to collect every record they touch, then scan the
+    // base masters only for those keys to keep memory bounded.
+    let scan_order: Vec<usize> = mod_order.into_iter().chain(base_order).collect();
+    let mut base_started = false;
+    for (position, order) in scan_order.iter().enumerate() {
+        let info_index = plugin_infos
+            .iter()
+            .position(|info| info.order == *order)
+            .ok_or_else(|| Error::Other("internal plugin index mismatch".to_owned()))?;
+        let name = plugin_infos[info_index].name.clone();
+        let path = PathBuf::from(&plugin_infos[info_index].path);
+        let base_game = plugin_infos[info_index].base_game;
+        if base_game && !base_started {
+            base_started = true;
+            progress(&format!("Indexing base masters for {} override(s)...", accum.len()));
+        } else if !base_game {
+            progress(&format!(
+                "Indexing {} ({}/{})...",
+                name,
+                position + 1,
+                total_plugins
+            ));
+        }
+        let bytes = std::fs::read(&path)?;
+        let header = match parse_header(&bytes) {
+            Ok(header) => header,
+            Err(error) => {
+                let warning = format!("skipping plugin '{}': {error}", name);
+                index.warnings.push(warning);
+                continue;
+            }
+        };
+        plugin_infos[info_index].is_master = header.flags & 0x1 != 0;
+        plugin_infos[info_index].is_light = header.flags & 0x200 != 0;
+        plugin_infos[info_index].masters = header.masters.clone();
+        let records_before = accum.len();
+        let mut record_count = 0usize;
+        let mut on_record = |sig: &[u8; 4],
+                             raw_form_id: u32,
+                             flags: u32,
+                             offset: usize,
+                             data_size: u32,
+                             data: &[u8]| {
+                record_count += 1;
+                let key = normalized_record_key(
+                    &mut owners,
+                    &name,
+                    &header.masters,
+                    raw_form_id,
+                );
+                if base_game && !accum.contains_key(&key) {
+                    return;
+                }
+                let compressed = flags & RECORD_FLAG_COMPRESSED != 0;
+                let (editor_id, full_name) = if base_game {
+                    (None, None)
+                } else {
+                    parse_identifiers(data, compressed)
+                };
+                let provider_index = providers.len();
+                providers.push(ProviderInternal {
+                    plugin_order: *order,
+                    plugin_name: name.clone(),
+                    signature: *sig,
+                    raw_form_id,
+                    offset: offset as u64,
+                    stored_size: data_size,
+                    flags,
+                    compressed,
+                    editor_id: editor_id.clone(),
+                    full_name: full_name.clone(),
+                });
+                let entry = accum.entry(key).or_insert_with(|| Accum {
+                    signature: *sig,
+                    ..Accum::default()
+                });
+                entry.provider_indices.push(provider_index);
+                if entry.editor_id.is_none() {
+                    entry.editor_id = editor_id;
+                }
+                if entry.full_name.is_none() {
+                    entry.full_name = full_name;
+                }
+            };
+        let scan_result = scan_records(
+            &bytes,
+            header.data_end,
+            bytes.len(),
+            &mut on_record,
+        );
+        match scan_result {
+            Ok(()) => {}
+            Err(error) => {
+                let warning = format!("plugin '{}' stopped early: {error}", name);
+                index.warnings.push(warning);
+            }
+        }
+        plugin_infos[info_index].record_count = record_count;
+        index.scanned_records += record_count;
+        let _ = records_before;
+    }
+
+    let mut conflicts = Vec::new();
+    for (key, entry) in accum {
+        if entry.provider_indices.len() < 2 {
+            continue;
+        }
+        let (owner_id, low) = key_owner_low(key);
+        let key_text = format!("{}:{:06X}", owners.name(owner_id), low);
+        let mut record_providers: Vec<RecordProvider> = entry
+            .provider_indices
+            .iter()
+            .filter_map(|index| providers.get(*index))
+            .map(|provider| RecordProvider {
+                plugin_order: provider.plugin_order,
+                plugin_name: provider.plugin_name.clone(),
+                signature: String::from_utf8_lossy(&provider.signature).into_owned(),
+                raw_form_id: provider.raw_form_id,
+                offset: provider.offset,
+                stored_size: provider.stored_size,
+                flags: provider.flags,
+                compressed: provider.compressed,
+                editor_id: provider.editor_id.clone(),
+                full_name: provider.full_name.clone(),
+            })
+            .collect();
+        record_providers.sort_by_key(|provider| provider.plugin_order);
+        conflicts.push(ConflictRecord {
+            key: key_text,
+            signature: String::from_utf8_lossy(&entry.signature).into_owned(),
+            editor_id: entry.editor_id,
+            full_name: entry.full_name,
+            providers: record_providers,
+        });
+    }
+    conflicts.sort_by(|left, right| {
+        left.key
+            .to_ascii_lowercase()
+            .cmp(&right.key.to_ascii_lowercase())
+            .then_with(|| left.signature.cmp(&right.signature))
+    });
+    plugin_infos.sort_by_key(|info| info.order);
+    index.plugins = plugin_infos;
+    index.conflicts = conflicts;
+    progress("Records index ready.");
+    Ok(index)
+}
+
+/// Read raw subrecord details of one record at `offset` for the detail pane.
+pub fn read_record_detail(plugin_path: &Path, offset: u64) -> Result<RecordDetail> {
+    let mut file = std::fs::File::open(plugin_path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut header = [0u8; 24];
+    file.read_exact(&mut header)?;
+    if &header[0..4] == b"GRUP" {
+        return Err(Error::Invalid("offset points to a GRUP, not a record".to_owned()));
+    }
+    let signature = String::from_utf8_lossy(&header[0..4]).into_owned();
+    let data_size = u32_at(&header, 4).ok_or_else(|| Error::Invalid("bad record size".to_owned()))? as usize;
+    let flags = u32_at(&header, 8).ok_or_else(|| Error::Invalid("bad record flags".to_owned()))?;
+    let raw_form_id = u32_at(&header, 12).ok_or_else(|| Error::Invalid("bad record FormID".to_owned()))?;
+    let compressed = flags & RECORD_FLAG_COMPRESSED != 0;
+    let mut stored = vec![0u8; data_size];
+    file.read_exact(&mut stored)?;
+    let mut owned = None;
+    let view = record_data_view(&stored, compressed, &mut owned)
+        .ok_or_else(|| Error::Invalid("could not decompress record data".to_owned()))?;
+    let mut fields = Vec::new();
+    parse_subrecords(view, |sig, payload| {
+        let text_bytes = payload
+            .iter()
+            .take_while(|byte| **byte != 0)
+            .copied()
+            .collect::<Vec<_>>();
+        let preview = if !text_bytes.is_empty()
+            && text_bytes.len() <= 160
+            && text_bytes
+                .iter()
+                .all(|byte| *byte >= 0x20 && *byte < 0x7F || *byte >= 0xA0)
+            && text_bytes.iter().filter(|byte| **byte == 0).count() == 0
+            && payload.last().copied() == Some(0)
+        {
+            decode_bethesda_string(&text_bytes)
+        } else {
+            payload
+                .iter()
+                .take(24)
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        fields.push(RecordFieldDetail {
+            signature: String::from_utf8_lossy(sig).into_owned(),
+            size: payload.len(),
+            preview,
+        });
+    });
+    Ok(RecordDetail {
+        signature,
+        raw_form_id,
+        flags,
+        compressed,
+        fields,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestRecord<'a> = (&'a [u8; 4], u32, Option<&'a str>, Option<&'a str>);
+
+    fn build_plugin(masters: &[&str], records: &[TestRecord<'_>]) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut add_sub = |kind: &[u8; 4], payload: &[u8]| {
+            data.extend_from_slice(kind);
+            data.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            data.extend_from_slice(payload);
+        };
+        add_sub(b"HEDR", &[0u8; 12]);
+        for master in masters {
+            let mut payload = master.as_bytes().to_vec();
+            payload.push(0);
+            add_sub(b"MAST", &payload);
+        }
+        let header_size = 24 + data.len();
+        let mut record_data = Vec::new();
+        for (sig, form_id, editor, full) in records {
+            let mut fields = Vec::new();
+            let mut add_field = |kind: &[u8; 4], value: &str| {
+                fields.extend_from_slice(kind);
+                let mut payload = value.as_bytes().to_vec();
+                payload.push(0);
+                fields.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                fields.extend_from_slice(&payload);
+            };
+            if let Some(editor) = editor {
+                add_field(b"EDID", editor);
+            }
+            if let Some(full) = full {
+                add_field(b"FULL", full);
+            }
+            record_data.extend_from_slice(*sig);
+            record_data.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            record_data.extend_from_slice(&0u32.to_le_bytes());
+            record_data.extend_from_slice(&form_id.to_le_bytes());
+            record_data.extend_from_slice(&[0u8; 8]);
+            record_data.extend_from_slice(&fields);
+        }
+        let group_size = 24 + record_data.len();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"TES4");
+        bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        bytes.extend_from_slice(&data);
+        bytes.extend_from_slice(b"GRUP");
+        bytes.extend_from_slice(&(group_size as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        bytes.extend_from_slice(&record_data);
+        let _ = header_size;
+        bytes
+    }
+
+    #[test]
+    fn parses_header_and_record_identifiers() {
+        let bytes = build_plugin(
+            &["Fallout4.esm"],
+            &[(b"ARMO", 0x00123456, Some("TestArmor"), Some("Test Armor"))],
+        );
+        let header = parse_header(&bytes).unwrap();
+        assert_eq!(header.masters, vec!["Fallout4.esm"]);
+        let mut seen = false;
+        let mut on_record = |sig: &[u8; 4],
+                             form_id: u32,
+                             _flags: u32,
+                             _offset: usize,
+                             _data_size: u32,
+                             data: &[u8]| {
+            seen = true;
+            assert_eq!(sig, b"ARMO");
+            assert_eq!(form_id, 0x00123456);
+            let (edid, full) = parse_identifiers(data, false);
+            assert_eq!(edid.as_deref(), Some("TestArmor"));
+            assert_eq!(full.as_deref(), Some("Test Armor"));
+        };
+        scan_records(&bytes, header.data_end, bytes.len(), &mut on_record).unwrap();
+        assert!(seen);
+    }
+}

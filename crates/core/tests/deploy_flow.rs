@@ -1520,3 +1520,90 @@ fn plugins_sync_applies_loot_masterlist_and_userlist() {
     let beta = text.find("*Beta.esp").unwrap();
     assert!(alpha < zeta && zeta < beta);
 }
+
+fn minimal_plugin_with_record(signature: &[u8; 4], form_id: u32, editor: &str, full: &str) -> Vec<u8> {
+    let mut subrecords = Vec::new();
+    let mut add_sub = |kind: &[u8; 4], payload: &[u8]| {
+        subrecords.extend_from_slice(kind);
+        subrecords.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        subrecords.extend_from_slice(payload);
+    };
+    add_sub(b"HEDR", &[0u8; 12]);
+    add_sub(b"MAST", b"Fallout4.esm\0");
+    let mut fields = Vec::new();
+    let mut add_field = |kind: &[u8; 4], value: &str| {
+        fields.extend_from_slice(kind);
+        let mut payload = value.as_bytes().to_vec();
+        payload.push(0);
+        fields.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        fields.extend_from_slice(&payload);
+    };
+    add_field(b"EDID", editor);
+    add_field(b"FULL", full);
+    let mut record = Vec::new();
+    record.extend_from_slice(signature);
+    record.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    record.extend_from_slice(&0u32.to_le_bytes());
+    record.extend_from_slice(&form_id.to_le_bytes());
+    record.extend_from_slice(&[0u8; 8]);
+    record.extend_from_slice(&fields);
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"TES4");
+    bytes.extend_from_slice(&(subrecords.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(&subrecords);
+    bytes.extend_from_slice(b"GRUP");
+    bytes.extend_from_slice(&((24 + record.len()) as u32).to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(&record);
+    bytes
+}
+
+#[test]
+fn records_index_reports_overridden_records_and_detail() {
+    let f = fixture();
+    let prefix = f.game.join("pfx");
+    std::fs::create_dir_all(prefix.join("drive_c/users/steamuser/AppData/Local/Fallout4")).unwrap();
+    f.store.create_profile("main", "fo4").unwrap();
+    for (name, editor, full) in [
+        ("A.esp", "OverrideA", "Override A"),
+        ("B.esp", "OverrideB", "Override B"),
+    ] {
+        let archive = f.game.join(format!("{name}.zip"));
+        let plugin = minimal_plugin_with_record(b"ARMO", 0x00123456, editor, full);
+        let entry = format!("Data/{name}");
+        make_zip(&archive, &[(entry.as_str(), plugin.as_slice())]);
+        let record = f.store.add_archive(&archive, Some(name)).unwrap().record;
+        f.store.enable_mod("main", &record.id).unwrap();
+    }
+    deploy(&f.store, "main", opts(&f.game)).unwrap();
+    let index = modsmith_core::records::index_profile_plugins(
+        &f.store,
+        "main",
+        Some(&f.game),
+        Some(&prefix),
+        &modsmith_core::plugins::PluginsSyncOptions::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert!(index.scanned_records >= 2);
+    let conflict = index
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.key.eq_ignore_ascii_case("Fallout4.esm:123456") && conflict.signature == "ARMO")
+        .expect("overridden ARMO conflict");
+    let providers: Vec<&str> = conflict
+        .providers
+        .iter()
+        .map(|provider| provider.plugin_name.as_str())
+        .collect();
+    assert_eq!(providers, vec!["A.esp", "B.esp"]);
+    let winner = conflict.providers.last().unwrap();
+    let detail = modsmith_core::records::read_record_detail(
+        &f.data.join(&winner.plugin_name),
+        winner.offset,
+    )
+    .unwrap();
+    assert_eq!(detail.signature, "ARMO");
+    assert!(detail.fields.iter().any(|field| field.signature == "EDID" && field.preview == "OverrideB"));
+}

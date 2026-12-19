@@ -1596,6 +1596,7 @@ dependencies = [
 name = "modsmith-core"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "md-5",
  "regex",
  "reqwest",

@@ -16,4 +16,5 @@ pub mod nexus;
 pub mod nxm;
 pub mod plugins;
 pub mod portability;
+pub mod records;
 pub mod store;

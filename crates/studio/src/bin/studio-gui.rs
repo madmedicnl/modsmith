@@ -14,6 +14,7 @@ use modsmith_core::download;
 use modsmith_core::fomod::FomodStep;
 use modsmith_core::games;
 use modsmith_core::nexus::{self, NexusClient, NexusUsage};
+use modsmith_core::records;
 use modsmith_core::nxm;
 use modsmith_core::migration::{self, ManagerImportOptions};
 use modsmith_core::portability::{self, ImportProfileOptions};
@@ -51,7 +52,34 @@ const STUDIO_TAB_X: f32 = 138.0;
 const STUDIO_TAB_W: f32 = 64.0;
 const MATERIALS_TAB_X: f32 = 206.0;
 const MATERIALS_TAB_W: f32 = 96.0;
-const WORKSPACE_TITLE_X: f32 = 310.0;
+const RECORDS_TAB_X: f32 = 306.0;
+const RECORDS_TAB_W: f32 = 82.0;
+const WORKSPACE_TITLE_X: f32 = 394.0;
+const RECORDS_PLUGIN_W: f32 = 276.0;
+const RECORDS_SEARCH_Y: f32 = 32.0;
+const RECORDS_SEARCH_H: f32 = 24.0;
+const RECORDS_PLUGIN_TOP: f32 = 62.0;
+const RECORDS_PLUGIN_ROW_H: f32 = 18.0;
+const RECORDS_LIST_HEADER_Y: f32 = 84.0;
+const RECORDS_LIST_TOP: f32 = 106.0;
+const RECORDS_ROW_H: f32 = 20.0;
+
+fn records_search_rect(width: f32) -> (f32, f32, f32, f32) {
+    let x = RECORDS_PLUGIN_W + 12.0;
+    (x, RECORDS_SEARCH_Y, (width - x - 100.0).max(120.0), RECORDS_SEARCH_H)
+}
+
+fn records_refresh_rect(width: f32) -> (f32, f32, f32, f32) {
+    (width - 88.0, RECORDS_SEARCH_Y, 76.0, RECORDS_SEARCH_H)
+}
+
+fn records_list_width(width: f32) -> f32 {
+    let main_x = RECORDS_PLUGIN_W + 12.0;
+    let main_w = (width - main_x - 12.0).max(200.0);
+    (main_w * 0.46)
+        .clamp(180.0, 560.0)
+        .min((main_w - 170.0).max(120.0))
+}
 const MODS_PANEL_WIDTH: f32 = 300.0;
 const MODS_TOOLBAR_Y: f32 = 78.0;
 const MODS_BUTTON_H: f32 = 24.0;
@@ -1217,6 +1245,7 @@ enum Workspace {
     Studio,
     Mods,
     Materials,
+    Records,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -3523,6 +3552,21 @@ struct App {
     nexus_result: std::sync::Arc<Mutex<Option<Result<NexusUiResult, String>>>>,
     mod_update_busy: bool,
     mod_update_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
+    records_index: Option<records::RecordsIndex>,
+    records_busy: bool,
+    records_result: std::sync::Arc<Mutex<Option<Result<records::RecordsIndex, String>>>>,
+    records_progress: std::sync::Arc<Mutex<String>>,
+    records_error: Option<String>,
+    records_status: String,
+    records_search: String,
+    records_search_active: bool,
+    records_filtered: Vec<usize>,
+    records_selected: usize,
+    records_scroll: usize,
+    records_plugin_scroll: usize,
+    records_plugin_filter: Option<usize>,
+    records_detail: Option<(String, records::RecordDetail)>,
+    records_detail_scroll: usize,
 }
 
 impl App {
@@ -4001,6 +4045,9 @@ impl App {
             "    Nexus...: paste nxm:// link or Nexus mod URL; Enter/Fetch lists files, Download installs/enables in profile;".to_owned(),
             "    right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
             "    Settings row 'Plugins: sort with LOOT masterlist' toggles LOOT sorting during Sync Plugins (on by default).".to_owned(),
+            "  Records tab (Fallout 4): read-only plugin load order + record conflict browser; F5 refreshes, wheel/click scrolls,".to_owned(),
+            "    click a plugin to filter, Ctrl+F or / searches FormID/EDID/FULL/signature/plugin, Up/Down/PageUp/PageDown selects;".to_owned(),
+            "    detail pane shows provider chain (last = winner) and winner subrecords; no plugin files are written.".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
             "    right-click > Open Nexus page opens the mod page in the browser for instructions (no API key needed).".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
@@ -6501,6 +6548,650 @@ impl App {
         }
     }
 
+    fn records_plugin_visible(&self, height: f32) -> usize {
+        ((height - RECORDS_PLUGIN_TOP - 30.0) / RECORDS_PLUGIN_ROW_H)
+            .floor()
+            .max(1.0) as usize
+    }
+
+    fn records_conflict_visible(&self, height: f32) -> usize {
+        ((height - RECORDS_LIST_TOP - 28.0) / RECORDS_ROW_H)
+            .floor()
+            .max(1.0) as usize
+    }
+
+    fn start_records_index(&mut self) {
+        if self.records_busy {
+            return;
+        }
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.records_status = "no profile selected".to_owned();
+            return;
+        };
+        self.records_busy = true;
+        self.records_error = None;
+        self.records_status = "Indexing active plugins...".to_owned();
+        self.records_index = None;
+        self.records_filtered.clear();
+        self.records_selected = 0;
+        self.records_scroll = 0;
+        self.records_plugin_scroll = 0;
+        self.records_plugin_filter = None;
+        self.records_detail = None;
+        self.records_detail_scroll = 0;
+        if let Ok(mut progress) = self.records_progress.lock() {
+            *progress = "Indexing plugins...".to_owned();
+        }
+        if let Ok(mut result) = self.records_result.lock() {
+            *result = None;
+        }
+        let progress = self.records_progress.clone();
+        let slot = self.records_result.clone();
+        let loot_sort = self.settings.loot_sort;
+        std::thread::spawn(move || {
+            let result = (|| -> Result<records::RecordsIndex, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                records::index_profile_plugins(
+                    &store,
+                    &profile_name,
+                    None,
+                    None,
+                    &core_plugins::PluginsSyncOptions {
+                        loot: loot_sort,
+                        loot_masterlist: None,
+                        loot_userlist: None,
+                    },
+                    |message| {
+                        if let Ok(mut progress) = progress.lock() {
+                            *progress = message.to_owned();
+                        }
+                    },
+                )
+                .map_err(|error| error.to_string())
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+    }
+
+    fn poll_records_result(&mut self) {
+        let result = self
+            .records_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(result) = result else {
+            return;
+        };
+        self.records_busy = false;
+        match result {
+            Ok(index) => {
+                self.records_status = format!(
+                    "{} active plugins, {} records scanned, {} conflicts",
+                    index.plugins.len(),
+                    index.scanned_records,
+                    index.conflicts.len()
+                );
+                self.records_error = None;
+                self.records_index = Some(index);
+                self.records_plugin_filter = None;
+                self.refresh_records_filter();
+            }
+            Err(error) => {
+                self.records_error = Some(error.clone());
+                self.records_status = format!("Records index failed: {error}");
+            }
+        }
+    }
+
+    fn refresh_records_filter(&mut self) {
+        let Some(index) = &self.records_index else {
+            self.records_filtered.clear();
+            self.records_detail = None;
+            return;
+        };
+        let needle = self.records_search.trim().to_ascii_lowercase();
+        let plugin_filter = self.records_plugin_filter;
+        let mut filtered = Vec::new();
+        for (conflict_index, conflict) in index.conflicts.iter().enumerate() {
+            let plugin_match = plugin_filter.is_none_or(|order| {
+                conflict
+                    .providers
+                    .iter()
+                    .any(|provider| provider.plugin_order == order)
+            });
+            if !plugin_match {
+                continue;
+            }
+            if !needle.is_empty() {
+                let matches = conflict.key.to_ascii_lowercase().contains(&needle)
+                    || conflict.signature.to_ascii_lowercase().contains(&needle)
+                    || conflict
+                        .editor_id
+                        .as_deref()
+                        .is_some_and(|value| value.to_ascii_lowercase().contains(&needle))
+                    || conflict
+                        .full_name
+                        .as_deref()
+                        .is_some_and(|value| value.to_ascii_lowercase().contains(&needle))
+                    || conflict.providers.iter().any(|provider| {
+                        provider.plugin_name.to_ascii_lowercase().contains(&needle)
+                    });
+                if !matches {
+                    continue;
+                }
+            }
+            filtered.push(conflict_index);
+        }
+        self.records_filtered = filtered;
+        self.records_selected = 0;
+        self.records_scroll = 0;
+        self.records_detail_scroll = 0;
+        self.load_records_detail();
+    }
+
+    fn load_records_detail(&mut self) {
+        let Some(index) = &self.records_index else {
+            self.records_detail = None;
+            return;
+        };
+        let Some(&conflict_index) = self.records_filtered.get(self.records_selected) else {
+            self.records_detail = None;
+            return;
+        };
+        let Some(conflict) = index.conflicts.get(conflict_index) else {
+            self.records_detail = None;
+            return;
+        };
+        let Some(provider) = conflict.providers.last() else {
+            self.records_detail = None;
+            return;
+        };
+        let cache_key = format!(
+            "{}:{}:{}",
+            conflict.key, provider.plugin_order, provider.offset
+        );
+        if self
+            .records_detail
+            .as_ref()
+            .is_some_and(|(key, _)| key == &cache_key)
+        {
+            return;
+        }
+        let Some(plugin) = index
+            .plugins
+            .iter()
+            .find(|plugin| plugin.order == provider.plugin_order)
+        else {
+            self.records_detail = None;
+            return;
+        };
+        match records::read_record_detail(Path::new(&plugin.path), provider.offset) {
+            Ok(detail) => self.records_detail = Some((cache_key, detail)),
+            Err(error) => {
+                self.records_detail = Some((
+                    cache_key,
+                    records::RecordDetail {
+                        signature: conflict.signature.clone(),
+                        raw_form_id: provider.raw_form_id,
+                        flags: provider.flags,
+                        compressed: provider.compressed,
+                        fields: vec![records::RecordFieldDetail {
+                            signature: "ERR".to_owned(),
+                            size: 0,
+                            preview: format!("could not read record: {error}"),
+                        }],
+                    },
+                ));
+            }
+        }
+    }
+
+    fn select_records_row(&mut self, row: usize, height: f32) {
+        if row >= self.records_filtered.len() {
+            return;
+        }
+        self.records_selected = row;
+        self.records_detail_scroll = 0;
+        let visible = self.records_conflict_visible(height);
+        if self.records_selected < self.records_scroll {
+            self.records_scroll = self.records_selected;
+        } else if self.records_selected >= self.records_scroll + visible {
+            self.records_scroll = self.records_selected + 1 - visible;
+        }
+        let max_scroll = self.records_filtered.len().saturating_sub(visible);
+        self.records_scroll = self.records_scroll.min(max_scroll);
+        self.load_records_detail();
+    }
+
+    fn set_records_plugin_filter(&mut self, order: Option<usize>) {
+        self.records_plugin_filter = order;
+        self.refresh_records_filter();
+        self.records_search_active = false;
+    }
+
+    fn handle_records_click(&mut self, x: f32, y: f32, state: &WindowState) {
+        let width = state.width;
+        let height = state.height;
+        let (sx, sy, sw, sh) = records_search_rect(width);
+        if x >= sx && x <= sx + sw && y >= sy && y <= sy + sh {
+            self.records_search_active = true;
+            return;
+        }
+        let (rx, ry, rw, rh) = records_refresh_rect(width);
+        if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
+            self.start_records_index();
+            return;
+        }
+        self.records_search_active = false;
+        if self.records_busy {
+            return;
+        }
+        let Some(index) = &self.records_index else {
+            return;
+        };
+        if x < RECORDS_PLUGIN_W && y >= RECORDS_PLUGIN_TOP {
+            let row = ((y - RECORDS_PLUGIN_TOP) / RECORDS_PLUGIN_ROW_H).floor() as usize;
+            let plugin_index = self.records_plugin_scroll + row;
+            if let Some(plugin) = index.plugins.get(plugin_index) {
+                let order = plugin.order;
+                let next = if self.records_plugin_filter == Some(order) {
+                    None
+                } else {
+                    Some(order)
+                };
+                self.set_records_plugin_filter(next);
+            }
+            return;
+        }
+        let list_x = RECORDS_PLUGIN_W + 12.0;
+        let list_w = records_list_width(width);
+        if x >= list_x && x <= list_x + list_w && y >= RECORDS_LIST_TOP {
+            let row = ((y - RECORDS_LIST_TOP) / RECORDS_ROW_H).floor() as usize;
+            let position = self.records_scroll + row;
+            self.select_records_row(position, height);
+        }
+    }
+
+    fn handle_records_wheel(&mut self, dy: f32, width: f32, height: f32, x: f32, y: f32) {
+        if self.records_busy {
+            return;
+        }
+        let Some(index) = &self.records_index else {
+            return;
+        };
+        if x < RECORDS_PLUGIN_W && y >= RECORDS_PLUGIN_TOP {
+            let visible = self.records_plugin_visible(height);
+            let max_scroll = index.plugins.len().saturating_sub(visible);
+            let step = 3;
+            if dy < 0.0 {
+                self.records_plugin_scroll = (self.records_plugin_scroll + step).min(max_scroll);
+            } else if dy > 0.0 {
+                self.records_plugin_scroll = self.records_plugin_scroll.saturating_sub(step);
+            }
+            return;
+        }
+        let list_x = RECORDS_PLUGIN_W + 12.0;
+        let list_w = records_list_width(width);
+        if x >= list_x && x <= list_x + list_w && y >= RECORDS_LIST_TOP {
+            let visible = self.records_conflict_visible(height);
+            let max_scroll = self.records_filtered.len().saturating_sub(visible);
+            if dy < 0.0 {
+                self.records_scroll = (self.records_scroll + 3).min(max_scroll);
+            } else if dy > 0.0 {
+                self.records_scroll = self.records_scroll.saturating_sub(3);
+            }
+            return;
+        }
+        if x > list_x + list_w && y >= RECORDS_LIST_TOP {
+            if dy < 0.0 {
+                self.records_detail_scroll = self.records_detail_scroll.saturating_add(3);
+            } else if dy > 0.0 {
+                self.records_detail_scroll = self.records_detail_scroll.saturating_sub(3);
+            }
+        }
+    }
+
+    fn handle_records_key(&mut self, key: &Key, state_height: f32) {
+        if self.menu_open {
+            if matches!(key, Key::Named(NamedKey::Escape)) {
+                self.menu_open = false;
+            }
+            return;
+        }
+        let ctrl = self.modifiers.control_key();
+        let alt = self.modifiers.alt_key();
+        if ctrl {
+            match key {
+                Key::Character(text) if text.eq_ignore_ascii_case("q") => self.request_quit(),
+                Key::Character(text) if text.eq_ignore_ascii_case("f") => {
+                    self.records_search_active = true;
+                }
+                Key::Character(text) if text.eq_ignore_ascii_case("r") => {
+                    self.start_records_index();
+                }
+                Key::Character(text) if text == "1" => {
+                    self.workspace = Workspace::Mods;
+                    if !self.mods_loaded {
+                        self.refresh_mods();
+                    }
+                }
+                Key::Character(text) if text == "2" && self.studio_tools_available() => {
+                    self.workspace = Workspace::Studio;
+                }
+                Key::Character(text) if text == "3" && self.studio_tools_available() => {
+                    self.workspace = Workspace::Materials;
+                    if self.material_dialog.is_none() {
+                        self.open_material_swap_dialog();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key {
+            Key::Named(NamedKey::F5) => {
+                self.start_records_index();
+            }
+            Key::Named(NamedKey::Escape) => {
+                if self.records_search_active {
+                    self.records_search_active = false;
+                    self.records_search.clear();
+                    self.refresh_records_filter();
+                } else if self.records_plugin_filter.is_some() {
+                    self.set_records_plugin_filter(None);
+                } else {
+                    self.workspace = Workspace::Mods;
+                }
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                if self.records_selected > 0 {
+                    self.select_records_row(self.records_selected - 1, state_height);
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                if self.records_selected + 1 < self.records_filtered.len() {
+                    self.select_records_row(self.records_selected + 1, state_height);
+                }
+            }
+            Key::Named(NamedKey::PageUp) => {
+                let visible = self.records_conflict_visible(state_height);
+                let next = self.records_selected.saturating_sub(visible);
+                self.select_records_row(next, state_height);
+            }
+            Key::Named(NamedKey::PageDown) => {
+                let visible = self.records_conflict_visible(state_height);
+                if !self.records_filtered.is_empty() {
+                    let next = (self.records_selected + visible)
+                        .min(self.records_filtered.len() - 1);
+                    self.select_records_row(next, state_height);
+                }
+            }
+            Key::Named(NamedKey::Home) => self.select_records_row(0, state_height),
+            Key::Named(NamedKey::End) => {
+                if !self.records_filtered.is_empty() {
+                    self.select_records_row(self.records_filtered.len() - 1, state_height);
+                }
+            }
+            Key::Named(NamedKey::Backspace) if self.records_search_active => {
+                self.records_search.pop();
+                self.refresh_records_filter();
+            }
+            Key::Named(NamedKey::Enter) if self.records_search_active => {
+                self.records_search_active = false;
+            }
+            Key::Character(text) if self.records_search_active && !alt => {
+                self.records_search.push_str(text);
+                self.refresh_records_filter();
+            }
+            Key::Character(text) if text == "/" && !alt => {
+                self.records_search_active = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn build_records_workspace_ui(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        ui.rect(0.0, 0.0, state.width, state.height, [0.05, 0.06, 0.08], screen);
+        self.draw_topbar(ui, state, screen, "", "");
+        let width = state.width;
+        let height = state.height;
+        ui.text("Records & Conflicts", WORKSPACE_TITLE_X, 6.0, 1.15, [0.90, 0.94, 0.98], screen);
+        let progress_state = self
+            .records_progress
+            .lock()
+            .map(|progress| progress.clone())
+            .unwrap_or_default();
+        ui.rect(0.0, MENU_HEIGHT + 1.0, RECORDS_PLUGIN_W - 2.0, height - MENU_HEIGHT, [0.065, 0.075, 0.10], screen);
+        ui.rect(RECORDS_PLUGIN_W - 2.0, MENU_HEIGHT + 1.0, 2.0, height - MENU_HEIGHT, [0.20, 0.24, 0.30], screen);
+        ui.text("PLUGINS  (load order)", 12.0, 40.0, 1.05, [0.78, 0.86, 0.93], screen);
+        ui.text("click to filter conflicts", 12.0, 55.0, 0.82, [0.52, 0.60, 0.68], screen);
+        let plugin_visible = self.records_plugin_visible(height);
+        if let Some(index) = &self.records_index {
+            let max_scroll = index.plugins.len().saturating_sub(plugin_visible);
+            let start = self.records_plugin_scroll.min(max_scroll);
+            for row in 0..plugin_visible {
+                let plugin_index = start + row;
+                let Some(plugin) = index.plugins.get(plugin_index) else {
+                    break;
+                };
+                let row_y = RECORDS_PLUGIN_TOP + row as f32 * RECORDS_PLUGIN_ROW_H;
+                let active = self.records_plugin_filter == Some(plugin.order);
+                if active {
+                    ui.rect(4.0, row_y - 1.0, RECORDS_PLUGIN_W - 10.0, RECORDS_PLUGIN_ROW_H - 1.0, [0.16, 0.25, 0.34], screen);
+                }
+                let marker = if plugin.base_game {
+                    "base"
+                } else if plugin.is_light {
+                    "esl"
+                } else {
+                    "mod"
+                };
+                let label = format!(
+                    "#{:03} {} [{}] {}{}",
+                    plugin.order + 1,
+                    plugin.name,
+                    marker,
+                    plugin.record_count,
+                    if active { " *" } else { "" }
+                );
+                let label = ui.fit_text(&label, RECORDS_PLUGIN_W - 16.0, 0.82);
+                ui.text(
+                    &label,
+                    8.0,
+                    row_y + 2.0,
+                    0.82,
+                    if active {
+                        [1.0, 0.94, 0.72]
+                    } else if plugin.base_game {
+                        [0.70, 0.78, 0.86]
+                    } else {
+                        [0.84, 0.88, 0.92]
+                    },
+                    screen,
+                );
+            }
+        }
+        let (sx, sy, sw, sh) = records_search_rect(width);
+        ui.rect(sx, sy, sw, sh, if self.records_search_active { [0.10, 0.15, 0.21] } else { [0.065, 0.085, 0.11] }, screen);
+        if self.records_search_active {
+            ui.rect(sx, sy, sw, 1.5, [0.40, 0.65, 0.88], screen);
+            ui.rect(sx, sy + sh - 1.5, sw, 1.5, [0.40, 0.65, 0.88], screen);
+        }
+        let search_label = if self.records_search.is_empty() {
+            if self.records_search_active {
+                "Search FormID / EDID / FULL / signature / plugin... _".to_owned()
+            } else {
+                "Search conflicts (Ctrl+F or /)".to_owned()
+            }
+        } else {
+            format!(
+                "Search: {}{}",
+                self.records_search,
+                if self.records_search_active { "_" } else { "" }
+            )
+        };
+        let search_label = ui.fit_text(&search_label, sw - 14.0, 0.90);
+        ui.text(&search_label, sx + 7.0, sy + 5.0, 0.90, if self.records_search_active || !self.records_search.is_empty() { [1.0, 0.94, 0.78] } else { [0.48, 0.56, 0.65] }, screen);
+        let (rx, ry, rw, rh) = records_refresh_rect(width);
+        let refresh_hover = self.cursor.x as f32 >= rx && self.cursor.x as f32 <= rx + rw && self.cursor.y as f32 >= ry && self.cursor.y as f32 <= ry + rh;
+        ui.rect(rx, ry, rw, rh, if self.records_busy { [0.12, 0.14, 0.17] } else if refresh_hover { [0.20, 0.32, 0.42] } else { [0.14, 0.20, 0.27] }, screen);
+        ui.text(if self.records_busy { "INDEXING..." } else { "REFRESH" }, rx + 10.0, ry + 6.0, 0.88, [0.86, 0.93, 0.98], screen);
+        let status = if self.records_busy {
+            if progress_state.is_empty() { "Indexing plugins...".to_owned() } else { progress_state }
+        } else if let Some(error) = &self.records_error {
+            format!("Error: {error}")
+        } else {
+            format!(
+                "{} | {} conflicts shown of {} | winner = last provider",
+                self.records_status,
+                self.records_filtered.len(),
+                self.records_index.as_ref().map(|index| index.conflicts.len()).unwrap_or(0)
+            )
+        };
+        let status = ui.fit_text(&status, (width - RECORDS_PLUGIN_W - 24.0).max(80.0), 0.86);
+        ui.text(&status, RECORDS_PLUGIN_W + 12.0, 62.0, 0.86, [0.68, 0.78, 0.86], screen);
+        let Some(index) = &self.records_index else {
+            ui.text(if self.records_busy { "Indexing active plugins; this may take a few seconds..." } else { "No index loaded. Press REFRESH or F5 to index active deployed plugins." }, RECORDS_PLUGIN_W + 16.0, RECORDS_LIST_TOP, 1.05, [0.82, 0.88, 0.94], screen);
+            if let Some(error) = &self.records_error {
+                let error = ui.fit_text(error, (width - RECORDS_PLUGIN_W - 32.0).max(80.0), 0.95);
+                ui.text(&error, RECORDS_PLUGIN_W + 16.0, RECORDS_LIST_TOP + 24.0, 0.95, [1.0, 0.62, 0.48], screen);
+            }
+            return;
+        };
+        let list_x = RECORDS_PLUGIN_W + 12.0;
+        let list_w = records_list_width(width);
+        let detail_x = list_x + list_w + 10.0;
+        let detail_w = (width - detail_x - 12.0).max(160.0);
+        ui.text(&format!("CONFLICTS ({})", self.records_filtered.len()), list_x, RECORDS_LIST_HEADER_Y, 1.0, [0.80, 0.88, 0.95], screen);
+        ui.text("order: base -> mod -> winner (last)", list_x + 110.0, RECORDS_LIST_HEADER_Y + 2.0, 0.78, [0.52, 0.62, 0.70], screen);
+        let visible = self.records_conflict_visible(height);
+        let max_scroll = self.records_filtered.len().saturating_sub(visible);
+        let start = self.records_scroll.min(max_scroll);
+        if self.records_filtered.is_empty() {
+            ui.text("No matching conflicts.", list_x, RECORDS_LIST_TOP, 0.95, [0.68, 0.74, 0.80], screen);
+        }
+        for row in 0..visible {
+            let position = start + row;
+            let Some(&conflict_index) = self.records_filtered.get(position) else {
+                break;
+            };
+            let Some(conflict) = index.conflicts.get(conflict_index) else {
+                continue;
+            };
+            let row_y = RECORDS_LIST_TOP + row as f32 * RECORDS_ROW_H;
+            let selected = position == self.records_selected;
+            if selected {
+                ui.rect(list_x - 2.0, row_y - 1.0, list_w + 4.0, RECORDS_ROW_H - 1.0, [0.18, 0.26, 0.36], screen);
+            }
+            let label_text = conflict.editor_id.as_deref().or(conflict.full_name.as_deref()).unwrap_or("");
+            let winner = conflict.providers.last().map(|provider| provider.plugin_name.as_str()).unwrap_or("?");
+            let line = format!(
+                "{} {} {}  [{}]  -> {}",
+                conflict.signature,
+                conflict.key,
+                label_text,
+                conflict.providers.len(),
+                winner
+            );
+            let line = ui.fit_text(&line, list_w - 8.0, 0.86);
+            ui.text(&line, list_x + 2.0, row_y + 3.0, 0.86, if selected { [1.0, 0.95, 0.78] } else { [0.84, 0.88, 0.93] }, screen);
+        }
+        // Detail panel.
+        ui.rect(detail_x - 6.0, RECORDS_LIST_TOP - 4.0, 1.0, height - RECORDS_LIST_TOP - 20.0, [0.20, 0.24, 0.30], screen);
+        let Some(&conflict_index) = self.records_filtered.get(self.records_selected) else {
+            return;
+        };
+        let Some(conflict) = index.conflicts.get(conflict_index) else {
+            return;
+        };
+        let label_text = conflict.editor_id.as_deref().or(conflict.full_name.as_deref()).unwrap_or("(no name)");
+        let heading = format!("{}  {}  —  {}", conflict.signature, conflict.key, label_text);
+        let heading = ui.fit_text(&heading, detail_w, 1.08);
+        ui.text(&heading, detail_x, RECORDS_LIST_HEADER_Y, 1.05, [1.0, 0.94, 0.78], screen);
+        let mut detail_y = RECORDS_LIST_TOP;
+        let provider_lines: Vec<String> = conflict
+            .providers
+            .iter()
+            .enumerate()
+            .map(|(provider_index, provider)| {
+                format!(
+                    "{}. #{} {} (raw {:08X}){}",
+                    provider_index + 1,
+                    provider.plugin_order + 1,
+                    provider.plugin_name,
+                    provider.raw_form_id,
+                    if provider_index + 1 == conflict.providers.len() { "  [WINNER]" } else { "" }
+                )
+            })
+            .collect();
+        ui.text("PROVIDERS (load order; last wins)", detail_x, detail_y, 0.88, [0.72, 0.84, 0.92], screen);
+        detail_y += 18.0;
+        for (provider_index, line) in provider_lines.iter().enumerate() {
+            if detail_y + 16.0 > height - 20.0 {
+                break;
+            }
+            let is_winner = provider_index + 1 == provider_lines.len();
+            let line = ui.fit_text(line, detail_w, 0.88);
+            ui.text(&line, detail_x, detail_y, 0.88, if is_winner { [0.72, 0.96, 0.78] } else { [0.80, 0.86, 0.92] }, screen);
+            detail_y += 16.0;
+        }
+        detail_y += 6.0;
+        if let Some((_, detail)) = &self.records_detail {
+            ui.text(
+                &format!(
+                    "WINNER RECORD  {}  raw {:08X}  flags 0x{:08X}{}",
+                    detail.signature,
+                    detail.raw_form_id,
+                    detail.flags,
+                    if detail.compressed { "  compressed" } else { "" }
+                ),
+                detail_x,
+                detail_y,
+                0.88,
+                [0.72, 0.84, 0.92],
+                screen,
+            );
+            detail_y += 18.0;
+            let start_field = self.records_detail_scroll.min(detail.fields.len());
+            let max_lines = ((height - detail_y - 18.0) / 16.0).floor().max(0.0) as usize;
+            if detail.fields.is_empty() {
+                ui.text(
+                    "(no subrecords: empty or deleted override record)",
+                    detail_x,
+                    detail_y,
+                    0.88,
+                    [0.72, 0.64, 0.52],
+                    screen,
+                );
+            }
+            for field in detail.fields.iter().skip(start_field).take(max_lines) {
+                let line = format!(
+                    "{} [{}]  {}",
+                    field.signature, field.size, field.preview
+                );
+                let line = ui.fit_text(&line, detail_w, 0.88);
+                ui.text(&line, detail_x, detail_y, 0.88, [0.86, 0.90, 0.94], screen);
+                detail_y += 16.0;
+            }
+            if start_field > 0 || detail.fields.len() > start_field + max_lines {
+                let range = format!(
+                    "fields {}-{} / {}  (wheel to scroll)",
+                    start_field + 1,
+                    (start_field + max_lines).min(detail.fields.len()),
+                    detail.fields.len()
+                );
+                ui.text(&range, detail_x, height - 20.0, 0.82, [0.58, 0.68, 0.76], screen);
+            }
+        }
+    }
+
     fn start_nexus_fetch(&mut self) {
         if self.nexus_busy {
             if let Some(dialog) = self.nexus_dialog.as_mut() {
@@ -8265,7 +8956,7 @@ impl App {
             .map(|profile| profile.game.as_str())
             .unwrap_or("?");
         self.mods_status = format!(
-            "Studio and Materials are only available for Fallout 4 profiles (selected profile is '{game}')"
+            "Studio, Materials and Records are only available for Fallout 4 profiles (selected profile is '{game}')"
         );
         true
     }
@@ -11790,6 +12481,7 @@ impl App {
         if self.studio_tools_available() {
             tabs.push(("Studio", STUDIO_TAB_X, STUDIO_TAB_W, self.workspace == Workspace::Studio));
             tabs.push(("Materials", MATERIALS_TAB_X, MATERIALS_TAB_W, self.workspace == Workspace::Materials));
+            tabs.push(("Records", RECORDS_TAB_X, RECORDS_TAB_W, self.workspace == Workspace::Records));
         }
         for (label, x, width, active) in tabs {
             ui.rect(
@@ -11827,6 +12519,16 @@ impl App {
                 ui.text(
                     "Ctrl+M: new target",
                     state.width - 175.0,
+                    6.0,
+                    1.05,
+                    [0.58, 0.68, 0.74],
+                    screen,
+                );
+            }
+            Workspace::Records => {
+                ui.text(
+                    "F5: refresh · Esc: back",
+                    state.width - 180.0,
                     6.0,
                     1.05,
                     [0.58, 0.68, 0.74],
@@ -13945,6 +14647,12 @@ impl App {
         }
         if self.workspace == Workspace::Materials {
             self.build_materials_workspace_ui(&mut ui, state, screen);
+            self.build_common_dialogs(&mut ui, state, screen);
+            self.draw_dialog_close_button(&mut ui, state, screen);
+            return ui.vertices;
+        }
+        if self.workspace == Workspace::Records {
+            self.build_records_workspace_ui(&mut ui, state, screen);
             self.build_common_dialogs(&mut ui, state, screen);
             self.draw_dialog_close_button(&mut ui, state, screen);
             return ui.vertices;
@@ -16587,6 +17295,7 @@ impl ApplicationHandler for App {
         self.poll_collection_tool_result();
         self.poll_nexus_result();
         self.poll_mod_update_result();
+        self.poll_records_result();
         self.poll_batch_result();
         let now = Instant::now();
         let over_mod_list = if let Some(state) = &self.state {
@@ -16642,7 +17351,12 @@ impl ApplicationHandler for App {
             .as_ref()
             .is_some_and(|dialog| dialog.busy);
         event_loop.set_control_flow(
-            if collection_tool_active || mod_drag_autoscroll || batch_active || self.mod_update_busy {
+            if collection_tool_active
+                || mod_drag_autoscroll
+                || batch_active
+                || self.mod_update_busy
+                || self.records_busy
+            {
                 winit::event_loop::ControlFlow::Poll
             } else {
                 winit::event_loop::ControlFlow::Wait
@@ -16872,6 +17586,15 @@ impl App {
                                 if self.workspace != Workspace::Materials {
                                     self.open_material_swap_dialog();
                                 }
+                            } else if self.studio_tools_available()
+                                && (RECORDS_TAB_X..RECORDS_TAB_X + RECORDS_TAB_W).contains(&x)
+                            {
+                                self.menu_open = false;
+                                self.workspace = Workspace::Records;
+                                self.records_search_active = false;
+                                if !self.records_busy && self.records_index.is_none() {
+                                    self.start_records_index();
+                                }
                             } else if (MODS_TAB_X..MODS_TAB_X + MODS_TAB_W).contains(&x) {
                                 self.workspace = Workspace::Mods;
                                 if !self.mods_loaded {
@@ -16900,6 +17623,12 @@ impl App {
                         }
                     } else if self.menu_open {
                         self.menu_open = false;
+                    }
+                    if self.workspace == Workspace::Records {
+                        if button == MouseButton::Left {
+                            self.handle_records_click(x, y, state);
+                        }
+                        return;
                     }
                     if self.workspace == Workspace::Materials {
                         if button == MouseButton::Left {
@@ -17348,6 +18077,16 @@ impl App {
                 if self.layout_dialog.is_some() || self.games_dialog.is_some() {
                     return;
                 }
+                if self.workspace == Workspace::Records {
+                    self.handle_records_wheel(
+                        dy,
+                        state.width,
+                        state.height,
+                        self.cursor.x as f32,
+                        self.cursor.y as f32,
+                    );
+                    return;
+                }
                 if self.workspace == Workspace::Materials {
                     let layout = material_dialog_layout(state.width, state.height);
                     let x = self.cursor.x as f32;
@@ -17581,6 +18320,10 @@ impl App {
                         }
                         _ => {}
                     }
+                    return;
+                }
+                if self.workspace == Workspace::Records {
+                    self.handle_records_key(&key, state.height);
                     return;
                 }
                 if self.workspace == Workspace::Materials {
@@ -19244,8 +19987,9 @@ fn main() {
         "studio" => Workspace::Studio,
         "mods" => Workspace::Mods,
         "materials" => Workspace::Materials,
+        "records" => Workspace::Records,
         other => {
-            eprintln!("invalid --start-workspace '{other}' (use mods, studio or materials)");
+            eprintln!("invalid --start-workspace '{other}' (use mods, studio, materials or records)");
             std::process::exit(2);
         }
     };
@@ -19544,6 +20288,21 @@ fn main() {
         nexus_result: std::sync::Arc::new(Mutex::new(None)),
         mod_update_busy: false,
         mod_update_result: std::sync::Arc::new(Mutex::new(None)),
+        records_index: None,
+        records_busy: false,
+        records_result: std::sync::Arc::new(Mutex::new(None)),
+        records_progress: std::sync::Arc::new(Mutex::new(String::new())),
+        records_error: None,
+        records_status: String::new(),
+        records_search: String::new(),
+        records_search_active: false,
+        records_filtered: Vec::new(),
+        records_selected: 0,
+        records_scroll: 0,
+        records_plugin_scroll: 0,
+        records_plugin_filter: None,
+        records_detail: None,
+        records_detail_scroll: 0,
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
@@ -19558,6 +20317,9 @@ fn main() {
         app.ensure_profiles_loaded();
         if app.enforce_workspace_for_profile() {
             app.refresh_mods();
+        } else if app.workspace == Workspace::Records {
+            app.refresh_mods();
+            app.start_records_index();
         }
     }
     if app.args.open_collections {
