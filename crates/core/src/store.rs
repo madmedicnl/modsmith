@@ -9,7 +9,7 @@ use crate::archive;
 use crate::config;
 use crate::error::{Error, Result};
 use crate::fomod::{self, FomodApplied};
-use crate::hash::{ensure_regular_file, sha256_file};
+use crate::hash::{ensure_regular_file, sha256_bytes, sha256_file};
 
 pub const KNOWN_GAMES: [&str; 3] = ["fo4", "cp2077", "starfield"];
 
@@ -981,6 +981,72 @@ impl Store {
             reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
             config: Some(config),
         });
+        write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
+        Ok(record)
+    }
+
+    /// Atomically write or replace one deployed data file inside an existing
+    /// store mod and refresh its metadata hash/size. Used by generated patch
+    /// plugins such as an empty base plugin receiving appended overrides.
+    pub fn write_mod_file(&self, mod_id: &str, relative_path: &str, bytes: &[u8]) -> Result<ModRecord> {
+        validate_mod_id(mod_id)?;
+        let mut record = self.load_mod(mod_id)?;
+        let Some(relative) = archive::safe_relative_path(relative_path)
+            .filter(|path| !path.as_os_str().is_empty())
+        else {
+            return Err(Error::Invalid(format!(
+                "invalid store mod file path '{relative_path}'"
+            )));
+        };
+        let normalized = relative
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        let root = self.mod_root(mod_id);
+        let target = root.join(&relative);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file_name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error::Invalid("store mod file has no filename".to_owned()))?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let temp = target.with_file_name(format!(
+            ".{file_name}.tmp-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::write(&temp, bytes)?;
+        if let Err(error) = std::fs::rename(&temp, &target) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error.into());
+        }
+        let sha256 = sha256_bytes(bytes);
+        let size = bytes.len() as u64;
+        if let Some(file) = record
+            .files
+            .iter_mut()
+            .find(|file| file.path.eq_ignore_ascii_case(&normalized))
+        {
+            file.path = normalized;
+            file.source_path = None;
+            file.root = None;
+            file.sha256 = sha256;
+            file.size = size;
+        } else {
+            record.files.push(ModFile {
+                path: normalized,
+                source_path: None,
+                root: None,
+                sha256,
+                size,
+            });
+            record.files.sort_by(|a, b| a.path.cmp(&b.path));
+        }
         write_json_atomic(&self.mod_meta_path(mod_id), &record)?;
         Ok(record)
     }
@@ -2076,6 +2142,39 @@ mod game_scope_tests {
             reopened.load_mod(id).unwrap().category.as_deref(),
             Some("My Favorites")
         );
+    }
+
+    #[test]
+    fn write_mod_file_updates_content_and_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let id = "4444444444444444";
+        std::fs::create_dir_all(store.mods_dir().join(id)).unwrap();
+        let mut record = fake_mod(id);
+        record.game = Some("fo4".to_owned());
+        record.files.clear();
+        write_json_atomic(&store.mod_meta_path(id), &record).unwrap();
+
+        let first = store.write_mod_file(id, "NewBase.esp", &[1, 2, 3]).unwrap();
+        assert_eq!(first.files.len(), 1);
+        assert_eq!(first.files[0].path, "NewBase.esp");
+        assert_eq!(first.files[0].sha256, sha256_bytes(&[1, 2, 3]));
+        assert_eq!(first.files[0].size, 3);
+        assert_eq!(
+            std::fs::read(store.mod_content_path(id, "NewBase.esp")).unwrap(),
+            vec![1, 2, 3]
+        );
+
+        let second = store.write_mod_file(id, "NewBase.esp", &[4, 5, 6, 7]).unwrap();
+        assert_eq!(second.files.len(), 1);
+        assert_eq!(second.files[0].sha256, sha256_bytes(&[4, 5, 6, 7]));
+        assert_eq!(second.files[0].size, 4);
+        assert_eq!(
+            std::fs::read(store.mod_content_path(id, "NewBase.esp")).unwrap(),
+            vec![4, 5, 6, 7]
+        );
+        assert!(store.write_mod_file(id, "../Escape.esp", &[1]).is_err());
+        assert!(store.write_mod_file(id, "/abs.esp", &[1]).is_err());
     }
 
     #[test]

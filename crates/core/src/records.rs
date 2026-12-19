@@ -342,6 +342,12 @@ fn is_base_game_plugin(name: &str) -> bool {
         || plugins::is_cc_plugin_name(name)
 }
 
+/// Whether a plugin filename belongs to an official base-game, DLC or
+/// Creation Club plugin that ModSmith never rewrites/cleans.
+pub fn is_official_base_plugin(name: &str) -> bool {
+    is_base_game_plugin(name)
+}
+
 fn is_plugin_file(name: &str) -> bool {
     name.rsplit_once('.')
         .map(|(_, ext)| {
@@ -786,6 +792,27 @@ pub fn read_raw_record(plugin_path: &Path, offset: u64) -> Result<RawRecord> {
         compressed,
         fields,
     })
+}
+
+/// Read every record in a plugin together with its file offset. Compressed
+/// record data is returned decompressed through [`read_raw_record`].
+pub fn read_plugin_records(plugin_path: &Path) -> Result<Vec<(u64, RawRecord)>> {
+    let bytes = std::fs::read(plugin_path)?;
+    let header = parse_header(&bytes)?;
+    let mut offsets = Vec::new();
+    scan_records(
+        &bytes,
+        header.data_end,
+        bytes.len(),
+        &mut |_sig, _form_id, _flags, offset, _data_size, _data| {
+            offsets.push(offset as u64);
+        },
+    )?;
+    let mut records = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        records.push((offset, read_raw_record(plugin_path, offset)?));
+    }
+    Ok(records)
 }
 
 /// Read raw subrecord details of one record at `offset` for the detail pane.

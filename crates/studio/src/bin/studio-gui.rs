@@ -95,6 +95,17 @@ fn override_field_hex(data: &[u8]) -> String {
     data.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
+fn valid_plugin_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !name.is_empty()
+        && name.len() <= 120
+        && !name.starts_with('.')
+        && (lower.ends_with(".esp") || lower.ends_with(".esl"))
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+}
+
 fn override_row_count(dialog: &OverrideDialog) -> usize {
     2 + dialog.fields.len()
 }
@@ -106,11 +117,28 @@ fn override_visible_rows(height: f32) -> usize {
 
 fn override_row_label(dialog: &OverrideDialog, row: usize) -> (String, String, bool) {
     match row {
-        0 => (
-            "Plugin file (.esp / .esl)".to_owned(),
-            dialog.plugin_name.clone(),
-            false,
-        ),
+        0 => {
+            if dialog.append_to_base {
+                let value = dialog
+                    .base
+                    .as_ref()
+                    .map(|base| format!("{} / {}", base.mod_name, dialog.plugin_name))
+                    .unwrap_or_else(|| dialog.plugin_name.clone());
+                ("Base target (T toggles new mod)".to_owned(), value, false)
+            } else if dialog.base.is_some() {
+                (
+                    "New mod plugin file (T toggles base)".to_owned(),
+                    dialog.plugin_name.clone(),
+                    false,
+                )
+            } else {
+                (
+                    "Plugin file (.esp / .esl)".to_owned(),
+                    dialog.plugin_name.clone(),
+                    false,
+                )
+            }
+        }
         1 => (
             "Record flags".to_owned(),
             dialog.flags_hex.clone(),
@@ -666,6 +694,7 @@ enum PromptAction {
     NewProfile,
     ExportProfile,
     ImportProfile,
+    NewRecordsBase,
     SetWorkbenchArmor,
     SetNexusKey,
     SetFo4GamePath,
@@ -778,6 +807,13 @@ struct OverrideFieldState {
 }
 
 #[derive(Clone)]
+struct RecordsBaseTarget {
+    mod_id: String,
+    mod_name: String,
+    plugin_name: String,
+}
+
+#[derive(Clone)]
 struct OverrideDialog {
     source_plugin_order: usize,
     source_plugin_name: String,
@@ -789,6 +825,9 @@ struct OverrideDialog {
     form_version: u16,
     flags_hex: String,
     plugin_name: String,
+    base: Option<RecordsBaseTarget>,
+    append_to_base: bool,
+    new_plugin_name: String,
     fields: Vec<OverrideFieldState>,
     selected: usize,
     scroll: usize,
@@ -3673,6 +3712,7 @@ struct App {
     records_plugin_filter: Option<usize>,
     records_detail: Option<(String, records::RecordDetail)>,
     records_detail_scroll: usize,
+    records_base: Option<RecordsBaseTarget>,
     override_dialog: Option<OverrideDialog>,
 }
 
@@ -4157,6 +4197,8 @@ impl App {
             "    click a provider row or [ / ] selects the source provider; [ITM]/[UDR] mark cleanup candidates.".to_owned(),
             "    detail pane shows provider chain (last = winner) and selected provider subrecords; O or CREATE OVERRIDE copies the".to_owned(),
             "    selected provider into a new .esp/.esl mod in category PATCHES with safe field/flags edits (source plugins untouched).".to_owned(),
+            "    Ctrl+N creates an empty base .esp/.esl PATCHES mod enabled last; O overrides then append/replace records in that base".to_owned(),
+            "    (T in the override dialog toggles between the base target and a new single-record mod).".to_owned(),
             "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
             "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
@@ -7025,6 +7067,15 @@ impl App {
         if ctrl {
             match key {
                 Key::Character(text) if text.eq_ignore_ascii_case("q") => self.request_quit(),
+                Key::Character(text) if text.eq_ignore_ascii_case("n") => {
+                    self.prompt = Some(Prompt {
+                        title: "New empty base plugin".to_owned(),
+                        hint: "Creates an empty .esp/.esl as a PATCHES mod enabled last; overrides (O) append to it".to_owned(),
+                        value: "NewBase.esp".to_owned(),
+                        action: PromptAction::NewRecordsBase,
+                        secret: false,
+                    });
+                }
                 Key::Character(text) if text.eq_ignore_ascii_case("f") => {
                     self.records_search_active = true;
                 }
@@ -7235,11 +7286,17 @@ impl App {
         } else if let Some(error) = &self.records_error {
             format!("Error: {error}")
         } else {
+            let base_note = self
+                .records_base
+                .as_ref()
+                .map(|base| format!(" | base: {}", base.plugin_name))
+                .unwrap_or_default();
             format!(
-                "{} | {} conflicts shown of {} | winner = last provider",
+                "{} | {} conflicts shown of {} | winner = last provider{}",
                 self.records_status,
                 self.records_filtered.len(),
-                self.records_index.as_ref().map(|index| index.conflicts.len()).unwrap_or(0)
+                self.records_index.as_ref().map(|index| index.conflicts.len()).unwrap_or(0),
+                base_note
             )
         };
         let status = ui.fit_text(&status, (width - RECORDS_PLUGIN_W - 24.0).max(80.0), 0.86);
@@ -7588,6 +7645,113 @@ impl App {
         }
     }
 
+    fn create_empty_base_plugin(&mut self, raw_name: &str) {
+        let plugin_name = raw_name.trim();
+        if !valid_plugin_filename(plugin_name) {
+            self.records_status =
+                "plugin filename must be a plain name ending in .esp or .esl".to_owned();
+            return;
+        }
+        if records::is_official_base_plugin(plugin_name) {
+            self.records_status = format!(
+                "refusing to use official base plugin filename '{}'; choose another name",
+                plugin_name
+            );
+            return;
+        }
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.records_status = "no profile selected".to_owned();
+            return;
+        };
+        if let Some(index) = &self.records_index
+            && let Some(existing) = index
+                .plugins
+                .iter()
+                .find(|plugin| plugin.name.eq_ignore_ascii_case(plugin_name))
+        {
+            self.records_status = format!(
+                "plugin '{}' is already active; choose another filename for a new empty base",
+                existing.name
+            );
+            return;
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "modsmith-gui-base-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mod_name = format!("Base {plugin_name}");
+        let result = (|| -> Result<(String, String, usize, String), String> {
+            std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let mods = store.list_mods().map_err(|error| error.to_string())?;
+            if let Some(existing) = mods.iter().find(|record| {
+                record
+                    .files
+                    .iter()
+                    .any(|file| file.path.eq_ignore_ascii_case(plugin_name))
+            }) {
+                return Err(format!(
+                    "plugin filename '{plugin_name}' already exists in store mod {} '{}'; choose another name",
+                    existing.id, existing.name
+                ));
+            }
+            let plugin_temp = temp_dir.join(plugin_name);
+            let report = plugin::write_empty_plugin(&plugin_temp, Some("ModSmith"))
+                .map_err(|error| error.to_string())?;
+            let zip_path = temp_dir.join("base.zip");
+            let file = std::fs::File::create(&zip_path).map_err(|error| error.to_string())?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file(format!("Data/{plugin_name}"), options)
+                .map_err(|error| error.to_string())?;
+            let mut source =
+                std::fs::File::open(&plugin_temp).map_err(|error| error.to_string())?;
+            std::io::copy(&mut source, &mut writer).map_err(|error| error.to_string())?;
+            writer.finish().map_err(|error| error.to_string())?;
+            let outcome = store
+                .add_archive(&zip_path, Some(&mod_name))
+                .map_err(|error| error.to_string())?;
+            let record = store
+                .set_category(&outcome.record.id, Some("PATCHES"))
+                .map_err(|error| error.to_string())?;
+            store
+                .enable_mod_last(&profile_name, &record.id)
+                .map_err(|error| error.to_string())?;
+            Ok((
+                record.id,
+                record.name,
+                report.bytes,
+                format!(", enabled last in '{profile_name}'"),
+            ))
+        })();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        match result {
+            Ok((mod_id, record_name, bytes, enabled_note)) => {
+                self.records_base = Some(RecordsBaseTarget {
+                    mod_id: mod_id.clone(),
+                    mod_name: record_name.clone(),
+                    plugin_name: plugin_name.to_owned(),
+                });
+                self.refresh_mods();
+                let message = format!(
+                    "created empty base mod {} '{}' with Data/{} ({} byte(s), 0 records) in category PATCHES{}; run Deploy + Sync Plugins, then F5; overrides (O) now append to this base (T toggles new mod)",
+                    mod_id, record_name, plugin_name, bytes, enabled_note
+                );
+                self.records_status = message.clone();
+                self.mods_status = message;
+            }
+            Err(error) => {
+                self.records_status = format!("create empty base failed: {error}");
+            }
+        }
+    }
+
     fn open_override_dialog(&mut self) {
         let Some(index) = &self.records_index else {
             self.records_status = "no Records index loaded".to_owned();
@@ -7644,6 +7808,12 @@ impl App {
         if plugin_name.starts_with('_') {
             plugin_name = format!("Record{plugin_name}");
         }
+        let new_plugin_name = plugin_name.clone();
+        let base = self.records_base.clone();
+        let append_to_base = base.is_some();
+        if let Some(base) = &base {
+            plugin_name = base.plugin_name.clone();
+        }
         let fields = raw
             .fields
             .into_iter()
@@ -7669,6 +7839,9 @@ impl App {
             form_version: raw.form_version,
             flags_hex: format!("0x{:08X}", raw.flags),
             plugin_name,
+            base,
+            append_to_base,
+            new_plugin_name,
             fields,
             selected: 0,
             scroll: 0,
@@ -7682,6 +7855,11 @@ impl App {
             return;
         };
         dialog.message.clear();
+        if dialog.selected == 0 && dialog.append_to_base {
+            dialog.message =
+                "press T to target a new mod instead of appending to the base plugin".to_owned();
+            return;
+        }
         dialog.edit_buffer = Some(match dialog.selected {
             0 => dialog.plugin_name.clone(),
             1 => dialog.flags_hex.clone(),
@@ -7709,17 +7887,11 @@ impl App {
         match dialog.selected {
             0 => {
                 let name = buffer.trim();
-                let extension_ok = name.to_ascii_lowercase().ends_with(".esp")
-                    || name.to_ascii_lowercase().ends_with(".esl");
-                if name.is_empty()
-                    || !extension_ok
-                    || name.contains('/')
-                    || name.contains('\\')
-                    || name.chars().any(|ch| ch.is_control())
-                {
+                if !valid_plugin_filename(name) {
                     error = Some("plugin filename must be a plain name ending in .esp or .esl".to_owned());
                 } else {
                     dialog.plugin_name = name.to_owned();
+                    dialog.new_plugin_name = name.to_owned();
                 }
             }
             1 => {
@@ -7784,8 +7956,18 @@ impl App {
         let Some(dialog) = self.override_dialog.clone() else {
             return;
         };
-        if dialog.plugin_name.trim().is_empty() || dialog.plugin_name.contains('/') || dialog.plugin_name.contains('\\') {
-            if let Some(d)=self.override_dialog.as_mut(){d.message="invalid plugin filename".to_owned();}
+        if dialog.append_to_base {
+            if dialog.base.is_none() {
+                if let Some(d) = self.override_dialog.as_mut() {
+                    d.message = "no active base plugin target".to_owned();
+                }
+                return;
+            }
+        } else if !valid_plugin_filename(dialog.plugin_name.trim()) {
+            if let Some(d) = self.override_dialog.as_mut() {
+                d.message =
+                    "plugin filename must be a plain name ending in .esp or .esl".to_owned();
+            }
             return;
         }
         let flags_text = dialog
@@ -7816,6 +7998,49 @@ impl App {
         ));
         let result = (|| -> Result<String, String> {
             std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            if dialog.append_to_base {
+                let Some(base) = dialog.base.as_ref() else {
+                    return Err("no active base plugin target".to_owned());
+                };
+                let base_path = store.mod_content_path(&base.mod_id, &base.plugin_name);
+                if !base_path.is_file() {
+                    return Err(format!(
+                        "base plugin file '{}' not found in mod {} '{}'",
+                        base.plugin_name, base.mod_id, base.mod_name
+                    ));
+                }
+                let plugin_temp = temp_dir.join(&base.plugin_name);
+                std::fs::copy(&base_path, &plugin_temp).map_err(|error| error.to_string())?;
+                let report = plugin::append_record_override_plugin(
+                    &plugin_temp,
+                    Path::new(&dialog.source_plugin_path),
+                    dialog.source_offset,
+                    flags,
+                    &fields,
+                    Some("ModSmith"),
+                )
+                .map_err(|error| error.to_string())?;
+                let bytes = std::fs::read(&plugin_temp).map_err(|error| error.to_string())?;
+                let record = store
+                    .write_mod_file(&base.mod_id, &base.plugin_name, &bytes)
+                    .map_err(|error| error.to_string())?;
+                let verb = if report.replaced {
+                    "replaced"
+                } else {
+                    "appended"
+                };
+                return Ok(format!(
+                    "{} record {} in base mod {} '{}' ({} byte(s), {} record(s), masters: {}); run Deploy + Sync Plugins, then F5 in Records",
+                    verb,
+                    dialog.record_key,
+                    record.id,
+                    record.name,
+                    report.bytes,
+                    report.total_records,
+                    report.masters.join(", ")
+                ));
+            }
             let plugin_temp = temp_dir.join(&dialog.plugin_name);
             let report = plugin::write_record_override_plugin(
                 Path::new(&dialog.source_plugin_path),
@@ -7838,7 +8063,6 @@ impl App {
                 std::fs::File::open(&plugin_temp).map_err(|error| error.to_string())?;
             std::io::copy(&mut source, &mut writer).map_err(|error| error.to_string())?;
             writer.finish().map_err(|error| error.to_string())?;
-            let store = Store::open_default().map_err(|error| error.to_string())?;
             let mod_name = format!("Override {}", dialog.plugin_name);
             let outcome = store
                 .add_archive(&zip_path, Some(&mod_name))
@@ -7928,6 +8152,7 @@ impl App {
         let visible = override_visible_rows(state_height);
         let mut close = false;
         let mut edit = false;
+        let mut toggle_target = false;
         if let Some(dialog) = self.override_dialog.as_mut() {
             let rows = override_row_count(dialog);
             match key {
@@ -7942,6 +8167,9 @@ impl App {
                 Key::Named(NamedKey::End) => dialog.selected = rows.saturating_sub(1),
                 Key::Named(NamedKey::Enter) => edit = true,
                 Key::Character(text) if text == " " => edit = true,
+                Key::Character(text) if text.eq_ignore_ascii_case("t") => {
+                    toggle_target = true;
+                }
                 _ => {}
             }
             if dialog.selected < dialog.scroll {
@@ -7957,6 +8185,21 @@ impl App {
             self.records_status = "override dialog cancelled".to_owned();
         } else if edit {
             self.start_override_edit();
+        } else if toggle_target
+            && let Some(dialog) = self.override_dialog.as_mut()
+        {
+            if let Some(base) = &dialog.base {
+                dialog.append_to_base = !dialog.append_to_base;
+                dialog.plugin_name = if dialog.append_to_base {
+                    base.plugin_name.clone()
+                } else {
+                    dialog.new_plugin_name.clone()
+                };
+                dialog.message.clear();
+            } else {
+                dialog.message =
+                    "no base plugin active; press Ctrl+N in Records to create one".to_owned();
+            }
         }
     }
 
@@ -8007,26 +8250,42 @@ impl App {
         ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
         let title = ui.fit_text(
             &format!(
-                "Create Record Override - {} {}",
-                dialog.signature, dialog.record_key
+                "{} - {} {}",
+                if dialog.append_to_base {
+                    "Append Record Override"
+                } else {
+                    "Create Record Override"
+                },
+                dialog.signature,
+                dialog.record_key
             ),
             width - 76.0,
             1.35,
         );
         ui.text(&title, x + 16.0, y + 10.0, 1.35, [0.96, 0.96, 0.96], screen);
         let hint = ui.fit_text(
-            "UP/DOWN SELECT   ENTER EDIT   CTRL+S CREATE OVERRIDE   ESC CANCEL",
+            "UP/DOWN SELECT   ENTER EDIT   T TARGET   CTRL+S SAVE   ESC CANCEL",
             width - 32.0,
             0.86,
         );
         ui.text(&hint, x + 16.0, y + 32.0, 0.86, [0.65, 0.72, 0.80], screen);
+        let target_note = if dialog.append_to_base {
+            dialog
+                .base
+                .as_ref()
+                .map(|base| format!("appends to base mod '{}' ({})", base.mod_name, base.plugin_name))
+                .unwrap_or_else(|| "appends to base mod".to_owned())
+        } else {
+            "copied into a new store mod in category PATCHES".to_owned()
+        };
         let source = format!(
-            "source: #{} {} @ offset {} (raw {:08X}, form version {}) - copied into a new store mod in category PATCHES",
+            "source: #{} {} @ offset {} (raw {:08X}, form version {}) - {}",
             dialog.source_plugin_order + 1,
             dialog.source_plugin_name,
             dialog.source_offset,
             dialog.raw_form_id,
-            dialog.form_version
+            dialog.form_version,
+            target_note
         );
         let source = ui.fit_text(&source, width - 32.0, 0.84);
         ui.text(&source, x + 16.0, y + 54.0, 0.84, [0.72, 0.80, 0.88], screen);
@@ -8111,10 +8370,22 @@ impl App {
                 screen,
             );
             ui.rect(sx, sy, 3.0, sh, [0.48, 0.76, 0.98], screen);
-            let save_label = ui.fit_text("CREATE OVERRIDE", sw - 16.0, 0.92);
+            let save_label = ui.fit_text(
+                if dialog.append_to_base {
+                    "APPEND TO BASE"
+                } else {
+                    "CREATE OVERRIDE"
+                },
+                sw - 16.0,
+                0.92,
+            );
             ui.text(&save_label, sx + 10.0, sy + 7.0, 0.92, [1.0, 0.96, 0.82], screen);
             let note = ui.fit_text(
-                "writes 1 override record; copies source fields; text edits or exact-length hex edits",
+                if dialog.append_to_base {
+                    "adds or replaces 1 record in the base plugin; text edits or exact-length hex edits (T toggles new mod)"
+                } else {
+                    "writes 1 override record into a new PATCHES mod; copies source fields; text edits or exact-length hex edits"
+                },
                 width - 190.0,
                 0.82,
             );
@@ -12122,6 +12393,42 @@ impl App {
         };
     }
 
+    fn handle_prompt_key(&mut self, key: &Key, state: &mut WindowState) {
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                self.prompt = None;
+                self.status = "cancelled".to_owned();
+            }
+            Key::Named(NamedKey::Enter) => self.execute_prompt(state),
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(prompt) = &mut self.prompt {
+                    prompt.value.pop();
+                }
+            }
+            Key::Character(_) if self.modifiers.control_key() && key_is(key, "v") => {
+                match read_clipboard_text() {
+                    Ok(text) => {
+                        if let Some(prompt) = &mut self.prompt {
+                            prompt.value.push_str(text.trim());
+                        }
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            Key::Named(NamedKey::Space) => {
+                if let Some(prompt) = &mut self.prompt {
+                    prompt.value.push(' ');
+                }
+            }
+            Key::Character(text) if !self.modifiers.control_key() => {
+                if let Some(prompt) = &mut self.prompt {
+                    prompt.value.push_str(text);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn execute_prompt(&mut self, state: &mut WindowState) {
         let Some(prompt) = self.prompt.take() else {
             return;
@@ -12172,6 +12479,7 @@ impl App {
             }
             PromptAction::InstallMod => self.begin_install_mod_archive(&expand_path(&value)),
             PromptAction::NewProfile => self.create_profile_from_prompt(&value),
+            PromptAction::NewRecordsBase => self.create_empty_base_plugin(&value),
             PromptAction::ExportProfile => {
                 let path = expand_path(&value);
                 self.export_profile_to(&path, false);
@@ -19232,6 +19540,10 @@ impl App {
                     }
                     return;
                 }
+                if self.prompt.is_some() {
+                    self.handle_prompt_key(&key, state);
+                    return;
+                }
                 if self.prompt.is_none() && self.games_dialog.is_some() {
                     match &key {
                         Key::Named(NamedKey::Escape) => {
@@ -19939,44 +20251,6 @@ impl App {
                         }
                         Key::Named(NamedKey::PageDown) => {
                             self.controls_scroll = self.controls_scroll.saturating_add(8);
-                        }
-                        _ => {}
-                    }
-                    return;
-                }
-                if self.prompt.is_some() {
-                    match &key {
-                        Key::Named(NamedKey::Escape) => {
-                            self.prompt = None;
-                            self.status = "cancelled".to_owned();
-                        }
-                        Key::Named(NamedKey::Enter) => self.execute_prompt(state),
-                        Key::Named(NamedKey::Backspace) => {
-                            if let Some(prompt) = &mut self.prompt {
-                                prompt.value.pop();
-                            }
-                        }
-                        Key::Character(_)
-                            if self.modifiers.control_key() && key_is(&key, "v") =>
-                        {
-                            match read_clipboard_text() {
-                                Ok(text) => {
-                                    if let Some(prompt) = &mut self.prompt {
-                                        prompt.value.push_str(text.trim());
-                                    }
-                                }
-                                Err(error) => self.status = error,
-                            }
-                        }
-                        Key::Named(NamedKey::Space) => {
-                            if let Some(prompt) = &mut self.prompt {
-                                prompt.value.push(' ');
-                            }
-                        }
-                        Key::Character(text) if !self.modifiers.control_key() => {
-                            if let Some(prompt) = &mut self.prompt {
-                                prompt.value.push_str(text);
-                            }
                         }
                         _ => {}
                     }
@@ -21257,6 +21531,7 @@ fn main() {
         records_plugin_filter: None,
         records_detail: None,
         records_detail_scroll: 0,
+        records_base: None,
         override_dialog: None,
     };
     if app.workspace == Workspace::Mods {
