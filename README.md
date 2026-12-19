@@ -98,6 +98,42 @@ chmod +x ModSmith-0.1.0-beta.1-x86_64.AppImage
 
 For GUI usage and every command/flag, see the [manual](docs/MANUAL.md). The live data store defaults to `~/.local/share/modsmith`; configuration and the optional Nexus API key live under `~/.config/modsmith`.
 
+## Moving your mods to a Steam Deck with ModSmith
+
+ModSmith can transfer a complete Fallout 4 profile from your PC to a Steam Deck without reinstalling mods one by one.
+
+1. **(Optional) Coming from Vortex or MO2:** import your existing profile into ModSmith first. Open **ModSmith → Mods → Import...** and enter:
+   - MO2: `mo2:</path/to/MO2-instance>::<MO2-profile>` (profile name can be omitted for `Default`)
+   - Vortex: `vortex:</path/to/Vortex/user-data>::<Vortex-profile>` (close Vortex first for a consistent `state.v2` snapshot; a `state.json` export also works)
+
+   CLI alternatives:
+
+   ```sh
+   modsmith profiles import-mo2 /path/to/MO2-instance --mo2-profile Default --name fallout4
+   modsmith profiles import-vortex /path/to/Vortex/userData --vortex-profile Default --name fallout4
+   ```
+
+   Review the imported profile and load order, then continue below.
+2. On your PC, open **ModSmith → Mods**, select your Fallout 4 profile and click **Export...**. ModSmith creates a single self-contained `<profile>-modsmith.zip` containing all enabled mods, load order, categories, Nexus references, FOMOD choices and collection metadata.
+3. Copy that `.zip` to the Steam Deck (USB drive, SD card or network).
+4. On the Deck, switch to **Desktop Mode**, make the ModSmith AppImage executable and run it. If FUSE/AppImage support is unavailable, start it with `APPIMAGE_EXTRACT_AND_RUN=1 ./ModSmith-0.1.0-beta.1-x86_64.AppImage`.
+5. In ModSmith → **Mods**, click **Import...**, choose the zip and confirm. Select the imported profile and check the Fallout 4 install path in **Settings** if needed.
+6. Click **Deploy** and then **Sync Plugins** (Fallout 4). Launch Fallout 4 through Steam.
+
+CLI equivalent for the transfer:
+
+```sh
+# On the PC
+modsmith profiles export fallout4 --out fallout4-modsmith.zip
+
+# On the Steam Deck
+modsmith profiles import fallout4-modsmith.zip --name fallout4
+modsmith deploy --profile fallout4
+modsmith plugins sync --profile fallout4
+```
+
+**Note:** The archive contains the installed mod files and chosen options, not the original download archives or FOMOD source files. Keep those if you want to reconfigure FOMOD options on the Deck. Game and Proton prefix paths are configured per machine. MO2/Vortex imports are tested locally with isolated stores and dry-runs; a full large-scale MO2/Vortex import on a clean Steam Deck has not yet been performed in practice.
+
 ## Build from source
 
 Requirements: Linux x86_64, Rust (edition 2024, current stable toolchain), C/C++ compiler, and the vendored `nifly` submodule.
@@ -129,9 +165,9 @@ AppImage packaging files are in [`packaging/`](packaging/). The release AppImage
 
 ## Documentation
 
-- [Manual](docs/MANUAL.md) — full GUI/CLI workflows, features and limitations (Dutch).
-- [PLAN.md](PLAN.md) — design decisions, implementation history and backlog (Dutch).
-- [AGENTS.md](AGENTS.md) — engineering rules and agent/CLI contract (Dutch).
+- [Manual](docs/MANUAL.md) — full GUI/CLI workflows, features and limitations.
+- [PLAN.md](PLAN.md) — design decisions, implementation history and backlog.
+- [AGENTS.md](AGENTS.md) — engineering rules and agent/CLI contract.
 - [assets/README.md](assets/README.md) — logo and icon assets.
 
 ## License
