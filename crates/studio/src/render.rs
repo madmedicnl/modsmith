@@ -30,7 +30,11 @@ struct Scene {
     index_count: u32,
 }
 
-fn build_scene(device: &wgpu::Device, target_format: wgpu::TextureFormat, meshes: &[Mesh]) -> Scene {
+fn build_scene(
+    device: &wgpu::Device,
+    target_format: wgpu::TextureFormat,
+    meshes: &[Mesh],
+) -> Scene {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     for mesh in meshes {
@@ -252,13 +256,13 @@ fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textur
         .create_view(&Default::default())
 }
 
-/// Render meshes offscreen with wgpu (Vulkan on Linux) and write a PNG.
-pub fn render_meshes_to_png(
+/// Render meshes offscreen with wgpu (Vulkan on Linux) and return RGBA pixels
+/// (top-left origin, 4 bytes per pixel).
+pub fn render_meshes_to_rgba(
     meshes: &[Mesh],
     width: u32,
     height: u32,
-    out: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -333,6 +337,17 @@ pub fn render_meshes_to_png(
     }
     drop(data);
     readback.unmap();
+    Ok(pixels)
+}
+
+/// Render meshes offscreen with wgpu (Vulkan on Linux) and write a PNG.
+pub fn render_meshes_to_png(
+    meshes: &[Mesh],
+    width: u32,
+    height: u32,
+    out: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pixels = render_meshes_to_rgba(meshes, width, height)?;
     let file = std::fs::File::create(out)?;
     let mut png = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     png.set_color(png::ColorType::Rgba);

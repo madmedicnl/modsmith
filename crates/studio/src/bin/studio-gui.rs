@@ -1,33 +1,36 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use clap::Parser;
 use glam::{Mat4, Vec3, Vec4};
-use modsmith_core::loadorder;
-use modsmith_core::store::{ModRecord, Profile, Store};
 use modsmith_core::collections;
 use modsmith_core::download;
 use modsmith_core::fomod::FomodStep;
 use modsmith_core::games;
-use modsmith_core::nexus::{self, NexusClient, NexusUsage};
-use modsmith_core::records;
-use modsmith_core::nxm;
+use modsmith_core::loadorder;
+use modsmith_core::menus;
 use modsmith_core::migration::{self, ManagerImportOptions};
+use modsmith_core::nexus::{self, NexusClient, NexusUsage};
+use modsmith_core::nxm;
 use modsmith_core::portability::{self, ImportProfileOptions};
+use modsmith_core::records;
+use modsmith_core::store::{ModRecord, Profile, Store};
 use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::AssetResolver;
 use modsmith_studio::dds;
+use modsmith_studio::font::{BASE_PX, FontAtlas};
 use modsmith_studio::materials;
-use modsmith_studio::plugin;
+use modsmith_studio::menu as studio_menu;
 use modsmith_studio::morph::MorphSession;
-use modsmith_studio::nif::NifFile;
-use modsmith_studio::slider;
-use modsmith_studio::font::{FontAtlas, BASE_PX};
 use modsmith_studio::nif::Mesh;
+use modsmith_studio::nif::NifFile;
+use modsmith_studio::plugin;
+use modsmith_studio::render as studio_render;
+use modsmith_studio::slider;
 use modsmith_studio::weights::WeightEditor;
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
@@ -54,7 +57,13 @@ const MATERIALS_TAB_X: f32 = 206.0;
 const MATERIALS_TAB_W: f32 = 96.0;
 const RECORDS_TAB_X: f32 = 306.0;
 const RECORDS_TAB_W: f32 = 82.0;
-const WORKSPACE_TITLE_X: f32 = 394.0;
+const MENUMAKER_TAB_X: f32 = 396.0;
+const MENUMAKER_TAB_W: f32 = 104.0;
+const WORKSPACE_TITLE_X: f32 = 508.0;
+const MENU_SIDEBAR_W: f32 = 300.0;
+const MENU_PREVIEW_W: f32 = 380.0;
+const MENU_CATALOG_ROW_H: f32 = 46.0;
+const MENU_MENU_ROW_H: f32 = 27.0;
 const RECORDS_PLUGIN_W: f32 = 276.0;
 const RECORDS_SEARCH_Y: f32 = 32.0;
 const RECORDS_SEARCH_H: f32 = 24.0;
@@ -95,7 +104,10 @@ fn override_field_is_text(data: &[u8]) -> bool {
 }
 
 fn override_field_text(data: &[u8]) -> String {
-    let end = data.iter().position(|byte| *byte == 0).unwrap_or(data.len());
+    let end = data
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(data.len());
     String::from_utf8_lossy(&data[..end]).into_owned()
 }
 
@@ -216,82 +228,238 @@ enum FieldCodec {
 }
 
 const CELL_DATA_FLAGS: &[FlagSpec] = &[
-    FlagSpec { mask: 0x0001, name: "Is Interior Cell" },
-    FlagSpec { mask: 0x0002, name: "Has Water" },
-    FlagSpec { mask: 0x0004, name: "Can't Travel From Here" },
-    FlagSpec { mask: 0x0008, name: "No LOD Water" },
-    FlagSpec { mask: 0x0010, name: "Unknown 5" },
-    FlagSpec { mask: 0x0020, name: "Public Area" },
-    FlagSpec { mask: 0x0040, name: "Hand Changed" },
-    FlagSpec { mask: 0x0080, name: "Show Sky" },
-    FlagSpec { mask: 0x0100, name: "Use Sky Lighting" },
-    FlagSpec { mask: 0x0800, name: "Sunlight Shadows" },
-    FlagSpec { mask: 0x1000, name: "Distant LOD only" },
-    FlagSpec { mask: 0x2000, name: "Player Followers Can't Travel Here" },
+    FlagSpec {
+        mask: 0x0001,
+        name: "Is Interior Cell",
+    },
+    FlagSpec {
+        mask: 0x0002,
+        name: "Has Water",
+    },
+    FlagSpec {
+        mask: 0x0004,
+        name: "Can't Travel From Here",
+    },
+    FlagSpec {
+        mask: 0x0008,
+        name: "No LOD Water",
+    },
+    FlagSpec {
+        mask: 0x0010,
+        name: "Unknown 5",
+    },
+    FlagSpec {
+        mask: 0x0020,
+        name: "Public Area",
+    },
+    FlagSpec {
+        mask: 0x0040,
+        name: "Hand Changed",
+    },
+    FlagSpec {
+        mask: 0x0080,
+        name: "Show Sky",
+    },
+    FlagSpec {
+        mask: 0x0100,
+        name: "Use Sky Lighting",
+    },
+    FlagSpec {
+        mask: 0x0800,
+        name: "Sunlight Shadows",
+    },
+    FlagSpec {
+        mask: 0x1000,
+        name: "Distant LOD only",
+    },
+    FlagSpec {
+        mask: 0x2000,
+        name: "Player Followers Can't Travel Here",
+    },
 ];
 
 const WRLD_DATA_FLAGS: &[FlagSpec] = &[
-    FlagSpec { mask: 0x01, name: "Small World" },
-    FlagSpec { mask: 0x02, name: "Can't Fast Travel" },
-    FlagSpec { mask: 0x08, name: "No LOD Water" },
-    FlagSpec { mask: 0x10, name: "No Landscape" },
-    FlagSpec { mask: 0x20, name: "No Sky" },
-    FlagSpec { mask: 0x40, name: "Fixed Dimensions" },
-    FlagSpec { mask: 0x80, name: "No Grass" },
+    FlagSpec {
+        mask: 0x01,
+        name: "Small World",
+    },
+    FlagSpec {
+        mask: 0x02,
+        name: "Can't Fast Travel",
+    },
+    FlagSpec {
+        mask: 0x08,
+        name: "No LOD Water",
+    },
+    FlagSpec {
+        mask: 0x10,
+        name: "No Landscape",
+    },
+    FlagSpec {
+        mask: 0x20,
+        name: "No Sky",
+    },
+    FlagSpec {
+        mask: 0x40,
+        name: "Fixed Dimensions",
+    },
+    FlagSpec {
+        mask: 0x80,
+        name: "No Grass",
+    },
 ];
 
 const REFR_FNAM_FLAGS: &[FlagSpec] = &[
-    FlagSpec { mask: 0x01, name: "Visible" },
-    FlagSpec { mask: 0x02, name: "Can Travel To" },
-    FlagSpec { mask: 0x04, name: "\"Show All\" Hidden" },
-    FlagSpec { mask: 0x08, name: "Use Location Name" },
+    FlagSpec {
+        mask: 0x01,
+        name: "Visible",
+    },
+    FlagSpec {
+        mask: 0x02,
+        name: "Can Travel To",
+    },
+    FlagSpec {
+        mask: 0x04,
+        name: "\"Show All\" Hidden",
+    },
+    FlagSpec {
+        mask: 0x08,
+        name: "Use Location Name",
+    },
 ];
 
 const CONT_DATA_FLAGS: &[FlagSpec] = &[
-    FlagSpec { mask: 0x01, name: "Allow Sounds When Animation" },
-    FlagSpec { mask: 0x02, name: "Respawns" },
-    FlagSpec { mask: 0x04, name: "Show Owner" },
+    FlagSpec {
+        mask: 0x01,
+        name: "Allow Sounds When Animation",
+    },
+    FlagSpec {
+        mask: 0x02,
+        name: "Respawns",
+    },
+    FlagSpec {
+        mask: 0x04,
+        name: "Show Owner",
+    },
 ];
 
 const FURN_FNAM_FLAGS: &[FlagSpec] = &[
-    FlagSpec { mask: 0x0001, name: "Unknown 0" },
-    FlagSpec { mask: 0x0002, name: "Ignored By Sandbox" },
+    FlagSpec {
+        mask: 0x0001,
+        name: "Unknown 0",
+    },
+    FlagSpec {
+        mask: 0x0002,
+        name: "Ignored By Sandbox",
+    },
 ];
 
 const GLOB_FNAM_TYPES: &[EnumSpec] = &[
-    EnumSpec { value: b's' as u32, name: "Short" },
-    EnumSpec { value: b'l' as u32, name: "Long" },
-    EnumSpec { value: b'f' as u32, name: "Float" },
-    EnumSpec { value: b'b' as u32, name: "Boolean" },
+    EnumSpec {
+        value: b's' as u32,
+        name: "Short",
+    },
+    EnumSpec {
+        value: b'l' as u32,
+        name: "Long",
+    },
+    EnumSpec {
+        value: b'f' as u32,
+        name: "Float",
+    },
+    EnumSpec {
+        value: b'b' as u32,
+        name: "Boolean",
+    },
 ];
 
 const RECORD_FLAG_REFR: &[FlagSpec] = &[
-    FlagSpec { mask: 0x00000010, name: "Ground Piece" },
-    FlagSpec { mask: 0x00000100, name: "LOD Respects Enable State" },
-    FlagSpec { mask: 0x00000400, name: "Persistent" },
-    FlagSpec { mask: 0x00000800, name: "Initially Disabled" },
-    FlagSpec { mask: 0x00010000, name: "Is Full LOD" },
-    FlagSpec { mask: 0x04000000, name: "Filter (Collision Geometry)" },
-    FlagSpec { mask: 0x08000000, name: "Bounding Box (Collision Geometry)" },
-    FlagSpec { mask: 0x10000000, name: "Reflected By Auto Water" },
-    FlagSpec { mask: 0x40000000, name: "Ground" },
-    FlagSpec { mask: 0x80000000, name: "Multibound" },
+    FlagSpec {
+        mask: 0x00000010,
+        name: "Ground Piece",
+    },
+    FlagSpec {
+        mask: 0x00000100,
+        name: "LOD Respects Enable State",
+    },
+    FlagSpec {
+        mask: 0x00000400,
+        name: "Persistent",
+    },
+    FlagSpec {
+        mask: 0x00000800,
+        name: "Initially Disabled",
+    },
+    FlagSpec {
+        mask: 0x00010000,
+        name: "Is Full LOD",
+    },
+    FlagSpec {
+        mask: 0x04000000,
+        name: "Filter (Collision Geometry)",
+    },
+    FlagSpec {
+        mask: 0x08000000,
+        name: "Bounding Box (Collision Geometry)",
+    },
+    FlagSpec {
+        mask: 0x10000000,
+        name: "Reflected By Auto Water",
+    },
+    FlagSpec {
+        mask: 0x40000000,
+        name: "Ground",
+    },
+    FlagSpec {
+        mask: 0x80000000,
+        name: "Multibound",
+    },
 ];
 
 const RECORD_FLAG_ACHR: &[FlagSpec] = &[
-    FlagSpec { mask: 0x00000200, name: "Starts Dead" },
-    FlagSpec { mask: 0x00000400, name: "Persistent" },
-    FlagSpec { mask: 0x00000800, name: "Initially Disabled" },
-    FlagSpec { mask: 0x00002000, name: "Starts Unconscious" },
-    FlagSpec { mask: 0x02000000, name: "No AI Acquire" },
-    FlagSpec { mask: 0x20000000, name: "Don't Havok Settle" },
+    FlagSpec {
+        mask: 0x00000200,
+        name: "Starts Dead",
+    },
+    FlagSpec {
+        mask: 0x00000400,
+        name: "Persistent",
+    },
+    FlagSpec {
+        mask: 0x00000800,
+        name: "Initially Disabled",
+    },
+    FlagSpec {
+        mask: 0x00002000,
+        name: "Starts Unconscious",
+    },
+    FlagSpec {
+        mask: 0x02000000,
+        name: "No AI Acquire",
+    },
+    FlagSpec {
+        mask: 0x20000000,
+        name: "Don't Havok Settle",
+    },
 ];
 
 const RECORD_FLAG_CELL: &[FlagSpec] = &[
-    FlagSpec { mask: 0x00000400, name: "Persistent / No Pre Vis" },
-    FlagSpec { mask: 0x00020000, name: "Off Limits" },
-    FlagSpec { mask: 0x00040000, name: "Compressed" },
-    FlagSpec { mask: 0x00080000, name: "Can't Wait" },
+    FlagSpec {
+        mask: 0x00000400,
+        name: "Persistent / No Pre Vis",
+    },
+    FlagSpec {
+        mask: 0x00020000,
+        name: "Off Limits",
+    },
+    FlagSpec {
+        mask: 0x00040000,
+        name: "Compressed",
+    },
+    FlagSpec {
+        mask: 0x00080000,
+        name: "Can't Wait",
+    },
 ];
 
 const RECORD_FLAG_WRLD: &[FlagSpec] = &[FlagSpec {
@@ -300,27 +468,72 @@ const RECORD_FLAG_WRLD: &[FlagSpec] = &[FlagSpec {
 }];
 
 const RECORD_FLAG_CONT: &[FlagSpec] = &[
-    FlagSpec { mask: 0x00008000, name: "Has Distant LOD" },
-    FlagSpec { mask: 0x00010000, name: "Random Anim Start" },
-    FlagSpec { mask: 0x02000000, name: "Obstacle" },
-    FlagSpec { mask: 0x04000000, name: "NavMesh Generation - Filter" },
-    FlagSpec { mask: 0x08000000, name: "NavMesh Generation - Bounding Box" },
-    FlagSpec { mask: 0x40000000, name: "NavMesh Generation - Ground" },
+    FlagSpec {
+        mask: 0x00008000,
+        name: "Has Distant LOD",
+    },
+    FlagSpec {
+        mask: 0x00010000,
+        name: "Random Anim Start",
+    },
+    FlagSpec {
+        mask: 0x02000000,
+        name: "Obstacle",
+    },
+    FlagSpec {
+        mask: 0x04000000,
+        name: "NavMesh Generation - Filter",
+    },
+    FlagSpec {
+        mask: 0x08000000,
+        name: "NavMesh Generation - Bounding Box",
+    },
+    FlagSpec {
+        mask: 0x40000000,
+        name: "NavMesh Generation - Ground",
+    },
 ];
 
 const RECORD_FLAG_FURN: &[FlagSpec] = &[
-    FlagSpec { mask: 0x00000080, name: "Is Perch" },
-    FlagSpec { mask: 0x00008000, name: "Has Distant LOD" },
-    FlagSpec { mask: 0x00010000, name: "Random Anim Start" },
-    FlagSpec { mask: 0x00800000, name: "Is Marker" },
-    FlagSpec { mask: 0x02000000, name: "Power Armor" },
-    FlagSpec { mask: 0x10000000, name: "Must Exit To Talk" },
-    FlagSpec { mask: 0x20000000, name: "Child Can Use" },
+    FlagSpec {
+        mask: 0x00000080,
+        name: "Is Perch",
+    },
+    FlagSpec {
+        mask: 0x00008000,
+        name: "Has Distant LOD",
+    },
+    FlagSpec {
+        mask: 0x00010000,
+        name: "Random Anim Start",
+    },
+    FlagSpec {
+        mask: 0x00800000,
+        name: "Is Marker",
+    },
+    FlagSpec {
+        mask: 0x02000000,
+        name: "Power Armor",
+    },
+    FlagSpec {
+        mask: 0x10000000,
+        name: "Must Exit To Talk",
+    },
+    FlagSpec {
+        mask: 0x20000000,
+        name: "Child Can Use",
+    },
 ];
 
 const RECORD_FLAG_ARMO: &[FlagSpec] = &[
-    FlagSpec { mask: 0x00000004, name: "Non-Playable" },
-    FlagSpec { mask: 0x00000040, name: "Shield" },
+    FlagSpec {
+        mask: 0x00000004,
+        name: "Non-Playable",
+    },
+    FlagSpec {
+        mask: 0x00000040,
+        name: "Shield",
+    },
 ];
 
 const RECORD_FLAG_ALCH: &[FlagSpec] = &[FlagSpec {
@@ -329,24 +542,78 @@ const RECORD_FLAG_ALCH: &[FlagSpec] = &[FlagSpec {
 }];
 
 const RECORD_FLAG_NPC: &[FlagSpec] = &[
-    FlagSpec { mask: 0x00000001, name: "Female" },
-    FlagSpec { mask: 0x00000002, name: "Essential" },
-    FlagSpec { mask: 0x00000004, name: "Is CharGen Face Preset" },
-    FlagSpec { mask: 0x00000008, name: "Respawn" },
-    FlagSpec { mask: 0x00000010, name: "Auto-calc stats" },
-    FlagSpec { mask: 0x00000020, name: "Unique" },
-    FlagSpec { mask: 0x00000040, name: "Doesn't affect stealth meter" },
-    FlagSpec { mask: 0x00000080, name: "PC Level Mult" },
-    FlagSpec { mask: 0x00000800, name: "Protected" },
-    FlagSpec { mask: 0x00004000, name: "Summonable" },
-    FlagSpec { mask: 0x00010000, name: "Doesn't bleed" },
-    FlagSpec { mask: 0x00040000, name: "Bleedout Override" },
-    FlagSpec { mask: 0x00080000, name: "Opposite Gender Anims" },
-    FlagSpec { mask: 0x00100000, name: "Simple Actor" },
-    FlagSpec { mask: 0x00800000, name: "No Activation/Hellos" },
-    FlagSpec { mask: 0x01000000, name: "Diffuse Alpha Test" },
-    FlagSpec { mask: 0x20000000, name: "Is Ghost" },
-    FlagSpec { mask: 0x80000000, name: "Invulnerable" },
+    FlagSpec {
+        mask: 0x00000001,
+        name: "Female",
+    },
+    FlagSpec {
+        mask: 0x00000002,
+        name: "Essential",
+    },
+    FlagSpec {
+        mask: 0x00000004,
+        name: "Is CharGen Face Preset",
+    },
+    FlagSpec {
+        mask: 0x00000008,
+        name: "Respawn",
+    },
+    FlagSpec {
+        mask: 0x00000010,
+        name: "Auto-calc stats",
+    },
+    FlagSpec {
+        mask: 0x00000020,
+        name: "Unique",
+    },
+    FlagSpec {
+        mask: 0x00000040,
+        name: "Doesn't affect stealth meter",
+    },
+    FlagSpec {
+        mask: 0x00000080,
+        name: "PC Level Mult",
+    },
+    FlagSpec {
+        mask: 0x00000800,
+        name: "Protected",
+    },
+    FlagSpec {
+        mask: 0x00004000,
+        name: "Summonable",
+    },
+    FlagSpec {
+        mask: 0x00010000,
+        name: "Doesn't bleed",
+    },
+    FlagSpec {
+        mask: 0x00040000,
+        name: "Bleedout Override",
+    },
+    FlagSpec {
+        mask: 0x00080000,
+        name: "Opposite Gender Anims",
+    },
+    FlagSpec {
+        mask: 0x00100000,
+        name: "Simple Actor",
+    },
+    FlagSpec {
+        mask: 0x00800000,
+        name: "No Activation/Hellos",
+    },
+    FlagSpec {
+        mask: 0x01000000,
+        name: "Diffuse Alpha Test",
+    },
+    FlagSpec {
+        mask: 0x20000000,
+        name: "Is Ghost",
+    },
+    FlagSpec {
+        mask: 0x80000000,
+        name: "Invulnerable",
+    },
 ];
 
 fn field_codec(record_signature: &str, field_signature: &str, len: usize) -> Option<FieldCodec> {
@@ -425,7 +692,11 @@ fn format_flag_names(value: u32, flags: &[FlagSpec]) -> String {
 
 fn format_field_codec(codec: FieldCodec, data: &[u8]) -> String {
     match codec {
-        FieldCodec::Flags { offset, width, flags } => {
+        FieldCodec::Flags {
+            offset,
+            width,
+            flags,
+        } => {
             format!(
                 "flags: {}",
                 format_flag_names(codec_value(data, offset, width), flags)
@@ -447,10 +718,7 @@ fn format_field_codec(codec: FieldCodec, data: &[u8]) -> String {
 }
 
 fn parse_hex_exact(input: &str, expected_len: usize) -> Result<Vec<u8>, String> {
-    let cleaned: String = input
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
+    let cleaned: String = input.chars().filter(|ch| !ch.is_whitespace()).collect();
     if cleaned.len() != expected_len * 2 {
         return Err(format!(
             "hex value must be exactly {} byte(s) ({} hex digits)",
@@ -469,7 +737,11 @@ fn parse_hex_exact(input: &str, expected_len: usize) -> Result<Vec<u8>, String> 
 
 fn format_field_codec_edit(codec: FieldCodec, data: &[u8]) -> String {
     match codec {
-        FieldCodec::Flags { offset, width, flags } => {
+        FieldCodec::Flags {
+            offset,
+            width,
+            flags,
+        } => {
             let value = codec_value(data, offset, width);
             let known_mask = flags.iter().fold(0u32, |mask, flag| mask | flag.mask);
             if value == 0 {
@@ -617,7 +889,11 @@ fn compare_field_preview(record_signature: &str, field_signature: &str, data: &[
         let shown: String = text.chars().take(60).collect();
         format!("text: {shown}")
     } else {
-        let hex: String = data.iter().take(32).map(|byte| format!("{byte:02X}")).collect();
+        let hex: String = data
+            .iter()
+            .take(32)
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
         if data.len() > 32 {
             format!("hex: {hex}...")
         } else {
@@ -739,10 +1015,7 @@ fn rebuild_compare_rows(
     }
     keys.into_iter()
         .map(|key| {
-            let cells: Vec<Option<usize>> = maps
-                .iter()
-                .map(|map| map.get(&key).copied())
-                .collect();
+            let cells: Vec<Option<usize>> = maps.iter().map(|map| map.get(&key).copied()).collect();
             let multi = signature_max.get(&key.0).copied().unwrap_or(1) > 1;
             let label = if multi {
                 format!("{}[{}]", key.0, key.1 + 1)
@@ -918,9 +1191,7 @@ fn restore_override_snapshot(dialog: &mut OverrideDialog, snapshot: OverrideUndo
     if dialog.selected < 2 {
         dialog.scroll = 0;
     } else {
-        dialog.scroll = dialog
-            .scroll
-            .min(dialog.field_rows.len().saturating_sub(1));
+        dialog.scroll = dialog.scroll.min(dialog.field_rows.len().saturating_sub(1));
     }
 }
 
@@ -1043,7 +1314,9 @@ fn arrange_compare_columns(
     } else {
         chosen_reference
             .filter(|order| non_base_orders.contains(order))
-            .or_else(|| (!source_is_base && non_base_orders.contains(&source_order)).then_some(source_order))
+            .or_else(|| {
+                (!source_is_base && non_base_orders.contains(&source_order)).then_some(source_order)
+            })
             .or_else(|| non_base_orders.last().copied())
             .unwrap_or(source_order)
     };
@@ -1142,7 +1415,11 @@ fn override_row_label(dialog: &OverrideDialog, row: usize) -> (String, String, b
                     row - 2,
                     field.signature,
                     field.data.len(),
-                    if field.data != field.original { " *" } else { "" }
+                    if field.data != field.original {
+                        " *"
+                    } else {
+                        ""
+                    }
                 ),
                 preview,
                 field.text_mode,
@@ -1153,7 +1430,12 @@ fn override_row_label(dialog: &OverrideDialog, row: usize) -> (String, String, b
 
 fn records_search_rect(width: f32) -> (f32, f32, f32, f32) {
     let x = RECORDS_PLUGIN_W + 12.0;
-    (x, RECORDS_SEARCH_Y, (width - x - 100.0).max(120.0), RECORDS_SEARCH_H)
+    (
+        x,
+        RECORDS_SEARCH_Y,
+        (width - x - 100.0).max(120.0),
+        RECORDS_SEARCH_H,
+    )
 }
 
 fn records_refresh_rect(width: f32) -> (f32, f32, f32, f32) {
@@ -1307,7 +1589,7 @@ impl Settings {
                         Settings::default()
                     }
                 }
-            },
+            }
             Err(_) => Settings::default(),
         }
     }
@@ -1402,7 +1684,12 @@ impl Settings {
                 4 => format!("{:.0} px", self.mods_font_px),
                 5 => if self.confirm_on_quit { "on" } else { "off" }.to_owned(),
                 6 => String::new(),
-                7 => if self.mods_group_by_category { "on" } else { "off" }.to_owned(),
+                7 => if self.mods_group_by_category {
+                    "on"
+                } else {
+                    "off"
+                }
+                .to_owned(),
                 11 => if self.loot_sort { "on" } else { "off" }.to_owned(),
                 _ => String::new(),
             }
@@ -1439,12 +1726,10 @@ impl Settings {
                     (self.nudge_pixels_per_wheel_notch + direction * 0.25).clamp(0.05, 10.0);
             }
             1 => {
-                self.rotate_speed =
-                    (self.rotate_speed + direction * 0.001).clamp(0.0005, 0.05);
+                self.rotate_speed = (self.rotate_speed + direction * 0.001).clamp(0.0005, 0.05);
             }
             2 => {
-                self.smooth_strength =
-                    (self.smooth_strength + direction * 0.05).clamp(0.01, 1.0);
+                self.smooth_strength = (self.smooth_strength + direction * 0.05).clamp(0.01, 1.0);
             }
             _ => {
                 self.inflate_drag_scale =
@@ -1488,7 +1773,10 @@ fn studio_available_for_profile_game(game: Option<&str>) -> bool {
 }
 
 #[derive(Parser)]
-#[command(name = "studio-gui", about = "ModSmith Studio: native Wayland slider preview (BodySlide-compatible)")]
+#[command(
+    name = "studio-gui",
+    about = "ModSmith Studio: native Wayland slider preview (BodySlide-compatible)"
+)]
 struct Args {
     /// BodySlide data directory (contains SliderSets/ and ShapeData/)
     #[arg(long)]
@@ -1686,6 +1974,7 @@ enum PromptAction {
     SetStarfieldGamePath,
     NewCategory,
     RenameMod,
+    NewMenuName,
 }
 
 struct Prompt {
@@ -2157,7 +2446,14 @@ fn draw_material_swatch(
     grid: &[[u8; 3]],
     screen: (f32, f32),
 ) {
-    ui.rect(x - 1.0, y - 1.0, size + 2.0, size + 2.0, [0.28, 0.33, 0.40], screen);
+    ui.rect(
+        x - 1.0,
+        y - 1.0,
+        size + 2.0,
+        size + 2.0,
+        [0.28, 0.33, 0.40],
+        screen,
+    );
     let cell = size / 4.0;
     for index in 0..16usize {
         let color = grid.get(index).copied().unwrap_or([48, 54, 64]);
@@ -2231,10 +2527,7 @@ fn load_material_preview_texture(
     })
 }
 
-fn load_nif_preview_texture(
-    paths: &[String],
-    resolver: &AssetResolver,
-) -> Option<LoadedTexture> {
+fn load_nif_preview_texture(paths: &[String], resolver: &AssetResolver) -> Option<LoadedTexture> {
     let lower = |path: &&String| path.to_ascii_lowercase();
     let diffuse = paths
         .iter()
@@ -2456,7 +2749,11 @@ fn safe_plugin_name(display: &str) -> String {
         }
     }
     let base = base.trim_matches(|c| c == '.' || c == '_');
-    let base = if base.is_empty() { "CraftedClothing" } else { base };
+    let base = if base.is_empty() {
+        "CraftedClothing"
+    } else {
+        base
+    };
     let base: String = base.chars().take(60).collect();
     format!("{base}.esl")
 }
@@ -2503,12 +2800,16 @@ fn tri_data_relative_path(output_path: &str, output_file: &str) -> String {
     rel.replace('/', "\\")
 }
 
+type MenuPreviewImage = (u32, u32, Vec<u8>);
+type MenuPreviewResult = (String, Result<Option<MenuPreviewImage>, String>);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Workspace {
     Studio,
     Mods,
     Materials,
     Records,
+    Menu,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -2529,8 +2830,15 @@ enum ModsConfirm {
 }
 
 enum ModsRow {
-    Header { category: String, count: usize },
-    Mod { record: Box<ModRecord>, enabled: bool, load_number: Option<usize> },
+    Header {
+        category: String,
+        count: usize,
+    },
+    Mod {
+        record: Box<ModRecord>,
+        enabled: bool,
+        load_number: Option<usize>,
+    },
 }
 
 struct ModContextMenu {
@@ -2657,9 +2965,8 @@ fn build_import_dialog() -> ImportDialog {
             }
         }
         Err(error) => {
-            dialog.message = format!(
-                "store unavailable: {error}; type a .nif path and press Enter"
-            );
+            dialog.message =
+                format!("store unavailable: {error}; type a .nif path and press Enter");
         }
     }
     refresh_import_filter(&mut dialog);
@@ -2732,10 +3039,7 @@ struct SetDialog {
 fn set_is_body(name: &str, folder: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let folder = folder.to_ascii_lowercase();
-    name.contains("body")
-        || name.contains("nevernude")
-        || name.contains("nude")
-        || folder == "cbbe"
+    name.contains("body") || name.contains("nevernude") || name.contains("nude") || folder == "cbbe"
 }
 
 fn refresh_set_filter(dialog: &mut SetDialog) {
@@ -2791,10 +3095,7 @@ struct PresetDialog {
 fn refresh_preset_filter(dialog: &mut PresetDialog, presets: &[slider::Preset]) {
     let query = dialog.filter.trim().to_ascii_lowercase();
     let terms: Vec<&str> = query.split_whitespace().collect();
-    let previous = dialog
-        .filtered
-        .get(dialog.selected)
-        .copied();
+    let previous = dialog.filtered.get(dialog.selected).copied();
     dialog.filtered = dialog
         .order
         .iter()
@@ -2869,12 +3170,7 @@ fn preset_layout(state_width: f32, state_height: f32) -> PresetLayout {
     let gap = 8.0;
     let button_width = ((width - 32.0 - 2.0 * gap) / 3.0).max(60.0);
     let browse = (x + 16.0, button_y, button_width, 24.0);
-    let load = (
-        x + 16.0 + button_width + gap,
-        button_y,
-        button_width,
-        24.0,
-    );
+    let load = (x + 16.0 + button_width + gap, button_y, button_width, 24.0);
     let cancel = (
         x + 16.0 + 2.0 * (button_width + gap),
         button_y,
@@ -2930,7 +3226,10 @@ fn parse_nexus_mod_input(raw: &str) -> Option<(String, u64, Option<u64>)> {
         .or_else(|| trimmed.strip_prefix("http://nexusmods.com/"))
     {
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-        let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
+        let segments: Vec<&str> = path
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect();
         if segments.len() >= 3 && segments[1].eq_ignore_ascii_case("mods") {
             domain = Some(segments[0].to_ascii_lowercase());
             mod_id = segments[2].parse().ok();
@@ -2999,12 +3298,7 @@ fn nexus_layout(state_width: f32, state_height: f32) -> NexusLayout {
     let gap = 8.0;
     let button_width = ((width - 32.0 - 2.0 * gap) / 3.0).max(60.0);
     let fetch = (x + 16.0, button_y, button_width, 24.0);
-    let download = (
-        x + 16.0 + button_width + gap,
-        button_y,
-        button_width,
-        24.0,
-    );
+    let download = (x + 16.0 + button_width + gap, button_y, button_width, 24.0);
     let cancel = (
         x + 16.0 + 2.0 * (button_width + gap),
         button_y,
@@ -3061,27 +3355,32 @@ fn collections_layout(
     let optional_width = 110.0;
     let field_width = (width - 32.0 - optional_width - button_width - 20.0).max(50.0);
     let field = (x + 16.0, field_y, field_width, 24.0);
-    let optional = (
-        field.0 + field.2 + 8.0,
-        field_y,
-        optional_width,
-        24.0,
-    );
-    let install = (
-        x + width - 16.0 - button_width,
-        field_y,
-        button_width,
-        24.0,
-    );
+    let optional = (field.0 + field.2 + 8.0, field_y, optional_width, 24.0);
+    let install = (x + width - 16.0 - button_width, field_y, button_width, 24.0);
     let gap = 6.0;
     let action_width = ((width - 32.0 - 4.0 * gap) / 5.0).max(36.0);
     let action_y = y + height - 42.0;
     let actions = [
         (x + 16.0, action_y, action_width, 24.0),
         (x + 16.0 + action_width + gap, action_y, action_width, 24.0),
-        (x + 16.0 + 2.0 * (action_width + gap), action_y, action_width, 24.0),
-        (x + 16.0 + 3.0 * (action_width + gap), action_y, action_width, 24.0),
-        (x + 16.0 + 4.0 * (action_width + gap), action_y, action_width, 24.0),
+        (
+            x + 16.0 + 2.0 * (action_width + gap),
+            action_y,
+            action_width,
+            24.0,
+        ),
+        (
+            x + 16.0 + 3.0 * (action_width + gap),
+            action_y,
+            action_width,
+            24.0,
+        ),
+        (
+            x + 16.0 + 4.0 * (action_width + gap),
+            action_y,
+            action_width,
+            24.0,
+        ),
     ];
     let warning_rows = warning_count.min(3);
     let warning_rect = if warning_count > 0 {
@@ -3189,7 +3488,11 @@ fn collection_tool_run_message(report: &collections::CollectionToolRunReport) ->
         format!(
             "tool '{}' {} (exit {}) [{}]",
             report.name,
-            if report.success { "succeeded" } else { "failed" },
+            if report.success {
+                "succeeded"
+            } else {
+                "failed"
+            },
             report
                 .exit_code
                 .map(|code| code.to_string())
@@ -3259,8 +3562,18 @@ fn games_dialog_layout(state_width: f32, state_height: f32) -> GamesDialogLayout
     let actions = [
         (x + 16.0, action_y, action_width, 24.0),
         (x + 16.0 + action_width + gap, action_y, action_width, 24.0),
-        (x + 16.0 + 2.0 * (action_width + gap), action_y, action_width, 24.0),
-        (x + 16.0 + 3.0 * (action_width + gap), action_y, action_width, 24.0),
+        (
+            x + 16.0 + 2.0 * (action_width + gap),
+            action_y,
+            action_width,
+            24.0,
+        ),
+        (
+            x + 16.0 + 3.0 * (action_width + gap),
+            action_y,
+            action_width,
+            24.0,
+        ),
     ];
     GamesDialogLayout {
         x,
@@ -3282,7 +3595,12 @@ fn dialog_close_button_rect(
 ) -> (f32, f32, f32, f32) {
     let width = 28.0f32.min((panel_width - 12.0).max(16.0));
     let height = 22.0f32.min((panel_height - 8.0).max(14.0));
-    (panel_x + panel_width - width - 8.0, panel_y + 6.0, width, height)
+    (
+        panel_x + panel_width - width - 8.0,
+        panel_y + 6.0,
+        width,
+        height,
+    )
 }
 
 fn hit_rect(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
@@ -3408,12 +3726,16 @@ enum FomodRow {
 }
 
 fn fomod_dialog_options(dialog: &FomodDialog) -> usize {
-    dialog.steps.iter().map(|step| {
-        step.groups
-            .iter()
-            .map(|group| group.options.len())
-            .sum::<usize>()
-    }).sum()
+    dialog
+        .steps
+        .iter()
+        .map(|step| {
+            step.groups
+                .iter()
+                .map(|group| group.options.len())
+                .sum::<usize>()
+        })
+        .sum()
 }
 
 fn fomod_rows(dialog: &FomodDialog) -> Vec<FomodRow> {
@@ -3425,10 +3747,7 @@ fn fomod_rows(dialog: &FomodDialog) -> Vec<FomodRow> {
         }
         rows.push(FomodRow::Step(format!("STEP: {}", step.name)));
         for (group_index, group) in step.groups.iter().enumerate() {
-            rows.push(FomodRow::Group(format!(
-                "{}  [{}]",
-                group.name, group.kind
-            )));
+            rows.push(FomodRow::Group(format!("{}  [{}]", group.name, group.kind)));
             let select_all = group.kind.eq_ignore_ascii_case("selectall");
             for (option_index, option) in group.options.iter().enumerate() {
                 let selected = dialog
@@ -3447,7 +3766,12 @@ fn fomod_rows(dialog: &FomodDialog) -> Vec<FomodRow> {
                     .unwrap_or_default();
                 rows.push(FomodRow::Option {
                     flat,
-                    label: format!("[{}] {}{}", if selected { "x" } else { " " }, option.name, description),
+                    label: format!(
+                        "[{}] {}{}",
+                        if selected { "x" } else { " " },
+                        option.name,
+                        description
+                    ),
                     selected,
                     toggleable: !select_all,
                 });
@@ -3526,12 +3850,7 @@ fn fomod_layout(state_width: f32, state_height: f32) -> FomodLayout {
         .max(1.0)) as usize;
     let button_y = y + height - 40.0;
     let cancel = (x + width - 16.0 - 78.0, button_y, 78.0, 24.0);
-    let apply = (
-        cancel.0 - 8.0 - 92.0,
-        button_y,
-        92.0,
-        24.0,
-    );
+    let apply = (cancel.0 - 8.0 - 92.0, button_y, 92.0, 24.0);
     FomodLayout {
         x,
         y,
@@ -3612,10 +3931,7 @@ struct LoadedTexture {
 }
 
 fn texture_has_cutout_alpha(rgba: &[u8]) -> bool {
-    rgba.as_chunks::<4>()
-        .0
-        .iter()
-        .any(|pixel| pixel[3] < 128)
+    rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 128)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3661,10 +3977,7 @@ impl<'a> UiBuilder<'a> {
     }
 
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 3], screen: (f32, f32)) {
-        let white = [
-            0.5 / self.font.width as f32,
-            0.5 / self.font.height as f32,
-        ];
+        let white = [0.5 / self.font.width as f32, 0.5 / self.font.height as f32];
         let x0 = x;
         let y0 = y;
         let x1 = x + w;
@@ -3718,7 +4031,16 @@ impl<'a> UiBuilder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn quad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4], color: [f32; 3], screen: (f32, f32)) {
+    fn quad(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        uv: [f32; 4],
+        color: [f32; 3],
+        screen: (f32, f32),
+    ) {
         self.quad_kind(x0, y0, x1, y1, uv, color, screen, 0.0);
     }
 
@@ -3736,9 +4058,32 @@ impl<'a> UiBuilder<'a> {
         );
     }
 
+    /// Draw the 320x240 offscreen MenuMaker item preview texture.
+    fn preview_image(&mut self, x: f32, y: f32, w: f32, h: f32, screen: (f32, f32)) {
+        self.quad_kind(
+            x,
+            y,
+            x + w,
+            y + h,
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            screen,
+            2.0,
+        );
+    }
+
     /// Draw a thin 2D line segment in screen pixels (used for selection outlines).
     #[allow(clippy::too_many_arguments)]
-    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 3], screen: (f32, f32)) {
+    fn line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: [f32; 3],
+        screen: (f32, f32),
+    ) {
         let dx = x1 - x0;
         let dy = y1 - y0;
         let length = (dx * dx + dy * dy).sqrt();
@@ -3751,10 +4096,7 @@ impl<'a> UiBuilder<'a> {
         let b = Self::ndc(x1 + nx, y1 + ny, screen.0, screen.1);
         let c = Self::ndc(x1 - nx, y1 - ny, screen.0, screen.1);
         let d = Self::ndc(x0 - nx, y0 - ny, screen.0, screen.1);
-        let white = [
-            0.5 / self.font.width as f32,
-            0.5 / self.font.height as f32,
-        ];
+        let white = [0.5 / self.font.width as f32, 0.5 / self.font.height as f32];
         for pos in [a, b, c, a, c, d] {
             self.vertices.push(UiVertex {
                 position: pos,
@@ -3854,7 +4196,15 @@ impl<'a> UiBuilder<'a> {
     }
 
     /// Draw text; `scale` is converted to a pixel size (1.4 ~ 17 px).
-    fn text(&mut self, text: &str, x: f32, y: f32, scale: f32, color: [f32; 3], screen: (f32, f32)) {
+    fn text(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        scale: f32,
+        color: [f32; 3],
+        screen: (f32, f32),
+    ) {
         let size_px = (scale * self.font_scale * 12.0).max(6.0);
         let factor = size_px / BASE_PX;
         let mut cursor = x;
@@ -3892,6 +4242,7 @@ struct GpuUi {
     pipeline: wgpu::RenderPipeline,
     buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    preview_texture: wgpu::Texture,
 }
 
 struct Gpu {
@@ -3992,6 +4343,8 @@ struct VsOut {
 @group(0) @binding(1) var font_sampler: sampler;
 @group(0) @binding(2) var logo_tex: texture_2d<f32>;
 @group(0) @binding(3) var logo_sampler: sampler;
+@group(0) @binding(4) var preview_tex: texture_2d<f32>;
+@group(0) @binding(5) var preview_sampler: sampler;
 @vertex fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip = vec4<f32>(in.position, 0.0, 1.0);
@@ -4003,8 +4356,12 @@ struct VsOut {
 @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let coverage = textureSample(font_tex, font_sampler, in.uv).r;
     let logo = textureSample(logo_tex, logo_sampler, in.uv);
+    let preview = textureSample(preview_tex, preview_sampler, in.uv);
     let font_rgba = vec4<f32>(in.color, coverage);
     let logo_rgba = vec4<f32>(logo.rgb * in.color, logo.a);
+    if in.kind > 1.5 {
+        return preview;
+    }
     return mix(font_rgba, logo_rgba, step(0.5, in.kind));
 }
 "#;
@@ -4041,7 +4398,11 @@ fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textur
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("studio depth"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -4386,6 +4747,22 @@ fn create_gpu(
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
     });
     let ui_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -4517,6 +4894,29 @@ fn create_gpu(
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
+    let ui_preview_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("menu preview texture"),
+        size: wgpu::Extent3d {
+            width: 320,
+            height: 240,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let ui_preview_view = ui_preview_texture.create_view(&Default::default());
+    let ui_preview_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("menu preview sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
     let ui_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("studio ui bind group"),
         layout: &ui_bind_layout,
@@ -4536,6 +4936,14 @@ fn create_gpu(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::Sampler(&logo_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&ui_preview_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::Sampler(&ui_preview_sampler),
             },
         ],
     });
@@ -4560,6 +4968,7 @@ fn create_gpu(
             pipeline: ui_pipeline,
             buffer: ui_buffer,
             bind_group: ui_bind_group,
+            preview_texture: ui_preview_texture,
         },
     }
 }
@@ -4573,8 +4982,7 @@ fn point_in_polygon(x: f32, y: f32, polygon: &[(f32, f32)]) -> bool {
     for index in 0..polygon.len() {
         let (xi, yi) = polygon[index];
         let (xj, yj) = polygon[previous];
-        let intersects = ((yi > y) != (yj > y))
-            && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+        let intersects = ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
         if intersects {
             inside = !inside;
         }
@@ -4839,6 +5247,99 @@ struct App {
     records_navmesh_confirm: Option<usize>,
     records_marked: BTreeSet<String>,
     override_dialog: Option<OverrideDialog>,
+    menu_catalog: Option<menus::MenuCatalogReport>,
+    menu_catalog_busy: bool,
+    menu_catalog_profile: Option<String>,
+    menu_catalog_result: std::sync::Arc<Mutex<Option<Result<menus::MenuCatalogReport, String>>>>,
+    menu_state: Option<menus::MenuMakerState>,
+    menu_loaded: bool,
+    menu_status: String,
+    menu_filter: String,
+    menu_search_active: bool,
+    menu_filtered: Vec<usize>,
+    menu_selected: usize,
+    menu_scroll: usize,
+    menu_selected_menu: usize,
+    menu_selected_items_scroll: usize,
+    menu_confirm_delete: Option<String>,
+    menu_preview_key: Option<String>,
+    menu_preview_rgba: Option<MenuPreviewImage>,
+    menu_preview_revision: u64,
+    menu_preview_uploaded: u64,
+    menu_preview_pending: Option<String>,
+    menu_preview_result: std::sync::Arc<Mutex<Option<MenuPreviewResult>>>,
+    menu_preview_cache: HashMap<String, Option<MenuPreviewImage>>,
+}
+
+#[derive(Clone, Copy)]
+struct MenuWorkspaceLayout {
+    sidebar: (f32, f32, f32, f32),
+    new_button: (f32, f32, f32, f32),
+    menu_list: (f32, f32, f32, f32, usize),
+    selected_list: (f32, f32, f32, f32, usize),
+    search: (f32, f32, f32, f32),
+    catalog: (f32, f32, f32, f32, usize),
+    preview: (f32, f32, f32, f32),
+}
+
+fn menu_workspace_layout(width: f32, height: f32) -> MenuWorkspaceLayout {
+    let top = MENU_HEIGHT + 10.0;
+    let bottom = (height - 30.0).max(top + 120.0);
+    let sidebar_w =
+        if width < 900.0 { 224.0 } else { MENU_SIDEBAR_W }.min((width * 0.36).max(180.0));
+    let preview_w =
+        if width < 900.0 { 236.0 } else { MENU_PREVIEW_W }.min((width * 0.36).max(200.0));
+    let sidebar = (8.0, top, sidebar_w, bottom - top);
+    let new_button = (sidebar.0 + 8.0, sidebar.1 + 30.0, sidebar.2 - 16.0, 27.0);
+    let menu_rows = (((sidebar.3 * 0.28).clamp(54.0, 170.0)) / MENU_MENU_ROW_H)
+        .floor()
+        .max(2.0) as usize;
+    let menu_list = (
+        sidebar.0 + 8.0,
+        sidebar.1 + 64.0,
+        sidebar.2 - 16.0,
+        menu_rows as f32 * MENU_MENU_ROW_H,
+        menu_rows,
+    );
+    let selected_list_y = menu_list.1 + menu_list.3 + 36.0;
+    let selected_list_h = (sidebar.1 + sidebar.3 - selected_list_y - 8.0).max(40.0);
+    let selected_rows = (selected_list_h / 26.0).floor().max(1.0) as usize;
+    let selected_list = (
+        sidebar.0 + 8.0,
+        selected_list_y,
+        sidebar.2 - 16.0,
+        selected_rows as f32 * 26.0,
+        selected_rows,
+    );
+    let middle_x = sidebar.0 + sidebar.2 + 10.0;
+    let preview_x = (width - preview_w - 8.0).max(middle_x + 150.0);
+    let middle_w = (preview_x - middle_x - 10.0).max(150.0);
+    let search = (middle_x, top, middle_w, 27.0);
+    let catalog_y = top + 35.0;
+    let catalog_h = (bottom - catalog_y).max(40.0);
+    let catalog_rows = (catalog_h / MENU_CATALOG_ROW_H).floor().max(1.0) as usize;
+    let catalog = (
+        middle_x,
+        catalog_y,
+        middle_w,
+        catalog_rows as f32 * MENU_CATALOG_ROW_H,
+        catalog_rows,
+    );
+    let preview = (
+        preview_x,
+        top,
+        (width - preview_x - 8.0).max(150.0),
+        bottom - top,
+    );
+    MenuWorkspaceLayout {
+        sidebar,
+        new_button,
+        menu_list,
+        selected_list,
+        search,
+        catalog,
+        preview,
+    }
 }
 
 impl App {
@@ -4870,8 +5371,7 @@ impl App {
             .as_ref()
             .and_then(|drag| drag.last_scroll_at)
             .is_none_or(|last| {
-                now.duration_since(last)
-                    >= Duration::from_millis(MOD_DRAG_SCROLL_INTERVAL_MS)
+                now.duration_since(last) >= Duration::from_millis(MOD_DRAG_SCROLL_INTERVAL_MS)
             });
         if !due {
             return true;
@@ -4993,10 +5493,7 @@ impl App {
 
         let outfit_meshes = self.current_meshes();
         for mesh in &outfit_meshes {
-            if self
-                .hidden_shapes
-                .contains(&mesh.name.to_ascii_lowercase())
-            {
+            if self.hidden_shapes.contains(&mesh.name.to_ascii_lowercase()) {
                 continue;
             }
             let base = vertices.len() as u32;
@@ -5098,14 +5595,16 @@ impl App {
 
     fn refresh_meshes(&self, state: &mut WindowState) {
         let (vertices, indices, ranges) = self.mesh_data();
-        state
-            .gpu
-            .queue
-            .write_buffer(&state.gpu.mesh.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-        state
-            .gpu
-            .queue
-            .write_buffer(&state.gpu.mesh.index_buffer, 0, bytemuck::cast_slice(&indices));
+        state.gpu.queue.write_buffer(
+            &state.gpu.mesh.vertex_buffer,
+            0,
+            bytemuck::cast_slice(&vertices),
+        );
+        state.gpu.queue.write_buffer(
+            &state.gpu.mesh.index_buffer,
+            0,
+            bytemuck::cast_slice(&indices),
+        );
         state.gpu.mesh.index_count = indices.len() as u32;
         state.draw_ranges = ranges;
     }
@@ -5412,7 +5911,8 @@ impl App {
 
     fn conform_to_mannequin(&mut self, state: &mut WindowState) {
         if self.session.set().shapes.is_empty() || !self.session.source_nif().is_file() {
-            self.status = "nothing to conform yet: File > New + Import Clothing... first".to_owned();
+            self.status =
+                "nothing to conform yet: File > New + Import Clothing... first".to_owned();
             return;
         }
         let Some(mannequin) = &self.mannequin else {
@@ -5434,9 +5934,7 @@ impl App {
         body_set: &slider::SliderSet,
     ) -> Result<String, String> {
         if self.session.set().shapes.is_empty() || !self.session.source_nif().is_file() {
-            return Err(
-                "nothing to conform yet: File > New + Import Clothing... first".to_owned(),
-            );
+            return Err("nothing to conform yet: File > New + Import Clothing... first".to_owned());
         }
         let outfit_dir = self.project_dir.clone();
         let outfit_set = self.session.set().clone();
@@ -5452,11 +5950,13 @@ impl App {
         if osd.data.is_empty() {
             return Ok("already conformed; no new slider data needed".to_owned());
         }
-        let shape_dir = outfit_dir.join("ShapeData").join(if new_set.data_folder.is_empty() {
-            "."
-        } else {
-            new_set.data_folder.as_str()
-        });
+        let shape_dir = outfit_dir
+            .join("ShapeData")
+            .join(if new_set.data_folder.is_empty() {
+                "."
+            } else {
+                new_set.data_folder.as_str()
+            });
         osd.write(&shape_dir.join(&report.osd_file))
             .map_err(|error| format!("conform OSD write failed: {error}"))?;
         let Some(osp_path) = slider::find_slider_set_file(&outfit_dir, &outfit_set.name) else {
@@ -5510,7 +6010,10 @@ impl App {
                 set.output_path
             ));
         }
-        if let Some(parent) = Path::new(&output_path).components().find(|c| c.as_os_str() == "..") {
+        if let Some(parent) = Path::new(&output_path)
+            .components()
+            .find(|c| c.as_os_str() == "..")
+        {
             let _ = parent;
             return Err(format!("invalid OutputPath '{}'", set.output_path));
         }
@@ -5534,8 +6037,14 @@ impl App {
         }
         let variants: Vec<(bool, String)> = if set.gen_weights {
             vec![
-                (false, modsmith_studio::morph::output_nif_name_variant(&set, false)),
-                (true, modsmith_studio::morph::output_nif_name_variant(&set, true)),
+                (
+                    false,
+                    modsmith_studio::morph::output_nif_name_variant(&set, false),
+                ),
+                (
+                    true,
+                    modsmith_studio::morph::output_nif_name_variant(&set, true),
+                ),
             ]
         } else {
             vec![(false, modsmith_studio::morph::output_nif_name(&set))]
@@ -5613,7 +6122,10 @@ impl App {
             let fp_source = expand_path(fp_input);
             if !fp_source.is_file() {
                 cleanup(&temp_dir);
-                return Err(format!("first-person NIF not found: {}", fp_source.display()));
+                return Err(format!(
+                    "first-person NIF not found: {}",
+                    fp_source.display()
+                ));
             }
             let base_stem = set
                 .output_file
@@ -5658,13 +6170,15 @@ impl App {
             } else {
                 format!("{rel_dir_no_meshes}/{first_model}")
             };
-            let mut spec = modsmith_studio::plugin::ClothingPluginSpec::new(&craft_name, mesh_relative);
+            let mut spec =
+                modsmith_studio::plugin::ClothingPluginSpec::new(&craft_name, mesh_relative);
             spec.first_person_male = first_person_model.clone();
             spec.light = filename.to_ascii_lowercase().ends_with(".esl");
             spec.author = Some("ModSmith".to_owned());
             spec.description = Some("Craftable clothing generated by ModSmith Studio".to_owned());
             let plugin_path = staged_root.join(&filename);
-            if let Err(error) = modsmith_studio::plugin::write_clothing_plugin(&plugin_path, &spec) {
+            if let Err(error) = modsmith_studio::plugin::write_clothing_plugin(&plugin_path, &spec)
+            {
                 cleanup(&temp_dir);
                 return Err(format!("plugin generation failed: {error}"));
             }
@@ -5714,7 +6228,8 @@ impl App {
                 writer
                     .start_file(format!("Data/{rel}"), options)
                     .map_err(|e| e.to_string())?;
-                let mut source = std::fs::File::open(staged_root.join(rel)).map_err(|e| e.to_string())?;
+                let mut source =
+                    std::fs::File::open(staged_root.join(rel)).map_err(|e| e.to_string())?;
                 std::io::copy(&mut source, &mut writer).map_err(|e| e.to_string())?;
             }
             writer.finish().map_err(|e| e.to_string())?;
@@ -6090,18 +6605,8 @@ impl App {
         }
     }
 
-    fn handle_batch_dialog_click(
-        &mut self,
-        x: f32,
-        y: f32,
-        state_width: f32,
-        state_height: f32,
-    ) {
-        if self
-            .batch_dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.busy)
-        {
+    fn handle_batch_dialog_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) {
+        if self.batch_dialog.as_ref().is_some_and(|dialog| dialog.busy) {
             return;
         }
         let width = (state_width - 80.0)
@@ -6158,9 +6663,7 @@ impl App {
         }
         let opened_from_mods = self.workspace == Workspace::Mods;
         let target: Option<(PathBuf, String, String, String, String, bool)> = (|| {
-            if opened_from_mods
-                && let Some(mod_id) = self.selected_mod.clone()
-            {
+            if opened_from_mods && let Some(mod_id) = self.selected_mod.clone() {
                 let store = Store::open_default().ok()?;
                 let record = store.load_mod(&mod_id).ok()?;
                 let root = store.mod_root(&mod_id);
@@ -6186,7 +6689,11 @@ impl App {
                 let set = self.session.set();
                 let out_dir = set.output_path.trim().replace('\\', "/");
                 let out_dir = out_dir.trim_matches('/');
-                let file = set.output_file.trim().trim_end_matches(".nif").trim_end_matches(".NIF");
+                let file = set
+                    .output_file
+                    .trim()
+                    .trim_end_matches(".nif")
+                    .trim_end_matches(".NIF");
                 let raw = if out_dir.is_empty() {
                     format!("{file}.nif")
                 } else {
@@ -6196,7 +6703,13 @@ impl App {
                     let mut safe: String = set
                         .name
                         .chars()
-                        .map(|ch| if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') { ch } else { '_' })
+                        .map(|ch| {
+                            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                                ch
+                            } else {
+                                '_'
+                            }
+                        })
                         .collect();
                     if safe.is_empty() {
                         safe = "Outfit".to_owned();
@@ -6214,7 +6727,9 @@ impl App {
             }
             None
         })();
-        let Some((target_nif, mesh_path, mut target_label, mod_base_name, category, studio_target)) = target else {
+        let Some((target_nif, mesh_path, mut target_label, mod_base_name, category, studio_target)) =
+            target
+        else {
             self.workspace = Workspace::Materials;
             self.material_dialog = None;
             let message = "select an outfit/weapon mod in Mods and click Materials..., or open a Studio outfit and choose File > Material Swap...";
@@ -6225,7 +6740,10 @@ impl App {
         let raw_slots = match materials::inspect_nif_materials(&target_nif) {
             Ok(slots) => slots,
             Err(error) => {
-                let message = format!("Material Swap: cannot inspect {}: {error}", target_nif.display());
+                let message = format!(
+                    "Material Swap: cannot inspect {}: {error}",
+                    target_nif.display()
+                );
                 if self.workspace == Workspace::Mods {
                     self.mods_status = message.clone();
                 }
@@ -6255,7 +6773,10 @@ impl App {
                 .normalized_material
                 .clone()
                 .unwrap_or_else(|| format!("shape:{}", raw.shape.to_ascii_lowercase()));
-            if let Some(existing) = slots.iter_mut().find(|slot| slot.key.eq_ignore_ascii_case(&key)) {
+            if let Some(existing) = slots
+                .iter_mut()
+                .find(|slot| slot.key.eq_ignore_ascii_case(&key))
+            {
                 if !existing
                     .shapes
                     .iter()
@@ -6374,7 +6895,8 @@ impl App {
         };
         refresh_material_filter(&mut dialog);
         if dialog.library.is_empty() {
-            dialog.message = "No .bgsm/.bgem materials found (add --material-root <mod/Data dir>)".to_owned();
+            dialog.message =
+                "No .bgsm/.bgem materials found (add --material-root <mod/Data dir>)".to_owned();
         }
         self.material_dialog = Some(dialog);
         self.material_preview_revision = self.material_preview_revision.wrapping_add(1).max(1);
@@ -6619,7 +7141,10 @@ impl App {
         })
     }
 
-    fn prepare_material_preview(&mut self, state: &mut WindowState) -> Option<MaterialPreviewRender> {
+    fn prepare_material_preview(
+        &mut self,
+        state: &mut WindowState,
+    ) -> Option<MaterialPreviewRender> {
         if self.workspace != Workspace::Materials {
             return None;
         }
@@ -6636,32 +7161,36 @@ impl App {
         if revision != state.preview_uploaded_revision {
             if vertices.len() > state.preview_vertex_capacity {
                 let capacity = (vertices.len() * 2).max(65536);
-                state.preview_vertex_buffer = state.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("material preview vertices"),
-                    size: (capacity * std::mem::size_of::<MeshVertex>()) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                state.preview_vertex_buffer =
+                    state.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("material preview vertices"),
+                        size: (capacity * std::mem::size_of::<MeshVertex>()) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
                 state.preview_vertex_capacity = capacity;
             }
             if indices.len() > state.preview_index_capacity {
                 let capacity = (indices.len() * 2).max(262144);
-                state.preview_index_buffer = state.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("material preview indices"),
-                    size: (capacity * std::mem::size_of::<u32>()) as u64,
-                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                state.preview_index_buffer =
+                    state.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("material preview indices"),
+                        size: (capacity * std::mem::size_of::<u32>()) as u64,
+                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
                 state.preview_index_capacity = capacity;
             }
-            state
-                .gpu
-                .queue
-                .write_buffer(&state.preview_vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-            state
-                .gpu
-                .queue
-                .write_buffer(&state.preview_index_buffer, 0, bytemuck::cast_slice(&indices));
+            state.gpu.queue.write_buffer(
+                &state.preview_vertex_buffer,
+                0,
+                bytemuck::cast_slice(&vertices),
+            );
+            state.gpu.queue.write_buffer(
+                &state.preview_index_buffer,
+                0,
+                bytemuck::cast_slice(&indices),
+            );
             let mut built = Vec::new();
             if let Some(dialog) = self.material_dialog.as_ref() {
                 for loaded in &dialog.preview_extra_textures {
@@ -6731,9 +7260,7 @@ impl App {
                     continue;
                 };
                 if !entries.iter().any(|existing: &materials::MaterialEntry| {
-                    existing
-                        .data_path
-                        .eq_ignore_ascii_case(&entry.data_path)
+                    existing.data_path.eq_ignore_ascii_case(&entry.data_path)
                 }) {
                     entries.push(entry.clone());
                 }
@@ -6765,7 +7292,14 @@ impl App {
             let base = dialog.mod_base_name.trim();
             let workbench_mode = dialog.workbench_mode;
             let mut mod_name = if base.is_empty() {
-                format!("{first_name} {}", if workbench_mode { "Workbench Skin" } else { "Swap" })
+                format!(
+                    "{first_name} {}",
+                    if workbench_mode {
+                        "Workbench Skin"
+                    } else {
+                        "Swap"
+                    }
+                )
             } else {
                 format!("{base} - {first_name}")
             };
@@ -6800,7 +7334,8 @@ impl App {
                 };
                 let item_name: String = item_name.chars().take(64).collect();
                 let skin_name: String = first_name.chars().take(64).collect();
-                let mut spec = materials::WorkbenchSwapSpec::new(item_name.clone(), skin_name.clone());
+                let mut spec =
+                    materials::WorkbenchSwapSpec::new(item_name.clone(), skin_name.clone());
                 spec.attach_point_label = "Appearance".to_owned();
                 spec.description = Some(format!(
                     "Dynamic Workbench material-swap skin for {first_name}"
@@ -6914,7 +7449,8 @@ impl App {
                             .unwrap_or_default(),
                         armor.source_plugin,
                         skin.map(|skin| skin.skin_name.as_str()).unwrap_or("Skin"),
-                        skin.map(|skin| skin.attach_point_label.as_str()).unwrap_or("Appearance"),
+                        skin.map(|skin| skin.attach_point_label.as_str())
+                            .unwrap_or("Appearance"),
                         armor.source_plugin
                     )
                 } else {
@@ -6922,7 +7458,8 @@ impl App {
                         "craft '{}' at a chemistry station, then apply '{}' at the Armor Workbench (slot '{}'); keep the source NIF mod enabled",
                         build.plugin.full_name,
                         skin.map(|skin| skin.skin_name.as_str()).unwrap_or("Skin"),
-                        skin.map(|skin| skin.attach_point_label.as_str()).unwrap_or("Appearance")
+                        skin.map(|skin| skin.attach_point_label.as_str())
+                            .unwrap_or("Appearance")
                     )
                 };
                 let first_person_note = build
@@ -6944,7 +7481,8 @@ impl App {
                     target_note
                 )
             } else {
-                let build = static_build.ok_or_else(|| "material swap produced no build report".to_owned())?;
+                let build = static_build
+                    .ok_or_else(|| "material swap produced no build report".to_owned())?;
                 let missing_note = if build.missing_textures.is_empty() {
                     String::new()
                 } else {
@@ -6977,7 +7515,8 @@ impl App {
                     }
                     dialog.message = message.clone();
                 }
-                self.material_preview_revision = self.material_preview_revision.wrapping_add(1).max(1);
+                self.material_preview_revision =
+                    self.material_preview_revision.wrapping_add(1).max(1);
                 if refresh {
                     self.refresh_mods();
                 }
@@ -7252,7 +7791,12 @@ impl App {
                     MaterialFocus::Library => {
                         let position = dialog
                             .selected_material
-                            .and_then(|index| dialog.filtered.iter().position(|candidate| *candidate == index))
+                            .and_then(|index| {
+                                dialog
+                                    .filtered
+                                    .iter()
+                                    .position(|candidate| *candidate == index)
+                            })
                             .unwrap_or(0);
                         let position = position.saturating_sub(1);
                         dialog.selected_material = dialog.filtered.get(position).copied();
@@ -7280,7 +7824,12 @@ impl App {
                     MaterialFocus::Library => {
                         let position = dialog
                             .selected_material
-                            .and_then(|index| dialog.filtered.iter().position(|candidate| *candidate == index))
+                            .and_then(|index| {
+                                dialog
+                                    .filtered
+                                    .iter()
+                                    .position(|candidate| *candidate == index)
+                            })
                             .unwrap_or(0);
                         let position = (position + 1).min(dialog.filtered.len().saturating_sub(1));
                         dialog.selected_material = dialog.filtered.get(position).copied();
@@ -7367,7 +7916,13 @@ impl App {
         Some((x, y))
     }
 
-    fn handle_profile_context_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) -> bool {
+    fn handle_profile_context_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        state_width: f32,
+        state_height: f32,
+    ) -> bool {
         let Some(context) = self.profile_context.as_ref() else {
             return false;
         };
@@ -7394,15 +7949,21 @@ impl App {
     fn delete_profile_confirmed(&mut self, profile_name: &str) {
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
-            if let Some(manifest) = deploy::load_manifest(&store, profile_name).map_err(|e| e.to_string())?
+            if let Some(manifest) =
+                deploy::load_manifest(&store, profile_name).map_err(|e| e.to_string())?
                 && !manifest.entries.is_empty()
             {
                 return Err(format!(
                     "profile '{profile_name}' is deployed; purge it first"
                 ));
             }
-            let profile = store.remove_profile(profile_name).map_err(|e| e.to_string())?;
-            Ok(format!("deleted profile '{}' ({})", profile.name, profile.game))
+            let profile = store
+                .remove_profile(profile_name)
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "deleted profile '{}' ({})",
+                profile.name, profile.game
+            ))
         })();
         let previous = self.mods_profile_name();
         self.refresh_mods();
@@ -7420,7 +7981,9 @@ impl App {
 
     fn mod_context_main_origin(&self, state_width: f32, state_height: f32) -> Option<(f32, f32)> {
         let context = self.mod_context.as_ref()?;
-        let x = context.x.clamp(4.0, (state_width - MOD_CONTEXT_W - 4.0).max(4.0));
+        let x = context
+            .x
+            .clamp(4.0, (state_width - MOD_CONTEXT_W - 4.0).max(4.0));
         let height = 10.0 * MOD_CONTEXT_ITEM_H + 8.0;
         let y = context.y.clamp(4.0, (state_height - height - 4.0).max(4.0));
         Some((x, y))
@@ -7508,7 +8071,9 @@ impl App {
     fn set_mod_category_from_menu(&mut self, mod_id: &str, category: Option<&str>) {
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
-            store.set_category(mod_id, category).map_err(|e| e.to_string())?;
+            store
+                .set_category(mod_id, category)
+                .map_err(|e| e.to_string())?;
             Ok(format!(
                 "category for {mod_id}: {}",
                 category.unwrap_or("UNCATEGORIZED")
@@ -7521,7 +8086,13 @@ impl App {
         };
     }
 
-    fn handle_mod_context_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) -> bool {
+    fn handle_mod_context_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        state_width: f32,
+        state_height: f32,
+    ) -> bool {
         let Some(context) = self.mod_context.as_ref() else {
             return false;
         };
@@ -7590,9 +8161,7 @@ impl App {
                 return true;
             }
         }
-        if submenu
-            && let Some((sx, sy)) = self.mod_context_sub_origin(state_width, state_height)
-        {
+        if submenu && let Some((sx, sy)) = self.mod_context_sub_origin(state_width, state_height) {
             let entries = self.mod_category_menu_entries();
             let height = entries.len() as f32 * MOD_CONTEXT_ITEM_H + 8.0;
             if x >= sx && x <= sx + MOD_CATEGORY_SUB_W && y >= sy && y <= sy + height {
@@ -7628,7 +8197,12 @@ impl App {
     fn profile_play_rect(&self, row_y: f32) -> (f32, f32, f32, f32) {
         let button_width = 54.0f32;
         let button_height = (self.profile_row_height() - 8.0).max(16.0);
-        (MODS_PANEL_WIDTH - button_width - 10.0, row_y + 4.0, button_width, button_height)
+        (
+            MODS_PANEL_WIDTH - button_width - 10.0,
+            row_y + 4.0,
+            button_width,
+            button_height,
+        )
     }
 
     fn poll_play_result(&mut self) {
@@ -7725,18 +8299,15 @@ impl App {
     }
 
     fn check_mod_update(&mut self, mod_id: &str) {
-        let Some(record) = self
-            .mods
-            .iter()
-            .find(|record| record.id == mod_id)
-            .cloned()
-        else {
+        let Some(record) = self.mods.iter().find(|record| record.id == mod_id).cloned() else {
             self.mods_status = format!("mod '{mod_id}' not found");
             return;
         };
         let Some(nexus_ref) = record.nexus.clone() else {
-            self.mods_status =
-                format!("'{}' has no Nexus ID; cannot check for updates", record.name);
+            self.mods_status = format!(
+                "'{}' has no Nexus ID; cannot check for updates",
+                record.name
+            );
             return;
         };
         if self.mod_update_busy {
@@ -7782,9 +8353,7 @@ impl App {
                     }
                     Ok(message)
                 } else {
-                    let latest_id = status
-                        .latest_file_id
-                        .unwrap_or(status.installed_file_id);
+                    let latest_id = status.latest_file_id.unwrap_or(status.installed_file_id);
                     let version = status
                         .latest_version
                         .as_deref()
@@ -7808,8 +8377,10 @@ impl App {
             return;
         };
         let Some(nexus_ref) = record.nexus.as_ref() else {
-            self.mods_status =
-                format!("'{}' has no Nexus ID; cannot open the Nexus page", record.name);
+            self.mods_status = format!(
+                "'{}' has no Nexus ID; cannot open the Nexus page",
+                record.name
+            );
             return;
         };
         let Some(url) = nexus::mod_page_url(&nexus_ref.game, nexus_ref.mod_id) else {
@@ -8224,10 +8795,8 @@ impl App {
                 self.records_status = "all plugin records loaded".to_owned();
             }
             Err(error) => {
-                self.records_status = format!(
-                    "could not browse records of '{}': {error}",
-                    plugin.name
-                );
+                self.records_status =
+                    format!("could not browse records of '{}': {error}", plugin.name);
             }
         }
     }
@@ -8506,26 +9075,44 @@ impl App {
                 self.records_search.push_str(text);
                 self.refresh_records_filter();
             }
-            Key::Character(text) if !self.records_search_active && !alt && text == " " && self.records_browse.is_none() => {
+            Key::Character(text)
+                if !self.records_search_active
+                    && !alt
+                    && text == " "
+                    && self.records_browse.is_none() =>
+            {
                 self.toggle_selected_conflict_mark();
             }
-            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("m") && self.records_browse.is_none() => {
+            Key::Character(text)
+                if !self.records_search_active
+                    && !alt
+                    && text.eq_ignore_ascii_case("m")
+                    && self.records_browse.is_none() =>
+            {
                 self.clear_conflict_marks();
             }
-            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("c") => {
+            Key::Character(text)
+                if !self.records_search_active && !alt && text.eq_ignore_ascii_case("c") =>
+            {
                 if self.modifiers.shift_key() {
                     self.clean_masters_action();
                 } else {
                     self.clean_selected_plugin_itm();
                 }
             }
-            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("p") => {
+            Key::Character(text)
+                if !self.records_search_active && !alt && text.eq_ignore_ascii_case("p") =>
+            {
                 self.handle_batch_append_key();
             }
-            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("o") => {
+            Key::Character(text)
+                if !self.records_search_active && !alt && text.eq_ignore_ascii_case("o") =>
+            {
                 self.open_override_dialog();
             }
-            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("b") => {
+            Key::Character(text)
+                if !self.records_search_active && !alt && text.eq_ignore_ascii_case("b") =>
+            {
                 if self.records_browse.is_some() {
                     self.close_plugin_browse();
                 } else if let Some(order) = self.records_plugin_filter {
@@ -8536,7 +9123,9 @@ impl App {
                             .to_owned();
                 }
             }
-            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("n") => {
+            Key::Character(text)
+                if !self.records_search_active && !alt && text.eq_ignore_ascii_case("n") =>
+            {
                 if self.records_base.is_some() {
                     self.prompt = Some(Prompt {
                         title: "New record in active base plugin".to_owned(),
@@ -8570,17 +9159,1517 @@ impl App {
         }
     }
 
+    fn menu_profile_name(&self) -> Option<String> {
+        if let Some(profile) = self.profiles.get(self.selected_profile)
+            && profile.game.eq_ignore_ascii_case("fo4")
+        {
+            return Some(profile.name.clone());
+        }
+        self.profiles
+            .iter()
+            .find(|profile| profile.game.eq_ignore_ascii_case("fo4"))
+            .map(|profile| profile.name.clone())
+    }
+
+    fn menu_selected_entry(&self) -> Option<&menus::MenuItemCatalogEntry> {
+        let catalog = self.menu_catalog.as_ref()?;
+        let index = *self.menu_filtered.get(self.menu_selected)?;
+        catalog.items.get(index)
+    }
+
+    fn reload_menu_state(&mut self) {
+        if let Ok(store) = Store::open_default()
+            && let Ok(state) = menus::load_state(&store)
+        {
+            let menu_count = state.menus.len();
+            self.menu_state = Some(state);
+            if self.menu_selected_menu >= menu_count {
+                self.menu_selected_menu = menu_count.saturating_sub(1);
+            }
+            self.menu_selected_items_scroll = 0;
+        }
+    }
+
+    fn open_menu_workspace(&mut self) {
+        self.ensure_profiles_loaded();
+        if !self.menu_loaded {
+            self.reload_menu_state();
+            self.menu_loaded = true;
+        } else {
+            self.reload_menu_state();
+        }
+        let Some(profile) = self.menu_profile_name() else {
+            self.menu_status =
+                "MenuMaker needs a Fallout 4 profile (create/select one in Mods)".to_owned();
+            return;
+        };
+        let catalog_matches = !self.menu_catalog_busy
+            && self.menu_catalog_profile.as_deref() == Some(profile.as_str())
+            && self.menu_catalog.is_some();
+        if !catalog_matches && !self.menu_catalog_busy {
+            self.refresh_menu_catalog();
+        } else if self.menu_catalog.is_some() {
+            self.refresh_menu_filter();
+        }
+    }
+
+    fn refresh_menu_catalog(&mut self) {
+        let Some(profile) = self.menu_profile_name() else {
+            self.menu_status =
+                "MenuMaker needs a Fallout 4 profile (create/select one in Mods)".to_owned();
+            return;
+        };
+        if self.menu_catalog_busy {
+            return;
+        }
+        self.menu_catalog_busy = true;
+        self.menu_catalog_profile = Some(profile.clone());
+        self.menu_catalog = None;
+        self.menu_filtered.clear();
+        self.menu_preview_key = None;
+        self.menu_preview_rgba = None;
+        self.menu_status = format!("scanning workshop menu items for profile '{profile}'...");
+        let slot = self.menu_catalog_result.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<menus::MenuCatalogReport, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                menus::catalog_for_profile(&store, &profile).map_err(|error| error.to_string())
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+    }
+
+    fn refresh_menu_filter(&mut self) {
+        let previous_key = self.menu_selected_entry().map(|entry| entry.key.clone());
+        let terms: Vec<String> = self
+            .menu_filter
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let Some(catalog) = self.menu_catalog.as_ref() else {
+            self.menu_filtered.clear();
+            self.menu_selected = 0;
+            return;
+        };
+        self.menu_filtered = catalog
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                if terms.is_empty() {
+                    return true;
+                }
+                let haystack = format!(
+                    "{} {} {} {} {} {} {} {}",
+                    item.name,
+                    item.editor_id.as_deref().unwrap_or(""),
+                    item.key,
+                    item.source_mod_name,
+                    item.source_plugin,
+                    item.workbench_name.as_deref().unwrap_or(""),
+                    item.workbench_editor_id.as_deref().unwrap_or(""),
+                    item.existing_menus.join(" ")
+                )
+                .to_ascii_lowercase();
+                terms.iter().all(|term| haystack.contains(term))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if let Some(key) = previous_key
+            && let Some(position) = self.menu_filtered.iter().position(|index| {
+                catalog
+                    .items
+                    .get(*index)
+                    .is_some_and(|item| item.key == key)
+            })
+        {
+            self.menu_selected = position;
+        } else {
+            self.menu_selected = 0;
+            self.menu_scroll = 0;
+        }
+        self.ensure_menu_preview();
+    }
+
+    fn ensure_menu_preview(&mut self) {
+        let Some(entry) = self.menu_selected_entry().cloned() else {
+            self.menu_preview_key = None;
+            self.menu_preview_rgba = None;
+            self.menu_preview_pending = None;
+            self.menu_preview_revision = self.menu_preview_revision.wrapping_add(1).max(1);
+            return;
+        };
+        let key = entry.key.clone();
+        if self.menu_preview_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.menu_preview_key = Some(key.clone());
+        self.menu_preview_pending = None;
+        if let Some(cached) = self.menu_preview_cache.get(&key).cloned() {
+            self.menu_preview_rgba = cached;
+            self.menu_preview_revision = self.menu_preview_revision.wrapping_add(1).max(1);
+            return;
+        }
+        self.menu_preview_rgba = None;
+        let Some(model_path) = entry.model_path.clone() else {
+            self.menu_preview_cache.insert(key, None);
+            self.menu_preview_revision = self.menu_preview_revision.wrapping_add(1).max(1);
+            return;
+        };
+        let Some(profile) = self.menu_profile_name() else {
+            self.menu_preview_revision = self.menu_preview_revision.wrapping_add(1).max(1);
+            return;
+        };
+        self.menu_preview_pending = Some(key.clone());
+        let slot = self.menu_preview_result.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                let Some((_rel, meshes)) =
+                    studio_menu::load_item_model_meshes(&store, &profile, &model_path)
+                        .map_err(|error| error.to_string())?
+                else {
+                    return Ok(None);
+                };
+                let rgba = studio_render::render_meshes_to_rgba(&meshes, 320, 240)
+                    .map_err(|error| error.to_string())?;
+                Ok(Some((320, 240, rgba)))
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((key, result));
+            }
+        });
+    }
+
+    fn poll_menu_background(&mut self) {
+        let catalog_result = self
+            .menu_catalog_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(result) = catalog_result {
+            self.menu_catalog_busy = false;
+            match result {
+                Ok(catalog) => {
+                    let item_count = catalog.items.len();
+                    let warnings = catalog.warnings.len();
+                    let profile = self.menu_catalog_profile.clone();
+                    let has_menus = self
+                        .menu_state
+                        .as_ref()
+                        .is_some_and(|state| !state.menus.is_empty());
+                    let mut rebuild_note = String::new();
+                    if has_menus
+                        && let Some(profile) = profile.as_deref()
+                        && let Ok(store) = Store::open_default()
+                    {
+                        match studio_menu::rebuild_menu_plugin_with_catalog(
+                            &store,
+                            Some(profile),
+                            false,
+                            &catalog,
+                        ) {
+                            Ok(report) => {
+                                if !report.pruned_orphans.is_empty() {
+                                    rebuild_note = format!(
+                                        "; pruned {} orphan item(s)",
+                                        report.pruned_orphans.len()
+                                    );
+                                } else if report.inactive_items > 0 {
+                                    rebuild_note = format!(
+                                        "; {} inactive item(s) kept for when their source mod is re-enabled",
+                                        report.inactive_items
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                rebuild_note = format!("; plugin rebuild failed: {error}");
+                            }
+                        }
+                    }
+                    self.menu_catalog = Some(catalog);
+                    if has_menus {
+                        self.reload_menu_state();
+                    }
+                    self.refresh_menu_filter();
+                    self.ensure_menu_preview();
+                    self.menu_status = format!(
+                        "{} workshop menu item(s) in profile '{}'{}{}",
+                        item_count,
+                        profile.as_deref().unwrap_or("?"),
+                        if warnings > 0 {
+                            format!(" ({warnings} scan warning(s))")
+                        } else {
+                            String::new()
+                        },
+                        rebuild_note
+                    );
+                }
+                Err(error) => {
+                    self.menu_status = format!("workshop catalog scan failed: {error}");
+                }
+            }
+        }
+        let preview_result = self
+            .menu_preview_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some((key, result)) = preview_result {
+            if self.menu_preview_cache.len() > 48 {
+                self.menu_preview_cache.clear();
+            }
+            match result {
+                Ok(Some((width, height, rgba))) => {
+                    self.menu_preview_cache
+                        .insert(key.clone(), Some((width, height, rgba.clone())));
+                    if self.menu_preview_key.as_deref() == Some(key.as_str()) {
+                        self.menu_preview_pending = None;
+                        self.menu_preview_rgba = Some((width, height, rgba));
+                        self.menu_preview_revision =
+                            self.menu_preview_revision.wrapping_add(1).max(1);
+                    }
+                }
+                Ok(None) => {
+                    self.menu_preview_cache.insert(key.clone(), None);
+                    if self.menu_preview_key.as_deref() == Some(key.as_str()) {
+                        self.menu_preview_pending = None;
+                        self.menu_preview_rgba = None;
+                        self.menu_preview_revision =
+                            self.menu_preview_revision.wrapping_add(1).max(1);
+                    }
+                }
+                Err(error) => {
+                    self.menu_preview_cache.insert(key.clone(), None);
+                    if self.menu_preview_key.as_deref() == Some(key.as_str()) {
+                        self.menu_preview_pending = None;
+                        self.menu_preview_rgba = None;
+                        self.menu_preview_revision =
+                            self.menu_preview_revision.wrapping_add(1).max(1);
+                        self.menu_status = format!("preview failed: {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn menu_toggle_selected_item(&mut self) {
+        let Some(profile) = self.menu_profile_name() else {
+            self.menu_status = "create/select a Fallout 4 profile first".to_owned();
+            return;
+        };
+        let Some(entry) = self.menu_selected_entry().cloned() else {
+            self.menu_status = "no catalog item selected".to_owned();
+            return;
+        };
+        let Some(menu) = self
+            .menu_state
+            .as_ref()
+            .and_then(|state| state.menus.get(self.menu_selected_menu))
+            .cloned()
+        else {
+            self.menu_status = "create a custom menu first (press N)".to_owned();
+            return;
+        };
+        if self.menu_catalog.is_none() {
+            self.menu_status = "catalog is still scanning; wait for it to finish".to_owned();
+            return;
+        }
+        let in_menu = menu
+            .items
+            .iter()
+            .any(|item| item.key.eq_ignore_ascii_case(&entry.key));
+        let outcome = {
+            let Some(catalog) = self.menu_catalog.as_ref() else {
+                return;
+            };
+            (|| -> Result<String, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                if in_menu {
+                    studio_menu::remove_item_from_menu(&store, &menu.id, &entry.key)
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    studio_menu::add_item_to_menu(&store, &menu.id, &entry)
+                        .map_err(|error| error.to_string())?;
+                }
+                let report = studio_menu::rebuild_menu_plugin_with_catalog(
+                    &store,
+                    Some(&profile),
+                    false,
+                    catalog,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(format!(
+                    "{} '{}' {} menu '{}' ({} active item(s)){}",
+                    if in_menu { "removed" } else { "added" },
+                    entry.name,
+                    if in_menu { "from" } else { "to" },
+                    menu.name,
+                    report.active_items,
+                    if report.pruned_orphans.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; pruned {} orphan item(s)", report.pruned_orphans.len())
+                    }
+                ))
+            })()
+        };
+        self.reload_menu_state();
+        match outcome {
+            Ok(message) => {
+                self.menu_status = message;
+                self.ensure_menu_preview();
+            }
+            Err(error) => self.menu_status = format!("menu update failed: {error}"),
+        }
+    }
+
+    fn menu_remove_item_by_key(&mut self, menu_id: &str, item_key: &str, item_name: &str) {
+        let Some(profile) = self.menu_profile_name() else {
+            return;
+        };
+        let outcome = {
+            let Some(catalog) = self.menu_catalog.as_ref() else {
+                self.menu_status = "catalog is still scanning; wait for it to finish".to_owned();
+                return;
+            };
+            (|| -> Result<String, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                studio_menu::remove_item_from_menu(&store, menu_id, item_key)
+                    .map_err(|error| error.to_string())?;
+                let report = studio_menu::rebuild_menu_plugin_with_catalog(
+                    &store,
+                    Some(&profile),
+                    false,
+                    catalog,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(format!(
+                    "removed '{}' from custom menu ({} active item(s))",
+                    item_name, report.active_items
+                ))
+            })()
+        };
+        self.reload_menu_state();
+        self.menu_status = match outcome {
+            Ok(message) => message,
+            Err(error) => format!("remove item failed: {error}"),
+        };
+    }
+
+    fn menu_create_from_prompt(&mut self, name: &str) {
+        let Some(profile) = self.menu_profile_name() else {
+            self.menu_status =
+                "MenuMaker needs a Fallout 4 profile (create one in Mods first)".to_owned();
+            return;
+        };
+        let outcome = (|| -> Result<(String, studio_menu::MenuBuildReport), String> {
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let mut state = menus::load_state(&store).map_err(|error| error.to_string())?;
+            let created =
+                menus::create_menu(&store, &mut state, name).map_err(|error| error.to_string())?;
+            let report = if let Some(catalog) = self.menu_catalog.as_ref() {
+                studio_menu::rebuild_menu_plugin_with_catalog(&store, Some(&profile), true, catalog)
+                    .map_err(|error| error.to_string())?
+            } else {
+                studio_menu::rebuild_menu_plugin(&store, Some(&profile), true)
+                    .map_err(|error| error.to_string())?
+            };
+            Ok((created.name, report))
+        })();
+        self.reload_menu_state();
+        match outcome {
+            Ok((created_name, report)) => {
+                self.menu_selected_menu = self
+                    .menu_state
+                    .as_ref()
+                    .and_then(|state| state.menu_index_by_ref(&created_name))
+                    .unwrap_or(self.menu_selected_menu);
+                self.menu_selected_items_scroll = 0;
+                self.menu_status = format!(
+                    "created custom menu '{}' and rebuilt {} ({} master(s)); deploy + plugins sync to see it in game{}",
+                    created_name,
+                    report.plugin_name,
+                    report.masters.len(),
+                    if report.warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {} warning(s)", report.warnings.len())
+                    }
+                );
+                if self.menu_catalog.is_none() && !self.menu_catalog_busy {
+                    self.refresh_menu_catalog();
+                }
+            }
+            Err(error) => self.menu_status = format!("create menu failed: {error}"),
+        }
+    }
+
+    fn confirm_menu_delete(&mut self) {
+        let Some(menu_id) = self.menu_confirm_delete.take() else {
+            return;
+        };
+        let Some(profile) = self.menu_profile_name() else {
+            self.menu_status = "create/select a Fallout 4 profile first".to_owned();
+            return;
+        };
+        let outcome = (|| -> Result<String, String> {
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let removed =
+                studio_menu::delete_menu(&store, &menu_id).map_err(|error| error.to_string())?;
+            let mut state = menus::load_state(&store).map_err(|error| error.to_string())?;
+            let mut note = String::new();
+            if state.menus.is_empty()
+                && studio_menu::remove_generated_mod_if_unused(&store, &mut state)
+                    .map_err(|error| error.to_string())?
+            {
+                note = "; removed unused generated MenuMaker mod".to_owned();
+            }
+            if note.is_empty() {
+                let report = if let Some(catalog) = self.menu_catalog.as_ref() {
+                    studio_menu::rebuild_menu_plugin_with_catalog(
+                        &store,
+                        Some(&profile),
+                        false,
+                        catalog,
+                    )
+                    .map_err(|error| error.to_string())?
+                } else {
+                    studio_menu::rebuild_menu_plugin(&store, Some(&profile), false)
+                        .map_err(|error| error.to_string())?
+                };
+                note = format!(
+                    "; {} active item(s) remain in generated plugin",
+                    report.active_items
+                );
+            }
+            Ok(format!("deleted custom menu '{}'{}", removed.name, note))
+        })();
+        self.reload_menu_state();
+        self.menu_status = match outcome {
+            Ok(message) => message,
+            Err(error) => format!("delete menu failed: {error}"),
+        };
+    }
+
+    fn open_new_menu_prompt(&mut self) {
+        if self.menu_profile_name().is_none() {
+            self.menu_status =
+                "MenuMaker needs a Fallout 4 profile (create one in Mods first)".to_owned();
+            return;
+        }
+        self.menu_search_active = false;
+        self.prompt = Some(Prompt {
+            title: "New custom workshop menu".to_owned(),
+            hint: "Menu title shown in the Fallout 4 workshop build menu (e.g. My Furniture)"
+                .to_owned(),
+            value: String::new(),
+            action: PromptAction::NewMenuName,
+            secret: false,
+        });
+    }
+
+    fn move_menu_selection(&mut self, delta: i32) {
+        let Some(catalog) = self.menu_catalog.as_ref() else {
+            return;
+        };
+        let len = self.menu_filtered.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.menu_selected as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        if next != self.menu_selected {
+            self.menu_selected = next;
+            if let Some(state) = self.state.as_ref() {
+                let layout = menu_workspace_layout(state.width, state.height);
+                let visible = layout.catalog.4.max(1);
+                if self.menu_selected < self.menu_scroll {
+                    self.menu_scroll = self.menu_selected;
+                } else if self.menu_selected >= self.menu_scroll + visible {
+                    self.menu_scroll = self.menu_selected + 1 - visible;
+                }
+            }
+            let message = catalog
+                .items
+                .get(*self.menu_filtered.get(next).unwrap_or(&0))
+                .map(|item| {
+                    format!(
+                        "{}  [{}]  source: {} ({})",
+                        item.name, item.key, item.source_mod_name, item.source_plugin
+                    )
+                })
+                .unwrap_or_default();
+            self.ensure_menu_preview();
+            if !self.menu_status.starts_with("preview failed") {
+                self.menu_status = message;
+            }
+        }
+    }
+
+    fn cycle_selected_menu(&mut self, direction: i32) {
+        let Some(state) = self.menu_state.as_ref() else {
+            return;
+        };
+        let count = state.menus.len();
+        if count == 0 {
+            return;
+        }
+        self.menu_selected_menu =
+            ((self.menu_selected_menu as i32 + direction).rem_euclid(count as i32)) as usize;
+        self.menu_selected_items_scroll = 0;
+        self.menu_status = format!(
+            "selected custom menu '{}' ({} item(s))",
+            state.menus[self.menu_selected_menu].name,
+            state.menus[self.menu_selected_menu].items.len()
+        );
+    }
+
+    fn handle_menu_click(&mut self, x: f32, y: f32, state: &WindowState) {
+        if self.menu_confirm_delete.is_some() {
+            return;
+        }
+        let layout = menu_workspace_layout(state.width, state.height);
+        if hit_rect(x, y, layout.search) {
+            self.menu_search_active = true;
+            self.menu_status = "search workshop items (type; Enter/Esc leaves field)".to_owned();
+            return;
+        }
+        if hit_rect(x, y, layout.new_button) {
+            self.open_new_menu_prompt();
+            return;
+        }
+        if hit_rect(
+            x,
+            y,
+            (
+                layout.menu_list.0,
+                layout.menu_list.1,
+                layout.menu_list.2,
+                layout.menu_list.3,
+            ),
+        ) {
+            let row = ((y - layout.menu_list.1) / MENU_MENU_ROW_H).floor() as usize;
+            if let Some(menu) = self
+                .menu_state
+                .as_ref()
+                .and_then(|state| state.menus.get(row))
+                .cloned()
+            {
+                self.menu_selected_menu = row;
+                self.menu_selected_items_scroll = 0;
+                self.menu_status = format!(
+                    "selected custom menu '{}' ({} item(s))",
+                    menu.name,
+                    menu.items.len()
+                );
+            }
+            return;
+        }
+        if hit_rect(
+            x,
+            y,
+            (
+                layout.selected_list.0,
+                layout.selected_list.1,
+                layout.selected_list.2,
+                layout.selected_list.3,
+            ),
+        ) {
+            let row = ((y - layout.selected_list.1) / 26.0).floor() as usize;
+            let visible = layout.selected_list.4;
+            let start = self.menu_selected_items_scroll;
+            let Some(menu) = self
+                .menu_state
+                .as_ref()
+                .and_then(|state| state.menus.get(self.menu_selected_menu))
+                .cloned()
+            else {
+                return;
+            };
+            let max_scroll = menu.items.len().saturating_sub(visible);
+            let start = start.min(max_scroll);
+            let position = start + row;
+            let Some(item) = menu.items.get(position).cloned() else {
+                return;
+            };
+            if x >= layout.selected_list.0 + layout.selected_list.2 - 30.0 {
+                self.menu_remove_item_by_key(&menu.id, &item.key, &item.name);
+            } else if let Some(catalog) = self.menu_catalog.as_ref()
+                && let Some(filtered_pos) = self.menu_filtered.iter().position(|index| {
+                    catalog
+                        .items
+                        .get(*index)
+                        .is_some_and(|entry| entry.key.eq_ignore_ascii_case(&item.key))
+                })
+            {
+                self.menu_selected = filtered_pos;
+                if let Some(state_ref) = self.state.as_ref() {
+                    let catalog_layout = menu_workspace_layout(state_ref.width, state_ref.height);
+                    let visible_rows = catalog_layout.catalog.4.max(1);
+                    if self.menu_selected < self.menu_scroll {
+                        self.menu_scroll = self.menu_selected;
+                    } else if self.menu_selected >= self.menu_scroll + visible_rows {
+                        self.menu_scroll = self.menu_selected + 1 - visible_rows;
+                    }
+                }
+                self.ensure_menu_preview();
+            } else {
+                self.menu_status = format!(
+                    "'{}' is not active in this profile (re-enable its source mod and F5)",
+                    item.name
+                );
+            }
+            return;
+        }
+        if hit_rect(
+            x,
+            y,
+            (
+                layout.catalog.0,
+                layout.catalog.1,
+                layout.catalog.2,
+                layout.catalog.3,
+            ),
+        ) {
+            let row = ((y - layout.catalog.1) / MENU_CATALOG_ROW_H).floor() as usize;
+            let position = self.menu_scroll + row;
+            if let Some(&catalog_index) = self.menu_filtered.get(position) {
+                self.menu_selected = position;
+                if x >= layout.catalog.0 + layout.catalog.2 - 116.0 {
+                    self.menu_toggle_selected_item();
+                } else {
+                    let label = self
+                        .menu_catalog
+                        .as_ref()
+                        .and_then(|catalog| catalog.items.get(catalog_index))
+                        .map(|item| {
+                            format!(
+                                "{}  [{}]  source: {} ({})",
+                                item.name, item.key, item.source_mod_name, item.source_plugin
+                            )
+                        })
+                        .unwrap_or_default();
+                    if !self.menu_status.starts_with("preview failed") {
+                        self.menu_status = label;
+                    }
+                    self.ensure_menu_preview();
+                }
+            }
+        }
+    }
+
+    fn scroll_menu_workspace(&mut self, dy: f32, x: f32, state: &WindowState) {
+        let layout = menu_workspace_layout(state.width, state.height);
+        if x >= layout.sidebar.0 && x <= layout.sidebar.0 + layout.sidebar.2 {
+            let visible = layout.selected_list.4;
+            let len = self
+                .menu_state
+                .as_ref()
+                .and_then(|state| state.menus.get(self.menu_selected_menu))
+                .map(|menu| menu.items.len())
+                .unwrap_or(0);
+            let max_scroll = len.saturating_sub(visible);
+            if dy < 0.0 {
+                self.menu_selected_items_scroll =
+                    (self.menu_selected_items_scroll + 2).min(max_scroll);
+            } else if dy > 0.0 {
+                self.menu_selected_items_scroll = self.menu_selected_items_scroll.saturating_sub(2);
+            }
+            return;
+        }
+        let visible = layout.catalog.4;
+        let max_scroll = self.menu_filtered.len().saturating_sub(visible);
+        if dy < 0.0 {
+            self.menu_scroll = (self.menu_scroll + 2).min(max_scroll);
+        } else if dy > 0.0 {
+            self.menu_scroll = self.menu_scroll.saturating_sub(2);
+        }
+    }
+
+    fn handle_menu_key(&mut self, key: &Key, state_height: f32) {
+        if self.menu_confirm_delete.is_some() {
+            if matches!(key, Key::Named(NamedKey::Escape)) || key_is(key, "n") {
+                self.menu_confirm_delete = None;
+                self.menu_status = "delete cancelled".to_owned();
+            } else if matches!(key, Key::Named(NamedKey::Enter)) || key_is(key, "y") {
+                self.confirm_menu_delete();
+            }
+            return;
+        }
+        if self.menu_search_active {
+            match key {
+                Key::Named(NamedKey::Escape) => {
+                    self.menu_search_active = false;
+                    self.menu_status = "search field closed".to_owned();
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.menu_search_active = false;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.menu_filter.pop();
+                    self.refresh_menu_filter();
+                }
+                Key::Named(NamedKey::ArrowUp) => self.move_menu_selection(-1),
+                Key::Named(NamedKey::ArrowDown) => self.move_menu_selection(1),
+                Key::Named(NamedKey::PageUp) => self.move_menu_selection(-8),
+                Key::Named(NamedKey::PageDown) => self.move_menu_selection(8),
+                Key::Character(_) if self.modifiers.control_key() && key_is(key, "v") => {
+                    if let Ok(text) = read_clipboard_text() {
+                        self.menu_filter.push_str(text.trim());
+                        self.refresh_menu_filter();
+                    }
+                }
+                Key::Character(text)
+                    if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                {
+                    self.menu_filter.push_str(text);
+                    self.refresh_menu_filter();
+                }
+                Key::Named(NamedKey::Space) => {
+                    self.menu_filter.push(' ');
+                    self.refresh_menu_filter();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.modifiers.control_key() {
+            let lower = match key {
+                Key::Character(text) => text.to_ascii_lowercase(),
+                _ => String::new(),
+            };
+            match lower.as_str() {
+                "f" => {
+                    self.menu_search_active = true;
+                    self.menu_status =
+                        "search workshop items (type; Enter/Esc leaves field)".to_owned();
+                }
+                "q" => self.request_quit(),
+                "1" => {
+                    self.workspace = Workspace::Mods;
+                    if !self.mods_loaded {
+                        self.refresh_mods();
+                    }
+                }
+                "2" if self.studio_tools_available() => self.workspace = Workspace::Studio,
+                "4" if self.studio_tools_available() => {
+                    self.workspace = Workspace::Records;
+                    if !self.records_busy && self.records_index.is_none() {
+                        self.start_records_index();
+                    }
+                }
+                "r" => {
+                    self.reload_menu_state();
+                    self.refresh_menu_catalog();
+                }
+                _ => {}
+            }
+            return;
+        }
+        let visible = menu_workspace_layout(
+            self.state
+                .as_ref()
+                .map(|state| state.width)
+                .unwrap_or(1024.0),
+            state_height,
+        )
+        .catalog
+        .4
+        .max(1);
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                if !self.menu_filter.is_empty() {
+                    self.menu_filter.clear();
+                    self.menu_scroll = 0;
+                    self.refresh_menu_filter();
+                    self.menu_status = "search cleared".to_owned();
+                } else {
+                    self.workspace = Workspace::Mods;
+                    if !self.mods_loaded {
+                        self.refresh_mods();
+                    }
+                }
+            }
+            Key::Named(NamedKey::F5) => {
+                self.reload_menu_state();
+                self.refresh_menu_catalog();
+            }
+            Key::Named(NamedKey::ArrowUp) => self.move_menu_selection(-1),
+            Key::Named(NamedKey::ArrowDown) => self.move_menu_selection(1),
+            Key::Named(NamedKey::PageUp) => self.move_menu_selection(-(visible as i32)),
+            Key::Named(NamedKey::PageDown) => self.move_menu_selection(visible as i32),
+            Key::Named(NamedKey::Home) => {
+                self.menu_scroll = 0;
+                self.move_menu_selection(-(self.menu_selected as i32));
+            }
+            Key::Named(NamedKey::End) => {
+                let target = self.menu_filtered.len().saturating_sub(1) as i32;
+                self.move_menu_selection(target - self.menu_selected as i32);
+            }
+            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                self.menu_toggle_selected_item();
+            }
+            Key::Character(text) if text == " " => self.menu_toggle_selected_item(),
+            Key::Character(text) if text.eq_ignore_ascii_case("n") => self.open_new_menu_prompt(),
+            Key::Character(text) if text.eq_ignore_ascii_case("d") => {
+                if let Some(menu) = self
+                    .menu_state
+                    .as_ref()
+                    .and_then(|state| state.menus.get(self.menu_selected_menu))
+                    .cloned()
+                {
+                    self.menu_status = format!(
+                        "Delete custom menu '{}' ({} item(s))? Items and generated menu will be removed.",
+                        menu.name,
+                        menu.items.len()
+                    );
+                    self.menu_confirm_delete = Some(menu.id);
+                } else {
+                    self.menu_status = "no custom menu selected; press N to create one".to_owned();
+                }
+            }
+            Key::Character(text) if text == "[" => self.cycle_selected_menu(-1),
+            Key::Character(text) if text == "]" => self.cycle_selected_menu(1),
+            Key::Character(text) if text == "/" => {
+                self.menu_search_active = true;
+                self.menu_status =
+                    "search workshop items (type; Enter/Esc leaves field)".to_owned();
+            }
+            _ => {}
+        }
+    }
+
+    fn build_menu_workspace_ui(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            state.height,
+            [0.05, 0.06, 0.08],
+            screen,
+        );
+        self.draw_topbar(ui, state, screen, "F5: refresh · N: new menu", "");
+        ui.text(
+            "Workshop Menus",
+            WORKSPACE_TITLE_X,
+            6.0,
+            1.15,
+            [0.90, 0.94, 0.98],
+            screen,
+        );
+        ui.font_scale = 1.42;
+        let layout = menu_workspace_layout(state.width, state.height);
+        let (sx, sy, sw, sh) = layout.sidebar;
+        ui.rect(sx, sy, sw, sh, [0.065, 0.075, 0.10], screen);
+        ui.rect(sx + sw - 2.0, sy, 2.0, sh, [0.20, 0.24, 0.30], screen);
+        ui.text(
+            "CUSTOM MENUS",
+            sx + 10.0,
+            sy + 8.0,
+            1.0,
+            [0.80, 0.88, 0.95],
+            screen,
+        );
+        let (nx, ny, nw, nh) = layout.new_button;
+        let new_hovered = (self.cursor.x as f32) >= nx
+            && (self.cursor.x as f32) <= nx + nw
+            && (self.cursor.y as f32) >= ny
+            && (self.cursor.y as f32) <= ny + nh;
+        ui.rect(
+            nx,
+            ny,
+            nw,
+            nh,
+            if new_hovered {
+                [0.16, 0.34, 0.28]
+            } else {
+                [0.13, 0.25, 0.21]
+            },
+            screen,
+        );
+        let new_label = ui.fit_text("+ New menu...  (N)", nw - 12.0, 0.95);
+        ui.text(
+            &new_label,
+            nx + 7.0,
+            ny + 4.0,
+            0.95,
+            [0.82, 0.97, 0.88],
+            screen,
+        );
+
+        let menus = self
+            .menu_state
+            .as_ref()
+            .map(|state| state.menus.as_slice())
+            .unwrap_or(&[]);
+        let (mx, my, mw, _mh, mrows) = layout.menu_list;
+        if menus.is_empty() {
+            let empty = ui.fit_text("No custom menus yet. Press N to create one.", mw, 0.86);
+            ui.text(&empty, mx, my + 4.0, 0.86, [0.58, 0.66, 0.74], screen);
+        } else {
+            for row in 0..mrows {
+                let Some(menu) = menus.get(row) else {
+                    break;
+                };
+                let row_y = my + row as f32 * MENU_MENU_ROW_H;
+                let selected = row == self.menu_selected_menu;
+                let hovered = (self.cursor.x as f32) >= mx
+                    && (self.cursor.x as f32) <= mx + mw
+                    && (self.cursor.y as f32) >= row_y
+                    && (self.cursor.y as f32) < row_y + MENU_MENU_ROW_H;
+                if selected || hovered {
+                    ui.rect(
+                        mx,
+                        row_y,
+                        mw,
+                        MENU_MENU_ROW_H - 1.0,
+                        if selected {
+                            [0.18, 0.26, 0.35]
+                        } else {
+                            [0.11, 0.14, 0.19]
+                        },
+                        screen,
+                    );
+                }
+                if selected {
+                    ui.rect(
+                        mx,
+                        row_y,
+                        3.0,
+                        MENU_MENU_ROW_H - 1.0,
+                        [0.55, 0.80, 0.95],
+                        screen,
+                    );
+                }
+                let count = format!("({})", menu.items.len());
+                let name_width = (mw - 44.0).max(30.0);
+                let name = ui.fit_text(&menu.name, name_width, 0.95);
+                ui.text(
+                    &name,
+                    mx + 8.0,
+                    row_y + 4.0,
+                    0.95,
+                    if selected {
+                        [1.0, 0.94, 0.74]
+                    } else {
+                        [0.88, 0.92, 0.96]
+                    },
+                    screen,
+                );
+                ui.text(
+                    &count,
+                    mx + mw - 32.0,
+                    row_y + 5.0,
+                    0.82,
+                    [0.62, 0.72, 0.82],
+                    screen,
+                );
+            }
+        }
+
+        let selected_menu = self
+            .menu_state
+            .as_ref()
+            .and_then(|state| state.menus.get(self.menu_selected_menu));
+        let (lx, ly, lw, _lh, lrows) = layout.selected_list;
+        let header_y = ly - 23.0;
+        if let Some(menu) = selected_menu {
+            let header = ui.fit_text(
+                &format!("ITEMS IN '{}'  ({})", menu.name, menu.items.len()),
+                sw - 16.0,
+                0.88,
+            );
+            ui.text(
+                &header,
+                sx + 10.0,
+                header_y,
+                0.88,
+                [0.80, 0.88, 0.95],
+                screen,
+            );
+            ui.rect(
+                sx + 8.0,
+                ly - 5.0,
+                sw - 16.0,
+                1.0,
+                [0.20, 0.24, 0.30],
+                screen,
+            );
+            if menu.items.is_empty() {
+                let hint = ui.fit_text(
+                    "Select a workshop item and press Space/Enter to add it.",
+                    lw,
+                    0.82,
+                );
+                ui.text(&hint, lx, ly + 3.0, 0.82, [0.56, 0.64, 0.72], screen);
+            } else {
+                let max_scroll = menu.items.len().saturating_sub(lrows);
+                let start = self.menu_selected_items_scroll.min(max_scroll);
+                for row in 0..lrows {
+                    let Some(item) = menu.items.get(start + row) else {
+                        break;
+                    };
+                    let row_y = ly + row as f32 * 26.0;
+                    let hovered = (self.cursor.x as f32) >= lx
+                        && (self.cursor.x as f32) <= lx + lw
+                        && (self.cursor.y as f32) >= row_y
+                        && (self.cursor.y as f32) < row_y + 25.0;
+                    if hovered {
+                        ui.rect(lx, row_y, lw, 25.0, [0.12, 0.16, 0.21], screen);
+                    }
+                    let remove_rect = (lx + lw - 28.0, row_y + 2.0, 26.0, 21.0);
+                    let remove_hover = (self.cursor.x as f32) >= remove_rect.0
+                        && (self.cursor.x as f32) <= remove_rect.0 + remove_rect.2
+                        && (self.cursor.y as f32) >= remove_rect.1
+                        && (self.cursor.y as f32) <= remove_rect.1 + remove_rect.3;
+                    ui.rect(
+                        remove_rect.0,
+                        remove_rect.1,
+                        remove_rect.2,
+                        remove_rect.3,
+                        if remove_hover {
+                            [0.40, 0.16, 0.16]
+                        } else {
+                            [0.20, 0.11, 0.12]
+                        },
+                        screen,
+                    );
+                    ui.text(
+                        "x",
+                        remove_rect.0 + 8.0,
+                        remove_rect.1 + 2.0,
+                        0.85,
+                        [1.0, 0.78, 0.74],
+                        screen,
+                    );
+                    let name = ui.fit_text(&item.name, (lw - 42.0).max(40.0), 0.86);
+                    ui.text(
+                        &name,
+                        lx + 4.0,
+                        row_y + 4.0,
+                        0.86,
+                        [0.88, 0.92, 0.96],
+                        screen,
+                    );
+                }
+            }
+        } else {
+            ui.text(
+                "Create a menu with N, then add items from the catalog.",
+                sx + 10.0,
+                header_y,
+                0.82,
+                [0.58, 0.66, 0.74],
+                screen,
+            );
+        }
+
+        // Catalog search + list
+        let (fx, fy, fw, fh) = layout.search;
+        ui.rect(fx, fy, fw, fh, [0.045, 0.055, 0.075], screen);
+        ui.rect(
+            fx,
+            fy,
+            fw,
+            1.0,
+            if self.menu_search_active {
+                [0.55, 0.80, 0.95]
+            } else {
+                [0.22, 0.27, 0.34]
+            },
+            screen,
+        );
+        let placeholder = "Search workshop items  (Ctrl+F or /)";
+        if self.menu_filter.is_empty() {
+            let shown = ui.fit_text(placeholder, fw - 16.0, 0.86);
+            if !self.menu_search_active {
+                ui.text(&shown, fx + 8.0, fy + 4.0, 0.86, [0.48, 0.56, 0.64], screen);
+            } else {
+                ui.text("_", fx + 8.0, fy + 4.0, 0.86, [1.0, 0.94, 0.78], screen);
+            }
+        } else {
+            let mut text = ui.fit_text(&self.menu_filter, fw - 22.0, 0.86);
+            if self.menu_search_active {
+                text.push('_');
+            }
+            ui.text(&text, fx + 8.0, fy + 4.0, 0.86, [1.0, 0.94, 0.78], screen);
+        }
+
+        let (cx, cy, cw, ch, crows) = layout.catalog;
+        ui.rect(cx, cy - 3.0, cw, ch + 6.0, [0.060, 0.070, 0.092], screen);
+        ui.rect(cx, cy - 3.0, cw, 1.0, [0.20, 0.24, 0.30], screen);
+        if self.menu_catalog_busy {
+            let msg = ui.fit_text("Scanning workshop items (COBJ/FLST) ...", cw - 20.0, 0.95);
+            ui.text(&msg, cx + 10.0, cy + 8.0, 0.95, [0.72, 0.82, 0.92], screen);
+        } else if let Some(catalog) = self.menu_catalog.as_ref() {
+            if self.menu_filtered.is_empty() {
+                let msg = ui.fit_text("No workshop menu items match this search.", cw - 20.0, 0.92);
+                ui.text(&msg, cx + 10.0, cy + 8.0, 0.92, [0.68, 0.76, 0.84], screen);
+            } else {
+                let max_scroll = self.menu_filtered.len().saturating_sub(crows);
+                let start = self.menu_scroll.min(max_scroll);
+                for row in 0..crows {
+                    let position = start + row;
+                    let Some(&catalog_index) = self.menu_filtered.get(position) else {
+                        break;
+                    };
+                    let Some(item) = catalog.items.get(catalog_index) else {
+                        continue;
+                    };
+                    let row_y = cy + row as f32 * MENU_CATALOG_ROW_H;
+                    let selected = position == self.menu_selected;
+                    let hovered = (self.cursor.x as f32) >= cx
+                        && (self.cursor.x as f32) <= cx + cw
+                        && (self.cursor.y as f32) >= row_y
+                        && (self.cursor.y as f32) < row_y + MENU_CATALOG_ROW_H - 1.0;
+                    if selected || hovered {
+                        ui.rect(
+                            cx + 2.0,
+                            row_y,
+                            cw - 4.0,
+                            MENU_CATALOG_ROW_H - 2.0,
+                            if selected {
+                                [0.17, 0.24, 0.33]
+                            } else {
+                                [0.095, 0.115, 0.145]
+                            },
+                            screen,
+                        );
+                    }
+                    if selected {
+                        ui.rect(
+                            cx + 2.0,
+                            row_y,
+                            3.0,
+                            MENU_CATALOG_ROW_H - 2.0,
+                            [0.55, 0.80, 0.95],
+                            screen,
+                        );
+                    }
+                    let in_menu = selected_menu.is_some_and(|menu| {
+                        menu.items
+                            .iter()
+                            .any(|entry| entry.key.eq_ignore_ascii_case(&item.key))
+                    });
+                    let btn_w = 104.0;
+                    let btn_x = cx + cw - btn_w - 6.0;
+                    let btn_y = row_y + 8.0;
+                    let btn_hover = (self.cursor.x as f32) >= btn_x
+                        && (self.cursor.x as f32) <= btn_x + btn_w
+                        && (self.cursor.y as f32) >= btn_y
+                        && (self.cursor.y as f32) <= btn_y + 28.0;
+                    ui.rect(
+                        btn_x,
+                        btn_y,
+                        btn_w,
+                        28.0,
+                        if in_menu {
+                            if btn_hover {
+                                [0.34, 0.18, 0.20]
+                            } else {
+                                [0.24, 0.14, 0.16]
+                            }
+                        } else if btn_hover {
+                            [0.18, 0.36, 0.30]
+                        } else {
+                            [0.14, 0.26, 0.22]
+                        },
+                        screen,
+                    );
+                    let btn_label = if in_menu { "- Remove" } else { "+ Add" };
+                    let btn_short = ui.fit_text(btn_label, btn_w - 12.0, 0.86);
+                    ui.text(
+                        &btn_short,
+                        btn_x + 7.0,
+                        btn_y + 5.0,
+                        0.86,
+                        if in_menu {
+                            [1.0, 0.80, 0.76]
+                        } else {
+                            [0.80, 0.97, 0.86]
+                        },
+                        screen,
+                    );
+                    let name_width = (cw - btn_w - 34.0).max(60.0);
+                    let name = ui.fit_text(&item.name, name_width, 0.98);
+                    ui.text(
+                        &name,
+                        cx + 10.0,
+                        row_y + 4.0,
+                        0.98,
+                        if selected {
+                            [1.0, 0.94, 0.76]
+                        } else {
+                            [0.90, 0.94, 0.97]
+                        },
+                        screen,
+                    );
+                    let workbench = item
+                        .workbench_name
+                        .as_deref()
+                        .or(item.workbench_editor_id.as_deref())
+                        .unwrap_or("?");
+                    let existing = item
+                        .existing_menus
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("(custom/no menu)");
+                    let sub = format!(
+                        "{} · {} · {} · {}",
+                        item.source_mod_name, item.source_plugin, workbench, existing
+                    );
+                    let sub = ui.fit_text(&sub, name_width, 0.76);
+                    ui.text(
+                        &sub,
+                        cx + 10.0,
+                        row_y + 23.0,
+                        0.76,
+                        [0.60, 0.69, 0.78],
+                        screen,
+                    );
+                }
+            }
+        } else {
+            let msg = if self.menu_profile_name().is_some() {
+                "Catalog not loaded; press F5 to scan."
+            } else {
+                "No Fallout 4 profile selected (create one in Mods)."
+            };
+            let shown = ui.fit_text(msg, cw - 20.0, 0.92);
+            ui.text(
+                &shown,
+                cx + 10.0,
+                cy + 8.0,
+                0.92,
+                [0.74, 0.80, 0.86],
+                screen,
+            );
+        }
+
+        // Preview pane
+        let (px, py, pw, ph) = layout.preview;
+        ui.rect(px, py, pw, ph, [0.065, 0.075, 0.10], screen);
+        ui.rect(px, py, 2.0, ph, [0.20, 0.24, 0.30], screen);
+        let inner_x = px + 10.0;
+        let inner_w = (pw - 20.0).max(80.0);
+        if let Some(item) = self.menu_selected_entry() {
+            let title = ui.fit_text(&item.name, inner_w, 1.05);
+            ui.text(&title, inner_x, py + 8.0, 1.05, [1.0, 0.95, 0.80], screen);
+            let key_line = ui.fit_text(
+                &format!("{}  ·  COBJ {:08X}", item.key, item.source_form_id),
+                inner_w,
+                0.80,
+            );
+            ui.text(
+                &key_line,
+                inner_x,
+                py + 28.0,
+                0.80,
+                [0.62, 0.72, 0.82],
+                screen,
+            );
+            let img_x = inner_x;
+            let img_y = py + 50.0;
+            let img_w = inner_w;
+            let img_h = (img_w * 0.75).max(110.0).min((ph * 0.44).max(110.0));
+            ui.rect(
+                img_x - 1.0,
+                img_y - 1.0,
+                img_w + 2.0,
+                img_h + 2.0,
+                [0.18, 0.22, 0.28],
+                screen,
+            );
+            if let Some((tw, th, _)) = self.menu_preview_rgba.as_ref()
+                && *tw == 320
+                && *th == 240
+            {
+                ui.preview_image(img_x, img_y, img_w, img_h, screen);
+            } else {
+                ui.rect(img_x, img_y, img_w, img_h, [0.035, 0.045, 0.060], screen);
+                let (label, color) = if self.menu_preview_pending.is_some() {
+                    ("Loading 3D preview...", [0.68, 0.78, 0.88])
+                } else if item.model_path.is_some() {
+                    ("No preview available for this model.", [0.66, 0.72, 0.78])
+                } else {
+                    ("No model path for this created object.", [0.66, 0.72, 0.78])
+                };
+                let shown = ui.fit_text(label, img_w - 16.0, 0.88);
+                ui.text(
+                    &shown,
+                    img_x + 8.0,
+                    img_y + img_h * 0.45,
+                    0.88,
+                    color,
+                    screen,
+                );
+            }
+            let mut info_y = img_y + img_h + 10.0;
+            let info_line = |ui: &mut UiBuilder, label: &str, value: &str, info_y: &mut f32| {
+                if *info_y + 15.0 > py + ph - 4.0 {
+                    return;
+                }
+                let line = ui.fit_text(&format!("{label}: {value}"), inner_w, 0.84);
+                ui.text(&line, inner_x, *info_y, 0.84, [0.80, 0.86, 0.92], screen);
+                *info_y += 16.0;
+            };
+            info_line(
+                ui,
+                "Source",
+                &format!("{} ({})", item.source_mod_name, item.source_plugin),
+                &mut info_y,
+            );
+            info_line(
+                ui,
+                "Workbench",
+                item.workbench_name
+                    .as_deref()
+                    .or(item.workbench_editor_id.as_deref())
+                    .unwrap_or("?"),
+                &mut info_y,
+            );
+            let existing = if item.existing_menus.is_empty() {
+                "(none / custom only)".to_owned()
+            } else {
+                item.existing_menus.join(" | ")
+            };
+            info_line(ui, "Existing menu", &existing, &mut info_y);
+            if let Some(model) = &item.model_path {
+                info_line(ui, "Model", model, &mut info_y);
+            }
+            if let Some(desc) = item
+                .description
+                .as_deref()
+                .filter(|desc| !desc.trim().is_empty())
+            {
+                let wrapped = ui.wrap_text(desc, inner_w, 0.82);
+                for line in wrapped {
+                    if info_y + 15.0 > py + ph - 4.0 {
+                        break;
+                    }
+                    ui.text(&line, inner_x, info_y, 0.82, [0.72, 0.78, 0.85], screen);
+                    info_y += 16.0;
+                }
+            }
+        } else {
+            let msg = if self.menu_catalog_busy {
+                "Scanning workshop items..."
+            } else {
+                "Select an item to see its preview and details."
+            };
+            let shown = ui.fit_text(msg, inner_w, 0.92);
+            ui.text(&shown, inner_x, py + 10.0, 0.92, [0.68, 0.76, 0.84], screen);
+        }
+
+        // Status bar
+        ui.rect(
+            0.0,
+            state.height - 26.0,
+            state.width,
+            26.0,
+            [0.075, 0.085, 0.11],
+            screen,
+        );
+        ui.rect(
+            0.0,
+            state.height - 26.0,
+            state.width,
+            1.0,
+            [0.22, 0.26, 0.32],
+            screen,
+        );
+        let status_text = if self.menu_status.is_empty() {
+            "Up/Down: select  Space/Enter: add/remove  N: new menu  D: delete  [ ]: switch menu  Ctrl+F: search  F5: refresh  Esc: back"
+                .to_owned()
+        } else {
+            self.menu_status.clone()
+        };
+        let status = ui.fit_text(&status_text, state.width - 20.0, 0.84);
+        ui.text(
+            &status,
+            10.0,
+            state.height - 21.0,
+            0.84,
+            [0.84, 0.90, 0.94],
+            screen,
+        );
+
+        if let Some(menu_id) = &self.menu_confirm_delete {
+            let name = self
+                .menu_state
+                .as_ref()
+                .and_then(|state| state.menu_by_ref(menu_id))
+                .map(|menu| menu.name.clone())
+                .unwrap_or_else(|| menu_id.clone());
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
+            let width = (state.width - 100.0)
+                .clamp(360.0, 560.0)
+                .min((state.width - 12.0).max(280.0));
+            let height = 146.0;
+            let x = (state.width - width) * 0.5;
+            let y = (state.height - height) * 0.5;
+            ui.rect(x, y, width, height, [0.12, 0.14, 0.18], screen);
+            ui.rect(x, y, width, 2.0, [0.45, 0.30, 0.30], screen);
+            ui.text(
+                "Delete custom menu?",
+                x + 16.0,
+                y + 14.0,
+                1.2,
+                [1.0, 0.92, 0.82],
+                screen,
+            );
+            let detail = ui.fit_text(
+                &format!(
+                    "'{}' and all its items will be removed from MenuMaker.",
+                    name
+                ),
+                width - 32.0,
+                0.95,
+            );
+            ui.text(&detail, x + 16.0, y + 48.0, 0.95, [1.0, 0.76, 0.58], screen);
+            let hint = ui.fit_text(
+                "ENTER / Y = DELETE        ESC / N = CANCEL",
+                width - 32.0,
+                0.95,
+            );
+            ui.text(&hint, x + 16.0, y + 96.0, 0.95, [0.86, 0.92, 0.96], screen);
+        }
+    }
+
     fn build_records_workspace_ui(
         &self,
         ui: &mut UiBuilder,
         state: &WindowState,
         screen: (f32, f32),
     ) {
-        ui.rect(0.0, 0.0, state.width, state.height, [0.05, 0.06, 0.08], screen);
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            state.height,
+            [0.05, 0.06, 0.08],
+            screen,
+        );
         self.draw_topbar(ui, state, screen, "", "");
         let width = state.width;
         let height = state.height;
-        ui.text("Records & Conflicts", WORKSPACE_TITLE_X, 6.0, 1.15, [0.90, 0.94, 0.98], screen);
+        ui.text(
+            "Records & Conflicts",
+            WORKSPACE_TITLE_X,
+            6.0,
+            1.15,
+            [0.90, 0.94, 0.98],
+            screen,
+        );
         // Readability: Records text stays >= ~14 px at the 0.82 scale floor.
         ui.font_scale = 1.42;
         let progress_state = self
@@ -8588,10 +10677,35 @@ impl App {
             .lock()
             .map(|progress| progress.clone())
             .unwrap_or_default();
-        ui.rect(0.0, MENU_HEIGHT + 1.0, RECORDS_PLUGIN_W - 2.0, height - MENU_HEIGHT, [0.065, 0.075, 0.10], screen);
-        ui.rect(RECORDS_PLUGIN_W - 2.0, MENU_HEIGHT + 1.0, 2.0, height - MENU_HEIGHT, [0.20, 0.24, 0.30], screen);
-        ui.text("PLUGINS  (load order)", 12.0, 40.0, 1.05, [0.78, 0.86, 0.93], screen);
-        let subtitle = ui.fit_text("click=filter | B=all records", RECORDS_PLUGIN_W - 16.0, 0.82);
+        ui.rect(
+            0.0,
+            MENU_HEIGHT + 1.0,
+            RECORDS_PLUGIN_W - 2.0,
+            height - MENU_HEIGHT,
+            [0.065, 0.075, 0.10],
+            screen,
+        );
+        ui.rect(
+            RECORDS_PLUGIN_W - 2.0,
+            MENU_HEIGHT + 1.0,
+            2.0,
+            height - MENU_HEIGHT,
+            [0.20, 0.24, 0.30],
+            screen,
+        );
+        ui.text(
+            "PLUGINS  (load order)",
+            12.0,
+            40.0,
+            1.05,
+            [0.78, 0.86, 0.93],
+            screen,
+        );
+        let subtitle = ui.fit_text(
+            "click=filter | B=all records",
+            RECORDS_PLUGIN_W - 16.0,
+            0.82,
+        );
         ui.text(&subtitle, 12.0, 55.0, 0.82, [0.52, 0.60, 0.68], screen);
         let plugin_visible = self.records_plugin_visible(height);
         if let Some(index) = &self.records_index {
@@ -8605,7 +10719,14 @@ impl App {
                 let row_y = RECORDS_PLUGIN_TOP + row as f32 * RECORDS_PLUGIN_ROW_H;
                 let active = self.records_plugin_filter == Some(plugin.order);
                 if active {
-                    ui.rect(4.0, row_y - 1.0, RECORDS_PLUGIN_W - 10.0, RECORDS_PLUGIN_ROW_H - 1.0, [0.16, 0.25, 0.34], screen);
+                    ui.rect(
+                        4.0,
+                        row_y - 1.0,
+                        RECORDS_PLUGIN_W - 10.0,
+                        RECORDS_PLUGIN_ROW_H - 1.0,
+                        [0.16, 0.25, 0.34],
+                        screen,
+                    );
                 }
                 let marker = if plugin.base_game {
                     "base"
@@ -8655,7 +10776,18 @@ impl App {
             }
         }
         let (sx, sy, sw, sh) = records_search_rect(width);
-        ui.rect(sx, sy, sw, sh, if self.records_search_active { [0.10, 0.15, 0.21] } else { [0.065, 0.085, 0.11] }, screen);
+        ui.rect(
+            sx,
+            sy,
+            sw,
+            sh,
+            if self.records_search_active {
+                [0.10, 0.15, 0.21]
+            } else {
+                [0.065, 0.085, 0.11]
+            },
+            screen,
+        );
         if self.records_search_active {
             ui.rect(sx, sy, sw, 1.5, [0.40, 0.65, 0.88], screen);
             ui.rect(sx, sy + sh - 1.5, sw, 1.5, [0.40, 0.65, 0.88], screen);
@@ -8676,13 +10808,55 @@ impl App {
             )
         };
         let search_label = ui.fit_text(&search_label, sw - 14.0, 0.90);
-        ui.text(&search_label, sx + 7.0, sy + 5.0, 0.90, if self.records_search_active || !self.records_search.is_empty() { [1.0, 0.94, 0.78] } else { [0.48, 0.56, 0.65] }, screen);
+        ui.text(
+            &search_label,
+            sx + 7.0,
+            sy + 5.0,
+            0.90,
+            if self.records_search_active || !self.records_search.is_empty() {
+                [1.0, 0.94, 0.78]
+            } else {
+                [0.48, 0.56, 0.65]
+            },
+            screen,
+        );
         let (rx, ry, rw, rh) = records_refresh_rect(width);
-        let refresh_hover = self.cursor.x as f32 >= rx && self.cursor.x as f32 <= rx + rw && self.cursor.y as f32 >= ry && self.cursor.y as f32 <= ry + rh;
-        ui.rect(rx, ry, rw, rh, if self.records_busy { [0.12, 0.14, 0.17] } else if refresh_hover { [0.20, 0.32, 0.42] } else { [0.14, 0.20, 0.27] }, screen);
-        ui.text(if self.records_busy { "INDEXING..." } else { "REFRESH" }, rx + 10.0, ry + 6.0, 0.88, [0.86, 0.93, 0.98], screen);
+        let refresh_hover = self.cursor.x as f32 >= rx
+            && self.cursor.x as f32 <= rx + rw
+            && self.cursor.y as f32 >= ry
+            && self.cursor.y as f32 <= ry + rh;
+        ui.rect(
+            rx,
+            ry,
+            rw,
+            rh,
+            if self.records_busy {
+                [0.12, 0.14, 0.17]
+            } else if refresh_hover {
+                [0.20, 0.32, 0.42]
+            } else {
+                [0.14, 0.20, 0.27]
+            },
+            screen,
+        );
+        ui.text(
+            if self.records_busy {
+                "INDEXING..."
+            } else {
+                "REFRESH"
+            },
+            rx + 10.0,
+            ry + 6.0,
+            0.88,
+            [0.86, 0.93, 0.98],
+            screen,
+        );
         let status = if self.records_busy {
-            if progress_state.is_empty() { "Indexing plugins...".to_owned() } else { progress_state }
+            if progress_state.is_empty() {
+                "Indexing plugins...".to_owned()
+            } else {
+                progress_state
+            }
         } else if let Some(error) = &self.records_error {
             format!("Error: {error}")
         } else if let Some(browse) = &self.records_browse {
@@ -8714,18 +10888,46 @@ impl App {
                 "{} | {} conflicts shown of {} | winner = last provider{}{}",
                 self.records_status,
                 self.records_filtered.len(),
-                self.records_index.as_ref().map(|index| index.conflicts.len()).unwrap_or(0),
+                self.records_index
+                    .as_ref()
+                    .map(|index| index.conflicts.len())
+                    .unwrap_or(0),
                 base_note,
                 marked_note
             )
         };
         let status = ui.fit_text(&status, (width - RECORDS_PLUGIN_W - 24.0).max(80.0), 0.86);
-        ui.text(&status, RECORDS_PLUGIN_W + 12.0, 62.0, 0.86, [0.68, 0.78, 0.86], screen);
+        ui.text(
+            &status,
+            RECORDS_PLUGIN_W + 12.0,
+            62.0,
+            0.86,
+            [0.68, 0.78, 0.86],
+            screen,
+        );
         let Some(index) = &self.records_index else {
-            ui.text(if self.records_busy { "Indexing active plugins; this may take a few seconds..." } else { "No index loaded. Press REFRESH or F5 to index active deployed plugins." }, RECORDS_PLUGIN_W + 16.0, RECORDS_LIST_TOP, 1.05, [0.82, 0.88, 0.94], screen);
+            ui.text(
+                if self.records_busy {
+                    "Indexing active plugins; this may take a few seconds..."
+                } else {
+                    "No index loaded. Press REFRESH or F5 to index active deployed plugins."
+                },
+                RECORDS_PLUGIN_W + 16.0,
+                RECORDS_LIST_TOP,
+                1.05,
+                [0.82, 0.88, 0.94],
+                screen,
+            );
             if let Some(error) = &self.records_error {
                 let error = ui.fit_text(error, (width - RECORDS_PLUGIN_W - 32.0).max(80.0), 0.95);
-                ui.text(&error, RECORDS_PLUGIN_W + 16.0, RECORDS_LIST_TOP + 24.0, 0.95, [1.0, 0.62, 0.48], screen);
+                ui.text(
+                    &error,
+                    RECORDS_PLUGIN_W + 16.0,
+                    RECORDS_LIST_TOP + 24.0,
+                    0.95,
+                    [1.0, 0.62, 0.48],
+                    screen,
+                );
             }
             return;
         };
@@ -8739,15 +10941,40 @@ impl App {
                 list_w * 0.48,
                 1.0,
             );
-            ui.text(&list_header, list_x, RECORDS_LIST_HEADER_Y, 1.0, [0.80, 0.88, 0.95], screen);
-            let legend = ui.fit_text("all records of mod plugin; B = conflicts", list_w * 0.50, 1.0);
+            ui.text(
+                &list_header,
+                list_x,
+                RECORDS_LIST_HEADER_Y,
+                1.0,
+                [0.80, 0.88, 0.95],
+                screen,
+            );
+            let legend = ui.fit_text(
+                "all records of mod plugin; B = conflicts",
+                list_w * 0.50,
+                1.0,
+            );
             let legend_w = ui.text_width(&legend, 1.0);
-            ui.text(&legend, list_x + list_w - legend_w, RECORDS_LIST_HEADER_Y, 1.0, [0.56, 0.66, 0.74], screen);
+            ui.text(
+                &legend,
+                list_x + list_w - legend_w,
+                RECORDS_LIST_HEADER_Y,
+                1.0,
+                [0.56, 0.66, 0.74],
+                screen,
+            );
             let visible = self.records_conflict_visible(height);
             let max_scroll = self.records_browse_filtered.len().saturating_sub(visible);
             let start = self.records_scroll.min(max_scroll);
             if self.records_browse_filtered.is_empty() {
-                ui.text("No matching records.", list_x, RECORDS_LIST_TOP, 0.95, [0.68, 0.74, 0.80], screen);
+                ui.text(
+                    "No matching records.",
+                    list_x,
+                    RECORDS_LIST_TOP,
+                    0.95,
+                    [0.68, 0.74, 0.80],
+                    screen,
+                );
             }
             for row in 0..visible {
                 let position = start + row;
@@ -8760,9 +10987,20 @@ impl App {
                 let row_y = RECORDS_LIST_TOP + row as f32 * RECORDS_ROW_H;
                 let selected = position == self.records_selected;
                 if selected {
-                    ui.rect(list_x - 2.0, row_y - 1.0, list_w + 4.0, RECORDS_ROW_H - 1.0, [0.18, 0.26, 0.36], screen);
+                    ui.rect(
+                        list_x - 2.0,
+                        row_y - 1.0,
+                        list_w + 4.0,
+                        RECORDS_ROW_H - 1.0,
+                        [0.18, 0.26, 0.36],
+                        screen,
+                    );
                 }
-                let name = record.editor_id.as_deref().or(record.full_name.as_deref()).unwrap_or("");
+                let name = record
+                    .editor_id
+                    .as_deref()
+                    .or(record.full_name.as_deref())
+                    .unwrap_or("");
                 let line = format!(
                     "{} {:08X} {}  @{}{}",
                     record.signature,
@@ -8772,28 +11010,79 @@ impl App {
                     if record.compressed { " [Z]" } else { "" }
                 );
                 let line = ui.fit_text(&line, list_w - 8.0, 0.86);
-                ui.text(&line, list_x + 2.0, row_y + 3.0, 0.86, if selected { [1.0, 0.95, 0.78] } else { [0.84, 0.88, 0.93] }, screen);
+                ui.text(
+                    &line,
+                    list_x + 2.0,
+                    row_y + 3.0,
+                    0.86,
+                    if selected {
+                        [1.0, 0.95, 0.78]
+                    } else {
+                        [0.84, 0.88, 0.93]
+                    },
+                    screen,
+                );
             }
-            ui.rect(detail_x - 6.0, RECORDS_LIST_TOP - 4.0, 1.0, height - RECORDS_LIST_TOP - 20.0, [0.20, 0.24, 0.30], screen);
-            let Some(&record_index) = self.records_browse_filtered.get(self.records_selected) else {
+            ui.rect(
+                detail_x - 6.0,
+                RECORDS_LIST_TOP - 4.0,
+                1.0,
+                height - RECORDS_LIST_TOP - 20.0,
+                [0.20, 0.24, 0.30],
+                screen,
+            );
+            let Some(&record_index) = self.records_browse_filtered.get(self.records_selected)
+            else {
                 return;
             };
             let Some(summary) = browse.records.get(record_index) else {
                 return;
             };
-            let label_text = summary.editor_id.as_deref().or(summary.full_name.as_deref()).unwrap_or("(no name)");
-            let heading = format!("{} {:08X}  {}", summary.signature, summary.raw_form_id, label_text);
+            let label_text = summary
+                .editor_id
+                .as_deref()
+                .or(summary.full_name.as_deref())
+                .unwrap_or("(no name)");
+            let heading = format!(
+                "{} {:08X}  {}",
+                summary.signature, summary.raw_form_id, label_text
+            );
             let heading = ui.fit_text(&heading, (detail_w - 160.0).max(80.0), 1.02);
-            ui.text(&heading, detail_x, RECORDS_LIST_HEADER_Y, 1.02, [1.0, 0.94, 0.78], screen);
+            ui.text(
+                &heading,
+                detail_x,
+                RECORDS_LIST_HEADER_Y,
+                1.02,
+                [1.0, 0.94, 0.78],
+                screen,
+            );
             let obx = detail_x + (detail_w - 152.0).max(0.0);
             let oby = RECORDS_LIST_HEADER_Y - 2.0;
             let ob_hover = self.cursor.x as f32 >= obx
                 && self.cursor.x as f32 <= obx + 152.0
                 && self.cursor.y as f32 >= oby
                 && self.cursor.y as f32 <= oby + 20.0;
-            ui.rect(obx, oby, 152.0, 20.0, if ob_hover { [0.18, 0.38, 0.52] } else { [0.14, 0.28, 0.40] }, screen);
+            ui.rect(
+                obx,
+                oby,
+                152.0,
+                20.0,
+                if ob_hover {
+                    [0.18, 0.38, 0.52]
+                } else {
+                    [0.14, 0.28, 0.40]
+                },
+                screen,
+            );
             ui.rect(obx, oby, 3.0, 20.0, [0.48, 0.76, 0.98], screen);
-            ui.text("EDIT OVERRIDE (O)", obx + 9.0, oby + 4.5, 0.82, [1.0, 0.96, 0.82], screen);
+            ui.text(
+                "EDIT OVERRIDE (O)",
+                obx + 9.0,
+                oby + 4.5,
+                0.82,
+                [1.0, 0.96, 0.82],
+                screen,
+            );
             let mut detail_y = RECORDS_LIST_TOP;
             ui.text(
                 &format!(
@@ -8803,7 +11092,11 @@ impl App {
                     summary.offset,
                     summary.stored_size,
                     summary.flags,
-                    if summary.compressed { ", compressed" } else { "" }
+                    if summary.compressed {
+                        ", compressed"
+                    } else {
+                        ""
+                    }
                 ),
                 detail_x,
                 detail_y,
@@ -8829,7 +11122,14 @@ impl App {
                 let start_field = self.records_detail_scroll.min(detail.fields.len());
                 let max_lines = ((height - detail_y - 20.0) / 18.0).floor().max(0.0) as usize;
                 if detail.fields.is_empty() {
-                    ui.text("(no subrecords)", detail_x, detail_y, 0.88, [0.72, 0.64, 0.52], screen);
+                    ui.text(
+                        "(no subrecords)",
+                        detail_x,
+                        detail_y,
+                        0.88,
+                        [0.72, 0.64, 0.52],
+                        screen,
+                    );
                 }
                 for field in detail.fields.iter().skip(start_field).take(max_lines) {
                     let line = format!("{} [{}]  {}", field.signature, field.size, field.preview);
@@ -8844,21 +11144,53 @@ impl App {
                         (start_field + max_lines).min(detail.fields.len()),
                         detail.fields.len()
                     );
-                    ui.text(&range, detail_x, height - 20.0, 0.82, [0.58, 0.68, 0.76], screen);
+                    ui.text(
+                        &range,
+                        detail_x,
+                        height - 20.0,
+                        0.82,
+                        [0.58, 0.68, 0.76],
+                        screen,
+                    );
                 }
             }
             return;
         }
-        let list_header = ui.fit_text(&format!("CONFLICTS ({})", self.records_filtered.len()), list_w * 0.48, 1.0);
-        ui.text(&list_header, list_x, RECORDS_LIST_HEADER_Y, 1.0, [0.80, 0.88, 0.95], screen);
+        let list_header = ui.fit_text(
+            &format!("CONFLICTS ({})", self.records_filtered.len()),
+            list_w * 0.48,
+            1.0,
+        );
+        ui.text(
+            &list_header,
+            list_x,
+            RECORDS_LIST_HEADER_Y,
+            1.0,
+            [0.80, 0.88, 0.95],
+            screen,
+        );
         let legend = ui.fit_text("Space mark | P batch | last wins", list_w * 0.50, 1.0);
         let legend_w = ui.text_width(&legend, 1.0);
-        ui.text(&legend, list_x + list_w - legend_w, RECORDS_LIST_HEADER_Y, 1.0, [0.56, 0.66, 0.74], screen);
+        ui.text(
+            &legend,
+            list_x + list_w - legend_w,
+            RECORDS_LIST_HEADER_Y,
+            1.0,
+            [0.56, 0.66, 0.74],
+            screen,
+        );
         let visible = self.records_conflict_visible(height);
         let max_scroll = self.records_filtered.len().saturating_sub(visible);
         let start = self.records_scroll.min(max_scroll);
         if self.records_filtered.is_empty() {
-            ui.text("No matching conflicts.", list_x, RECORDS_LIST_TOP, 0.95, [0.68, 0.74, 0.80], screen);
+            ui.text(
+                "No matching conflicts.",
+                list_x,
+                RECORDS_LIST_TOP,
+                0.95,
+                [0.68, 0.74, 0.80],
+                screen,
+            );
         }
         for row in 0..visible {
             let position = start + row;
@@ -8871,11 +11203,24 @@ impl App {
             let row_y = RECORDS_LIST_TOP + row as f32 * RECORDS_ROW_H;
             let selected = position == self.records_selected;
             if selected {
-                ui.rect(list_x - 2.0, row_y - 1.0, list_w + 4.0, RECORDS_ROW_H - 1.0, [0.18, 0.26, 0.36], screen);
+                ui.rect(
+                    list_x - 2.0,
+                    row_y - 1.0,
+                    list_w + 4.0,
+                    RECORDS_ROW_H - 1.0,
+                    [0.18, 0.26, 0.36],
+                    screen,
+                );
             }
-            let label_text = conflict.editor_id.as_deref().or(conflict.full_name.as_deref()).unwrap_or("");
+            let label_text = conflict
+                .editor_id
+                .as_deref()
+                .or(conflict.full_name.as_deref())
+                .unwrap_or("");
             let winner_provider = conflict.providers.last();
-            let winner = winner_provider.map(|provider| provider.plugin_name.as_str()).unwrap_or("?");
+            let winner = winner_provider
+                .map(|provider| provider.plugin_name.as_str())
+                .unwrap_or("?");
             let mut markers = String::new();
             if winner_provider.is_some_and(|provider| provider.itm) {
                 markers.push_str(" [ITM]");
@@ -8895,29 +11240,79 @@ impl App {
                 markers
             );
             let line = ui.fit_text(&line, list_w - 8.0, 0.86);
-            ui.text(&line, list_x + 2.0, row_y + 3.0, 0.86, if selected { [1.0, 0.95, 0.78] } else { [0.84, 0.88, 0.93] }, screen);
+            ui.text(
+                &line,
+                list_x + 2.0,
+                row_y + 3.0,
+                0.86,
+                if selected {
+                    [1.0, 0.95, 0.78]
+                } else {
+                    [0.84, 0.88, 0.93]
+                },
+                screen,
+            );
         }
         // Detail panel.
-        ui.rect(detail_x - 6.0, RECORDS_LIST_TOP - 4.0, 1.0, height - RECORDS_LIST_TOP - 20.0, [0.20, 0.24, 0.30], screen);
+        ui.rect(
+            detail_x - 6.0,
+            RECORDS_LIST_TOP - 4.0,
+            1.0,
+            height - RECORDS_LIST_TOP - 20.0,
+            [0.20, 0.24, 0.30],
+            screen,
+        );
         let Some(&conflict_index) = self.records_filtered.get(self.records_selected) else {
             return;
         };
         let Some(conflict) = index.conflicts.get(conflict_index) else {
             return;
         };
-        let label_text = conflict.editor_id.as_deref().or(conflict.full_name.as_deref()).unwrap_or("(no name)");
-        let heading = format!("{}  {}  -  {}", conflict.signature, conflict.key, label_text);
+        let label_text = conflict
+            .editor_id
+            .as_deref()
+            .or(conflict.full_name.as_deref())
+            .unwrap_or("(no name)");
+        let heading = format!(
+            "{}  {}  -  {}",
+            conflict.signature, conflict.key, label_text
+        );
         let heading = ui.fit_text(&heading, (detail_w - 160.0).max(80.0), 1.02);
-        ui.text(&heading, detail_x, RECORDS_LIST_HEADER_Y, 1.02, [1.0, 0.94, 0.78], screen);
+        ui.text(
+            &heading,
+            detail_x,
+            RECORDS_LIST_HEADER_Y,
+            1.02,
+            [1.0, 0.94, 0.78],
+            screen,
+        );
         let obx = detail_x + (detail_w - 152.0).max(0.0);
         let oby = RECORDS_LIST_HEADER_Y - 2.0;
         let ob_hover = self.cursor.x as f32 >= obx
             && self.cursor.x as f32 <= obx + 152.0
             && self.cursor.y as f32 >= oby
             && self.cursor.y as f32 <= oby + 20.0;
-        ui.rect(obx, oby, 152.0, 20.0, if ob_hover { [0.18, 0.38, 0.52] } else { [0.14, 0.28, 0.40] }, screen);
+        ui.rect(
+            obx,
+            oby,
+            152.0,
+            20.0,
+            if ob_hover {
+                [0.18, 0.38, 0.52]
+            } else {
+                [0.14, 0.28, 0.40]
+            },
+            screen,
+        );
         ui.rect(obx, oby, 3.0, 20.0, [0.48, 0.76, 0.98], screen);
-        ui.text("CREATE OVERRIDE (O)", obx + 9.0, oby + 4.5, 0.82, [1.0, 0.96, 0.82], screen);
+        ui.text(
+            "CREATE OVERRIDE (O)",
+            obx + 9.0,
+            oby + 4.5,
+            0.82,
+            [1.0, 0.96, 0.82],
+            screen,
+        );
         let mut detail_y = RECORDS_LIST_TOP;
         let selected_provider_index = self
             .records_provider_selected
@@ -8929,18 +11324,33 @@ impl App {
             .map(|(provider_index, provider)| {
                 format!(
                     "{} {}. #{} {} (raw {:08X}){}{}{}",
-                    if provider_index == selected_provider_index { ">" } else { " " },
+                    if provider_index == selected_provider_index {
+                        ">"
+                    } else {
+                        " "
+                    },
                     provider_index + 1,
                     provider.plugin_order + 1,
                     provider.plugin_name,
                     provider.raw_form_id,
-                    if provider_index + 1 == conflict.providers.len() { " [WINNER]" } else { "" },
+                    if provider_index + 1 == conflict.providers.len() {
+                        " [WINNER]"
+                    } else {
+                        ""
+                    },
                     if provider.itm { " [ITM]" } else { "" },
                     if provider.udr { " [UDR]" } else { "" }
                 )
             })
             .collect();
-        ui.text("PROVIDERS (click or [ ] select; last wins)", detail_x, detail_y, 0.88, [0.72, 0.84, 0.92], screen);
+        ui.text(
+            "PROVIDERS (click or [ ] select; last wins)",
+            detail_x,
+            detail_y,
+            0.88,
+            [0.72, 0.84, 0.92],
+            screen,
+        );
         detail_y += 18.0;
         for (provider_index, line) in provider_lines.iter().enumerate() {
             if detail_y + 17.0 > height - 20.0 {
@@ -8948,11 +11358,31 @@ impl App {
             }
             let selected_provider = provider_index == selected_provider_index;
             if selected_provider {
-                ui.rect(detail_x - 2.0, detail_y - 1.0, detail_w + 4.0, 17.0, [0.18, 0.25, 0.34], screen);
+                ui.rect(
+                    detail_x - 2.0,
+                    detail_y - 1.0,
+                    detail_w + 4.0,
+                    17.0,
+                    [0.18, 0.25, 0.34],
+                    screen,
+                );
             }
             let is_winner = provider_index + 1 == provider_lines.len();
             let line = ui.fit_text(line, detail_w, 0.88);
-            ui.text(&line, detail_x, detail_y, 0.88, if selected_provider { [1.0, 0.95, 0.78] } else if is_winner { [0.72, 0.96, 0.78] } else { [0.80, 0.86, 0.92] }, screen);
+            ui.text(
+                &line,
+                detail_x,
+                detail_y,
+                0.88,
+                if selected_provider {
+                    [1.0, 0.95, 0.78]
+                } else if is_winner {
+                    [0.72, 0.96, 0.78]
+                } else {
+                    [0.80, 0.86, 0.92]
+                },
+                screen,
+            );
             detail_y += 18.0;
         }
         detail_y += 6.0;
@@ -8967,7 +11397,11 @@ impl App {
                     detail.signature,
                     detail.raw_form_id,
                     detail.flags,
-                    if detail.compressed { "  compressed" } else { "" }
+                    if detail.compressed {
+                        "  compressed"
+                    } else {
+                        ""
+                    }
                 ),
                 detail_w,
                 0.88,
@@ -9028,14 +11462,7 @@ impl App {
                         detail_w,
                         0.88,
                     );
-                    ui.text(
-                        &hint,
-                        detail_x,
-                        detail_y,
-                        0.88,
-                        [0.72, 0.90, 1.0],
-                        screen,
-                    );
+                    ui.text(&hint, detail_x, detail_y, 0.88, [0.72, 0.90, 1.0], screen);
                     detail_y += 18.0;
                 }
                 if let Some(base) = &self.records_base {
@@ -9072,10 +11499,7 @@ impl App {
                 );
             }
             for field in detail.fields.iter().skip(start_field).take(max_lines) {
-                let line = format!(
-                    "{} [{}]  {}",
-                    field.signature, field.size, field.preview
-                );
+                let line = format!("{} [{}]  {}", field.signature, field.size, field.preview);
                 let line = ui.fit_text(&line, detail_w, 0.88);
                 ui.text(&line, detail_x, detail_y, 0.88, [0.86, 0.90, 0.94], screen);
                 detail_y += 18.0;
@@ -9087,7 +11511,14 @@ impl App {
                     (start_field + max_lines).min(detail.fields.len()),
                     detail.fields.len()
                 );
-                ui.text(&range, detail_x, height - 20.0, 0.82, [0.58, 0.68, 0.76], screen);
+                ui.text(
+                    &range,
+                    detail_x,
+                    height - 20.0,
+                    0.82,
+                    [0.58, 0.68, 0.76],
+                    screen,
+                );
             }
         }
     }
@@ -9338,7 +11769,11 @@ impl App {
         self.perform_clean_plugin_by_order(plugin.order, false);
     }
 
-    fn perform_clean_plugin_by_order(&mut self, plugin_order: usize, delete_deleted_navmeshes: bool) {
+    fn perform_clean_plugin_by_order(
+        &mut self,
+        plugin_order: usize,
+        delete_deleted_navmeshes: bool,
+    ) {
         let Some(index) = &self.records_index else {
             self.records_status = "no Records index loaded".to_owned();
             return;
@@ -9507,7 +11942,10 @@ impl App {
         self.records_batch_confirm = None;
         self.records_status = format!(
             "{} {} ({} marked; batch P uses marked conflicts when any are marked)",
-            if self.records_marked.contains(&format!("{} {}", conflict.signature, conflict.key)) {
+            if self
+                .records_marked
+                .contains(&format!("{} {}", conflict.signature, conflict.key))
+            {
                 "marked"
             } else {
                 "unmarked"
@@ -9597,9 +12035,7 @@ impl App {
                     marked_count
                 )
             } else {
-                format!(
-                    "no filtered conflicts provide a record from '{source_name}'"
-                )
+                format!("no filtered conflicts provide a record from '{source_name}'")
             };
             return;
         }
@@ -9609,7 +12045,11 @@ impl App {
                 "press P again to append/replace '{}' records from {} {} conflict(s) into base '{}' ({} marked total; ITM providers skipped; base masters must be compatible)",
                 source_name,
                 count,
-                if marked_count > 0 { "marked" } else { "filtered" },
+                if marked_count > 0 {
+                    "marked"
+                } else {
+                    "filtered"
+                },
                 base.plugin_name,
                 marked_count
             );
@@ -9836,7 +12276,10 @@ impl App {
                 "no saved base targets; press Ctrl+N to create an empty base".to_owned();
             return;
         }
-        let current_id = self.records_base.as_ref().map(|target| target.mod_id.clone());
+        let current_id = self
+            .records_base
+            .as_ref()
+            .map(|target| target.mod_id.clone());
         let position = current_id
             .as_deref()
             .and_then(|mod_id| {
@@ -10147,7 +12590,11 @@ impl App {
         self.open_override_dialog_for(conflict, 0);
     }
 
-    fn open_override_dialog_for(&mut self, conflict: records::ConflictRecord, provider_index: usize) {
+    fn open_override_dialog_for(
+        &mut self,
+        conflict: records::ConflictRecord,
+        provider_index: usize,
+    ) {
         let Some(index) = &self.records_index else {
             self.records_status = "no Records index loaded".to_owned();
             return;
@@ -10194,7 +12641,12 @@ impl App {
             .map(|record| record.fields.clone())
             .collect();
         let columns = compare_columns_from_fields(&conflict, fields_raw, &index.plugins);
-        let owner = conflict.key.split(':').next().unwrap_or("Record").to_owned();
+        let owner = conflict
+            .key
+            .split(':')
+            .next()
+            .unwrap_or("Record")
+            .to_owned();
         let source_order = source_provider.plugin_order;
         let (columns, reference_col, source_col, reference_locked) =
             arrange_compare_columns(&owner, columns, source_order, None);
@@ -10203,7 +12655,10 @@ impl App {
         let source_plugin_name = source_plugin.name.clone();
         let source_plugin_order = source_provider.plugin_order;
         let source_offset = source_provider.offset;
-        let stem = owner.rsplit_once('.').map(|(name, _)| name).unwrap_or(&owner);
+        let stem = owner
+            .rsplit_once('.')
+            .map(|(name, _)| name)
+            .unwrap_or(&owner);
         let clean: String = stem
             .chars()
             .map(|ch| {
@@ -10337,7 +12792,9 @@ impl App {
             0 => {
                 let name = buffer.trim();
                 if !valid_plugin_filename(name) {
-                    error = Some("plugin filename must be a plain name ending in .esp or .esl".to_owned());
+                    error = Some(
+                        "plugin filename must be a plain name ending in .esp or .esl".to_owned(),
+                    );
                 } else {
                     dialog.plugin_name = name.to_owned();
                     dialog.new_plugin_name = name.to_owned();
@@ -10350,7 +12807,10 @@ impl App {
                     .trim_start_matches("0X");
                 match u32::from_str_radix(trimmed, 16) {
                     Ok(flags) => dialog.flags_hex = format!("0x{flags:08X}"),
-                    Err(_) => error = Some("flags must be 8 hexadecimal digits (e.g. 0x00000000)".to_owned()),
+                    Err(_) => {
+                        error =
+                            Some("flags must be 8 hexadecimal digits (e.g. 0x00000000)".to_owned())
+                    }
                 }
             }
             row => {
@@ -10373,17 +12833,15 @@ impl App {
                     }
                 } else if field.text_mode {
                     if !buffer.is_ascii() || buffer.chars().any(char::is_control) {
-                        error = Some("text fields accept ASCII printable characters only".to_owned());
+                        error =
+                            Some("text fields accept ASCII printable characters only".to_owned());
                     } else {
                         let mut data = buffer.into_bytes();
                         data.push(0);
                         field.data = data;
                     }
                 } else {
-                    let cleaned: String = buffer
-                        .chars()
-                        .filter(|ch| !ch.is_whitespace())
-                        .collect();
+                    let cleaned: String = buffer.chars().filter(|ch| !ch.is_whitespace()).collect();
                     let parsed = if cleaned.len().is_multiple_of(2) {
                         (0..cleaned.len())
                             .step_by(2)
@@ -10503,7 +12961,9 @@ impl App {
             .trim_start_matches("0x")
             .trim_start_matches("0X");
         let Ok(flags) = u32::from_str_radix(flags_text, 16) else {
-            if let Some(d)=self.override_dialog.as_mut(){d.message="invalid record flags".to_owned();}
+            if let Some(d) = self.override_dialog.as_mut() {
+                d.message = "invalid record flags".to_owned();
+            }
             return;
         };
         let fields: Vec<plugin::OverrideField> = dialog
@@ -10749,7 +13209,11 @@ impl App {
             }
             return;
         }
-        let state_height = self.state.as_ref().map(|state| state.height).unwrap_or(700.0);
+        let state_height = self
+            .state
+            .as_ref()
+            .map(|state| state.height)
+            .unwrap_or(700.0);
         let visible = override_visible_rows(state_height);
         let mut close = false;
         let mut edit = false;
@@ -10801,9 +13265,7 @@ impl App {
             self.records_status = "override dialog cancelled".to_owned();
         } else if edit {
             self.start_override_edit();
-        } else if delete_field
-            && let Some(dialog) = self.override_dialog.as_mut()
-        {
+        } else if delete_field && let Some(dialog) = self.override_dialog.as_mut() {
             if dialog.selected >= 2 {
                 let row_index = dialog.selected - 2;
                 let snapshot = override_snapshot(dialog);
@@ -10827,10 +13289,10 @@ impl App {
                     "select a field row (not target/flags) to delete it from the override copy"
                         .to_owned();
             }
-        } else if toggle_target
-            && let Some(dialog) = self.override_dialog.as_mut()
-        {
-            if let Some(base_plugin_name) = dialog.base.as_ref().map(|base| base.plugin_name.clone()) {
+        } else if toggle_target && let Some(dialog) = self.override_dialog.as_mut() {
+            if let Some(base_plugin_name) =
+                dialog.base.as_ref().map(|base| base.plugin_name.clone())
+            {
                 let snapshot = override_snapshot(dialog);
                 dialog.append_to_base = !dialog.append_to_base;
                 dialog.plugin_name = if dialog.append_to_base {
@@ -10844,9 +13306,7 @@ impl App {
                 dialog.message =
                     "no base plugin active; press Ctrl+N in Records to create one".to_owned();
             }
-        } else if cycle_reference
-            && let Some(dialog) = self.override_dialog.as_mut()
-        {
+        } else if cycle_reference && let Some(dialog) = self.override_dialog.as_mut() {
             if dialog.reference_locked {
                 dialog.message = format!(
                     "reference is locked to master '{}' (not a base-game master)",
@@ -10892,9 +13352,7 @@ impl App {
                     );
                 }
             }
-        } else if copy_reference
-            && let Some(dialog) = self.override_dialog.as_mut()
-        {
+        } else if copy_reference && let Some(dialog) = self.override_dialog.as_mut() {
             if dialog.selected >= 2 {
                 let row_index = dialog.selected - 2;
                 let snapshot = override_snapshot(dialog);
@@ -10941,8 +13399,7 @@ impl App {
                     dialog.message.clear();
                 }
             } else if y >= fields_top && y < py + ph - 112.0 {
-                let field_row =
-                    dialog.scroll + ((y - fields_top) / 20.0).floor() as usize;
+                let field_row = dialog.scroll + ((y - fields_top) / 20.0).floor() as usize;
                 if field_row < dialog.field_rows.len()
                     && let Some(dialog) = self.override_dialog.as_mut()
                 {
@@ -10953,19 +13410,21 @@ impl App {
         }
     }
 
-    fn draw_override_dialog_ui(
-        &self,
-        ui: &mut UiBuilder,
-        state: &WindowState,
-        screen: (f32, f32),
-    ) {
+    fn draw_override_dialog_ui(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
         let Some(dialog) = &self.override_dialog else {
             return;
         };
         // Dialog font floor: scales down to 0.82 stay >= ~13.8 px.
         ui.font_scale = 1.40;
         let (x, y, width, height) = override_dialog_layout(state.width, state.height);
-        ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            state.height,
+            [0.025, 0.03, 0.045],
+            screen,
+        );
         ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
         ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
         let title = ui.fit_text(
@@ -11018,14 +13477,35 @@ impl App {
             target_note
         );
         let source = ui.fit_text(&source, width - 32.0, 0.84);
-        ui.text(&source, x + 16.0, y + 54.0, 0.84, [0.72, 0.80, 0.88], screen);
-        ui.rect(x + 12.0, y + 72.0, width - 24.0, 1.0, [0.28, 0.33, 0.40], screen);
+        ui.text(
+            &source,
+            x + 16.0,
+            y + 54.0,
+            0.84,
+            [0.72, 0.80, 0.88],
+            screen,
+        );
+        ui.rect(
+            x + 12.0,
+            y + 72.0,
+            width - 24.0,
+            1.0,
+            [0.28, 0.33, 0.40],
+            screen,
+        );
         let rows_top = y + OVERRIDE_TOP_ROWS_OFFSET;
         for row in 0..2usize {
             let row_y = rows_top + row as f32 * 20.0;
             let selected = row == dialog.selected;
             if selected {
-                ui.rect(x + 8.0, row_y - 1.0, width - 16.0, 19.0, [0.20, 0.26, 0.34], screen);
+                ui.rect(
+                    x + 8.0,
+                    row_y - 1.0,
+                    width - 16.0,
+                    19.0,
+                    [0.20, 0.26, 0.34],
+                    screen,
+                );
             }
             let (label, value, _) = override_row_label(dialog, row);
             let label = ui.fit_text(&label, (width * 0.44).max(120.0), 0.88);
@@ -11034,7 +13514,11 @@ impl App {
                 x + 16.0,
                 row_y + 2.0,
                 0.88,
-                if selected { [1.0, 0.94, 0.76] } else { [0.84, 0.88, 0.92] },
+                if selected {
+                    [1.0, 0.94, 0.76]
+                } else {
+                    [0.84, 0.88, 0.92]
+                },
                 screen,
             );
             let value = ui.fit_text(&value, (width * 0.52) - 24.0, 0.88);
@@ -11043,7 +13527,11 @@ impl App {
                 x + width - (width * 0.52),
                 row_y + 2.0,
                 0.88,
-                if selected { [0.95, 0.98, 1.0] } else { [0.72, 0.80, 0.87] },
+                if selected {
+                    [0.95, 0.98, 1.0]
+                } else {
+                    [0.72, 0.80, 0.87]
+                },
                 screen,
             );
         }
@@ -11085,7 +13573,14 @@ impl App {
             } else {
                 [0.12, 0.15, 0.19]
             };
-            ui.rect(cx, table_header_y - 2.0, (col_w - 2.0).max(12.0), 20.0, background, screen);
+            ui.rect(
+                cx,
+                table_header_y - 2.0,
+                (col_w - 2.0).max(12.0),
+                20.0,
+                background,
+                screen,
+            );
             let prefix = match (is_reference, is_source) {
                 (true, true) => "REF* ",
                 (true, false) => "REF ",
@@ -11121,7 +13616,14 @@ impl App {
             let row_y = fields_top + line as f32 * 20.0;
             let selected = dialog.selected == 2 + field_row_index;
             if selected {
-                ui.rect(table_x - 2.0, row_y - 1.0, table_w + 4.0, 19.0, [0.20, 0.26, 0.34], screen);
+                ui.rect(
+                    table_x - 2.0,
+                    row_y - 1.0,
+                    table_w + 4.0,
+                    19.0,
+                    [0.20, 0.26, 0.34],
+                    screen,
+                );
             }
             let label = ui.fit_text(&field_row.label, (label_w - 6.0).max(20.0), 0.82);
             ui.text(
@@ -11129,20 +13631,25 @@ impl App {
                 table_x + 2.0,
                 row_y + 2.0,
                 0.82,
-                if selected { [1.0, 0.94, 0.76] } else { [0.78, 0.84, 0.90] },
+                if selected {
+                    [1.0, 0.94, 0.76]
+                } else {
+                    [0.78, 0.84, 0.90]
+                },
                 screen,
             );
             let reference_cell = compare_cell_state(dialog, field_row, dialog.reference_col).0;
             for column_index in 0..dialog.columns.len() {
                 let cx = table_x + label_w + column_index as f32 * col_w;
-                let (cell, is_source, edited) =
-                    compare_cell_state(dialog, field_row, column_index);
+                let (cell, is_source, edited) = compare_cell_state(dialog, field_row, column_index);
                 let (text, color) = match cell {
                     None => ("-".to_owned(), [0.42, 0.48, 0.54]),
                     Some(data) => {
-                        let same_reference =
-                            reference_cell.as_ref().is_some_and(|reference| *reference == data);
-                        let mut preview = compare_field_preview(&dialog.signature, &field_row.signature, &data);
+                        let same_reference = reference_cell
+                            .as_ref()
+                            .is_some_and(|reference| *reference == data);
+                        let mut preview =
+                            compare_field_preview(&dialog.signature, &field_row.signature, &data);
                         if edited {
                             preview.push_str(" *");
                         }
@@ -11164,22 +13671,58 @@ impl App {
         }
         if !dialog.message.is_empty() {
             let message = ui.fit_text(&dialog.message, width - 32.0, 0.88);
-            ui.text(&message, x + 16.0, y + height - 102.0, 0.88, [1.0, 0.62, 0.48], screen);
+            ui.text(
+                &message,
+                x + 16.0,
+                y + height - 102.0,
+                0.88,
+                [1.0, 0.62, 0.48],
+                screen,
+            );
         }
         let (sx, sy, sw, sh) = override_save_rect(x, y, width, height);
         if let Some(buffer) = &dialog.add_buffer {
-            ui.rect(x + 14.0, y + height - 76.0, width - 28.0, 26.0, [0.055, 0.07, 0.09], screen);
-            let text = format!("Add subrecord SIG:HEXBYTES | SIG:hex:BYTES | SIG:text:VALUE: {buffer}_");
+            ui.rect(
+                x + 14.0,
+                y + height - 76.0,
+                width - 28.0,
+                26.0,
+                [0.055, 0.07, 0.09],
+                screen,
+            );
+            let text =
+                format!("Add subrecord SIG:HEXBYTES | SIG:hex:BYTES | SIG:text:VALUE: {buffer}_");
             let text = ui.fit_text(&text, width - 44.0, 0.88);
-            ui.text(&text, x + 20.0, y + height - 70.0, 0.88, [1.0, 0.94, 0.78], screen);
+            ui.text(
+                &text,
+                x + 20.0,
+                y + height - 70.0,
+                0.88,
+                [1.0, 0.94, 0.78],
+                screen,
+            );
             let hint = ui.fit_text(
                 "ENTER add field to EDIT* override copy   ESC cancel add",
                 width - 32.0,
                 0.84,
             );
-            ui.text(&hint, x + 16.0, y + height - 38.0, 0.84, [0.65, 0.72, 0.80], screen);
+            ui.text(
+                &hint,
+                x + 16.0,
+                y + height - 38.0,
+                0.84,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
         } else if let Some(buffer) = &dialog.edit_buffer {
-            ui.rect(x + 14.0, y + height - 76.0, width - 28.0, 26.0, [0.055, 0.07, 0.09], screen);
+            ui.rect(
+                x + 14.0,
+                y + height - 76.0,
+                width - 28.0,
+                26.0,
+                [0.055, 0.07, 0.09],
+                screen,
+            );
             let label = match dialog.selected {
                 0 => "Plugin file".to_owned(),
                 1 => "Flags (hex)".to_owned(),
@@ -11207,13 +13750,23 @@ impl App {
             };
             let text = format!("{label}: {buffer}_");
             let text = ui.fit_text(&text, width - 44.0, 0.92);
-            ui.text(&text, x + 20.0, y + height - 70.0, 0.92, [1.0, 0.94, 0.78], screen);
-            let edit_hint = ui.fit_text(
-                "ENTER apply edit   ESC cancel edit",
-                width - 32.0,
-                0.84,
+            ui.text(
+                &text,
+                x + 20.0,
+                y + height - 70.0,
+                0.92,
+                [1.0, 0.94, 0.78],
+                screen,
             );
-            ui.text(&edit_hint, x + 16.0, y + height - 38.0, 0.84, [0.65, 0.72, 0.80], screen);
+            let edit_hint = ui.fit_text("ENTER apply edit   ESC cancel edit", width - 32.0, 0.84);
+            ui.text(
+                &edit_hint,
+                x + 16.0,
+                y + height - 38.0,
+                0.84,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
         } else {
             let hovered = self.cursor.x as f32 >= sx
                 && self.cursor.x as f32 <= sx + sw
@@ -11224,7 +13777,11 @@ impl App {
                 sy,
                 sw,
                 sh,
-                if hovered { [0.18, 0.38, 0.52] } else { [0.14, 0.30, 0.42] },
+                if hovered {
+                    [0.18, 0.38, 0.52]
+                } else {
+                    [0.14, 0.30, 0.42]
+                },
                 screen,
             );
             ui.rect(sx, sy, 3.0, sh, [0.48, 0.76, 0.98], screen);
@@ -11237,7 +13794,14 @@ impl App {
                 sw - 16.0,
                 0.92,
             );
-            ui.text(&save_label, sx + 10.0, sy + 7.0, 0.92, [1.0, 0.96, 0.82], screen);
+            ui.text(
+                &save_label,
+                sx + 10.0,
+                sy + 7.0,
+                0.92,
+                [1.0, 0.96, 0.82],
+                screen,
+            );
             let note = ui.fit_text(
                 if dialog.append_to_base {
                     "appends to base; Enter copy/edit; Del remove; amber differs from REF; R cycles reference"
@@ -11247,7 +13811,14 @@ impl App {
                 width - 224.0,
                 0.82,
             );
-            ui.text(&note, x + 16.0, y + height - 38.0, 0.82, [0.60, 0.68, 0.76], screen);
+            ui.text(
+                &note,
+                x + 16.0,
+                y + height - 38.0,
+                0.82,
+                [0.60, 0.68, 0.76],
+                screen,
+            );
         }
         ui.font_scale = 1.0;
     }
@@ -11268,10 +13839,19 @@ impl App {
         let plugin_name = plugin
             .map(|plugin| plugin.name.clone())
             .unwrap_or_else(|| "(unknown plugin)".to_owned());
-        let count = plugin.map(|plugin| plugin.deleted_navmesh_count).unwrap_or(0);
+        let count = plugin
+            .map(|plugin| plugin.deleted_navmesh_count)
+            .unwrap_or(0);
         ui.font_scale = 1.40;
         let (x, y, width, height) = navmesh_confirm_layout(state.width, state.height);
-        ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            state.height,
+            [0.025, 0.03, 0.045],
+            screen,
+        );
         ui.rect(x, y, width, height, [0.12, 0.11, 0.13], screen);
         ui.rect(x, y, width, 2.0, [0.85, 0.35, 0.25], screen);
         let title = ui.fit_text("Delete deleted NAVM records?", width - 76.0, 1.15);
@@ -11558,10 +14138,7 @@ impl App {
                         .install
                         .as_ref()
                         .map(|install| install.install_dir.clone()),
-                    install_source: entry
-                        .install
-                        .as_ref()
-                        .map(|install| install.source.clone()),
+                    install_source: entry.install.as_ref().map(|install| install.source.clone()),
                     prefix_dir: entry
                         .install
                         .as_ref()
@@ -11600,7 +14177,8 @@ impl App {
         self.games_dialog = Some(GamesDialog {
             selected: 0,
             rows: Self::game_manager_rows(),
-            message: "Up/Down selects a game; Enter/Space toggles managed; P sets an install path".to_owned(),
+            message: "Up/Down selects a game; Enter/Space toggles managed; P sets an install path"
+                .to_owned(),
         });
     }
 
@@ -11708,8 +14286,7 @@ impl App {
                 self.set_games_message(message);
             }
             Err(error) => {
-                let message =
-                    format!("{} install path error: {error}", games::display_name(game));
+                let message = format!("{} install path error: {error}", games::display_name(game));
                 if self.games_dialog.is_some() {
                     self.set_games_message(message);
                 } else {
@@ -11723,13 +14300,7 @@ impl App {
         }
     }
 
-    fn handle_games_dialog_click(
-        &mut self,
-        x: f32,
-        y: f32,
-        state_width: f32,
-        state_height: f32,
-    ) {
+    fn handle_games_dialog_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) {
         let layout = games_dialog_layout(state_width, state_height);
         if x < layout.x
             || x > layout.x + layout.width
@@ -11754,7 +14325,8 @@ impl App {
             self.games_dialog = None;
             return;
         }
-        if y >= layout.list_top && y < layout.list_top + layout.max_rows as f32 * layout.row_height {
+        if y >= layout.list_top && y < layout.list_top + layout.max_rows as f32 * layout.row_height
+        {
             let row = ((y - layout.list_top) / layout.row_height).floor() as usize;
             if let Some(dialog) = self.games_dialog.as_mut()
                 && row < dialog.rows.len()
@@ -11800,7 +14372,11 @@ impl App {
                     return;
                 }
                 let count = report.tools.len();
-                let selected = report.tools.iter().position(|tool| tool.exists).unwrap_or(0);
+                let selected = report
+                    .tools
+                    .iter()
+                    .position(|tool| tool.exists)
+                    .unwrap_or(0);
                 self.collection_tools_dialog = Some(CollectionToolsDialog {
                     profile,
                     tools: report.tools,
@@ -11893,7 +14469,10 @@ impl App {
             }
             return;
         }
-        let hide = matches!(tool.on_start.as_deref(), Some("hide") | Some("hide_recover"));
+        let hide = matches!(
+            tool.on_start.as_deref(),
+            Some("hide") | Some("hide_recover")
+        );
         let wait = if hide { Some(true) } else { None };
         if let Some(dialog) = self.collection_tools_dialog.as_mut() {
             dialog.confirm = false;
@@ -12112,8 +14691,7 @@ impl App {
 
     fn start_collection_preview(&mut self) {
         if self.collections_busy {
-            self.collections_message =
-                "wait for the current collection task to finish".to_owned();
+            self.collections_message = "wait for the current collection task to finish".to_owned();
             return;
         }
         let Some(slug) = collection_slug_from_input(&self.collections_slug) else {
@@ -12128,21 +14706,15 @@ impl App {
         let domain = modsmith_core::games::nexus_domain(&profile.game).map(str::to_owned);
         let include_optional = self.collections_optional;
         self.collections_busy = true;
-        self.collections_message = format!(
-            "checking collection '{slug}' (dry-run, no downloads)..."
-        );
+        self.collections_message =
+            format!("checking collection '{slug}' (dry-run, no downloads)...");
         self.mods_status = self.collections_message.clone();
         let slot = self.collections_result.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<String, String> {
                 let client = NexusClient::from_config().map_err(|error| error.to_string())?;
-                let info = collections::inspect_collection(
-                    &client,
-                    &slug,
-                    domain.as_deref(),
-                    None,
-                )
-                .map_err(|error| error.to_string())?;
+                let info = collections::inspect_collection(&client, &slug, domain.as_deref(), None)
+                    .map_err(|error| error.to_string())?;
                 let total = info.mod_files.len();
                 let optional = info.mod_files.iter().filter(|file| file.optional).count();
                 let required = total.saturating_sub(optional);
@@ -12237,10 +14809,7 @@ impl App {
                         .ini_tweaks_applied
                         .iter()
                         .map(|applied| {
-                            format!(
-                                "{} ({} key(s))",
-                                applied.target_file, applied.keys_set
-                            )
+                            format!("{} ({} key(s))", applied.target_file, applied.keys_set)
                         })
                         .collect();
                     message.push_str(&format!(
@@ -12318,17 +14887,15 @@ impl App {
         self.mods_status = self.collections_message.clone();
     }
 
-    fn handle_collections_click(
-        &mut self,
-        x: f32,
-        y: f32,
-        state_width: f32,
-        state_height: f32,
-    ) {
+    fn handle_collections_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) {
         if self.collections_delete_confirm.is_some() {
             return;
         }
-        let layout = collections_layout(state_width, state_height, self.collection_warning_lines().len());
+        let layout = collections_layout(
+            state_width,
+            state_height,
+            self.collection_warning_lines().len(),
+        );
         if x < layout.x
             || x > layout.x + layout.width
             || y < layout.y
@@ -12367,8 +14934,7 @@ impl App {
         }
         if hit_rect(x, y, layout.actions[1]) {
             if self.collections_busy {
-                self.collections_message =
-                    "wait for the collection task to finish".to_owned();
+                self.collections_message = "wait for the collection task to finish".to_owned();
                 return;
             }
             if let Some(index) = self.collections_selected_download
@@ -12384,8 +14950,7 @@ impl App {
         }
         if hit_rect(x, y, layout.actions[2]) {
             if self.collections_busy {
-                self.collections_message =
-                    "wait for the collection task to finish".to_owned();
+                self.collections_message = "wait for the collection task to finish".to_owned();
                 return;
             }
             if let Some(index) = self.collections_selected_download
@@ -12491,7 +15056,8 @@ impl App {
             return;
         };
         if fomod_dialog_options(dialog) == 0 {
-            dialog.message = "this FOMOD config has no options; press Enter to apply defaults".to_owned();
+            dialog.message =
+                "this FOMOD config has no options; press Enter to apply defaults".to_owned();
             return;
         }
         dialog.message.clear();
@@ -12660,9 +15226,8 @@ impl App {
         }
         let name = profile_name.to_owned();
         self.play_in_progress = Some(name.clone());
-        self.mods_status = format!(
-            "deploying + syncing + launching profile '{name}'... (this can take a while)"
-        );
+        self.mods_status =
+            format!("deploying + syncing + launching profile '{name}'... (this can take a while)");
         let slot = self.play_result.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<String, String> {
@@ -12736,10 +15301,9 @@ impl App {
                     self.selected_profile = 0;
                 }
                 if let Some(selected) = self.selected_mod.clone()
-                    && !self
-                        .mods
-                        .iter()
-                        .any(|record| record.id == selected && self.mod_record_matches_profile(record))
+                    && !self.mods.iter().any(|record| {
+                        record.id == selected && self.mod_record_matches_profile(record)
+                    })
                 {
                     self.selected_mod = None;
                 }
@@ -12856,10 +15420,7 @@ impl App {
             _ => None,
         });
         let Some((index, record)) = found else {
-            self.mods_status = format!(
-                "no mods match search '{}'",
-                self.mod_search.trim()
-            );
+            self.mods_status = format!("no mods match search '{}'", self.mod_search.trim());
             return;
         };
         self.selected_mod = Some(record.id.clone());
@@ -12872,16 +15433,15 @@ impl App {
         } else if index >= self.mod_scroll + visible {
             self.mod_scroll = index + 1 - visible;
         }
-        self.mods_status = format!(
-            "selected search match '{}' ({})",
-            record.name, record.id
-        );
+        self.mods_status = format!("selected search match '{}' ({})", record.name, record.id);
     }
 
     fn mods_display_rows(&self) -> Vec<ModsRow> {
         let searching = !self.mod_search.trim().is_empty();
         let profile = self.profiles.get(self.selected_profile);
-        let enabled_ids: Vec<String> = profile.map(|profile| profile.mods.clone()).unwrap_or_default();
+        let enabled_ids: Vec<String> = profile
+            .map(|profile| profile.mods.clone())
+            .unwrap_or_default();
         let mut records: BTreeMap<String, ModRecord> = self
             .mods
             .iter()
@@ -12920,17 +15480,27 @@ impl App {
             let category_names: Vec<String> = if cp2077 {
                 let mut names = BTreeMap::new();
                 for (record, _) in &enabled {
-                    let label = loadorder::category_label_for_game(record.category.as_deref(), &game);
-                    names.entry(label.to_ascii_lowercase()).or_insert_with(|| label.to_owned());
+                    let label =
+                        loadorder::category_label_for_game(record.category.as_deref(), &game);
+                    names
+                        .entry(label.to_ascii_lowercase())
+                        .or_insert_with(|| label.to_owned());
                 }
                 for record in &disabled {
-                    let label = loadorder::category_label_for_game(record.category.as_deref(), &game);
-                    names.entry(label.to_ascii_lowercase()).or_insert_with(|| label.to_owned());
+                    let label =
+                        loadorder::category_label_for_game(record.category.as_deref(), &game);
+                    names
+                        .entry(label.to_ascii_lowercase())
+                        .or_insert_with(|| label.to_owned());
                 }
                 names.into_values().collect()
             } else {
                 let mut names = vec![loadorder::UNCATEGORIZED.to_owned()];
-                names.extend(loadorder::DEFAULT_CATEGORIES.iter().map(|value| (*value).to_owned()));
+                names.extend(
+                    loadorder::DEFAULT_CATEGORIES
+                        .iter()
+                        .map(|value| (*value).to_owned()),
+                );
                 for custom in &self.custom_categories {
                     if !names
                         .iter()
@@ -12944,12 +15514,16 @@ impl App {
             for category in &category_names {
                 let mut members: Vec<(ModRecord, bool, Option<usize>)> = Vec::new();
                 for (record, load_number) in &enabled {
-                    if loadorder::category_label_for_game(record.category.as_deref(), &game) == category {
+                    if loadorder::category_label_for_game(record.category.as_deref(), &game)
+                        == category
+                    {
                         members.push((record.clone(), true, Some(*load_number)));
                     }
                 }
                 for record in &disabled {
-                    if loadorder::category_label_for_game(record.category.as_deref(), &game) == category {
+                    if loadorder::category_label_for_game(record.category.as_deref(), &game)
+                        == category
+                    {
                         members.push((record.clone(), false, None));
                     }
                 }
@@ -12964,18 +15538,33 @@ impl App {
                     continue;
                 }
                 for (record, enabled, load_number) in members {
-                    rows.push(ModsRow::Mod { record: Box::new(record), enabled, load_number });
+                    rows.push(ModsRow::Mod {
+                        record: Box::new(record),
+                        enabled,
+                        load_number,
+                    });
                 }
             }
         } else {
             for (record, load_number) in enabled {
-                rows.push(ModsRow::Mod { record: Box::new(record), enabled: true, load_number: Some(load_number) });
+                rows.push(ModsRow::Mod {
+                    record: Box::new(record),
+                    enabled: true,
+                    load_number: Some(load_number),
+                });
             }
             if !disabled.is_empty() {
-                rows.push(ModsRow::Header { category: "DISABLED".to_owned(), count: disabled.len() });
+                rows.push(ModsRow::Header {
+                    category: "DISABLED".to_owned(),
+                    count: disabled.len(),
+                });
                 if searching || !self.category_collapsed("DISABLED") {
                     for record in disabled {
-                        rows.push(ModsRow::Mod { record: Box::new(record), enabled: false, load_number: None });
+                        rows.push(ModsRow::Mod {
+                            record: Box::new(record),
+                            enabled: false,
+                            load_number: None,
+                        });
                     }
                 }
             }
@@ -13063,7 +15652,7 @@ impl App {
             .map(|profile| profile.game.as_str())
             .unwrap_or("?");
         self.mods_status = format!(
-            "Studio, Materials and Records are only available for Fallout 4 profiles (selected profile is '{game}')"
+            "Studio, Materials, Records and MenuMaker are only available for Fallout 4 profiles (selected profile is '{game}')"
         );
         true
     }
@@ -13112,7 +15701,9 @@ impl App {
         let cp2077 = game.eq_ignore_ascii_case("cp2077");
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
-            let mut profile = store.load_profile(&profile_name).map_err(|e| e.to_string())?;
+            let mut profile = store
+                .load_profile(&profile_name)
+                .map_err(|e| e.to_string())?;
             if !profile.mods.iter().any(|id| id == mod_id) {
                 return Err("enable the mod first to change its load order".to_owned());
             }
@@ -13188,9 +15779,7 @@ impl App {
         let visible = ((state.height - list_top - 34.0) / row_height)
             .floor()
             .max(1.0) as usize;
-        if drag.pointer_y < list_top
-            || drag.pointer_y > list_top + visible as f32 * row_height
-        {
+        if drag.pointer_y < list_top || drag.pointer_y > list_top + visible as f32 * row_height {
             self.mods_status = format!(
                 "drag of '{}' cancelled (dropped outside the load-order list)",
                 drag.mod_name
@@ -13204,9 +15793,7 @@ impl App {
                 record,
                 enabled: true,
                 ..
-            }) if record.id != drag.mod_id
-                && self.mod_category_label(record) == drag.category =>
-            {
+            }) if record.id != drag.mod_id && self.mod_category_label(record) == drag.category => {
                 let row_top = list_top + row as f32 * row_height;
                 Some((
                     record.id.clone(),
@@ -13265,9 +15852,8 @@ impl App {
                         == drag.category
                 })
                 .collect();
-            let reordered =
-                reorder_in_category(&same_category, &drag.mod_id, &target_id, after)
-                    .ok_or_else(|| format!("could not find both mods in '{}'", drag.category))?;
+            let reordered = reorder_in_category(&same_category, &drag.mod_id, &target_id, after)
+                .ok_or_else(|| format!("could not find both mods in '{}'", drag.category))?;
             let mut iter = reordered.into_iter();
             for id in &mut profile.mods {
                 let same = records
@@ -13318,8 +15904,37 @@ impl App {
                     ));
                 }
             }
+            let orphan_before = menus::load_state(&store)
+                .map(|state| {
+                    state
+                        .menus
+                        .iter()
+                        .flat_map(|menu| menu.items.iter())
+                        .filter(|item| item.source_mod_id == mod_id)
+                        .count()
+                })
+                .unwrap_or(0);
             let record = store.remove_mod(mod_id).map_err(|e| e.to_string())?;
-            Ok(format!("removed mod {} '{}'", record.id, record.name))
+            let mut message = format!("removed mod {} '{}'", record.id, record.name);
+            if orphan_before > 0
+                || menus::load_state(&store).is_ok_and(|state| state.mod_id.is_some())
+            {
+                match studio_menu::rebuild_menu_plugin(&store, None, false) {
+                    Ok(report) => {
+                        message.push_str(&format!(
+                            "; MenuMaker orphan check: removed {} orphan menu item(s), rebuilt generated plugin ({} active item(s))",
+                            orphan_before, report.active_items
+                        ));
+                    }
+                    Err(error) => {
+                        message.push_str(&format!(
+                            "; MenuMaker orphan state pruned ({} item(s)) but plugin rebuild failed: {error}",
+                            orphan_before
+                        ));
+                    }
+                }
+            }
+            Ok(message)
         })();
         self.refresh_mods();
         self.mods_status = match result {
@@ -13387,9 +16002,8 @@ impl App {
                     }
                 ))),
                 Err(modsmith_core::error::Error::Conflict(message)) if !overwrite => {
-                    self.mods_confirm = Some(ModsConfirm::ExportProfileOverwrite(
-                        path.to_path_buf(),
-                    ));
+                    self.mods_confirm =
+                        Some(ModsConfirm::ExportProfileOverwrite(path.to_path_buf()));
                     self.mods_status = format!("{message}; press Y/Enter to overwrite");
                     Ok(None)
                 }
@@ -13426,7 +16040,11 @@ impl App {
                         report.mods_imported,
                         report.mods_reused,
                         report.mods_overwritten,
-                        if report.collection_restored { ", collection state restored" } else { "" }
+                        if report.collection_restored {
+                            ", collection state restored"
+                        } else {
+                            ""
+                        }
                     );
                     if !report.ini_tweaks_applied.is_empty() {
                         message.push_str(&format!(
@@ -13441,9 +16059,8 @@ impl App {
                     Ok(Some(message))
                 }
                 Err(modsmith_core::error::Error::Conflict(message)) if !overwrite => {
-                    self.mods_confirm = Some(ModsConfirm::ImportProfileOverwrite(
-                        path.to_path_buf(),
-                    ));
+                    self.mods_confirm =
+                        Some(ModsConfirm::ImportProfileOverwrite(path.to_path_buf()));
                     self.mods_status = format!("{message}; press Y/Enter to overwrite");
                     Ok(None)
                 }
@@ -13766,18 +16383,17 @@ impl App {
                 secret: false,
             }),
             MenuAction::SaveProjectAs => {
-                let default_dest = self
-                    .project_dir
-                    .with_file_name(format!(
-                        "{}_copy",
-                        self.project_dir
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("project")
-                    ));
+                let default_dest = self.project_dir.with_file_name(format!(
+                    "{}_copy",
+                    self.project_dir
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("project")
+                ));
                 Some(Prompt {
                     title: "Save project as directory".to_owned(),
-                    hint: "Existing destination must be empty; edits are saved into the copy".to_owned(),
+                    hint: "Existing destination must be empty; edits are saved into the copy"
+                        .to_owned(),
                     value: default_dest.display().to_string(),
                     action: PromptAction::SaveProjectAs,
                     secret: false,
@@ -13916,10 +16532,7 @@ impl App {
         };
         let source = self.convert_source_data();
         let candidates = self.discover_convert_target_sets(&dialog.target_dir);
-        let names: Vec<String> = candidates
-            .iter()
-            .map(|(_, name)| name.clone())
-            .collect();
+        let names: Vec<String> = candidates.iter().map(|(_, name)| name.clone()).collect();
         let chosen = candidates
             .iter()
             .find(|(_, name)| name.eq_ignore_ascii_case(&dialog.target_set))
@@ -13929,12 +16542,10 @@ impl App {
         let mut preview_error = None;
         if let Ok((source_set, big, small, _)) = &source {
             if let Some((dir, target_name)) = &chosen {
-                match slider::load_slider_sets(dir)
-                    .ok()
-                    .and_then(|sets| {
-                        sets.into_values()
-                            .find(|set| set.name.eq_ignore_ascii_case(target_name))
-                    }) {
+                match slider::load_slider_sets(dir).ok().and_then(|sets| {
+                    sets.into_values()
+                        .find(|set| set.name.eq_ignore_ascii_case(target_name))
+                }) {
                     Some(target_set) => match modsmith_studio::convert::plan_conversion(
                         source_set,
                         big,
@@ -14016,10 +16627,7 @@ impl App {
             selected: 0,
             target_dir: String::new(),
             target_set: target,
-            target_sets: candidates
-                .iter()
-                .map(|(_, name)| name.clone())
-                .collect(),
+            target_sets: candidates.iter().map(|(_, name)| name.clone()).collect(),
             source_label: source.3,
             mode: 0,
             mod_name: default_mod,
@@ -14196,8 +16804,8 @@ impl App {
                     writer
                         .start_file(format!("Data/{rel}"), options)
                         .map_err(|error| error.to_string())?;
-                    let mut source =
-                        std::fs::File::open(staged_root.join(rel)).map_err(|error| error.to_string())?;
+                    let mut source = std::fs::File::open(staged_root.join(rel))
+                        .map_err(|error| error.to_string())?;
                     std::io::copy(&mut source, &mut writer).map_err(|error| error.to_string())?;
                 }
                 writer.finish().map_err(|error| error.to_string())?;
@@ -14342,8 +16950,9 @@ impl App {
         let mannequin_note = if let Some(mannequin) = &self.mannequin {
             match &mannequin.preset_name {
                 Some(name) => format!("mannequin preview visible (game preset: {name})"),
-                None => "mannequin preview visible (body defaults; no matching game preset)"
-                    .to_owned(),
+                None => {
+                    "mannequin preview visible (body defaults; no matching game preset)".to_owned()
+                }
             }
         } else {
             "no mannequin loaded (launch with --mannequin-set to preview a body)".to_owned()
@@ -14359,8 +16968,8 @@ impl App {
         self.menu_open = false;
         self.settings_open = false;
         self.import_dialog = Some(build_import_dialog());
-        self.status =
-            "import clothing: Up/Down select, type to filter, Enter imports, Esc cancels".to_owned();
+        self.status = "import clothing: Up/Down select, type to filter, Enter imports, Esc cancels"
+            .to_owned();
     }
 
     fn move_import_selection(&mut self, state: &WindowState, down: bool) {
@@ -14482,7 +17091,12 @@ impl App {
             let Some(dir) = ancestor else {
                 break;
             };
-            if !self.args.texture_dirs.iter().any(|existing| existing == &dir) {
+            if !self
+                .args
+                .texture_dirs
+                .iter()
+                .any(|existing| existing == &dir)
+            {
                 self.args.texture_dirs.push(dir.clone());
             }
             ancestor = dir.parent().map(Path::to_path_buf);
@@ -14492,8 +17106,8 @@ impl App {
             .and_then(|name| name.to_str())
             .unwrap_or("clothing.nif")
             .to_owned();
-        let empty_outfit = self.session.set().shapes.is_empty()
-            && self.session.base_meshes().is_empty();
+        let empty_outfit =
+            self.session.set().shapes.is_empty() && self.session.base_meshes().is_empty();
         let set_name = self.session.set().name.clone();
         if empty_outfit {
             let dir = self.project_dir.clone();
@@ -14574,10 +17188,7 @@ impl App {
             .unwrap_or(0);
         let scroll = 0;
         let message = if entries.is_empty() {
-            format!(
-                "no slider sets found in {}",
-                self.project_dir.display()
-            )
+            format!("no slider sets found in {}", self.project_dir.display())
         } else {
             String::new()
         };
@@ -14605,7 +17216,9 @@ impl App {
         }
         let last = dialog.filtered.len() - 1;
         dialog.selected = if delta.is_negative() {
-            dialog.selected.saturating_sub(delta.unsigned_abs() as usize)
+            dialog
+                .selected
+                .saturating_sub(delta.unsigned_abs() as usize)
         } else {
             (dialog.selected + delta as usize).min(last)
         };
@@ -14704,7 +17317,9 @@ impl App {
             let mannequin_set = if target_outfit {
                 None
             } else {
-                self.mannequin.as_ref().map(|mannequin| mannequin.session.set())
+                self.mannequin
+                    .as_ref()
+                    .map(|mannequin| mannequin.session.set())
             };
             order.sort_by_key(|index| {
                 let preset = &self.presets[*index];
@@ -14788,14 +17403,11 @@ impl App {
             action: PromptAction::ImportPreset,
             secret: false,
         });
-        self.status = "browse for a preset .xml file; Enter imports it into this project".to_owned();
+        self.status =
+            "browse for a preset .xml file; Enter imports it into this project".to_owned();
     }
 
-    fn import_preset_file(
-        &mut self,
-        raw: &str,
-        state: &mut WindowState,
-    ) -> Result<String, String> {
+    fn import_preset_file(&mut self, raw: &str, state: &mut WindowState) -> Result<String, String> {
         let path = expand_path(raw.trim().trim_matches('"'));
         if !path.is_file() {
             return Err(format!("preset file not found: {}", path.display()));
@@ -14954,9 +17566,7 @@ impl App {
                 }
             }
             self.preset_index = Some(index);
-            let set_match = preset
-                .set
-                .eq_ignore_ascii_case(&self.session.set().name);
+            let set_match = preset.set.eq_ignore_ascii_case(&self.session.set().name);
             let message = format!(
                 "loaded preset '{}' onto outfit '{}' ({} value(s) applied{}{})",
                 preset.name,
@@ -15064,7 +17674,10 @@ impl App {
             }
             MenuAction::ImportClothing => self.open_clothing_import_dialog(),
             MenuAction::LoadPreset => self.open_preset_dialog(),
-            MenuAction::Open | MenuAction::SaveProjectAs | MenuAction::ExportNif | MenuAction::SavePresetAs => {
+            MenuAction::Open
+            | MenuAction::SaveProjectAs
+            | MenuAction::ExportNif
+            | MenuAction::SavePresetAs => {
                 self.open_prompt(action);
             }
             MenuAction::BuildMod => self.open_build_dialog(),
@@ -15132,7 +17745,9 @@ impl App {
         let profile_game = self
             .profiles
             .get(self.selected_profile)
-            .and_then(|profile| modsmith_core::store::canonical_game(&profile.game).map(str::to_owned));
+            .and_then(|profile| {
+                modsmith_core::store::canonical_game(&profile.game).map(str::to_owned)
+            });
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
             let outcome = store
@@ -15167,7 +17782,11 @@ impl App {
                 .unwrap_or_default();
             Ok(format!(
                 "{} mod {} '{}' ({} file(s){root_note}){fomod_note}",
-                if outcome.created { "installed" } else { "existing" },
+                if outcome.created {
+                    "installed"
+                } else {
+                    "existing"
+                },
                 record.id,
                 record.name,
                 record.files.len()
@@ -15222,13 +17841,7 @@ impl App {
         }
     }
 
-    fn handle_layout_dialog_click(
-        &mut self,
-        x: f32,
-        y: f32,
-        state_width: f32,
-        state_height: f32,
-    ) {
+    fn handle_layout_dialog_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) {
         let layout = archive_layout_dialog_layout(state_width, state_height);
         if hit_rect(x, y, layout.install) {
             self.execute_layout_dialog();
@@ -15239,7 +17852,8 @@ impl App {
             self.mods_status = "archive import cancelled".to_owned();
             return;
         }
-        if y >= layout.list_top && y < layout.list_top + layout.max_rows as f32 * layout.row_height {
+        if y >= layout.list_top && y < layout.list_top + layout.max_rows as f32 * layout.row_height
+        {
             let row = ((y - layout.list_top) / layout.row_height).floor() as usize;
             if let Some(dialog) = self.layout_dialog.as_mut() {
                 let index = dialog.scroll + row;
@@ -15357,7 +17971,10 @@ impl App {
         match prompt.action {
             PromptAction::OpenProject => {
                 let (dir_raw, set_name) = match value.split_once("::") {
-                    Some((dir, set)) => (dir.trim(), Some(set.trim().to_owned()).filter(|s| !s.is_empty())),
+                    Some((dir, set)) => (
+                        dir.trim(),
+                        Some(set.trim().to_owned()).filter(|s| !s.is_empty()),
+                    ),
                     None => (value.as_str(), None),
                 };
                 let dir = expand_path(dir_raw);
@@ -15369,19 +17986,17 @@ impl App {
             }
             PromptAction::ExportNif => self.export_nif(&value),
             PromptAction::SavePresetAs => self.save_preset(Some(&value)),
-            PromptAction::ImportPreset => {
-                match self.import_preset_file(&value, state) {
-                    Ok(message) => self.status = message,
-                    Err(error) => {
-                        let message = format!("import preset failed: {error}");
-                        self.open_preset_dialog();
-                        if let Some(dialog) = self.preset_dialog.as_mut() {
-                            dialog.message = message.clone();
-                        }
-                        self.status = message;
+            PromptAction::ImportPreset => match self.import_preset_file(&value, state) {
+                Ok(message) => self.status = message,
+                Err(error) => {
+                    let message = format!("import preset failed: {error}");
+                    self.open_preset_dialog();
+                    if let Some(dialog) = self.preset_dialog.as_mut() {
+                        dialog.message = message.clone();
                     }
+                    self.status = message;
                 }
-            }
+            },
             PromptAction::InstallMod => self.begin_install_mod_archive(&expand_path(&value)),
             PromptAction::NewProfile => self.create_profile_from_prompt(&value),
             PromptAction::NewRecordsBase => self.create_empty_base_plugin(&value),
@@ -15422,16 +18037,15 @@ impl App {
             PromptAction::SetStarfieldGamePath => self.apply_game_path_prompt("starfield", &value),
             PromptAction::NewCategory => self.create_custom_category_from_prompt(&value),
             PromptAction::RenameMod => self.rename_mod_from_prompt(&value),
+            PromptAction::NewMenuName => self.menu_create_from_prompt(&value),
             PromptAction::SetFo4PrefixPath => {
                 if value.is_empty() {
                     self.game_paths.fo4_prefix_path = None;
                 } else {
                     let path = expand_path(&value);
                     if !path.is_dir() {
-                        self.status = format!(
-                            "Proton/Wine prefix is not a directory: {}",
-                            path.display()
-                        );
+                        self.status =
+                            format!("Proton/Wine prefix is not a directory: {}", path.display());
                         self.settings_open = true;
                         self.settings_selected = ACTION_COUNT + 9;
                         return;
@@ -15485,8 +18099,7 @@ impl App {
                     match nexus::write_api_key(&value) {
                         Ok(path) => {
                             self.nexus_key_set = true;
-                            let mut message =
-                                format!("Nexus API key saved to {}", path.display());
+                            let mut message = format!("Nexus API key saved to {}", path.display());
                             match NexusClient::with_api_key(value.clone())
                                 .and_then(|client| client.validate_user())
                             {
@@ -15505,8 +18118,8 @@ impl App {
                                     message.push_str(&format!("; validation failed: {error}"));
                                 }
                             }
-                            self.nexus_usage = nexus::load_nexus_usage()
-                                .or_else(nexus::cached_nexus_usage);
+                            self.nexus_usage =
+                                nexus::load_nexus_usage().or_else(nexus::cached_nexus_usage);
                             self.status = message;
                         }
                         Err(error) => self.status = format!("save API key failed: {error}"),
@@ -15603,7 +18216,11 @@ impl App {
                 self.status = format!("{} exists and is not a directory", dest.display());
                 return;
             }
-            if dest.read_dir().map(|mut entries| entries.next().is_some()).unwrap_or(false) {
+            if dest
+                .read_dir()
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false)
+            {
                 self.status = format!("{} exists and is not empty", dest.display());
                 return;
             }
@@ -15728,7 +18345,10 @@ impl App {
         let current_set = self.session.set().name.clone();
         let target_name = set_name
             .map(str::to_owned)
-            .filter(|wanted| sets.values().any(|set| set.name.eq_ignore_ascii_case(wanted)))
+            .filter(|wanted| {
+                sets.values()
+                    .any(|set| set.name.eq_ignore_ascii_case(wanted))
+            })
             .or_else(|| {
                 sets.values()
                     .find(|set| set.name.eq_ignore_ascii_case(&current_set))
@@ -15808,7 +18428,11 @@ impl App {
             .args
             .paint_shape
             .clone()
-            .filter(|name| set.shapes.iter().any(|shape| shape.name.eq_ignore_ascii_case(name)))
+            .filter(|name| {
+                set.shapes
+                    .iter()
+                    .any(|shape| shape.name.eq_ignore_ascii_case(name))
+            })
             .or_else(|| set.shapes.first().map(|shape| shape.name.clone()))
             .unwrap_or_default();
         let editor = match WeightEditor::open(new_session.source_nif(), &paint_shape) {
@@ -15964,7 +18588,11 @@ impl App {
     }
 
     /// Bottom-right Batch Build button shown in Sliders mode.
-    fn studio_batch_button_rect(&self, state_width: f32, state_height: f32) -> (f32, f32, f32, f32) {
+    fn studio_batch_button_rect(
+        &self,
+        state_width: f32,
+        state_height: f32,
+    ) -> (f32, f32, f32, f32) {
         (state_width - 150.0, state_height - 31.0, 138.0, 23.0)
     }
 
@@ -16097,7 +18725,10 @@ impl App {
             self.status = "nothing to redo".to_owned();
             return;
         };
-        if let Err(error) = self.session.add_base_offsets(&action.shape, &action.offsets) {
+        if let Err(error) = self
+            .session
+            .add_base_offsets(&action.shape, &action.offsets)
+        {
             self.status = format!("redo failed: {error}");
             return;
         }
@@ -16115,9 +18746,7 @@ impl App {
             return;
         };
         let (_, radius) = self.scene_geometry();
-        let world_per_pixel = 2.0
-            * (2.6 / self.zoom.max(0.01))
-            * 22.5f32.to_radians().tan()
+        let world_per_pixel = 2.0 * (2.6 / self.zoom.max(0.01)) * 22.5f32.to_radians().tan()
             / state.height.max(1.0)
             * radius;
         let offsets: Vec<(u16, glam::Vec3)> = match self.edit_tool {
@@ -16128,8 +18757,7 @@ impl App {
             | EditTool::Flatten
             | EditTool::Pinch => Vec::new(),
             EditTool::Move => {
-                let world_delta =
-                    glam::Vec3::new(dx * world_per_pixel, -dy * world_per_pixel, 0.0);
+                let world_delta = glam::Vec3::new(dx * world_per_pixel, -dy * world_per_pixel, 0.0);
                 let delta = self
                     .rotation_matrix()
                     .inverse()
@@ -16145,7 +18773,11 @@ impl App {
                 // down or left = opposite. This keeps inflate/deflate responsive
                 // whether the user drags vertically or horizontally.
                 let drive = if dy.abs() >= dx.abs() { -dy } else { dx };
-                let sign = if self.edit_tool == EditTool::Inflate { 1.0 } else { -1.0 };
+                let sign = if self.edit_tool == EditTool::Inflate {
+                    1.0
+                } else {
+                    -1.0
+                };
                 let amount = sign * drive * world_per_pixel * self.settings.inflate_drag_scale;
                 self.edit_selection
                     .iter()
@@ -16161,7 +18793,10 @@ impl App {
         }
         if self.apply_edit_offsets(&offsets, false) {
             for (index, delta) in offsets {
-                *self.edit_drag_offsets.entry(index).or_insert(glam::Vec3::ZERO) += delta;
+                *self
+                    .edit_drag_offsets
+                    .entry(index)
+                    .or_insert(glam::Vec3::ZERO) += delta;
             }
             let verb = match self.edit_tool {
                 EditTool::Inflate => "inflating",
@@ -16176,8 +18811,7 @@ impl App {
 
     fn one_pixel_step(&self, state: &WindowState) -> f32 {
         let (_, radius) = self.scene_geometry();
-        2.0 * (2.6 / self.zoom.max(0.01)) * 22.5f32.to_radians().tan()
-            / state.height.max(1.0)
+        2.0 * (2.6 / self.zoom.max(0.01)) * 22.5f32.to_radians().tan() / state.height.max(1.0)
             * radius
     }
 
@@ -16200,7 +18834,11 @@ impl App {
         if self.apply_edit_offsets(&offsets, true) {
             self.status = format!(
                 "{} {} selected vertices by {:.2}",
-                if amount >= 0.0 { "inflated" } else { "deflated" },
+                if amount >= 0.0 {
+                    "inflated"
+                } else {
+                    "deflated"
+                },
                 offsets.len(),
                 amount.abs()
             );
@@ -16527,21 +19165,27 @@ impl App {
     fn apply_values_from_session(&mut self, state: &mut WindowState) {
         self.sync_mannequin();
         let (vertices, indices, ranges) = self.mesh_data();
-        state
-            .gpu
-            .queue
-            .write_buffer(&state.gpu.mesh.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-        state
-            .gpu
-            .queue
-            .write_buffer(&state.gpu.mesh.index_buffer, 0, bytemuck::cast_slice(&indices));
+        state.gpu.queue.write_buffer(
+            &state.gpu.mesh.vertex_buffer,
+            0,
+            bytemuck::cast_slice(&vertices),
+        );
+        state.gpu.queue.write_buffer(
+            &state.gpu.mesh.index_buffer,
+            0,
+            bytemuck::cast_slice(&indices),
+        );
         state.gpu.mesh.index_count = indices.len() as u32;
         state.draw_ranges = ranges;
         let title = match self.mode {
             Mode::Sliders => {
                 if let Some(s) = self.session.set().sliders.get(self.selected) {
                     let variant = if self.session.set().gen_weights {
-                        if self.small_mode { " [small]" } else { " [big]" }
+                        if self.small_mode {
+                            " [small]"
+                        } else {
+                            " [big]"
+                        }
                     } else {
                         ""
                     };
@@ -16584,8 +19228,14 @@ impl App {
     }
 
     fn update_scroll(&mut self, state: &WindowState) {
-        let list_top = if self.mode == Mode::Edit { EDIT_LIST_TOP } else { LIST_TOP };
-        let visible = ((state.height - list_top - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
+        let list_top = if self.mode == Mode::Edit {
+            EDIT_LIST_TOP
+        } else {
+            LIST_TOP
+        };
+        let visible = ((state.height - list_top - 8.0) / ROW_HEIGHT)
+            .floor()
+            .max(1.0) as usize;
         let selected = match self.mode {
             Mode::Sliders => self.selected,
             Mode::Weights => self.paint_bone,
@@ -16615,18 +19265,65 @@ impl App {
         right_hint_active: &str,
         right_hint_inactive: &str,
     ) {
-        ui.rect(0.0, 0.0, state.width, MENU_HEIGHT, [0.075, 0.085, 0.11], screen);
-        ui.rect(0.0, MENU_HEIGHT - 1.0, state.width, 1.0, [0.22, 0.26, 0.32], screen);
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            MENU_HEIGHT,
+            [0.075, 0.085, 0.11],
+            screen,
+        );
+        ui.rect(
+            0.0,
+            MENU_HEIGHT - 1.0,
+            state.width,
+            1.0,
+            [0.22, 0.26, 0.32],
+            screen,
+        );
         if self.menu_open {
-            ui.rect(0.0, 0.0, FILE_BUTTON_WIDTH, MENU_HEIGHT, [0.20, 0.24, 0.30], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                FILE_BUTTON_WIDTH,
+                MENU_HEIGHT,
+                [0.20, 0.24, 0.30],
+                screen,
+            );
         }
         ui.logo(4.0, 3.0, 20.0, 20.0, screen);
         ui.text("File", 29.0, 6.0, 1.35, [0.95, 0.95, 0.95], screen);
-        let mut tabs = vec![("Mods", MODS_TAB_X, MODS_TAB_W, self.workspace == Workspace::Mods)];
+        let mut tabs = vec![(
+            "Mods",
+            MODS_TAB_X,
+            MODS_TAB_W,
+            self.workspace == Workspace::Mods,
+        )];
         if self.studio_tools_available() {
-            tabs.push(("Studio", STUDIO_TAB_X, STUDIO_TAB_W, self.workspace == Workspace::Studio));
-            tabs.push(("Materials", MATERIALS_TAB_X, MATERIALS_TAB_W, self.workspace == Workspace::Materials));
-            tabs.push(("Records", RECORDS_TAB_X, RECORDS_TAB_W, self.workspace == Workspace::Records));
+            tabs.push((
+                "Studio",
+                STUDIO_TAB_X,
+                STUDIO_TAB_W,
+                self.workspace == Workspace::Studio,
+            ));
+            tabs.push((
+                "Materials",
+                MATERIALS_TAB_X,
+                MATERIALS_TAB_W,
+                self.workspace == Workspace::Materials,
+            ));
+            tabs.push((
+                "Records",
+                RECORDS_TAB_X,
+                RECORDS_TAB_W,
+                self.workspace == Workspace::Records,
+            ));
+            tabs.push((
+                "MenuMaker",
+                MENUMAKER_TAB_X,
+                MENUMAKER_TAB_W,
+                self.workspace == Workspace::Menu,
+            ));
         }
         for (label, x, width, active) in tabs {
             ui.rect(
@@ -16634,10 +19331,25 @@ impl App {
                 3.0,
                 width,
                 MENU_HEIGHT - 6.0,
-                if active { [0.22, 0.30, 0.38] } else { [0.10, 0.12, 0.16] },
+                if active {
+                    [0.22, 0.30, 0.38]
+                } else {
+                    [0.10, 0.12, 0.16]
+                },
                 screen,
             );
-            ui.text(label, x + 8.0, 6.0, 1.25, if active { [1.0, 0.94, 0.72] } else { [0.70, 0.76, 0.82] }, screen);
+            ui.text(
+                label,
+                x + 8.0,
+                6.0,
+                1.25,
+                if active {
+                    [1.0, 0.94, 0.72]
+                } else {
+                    [0.70, 0.76, 0.82]
+                },
+                screen,
+            );
         }
         match self.workspace {
             Workspace::Mods => {
@@ -16652,7 +19364,11 @@ impl App {
             }
             Workspace::Studio => {
                 ui.text(
-                    if self.layers_open { right_hint_active } else { right_hint_inactive },
+                    if self.layers_open {
+                        right_hint_active
+                    } else {
+                        right_hint_inactive
+                    },
                     state.width - 132.0,
                     6.0,
                     1.15,
@@ -16680,6 +19396,16 @@ impl App {
                     screen,
                 );
             }
+            Workspace::Menu => {
+                ui.text(
+                    "F5: refresh · N: new menu",
+                    state.width - 210.0,
+                    6.0,
+                    1.05,
+                    [0.58, 0.68, 0.74],
+                    screen,
+                );
+            }
         }
     }
 
@@ -16688,9 +19414,30 @@ impl App {
             return;
         }
         let popup_height = MenuAction::ALL.len() as f32 * MENU_ITEM_HEIGHT;
-        ui.rect(0.0, MENU_HEIGHT, MENU_WIDTH, popup_height, [0.10, 0.12, 0.16], screen);
-        ui.rect(0.0, MENU_HEIGHT, MENU_WIDTH, 1.0, [0.30, 0.35, 0.42], screen);
-        ui.rect(MENU_WIDTH - 1.0, MENU_HEIGHT, 1.0, popup_height, [0.30, 0.35, 0.42], screen);
+        ui.rect(
+            0.0,
+            MENU_HEIGHT,
+            MENU_WIDTH,
+            popup_height,
+            [0.10, 0.12, 0.16],
+            screen,
+        );
+        ui.rect(
+            0.0,
+            MENU_HEIGHT,
+            MENU_WIDTH,
+            1.0,
+            [0.30, 0.35, 0.42],
+            screen,
+        );
+        ui.rect(
+            MENU_WIDTH - 1.0,
+            MENU_HEIGHT,
+            1.0,
+            popup_height,
+            [0.30, 0.35, 0.42],
+            screen,
+        );
         let _ = state;
         for (index, action) in MenuAction::ALL.iter().enumerate() {
             let y = MENU_HEIGHT + index as f32 * MENU_ITEM_HEIGHT;
@@ -16698,14 +19445,35 @@ impl App {
                 && (self.cursor.y as f32) >= y
                 && (self.cursor.y as f32) < y + MENU_ITEM_HEIGHT;
             if hovered {
-                ui.rect(0.0, y, MENU_WIDTH, MENU_ITEM_HEIGHT, [0.20, 0.25, 0.32], screen);
+                ui.rect(
+                    0.0,
+                    y,
+                    MENU_WIDTH,
+                    MENU_ITEM_HEIGHT,
+                    [0.20, 0.25, 0.32],
+                    screen,
+                );
             }
-            ui.text(action.label(), 10.0, y + 5.0, 1.15, [0.92, 0.94, 0.96], screen);
+            ui.text(
+                action.label(),
+                10.0,
+                y + 5.0,
+                1.15,
+                [0.92, 0.94, 0.96],
+                screen,
+            );
         }
     }
 
     fn build_mods_ui(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
-        ui.rect(0.0, 0.0, state.width, state.height, [0.04, 0.05, 0.07], screen);
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            state.height,
+            [0.04, 0.05, 0.07],
+            screen,
+        );
         let mods_hint = if self.studio_tools_available() {
             "F5: refresh   Tab: Studio"
         } else {
@@ -16723,14 +19491,35 @@ impl App {
         let mods_panel = self.mods_sidebar_width();
         let mods_expanded = self.mods_sidebar_expanded();
         // Left profile panel (pinned or hover-peeking)
-        ui.rect(0.0, MENU_HEIGHT, mods_panel, state.height - MENU_HEIGHT, [0.07, 0.085, 0.11], screen);
-        ui.rect(mods_panel - 2.0, MENU_HEIGHT, 2.0, state.height - MENU_HEIGHT, [0.22, 0.26, 0.32], screen);
+        ui.rect(
+            0.0,
+            MENU_HEIGHT,
+            mods_panel,
+            state.height - MENU_HEIGHT,
+            [0.07, 0.085, 0.11],
+            screen,
+        );
+        ui.rect(
+            mods_panel - 2.0,
+            MENU_HEIGHT,
+            2.0,
+            state.height - MENU_HEIGHT,
+            [0.22, 0.26, 0.32],
+            screen,
+        );
         let profile_row_height = self.profile_row_height();
         let font_scale = self.mods_font_scale();
         let detail_scale = ((self.settings.mods_font_px - 2.0).max(7.0)) / 12.0;
         if mods_expanded {
             ui.text("PROFILES", 10.0, TITLE_Y, 1.45, [0.95, 0.95, 0.95], screen);
-            ui.text("Click a profile to inspect/toggle mods", 10.0, SUBTITLE_Y, 1.0, [0.65, 0.72, 0.80], screen);
+            ui.text(
+                "Click a profile to inspect/toggle mods",
+                10.0,
+                SUBTITLE_Y,
+                1.0,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
             for (index, profile) in self.profiles.iter().enumerate() {
                 let y = LIST_TOP - 8.0 + index as f32 * profile_row_height;
                 if y + profile_row_height > state.height - 32.0 {
@@ -16738,13 +19527,40 @@ impl App {
                 }
                 let selected = index == self.selected_profile;
                 if selected {
-                    ui.rect(4.0, y, MODS_PANEL_WIDTH - 12.0, profile_row_height - 3.0, [0.20, 0.26, 0.34], screen);
+                    ui.rect(
+                        4.0,
+                        y,
+                        MODS_PANEL_WIDTH - 12.0,
+                        profile_row_height - 3.0,
+                        [0.20, 0.26, 0.34],
+                        screen,
+                    );
                 }
-                let max_label = (((MODS_PANEL_WIDTH - 84.0) / (self.settings.mods_font_px * 0.62)).floor() as usize).max(6);
+                let max_label = (((MODS_PANEL_WIDTH - 84.0) / (self.settings.mods_font_px * 0.62))
+                    .floor() as usize)
+                    .max(6);
                 let label: String = profile.name.chars().take(max_label).collect();
-                ui.text(&label, 10.0, y + 2.0, font_scale, if selected { [1.0, 0.94, 0.74] } else { [0.82, 0.87, 0.92] }, screen);
+                ui.text(
+                    &label,
+                    10.0,
+                    y + 2.0,
+                    font_scale,
+                    if selected {
+                        [1.0, 0.94, 0.74]
+                    } else {
+                        [0.82, 0.87, 0.92]
+                    },
+                    screen,
+                );
                 let detail = format!("{}  ({} mod(s))", profile.game, profile.mods.len());
-                ui.text(&detail, 10.0, y + 2.0 + self.settings.mods_font_px + 1.0, detail_scale, [0.58, 0.66, 0.74], screen);
+                ui.text(
+                    &detail,
+                    10.0,
+                    y + 2.0 + self.settings.mods_font_px + 1.0,
+                    detail_scale,
+                    [0.58, 0.66, 0.74],
+                    screen,
+                );
                 let (bx, by, bw, bh) = self.profile_play_rect(y);
                 let busy = self
                     .play_in_progress
@@ -16755,7 +19571,11 @@ impl App {
                     by,
                     bw,
                     bh,
-                    if busy { [0.26, 0.22, 0.13] } else { [0.14, 0.30, 0.22] },
+                    if busy {
+                        [0.26, 0.22, 0.13]
+                    } else {
+                        [0.14, 0.30, 0.22]
+                    },
                     screen,
                 );
                 ui.text(
@@ -16763,15 +19583,48 @@ impl App {
                     bx + if busy { 18.0 } else { 12.0 },
                     by + 3.0,
                     0.95,
-                    if busy { [0.95, 0.85, 0.55] } else { [0.75, 0.95, 0.80] },
+                    if busy {
+                        [0.95, 0.85, 0.55]
+                    } else {
+                        [0.75, 0.95, 0.80]
+                    },
                     screen,
                 );
             }
             if self.profiles.is_empty() {
-                ui.text("no profiles in store", 10.0, LIST_TOP, 1.05, [0.65, 0.72, 0.80], screen);
+                ui.text(
+                    "no profiles in store",
+                    10.0,
+                    LIST_TOP,
+                    1.05,
+                    [0.65, 0.72, 0.80],
+                    screen,
+                );
             }
-            ui.rect(MODS_PANEL_WIDTH - 28.0, TITLE_Y - 3.0, 22.0, 19.0, if self.mods_sidebar_pinned { [0.26, 0.34, 0.42] } else { [0.14, 0.16, 0.20] }, screen);
-            ui.text("P", MODS_PANEL_WIDTH - 21.0, TITLE_Y + 1.0, 1.0, if self.mods_sidebar_pinned { [1.0, 0.90, 0.55] } else { [0.70, 0.75, 0.80] }, screen);
+            ui.rect(
+                MODS_PANEL_WIDTH - 28.0,
+                TITLE_Y - 3.0,
+                22.0,
+                19.0,
+                if self.mods_sidebar_pinned {
+                    [0.26, 0.34, 0.42]
+                } else {
+                    [0.14, 0.16, 0.20]
+                },
+                screen,
+            );
+            ui.text(
+                "P",
+                MODS_PANEL_WIDTH - 21.0,
+                TITLE_Y + 1.0,
+                1.0,
+                if self.mods_sidebar_pinned {
+                    [1.0, 0.90, 0.55]
+                } else {
+                    [0.70, 0.75, 0.80]
+                },
+                screen,
+            );
         } else {
             ui.rect(0.0, TITLE_Y, 6.0, 46.0, [0.20, 0.26, 0.33], screen);
         }
@@ -16789,17 +19642,33 @@ impl App {
                 self.mod_record_matches_profile(record) && self.mod_matches_search(record)
             })
             .count();
-        let profile_name = self.mods_profile_name().unwrap_or_else(|| "(no profile)".to_owned());
-        let view_label = if self.settings.mods_group_by_category { "category" } else { "load order" };
+        let profile_name = self
+            .mods_profile_name()
+            .unwrap_or_else(|| "(no profile)".to_owned());
+        let view_label = if self.settings.mods_group_by_category {
+            "category"
+        } else {
+            "load order"
+        };
         let title = if self.mod_search.trim().is_empty() {
-            format!("MODS - profile '{}' ({} mod(s), sorted by {})", profile_name, total_mod_count, view_label)
+            format!(
+                "MODS - profile '{}' ({} mod(s), sorted by {})",
+                profile_name, total_mod_count, view_label
+            )
         } else {
             format!(
                 "MODS - profile '{}' ({} match(es) of {}, sorted by {})",
                 profile_name, mod_count, total_mod_count, view_label
             )
         };
-        ui.text(&title, mods_panel + 16.0, TITLE_Y, 1.45, [0.95, 0.95, 0.95], screen);
+        ui.text(
+            &title,
+            mods_panel + 16.0,
+            TITLE_Y,
+            1.45,
+            [0.95, 0.95, 0.95],
+            screen,
+        );
         let (sx, sy, sw, sh) = self.mods_search_rect(state.width);
         ui.rect(
             sx,
@@ -16842,7 +19711,11 @@ impl App {
             "Sync Plugins",
             "Add Mod...",
             "New Profile...",
-            if self.settings.mods_group_by_category { "View: Load Order" } else { "View: Category" },
+            if self.settings.mods_group_by_category {
+                "View: Load Order"
+            } else {
+                "View: Category"
+            },
             "Collections...",
             "Nexus...",
             "Materials...",
@@ -16873,7 +19746,13 @@ impl App {
                 3 if width < 100.0 => "Sync",
                 4 if width < 100.0 => "Add Mod",
                 5 if width < 100.0 => "New Prof",
-                6 if width < 110.0 => if self.settings.mods_group_by_category { "Load Order" } else { "Category" },
+                6 if width < 110.0 => {
+                    if self.settings.mods_group_by_category {
+                        "Load Order"
+                    } else {
+                        "Category"
+                    }
+                }
                 9 if warning_button && width < 110.0 => "Coll [!]",
                 9 if width < 110.0 => "Collections",
                 10 if width < 100.0 => "Nexus",
@@ -16900,7 +19779,9 @@ impl App {
         }
         let mod_row_height = self.mod_row_height();
         let list_top = self.mods_list_top(state.width);
-        let visible = ((state.height - list_top - 34.0) / mod_row_height).floor().max(1.0) as usize;
+        let visible = ((state.height - list_top - 34.0) / mod_row_height)
+            .floor()
+            .max(1.0) as usize;
         for row in 0..visible {
             let index = self.mod_scroll + row;
             let Some(entry) = rows_list.get(index) else {
@@ -16910,17 +19791,59 @@ impl App {
             match entry {
                 ModsRow::Header { category, count } => {
                     let collapsed = self.category_collapsed(category);
-                    ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.12, 0.15, 0.20], screen);
-                    let header = format!("[{}] {category}  ({count})", if collapsed { "+" } else { "-" });
-                    ui.text(&header, mods_panel + 14.0, y + 3.0, (font_scale * 0.92).max(0.75), [1.0, 0.86, 0.58], screen);
+                    ui.rect(
+                        mods_panel + 8.0,
+                        y - 1.0,
+                        state.width - mods_panel - 16.0,
+                        mod_row_height - 2.0,
+                        [0.12, 0.15, 0.20],
+                        screen,
+                    );
+                    let header = format!(
+                        "[{}] {category}  ({count})",
+                        if collapsed { "+" } else { "-" }
+                    );
+                    ui.text(
+                        &header,
+                        mods_panel + 14.0,
+                        y + 3.0,
+                        (font_scale * 0.92).max(0.75),
+                        [1.0, 0.86, 0.58],
+                        screen,
+                    );
                 }
-                ModsRow::Mod { record, enabled, load_number } => {
+                ModsRow::Mod {
+                    record,
+                    enabled,
+                    load_number,
+                } => {
                     let selected = self.selected_mod.as_deref() == Some(record.id.as_str());
                     if selected {
-                        ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.16, 0.23, 0.32], screen);
-                        ui.rect(mods_panel + 8.0, y - 1.0, 3.0, mod_row_height - 2.0, [0.55, 0.80, 0.95], screen);
+                        ui.rect(
+                            mods_panel + 8.0,
+                            y - 1.0,
+                            state.width - mods_panel - 16.0,
+                            mod_row_height - 2.0,
+                            [0.16, 0.23, 0.32],
+                            screen,
+                        );
+                        ui.rect(
+                            mods_panel + 8.0,
+                            y - 1.0,
+                            3.0,
+                            mod_row_height - 2.0,
+                            [0.55, 0.80, 0.95],
+                            screen,
+                        );
                     } else if (row % 2) == 0 {
-                        ui.rect(mods_panel + 8.0, y - 1.0, state.width - mods_panel - 16.0, mod_row_height - 2.0, [0.065, 0.08, 0.105], screen);
+                        ui.rect(
+                            mods_panel + 8.0,
+                            y - 1.0,
+                            state.width - mods_panel - 16.0,
+                            mod_row_height - 2.0,
+                            [0.065, 0.08, 0.105],
+                            screen,
+                        );
                     }
                     let number_text = load_number
                         .map(|number| format!("#{number}"))
@@ -16930,7 +19853,11 @@ impl App {
                         mods_panel + 12.0,
                         y + 3.0,
                         (font_scale * 0.85).max(0.72),
-                        if *enabled { [0.74, 0.82, 0.90] } else { [0.42, 0.47, 0.52] },
+                        if *enabled {
+                            [0.74, 0.82, 0.90]
+                        } else {
+                            [0.42, 0.47, 0.52]
+                        },
                         screen,
                     );
                     ui.text(
@@ -16938,11 +19865,22 @@ impl App {
                         mods_panel + 54.0,
                         y + 3.0,
                         font_scale,
-                        if *enabled { [0.60, 0.92, 0.65] } else { [0.48, 0.53, 0.58] },
+                        if *enabled {
+                            [0.60, 0.92, 0.65]
+                        } else {
+                            [0.48, 0.53, 0.58]
+                        },
                         screen,
                     );
-                    let meta_width = if self.settings.mods_group_by_category { 0.0 } else { 170.0 };
-                    let max_name_chars = (((state.width - mods_panel - 260.0 - meta_width).max(120.0)) / (self.settings.mods_font_px * 0.62)).max(12.0) as usize;
+                    let meta_width = if self.settings.mods_group_by_category {
+                        0.0
+                    } else {
+                        170.0
+                    };
+                    let max_name_chars = (((state.width - mods_panel - 260.0 - meta_width)
+                        .max(120.0))
+                        / (self.settings.mods_font_px * 0.62))
+                        .max(12.0) as usize;
                     let name: String = record.name.chars().take(max_name_chars).collect();
                     ui.text(
                         &name,
@@ -16960,7 +19898,14 @@ impl App {
                     );
                     if !self.settings.mods_group_by_category {
                         let category = self.mod_category_label(record);
-                        ui.text(category, state.width - 180.0, y + 4.0, detail_scale, [0.58, 0.66, 0.74], screen);
+                        ui.text(
+                            category,
+                            state.width - 180.0,
+                            y + 4.0,
+                            detail_scale,
+                            [0.58, 0.66, 0.74],
+                            screen,
+                        );
                     }
                 }
             }
@@ -16974,10 +19919,28 @@ impl App {
                 .chars()
                 .take(80)
                 .collect();
-                ui.text(&message, mods_panel + 16.0, list_top, 1.05, [1.0, 0.78, 0.58], screen);
+                ui.text(
+                    &message,
+                    mods_panel + 16.0,
+                    list_top,
+                    1.05,
+                    [1.0, 0.78, 0.58],
+                    screen,
+                );
             } else {
-                let game_note = self.profiles.get(self.selected_profile).map(|p| p.game.as_str()).unwrap_or("");
-                ui.text(&format!("no mods for game '{}' in the store", game_note), mods_panel + 16.0, list_top, 1.05, [0.65, 0.72, 0.80], screen);
+                let game_note = self
+                    .profiles
+                    .get(self.selected_profile)
+                    .map(|p| p.game.as_str())
+                    .unwrap_or("");
+                ui.text(
+                    &format!("no mods for game '{}' in the store", game_note),
+                    mods_panel + 16.0,
+                    list_top,
+                    1.05,
+                    [0.65, 0.72, 0.80],
+                    screen,
+                );
             }
         }
         if let Some(drag) = &self.mod_drag
@@ -17019,15 +19982,25 @@ impl App {
             let max_chars = (((state.width - 44.0) / char_w).floor() as usize).max(16);
             let shown: String = ghost.chars().take(max_chars).collect();
             let ghost_width = shown.chars().count() as f32 * char_w + 20.0;
-            let gx = (drag.pointer_x + 12.0)
-                .clamp(8.0, (state.width - ghost_width - 8.0).max(8.0));
-            let gy = (drag.pointer_y + 18.0).clamp(
-                8.0,
-                (state.height - 34.0 - 24.0).max(8.0),
+            let gx = (drag.pointer_x + 12.0).clamp(8.0, (state.width - ghost_width - 8.0).max(8.0));
+            let gy = (drag.pointer_y + 18.0).clamp(8.0, (state.height - 34.0 - 24.0).max(8.0));
+            ui.rect(
+                gx - 1.0,
+                gy - 1.0,
+                ghost_width + 2.0,
+                26.0,
+                [0.38, 0.62, 0.46],
+                screen,
             );
-            ui.rect(gx - 1.0, gy - 1.0, ghost_width + 2.0, 26.0, [0.38, 0.62, 0.46], screen);
             ui.rect(gx, gy, ghost_width, 24.0, [0.07, 0.11, 0.09], screen);
-            ui.text(&shown, gx + 8.0, gy + 6.0, scale, [0.88, 0.98, 0.90], screen);
+            ui.text(
+                &shown,
+                gx + 8.0,
+                gy + 6.0,
+                scale,
+                [0.88, 0.98, 0.90],
+                screen,
+            );
         }
         if self.mods_tooltip_hovering
             && let Some(until) = self.mods_tooltip_until
@@ -17057,22 +20030,62 @@ impl App {
                 screen,
             );
             ui.rect(tx, ty, tooltip_width, 24.0, [0.07, 0.09, 0.13], screen);
-            ui.text(&shown, tx + 8.0, ty + 6.0, scale, [0.93, 0.95, 0.98], screen);
+            ui.text(
+                &shown,
+                tx + 8.0,
+                ty + 6.0,
+                scale,
+                [0.93, 0.95, 0.98],
+                screen,
+            );
         }
-        let status = if self.mods_status.is_empty() { "F5: refresh   Tab: Studio   Ctrl+B: Build Mod   F1: controls" } else { self.mods_status.as_str() };
+        let status = if self.mods_status.is_empty() {
+            "F5: refresh   Tab: Studio   Ctrl+B: Build Mod   F1: controls"
+        } else {
+            self.mods_status.as_str()
+        };
         let usage = self.nexus_usage_text();
         let stacked = state.width < 720.0;
-        let usage_max = if stacked { 60 } else { (((state.width * 0.48) / 6.8).floor() as usize).max(24) };
+        let usage_max = if stacked {
+            60
+        } else {
+            (((state.width * 0.48) / 6.8).floor() as usize).max(24)
+        };
         let usage_short: String = usage.chars().take(usage_max).collect();
-        let reserved = if stacked { 0.0 } else { (usage_short.chars().count() as f32 * 6.9 + 24.0).min(state.width * 0.5) };
+        let reserved = if stacked {
+            0.0
+        } else {
+            (usage_short.chars().count() as f32 * 6.9 + 24.0).min(state.width * 0.5)
+        };
         let max_chars = ((state.width - 20.0 - reserved) / 8.0).max(16.0) as usize;
         let status: String = status.chars().take(max_chars).collect();
-        ui.text(&status, 10.0, state.height - 22.0, 1.15, [0.65, 0.74, 0.80], screen);
+        ui.text(
+            &status,
+            10.0,
+            state.height - 22.0,
+            1.15,
+            [0.65, 0.74, 0.80],
+            screen,
+        );
         if stacked {
-            ui.text(&usage_short, 10.0, state.height - 42.0, 1.0, [0.58, 0.68, 0.75], screen);
+            ui.text(
+                &usage_short,
+                10.0,
+                state.height - 42.0,
+                1.0,
+                [0.58, 0.68, 0.75],
+                screen,
+            );
         } else {
             let usage_w = usage_short.chars().count() as f32 * 6.9;
-            ui.text(&usage_short, (state.width - usage_w - 12.0).max(10.0), state.height - 22.0, 1.05, [0.58, 0.68, 0.75], screen);
+            ui.text(
+                &usage_short,
+                (state.width - usage_w - 12.0).max(10.0),
+                state.height - 22.0,
+                1.05,
+                [0.58, 0.68, 0.75],
+                screen,
+            );
         }
         if let Some(context) = &self.profile_context {
             let profile_name = context.profile_name.clone();
@@ -17089,18 +20102,46 @@ impl App {
                     && (self.cursor.y as f32) >= games_y
                     && (self.cursor.y as f32) < games_y + MOD_CONTEXT_ITEM_H;
                 if games_hover {
-                    ui.rect(mx + 2.0, games_y, width - 4.0, MOD_CONTEXT_ITEM_H - 1.0, [0.20, 0.26, 0.34], screen);
+                    ui.rect(
+                        mx + 2.0,
+                        games_y,
+                        width - 4.0,
+                        MOD_CONTEXT_ITEM_H - 1.0,
+                        [0.20, 0.26, 0.34],
+                        screen,
+                    );
                 }
-                ui.text("Manage games...", mx + 12.0, games_y + 5.0, 1.0, [0.82, 0.94, 0.92], screen);
+                ui.text(
+                    "Manage games...",
+                    mx + 12.0,
+                    games_y + 5.0,
+                    1.0,
+                    [0.82, 0.94, 0.92],
+                    screen,
+                );
                 let row_y = games_y + MOD_CONTEXT_ITEM_H;
                 let hovered = (self.cursor.x as f32) >= mx
                     && (self.cursor.x as f32) <= mx + width
                     && (self.cursor.y as f32) >= row_y
                     && (self.cursor.y as f32) < row_y + MOD_CONTEXT_ITEM_H;
                 if hovered {
-                    ui.rect(mx + 2.0, row_y, width - 4.0, MOD_CONTEXT_ITEM_H - 1.0, [0.20, 0.26, 0.34], screen);
+                    ui.rect(
+                        mx + 2.0,
+                        row_y,
+                        width - 4.0,
+                        MOD_CONTEXT_ITEM_H - 1.0,
+                        [0.20, 0.26, 0.34],
+                        screen,
+                    );
                 }
-                ui.text("Delete profile...", mx + 12.0, row_y + 5.0, 1.0, [0.95, 0.82, 0.78], screen);
+                ui.text(
+                    "Delete profile...",
+                    mx + 12.0,
+                    row_y + 5.0,
+                    1.0,
+                    [0.95, 0.82, 0.78],
+                    screen,
+                );
             }
         }
         if let Some(context) = &self.mod_context {
@@ -17113,7 +20154,9 @@ impl App {
                 .cloned()
                 .or_else(|| {
                     rows_list.iter().find_map(|row| match row {
-                        ModsRow::Mod { record, .. } if record.id == mod_id => Some((**record).clone()),
+                        ModsRow::Mod { record, .. } if record.id == mod_id => {
+                            Some((**record).clone())
+                        }
                         _ => None,
                     })
                 });
@@ -17124,7 +20167,14 @@ impl App {
                     .is_some_and(|profile| profile.mods.iter().any(|id| id == &mod_id));
                 if let Some((mx, my)) = self.mod_context_main_origin(state.width, state.height) {
                     let menu_height = 10.0 * MOD_CONTEXT_ITEM_H + 8.0;
-                    ui.rect(mx, my, MOD_CONTEXT_W, menu_height, [0.10, 0.12, 0.16], screen);
+                    ui.rect(
+                        mx,
+                        my,
+                        MOD_CONTEXT_W,
+                        menu_height,
+                        [0.10, 0.12, 0.16],
+                        screen,
+                    );
                     ui.rect(mx, my, MOD_CONTEXT_W, 1.0, [0.34, 0.40, 0.48], screen);
                     let title: String = record.name.chars().take(28).collect();
                     ui.text(&title, mx + 10.0, my + 5.0, 1.0, [1.0, 0.88, 0.60], screen);
@@ -17160,7 +20210,14 @@ impl App {
                             && (self.cursor.y as f32) >= row_y
                             && (self.cursor.y as f32) < row_y + MOD_CONTEXT_ITEM_H;
                         if hovered {
-                            ui.rect(mx + 2.0, row_y, MOD_CONTEXT_W - 4.0, MOD_CONTEXT_ITEM_H - 1.0, [0.20, 0.26, 0.34], screen);
+                            ui.rect(
+                                mx + 2.0,
+                                row_y,
+                                MOD_CONTEXT_W - 4.0,
+                                MOD_CONTEXT_ITEM_H - 1.0,
+                                [0.20, 0.26, 0.34],
+                                screen,
+                            );
                         }
                         let color = if (offset == 5 && !fomod_available)
                             || ((offset == 6 || offset == 7) && !has_nexus)
@@ -17176,11 +20233,19 @@ impl App {
                         ui.text(label, mx + 12.0, row_y + 5.0, 1.0, color, screen);
                     }
                     if context.category_submenu
-                        && let Some((sx, sy)) = self.mod_context_sub_origin(state.width, state.height)
+                        && let Some((sx, sy)) =
+                            self.mod_context_sub_origin(state.width, state.height)
                     {
                         let entries = self.mod_category_menu_entries();
                         let sub_height = entries.len() as f32 * MOD_CONTEXT_ITEM_H + 8.0;
-                        ui.rect(sx, sy, MOD_CATEGORY_SUB_W, sub_height, [0.10, 0.12, 0.16], screen);
+                        ui.rect(
+                            sx,
+                            sy,
+                            MOD_CATEGORY_SUB_W,
+                            sub_height,
+                            [0.10, 0.12, 0.16],
+                            screen,
+                        );
                         ui.rect(sx, sy, MOD_CATEGORY_SUB_W, 1.0, [0.34, 0.40, 0.48], screen);
                         let current = loadorder::category_label_for_game(
                             record.category.as_deref(),
@@ -17205,7 +20270,11 @@ impl App {
                                     row_y,
                                     MOD_CATEGORY_SUB_W - 4.0,
                                     MOD_CONTEXT_ITEM_H - 1.0,
-                                    if hovered { [0.20, 0.26, 0.34] } else { [0.15, 0.18, 0.23] },
+                                    if hovered {
+                                        [0.20, 0.26, 0.34]
+                                    } else {
+                                        [0.15, 0.18, 0.23]
+                                    },
                                     screen,
                                 );
                             }
@@ -17230,7 +20299,14 @@ impl App {
         self.draw_menu_popup(ui, state, screen);
         ui.font_scale = DIALOG_FONT_SCALE;
         if let Some(confirm) = self.mods_confirm.as_ref() {
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             let width = (state.width - 100.0)
                 .clamp(380.0, 560.0)
                 .min((state.width - 12.0).max(280.0));
@@ -17261,38 +20337,69 @@ impl App {
                 ),
                 ModsConfirm::ImportProfileOverwrite(path) => (
                     "Replace existing profile/mods?".to_owned(),
-                    format!("Import will overwrite conflicting items from: {}", path.display()),
+                    format!(
+                        "Import will overwrite conflicting items from: {}",
+                        path.display()
+                    ),
                     "ENTER / Y = IMPORT       ESC / N = CANCEL",
                 ),
                 ModsConfirm::ImportMo2Overwrite { instance, .. } => (
                     "Replace existing profile/mods?".to_owned(),
-                    format!("MO2 import will overwrite conflicting items from: {}", instance.display()),
+                    format!(
+                        "MO2 import will overwrite conflicting items from: {}",
+                        instance.display()
+                    ),
                     "ENTER / Y = IMPORT       ESC / N = CANCEL",
                 ),
                 ModsConfirm::ImportVortexOverwrite { state, .. } => (
                     "Replace existing profile/mods?".to_owned(),
-                    format!("Vortex import will overwrite conflicting items from: {}", state.display()),
+                    format!(
+                        "Vortex import will overwrite conflicting items from: {}",
+                        state.display()
+                    ),
                     "ENTER / Y = IMPORT       ESC / N = CANCEL",
                 ),
             };
-            let title_chars = (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(10);
+            let title_chars =
+                (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(10);
             let title_short: String = title.chars().take(title_chars).collect();
-            ui.text(&title_short, x + 16.0, y + 14.0, 1.4, [0.96, 0.96, 0.96], screen);
-            let detail_chars = (((width - 32.0) / (1.0 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(10);
+            ui.text(
+                &title_short,
+                x + 16.0,
+                y + 14.0,
+                1.4,
+                [0.96, 0.96, 0.96],
+                screen,
+            );
+            let detail_chars =
+                (((width - 32.0) / (1.0 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(10);
             let detail_short: String = detail.chars().take(detail_chars).collect();
-            ui.text(&detail_short, x + 16.0, y + 46.0, 1.0, [1.0, 0.72, 0.50], screen);
-            let hint_chars = (((width - 32.0) / (1.1 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(10);
+            ui.text(
+                &detail_short,
+                x + 16.0,
+                y + 46.0,
+                1.0,
+                [1.0, 0.72, 0.50],
+                screen,
+            );
+            let hint_chars =
+                (((width - 32.0) / (1.1 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(10);
             let hint_short: String = hint.chars().take(hint_chars).collect();
-            ui.text(&hint_short, x + 16.0, y + 92.0, 1.1, [0.85, 0.90, 0.95], screen);
+            ui.text(
+                &hint_short,
+                x + 16.0,
+                y + 92.0,
+                1.1,
+                [0.85, 0.90, 0.95],
+                screen,
+            );
         }
         if self.collections_open {
-            let layout = collections_layout(state.width, state.height, self.collection_warning_lines().len());
+            let layout = collections_layout(
+                state.width,
+                state.height,
+                self.collection_warning_lines().len(),
+            );
             let x = layout.x;
             let y = layout.y;
             let width = layout.width;
@@ -17300,7 +20407,14 @@ impl App {
             let text_chars = |pixel_width: f32, scale: f32| -> usize {
                 ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
             let title: String = "Nexus Collections & Downloads"
@@ -17309,11 +20423,19 @@ impl App {
                 .collect();
             ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
             ui.logo(x + width - 42.0, y + 6.0, 28.0, 28.0, screen);
-            let subtitle: String = "Type or Ctrl+V paste  |  Enter installs  |  Tab optional  |  Esc closes"
-                .chars()
-                .take(text_chars(width - 32.0, 0.92))
-                .collect();
-            ui.text(&subtitle, x + 16.0, y + 32.0, 0.92, [0.65, 0.72, 0.80], screen);
+            let subtitle: String =
+                "Type or Ctrl+V paste  |  Enter installs  |  Tab optional  |  Esc closes"
+                    .chars()
+                    .take(text_chars(width - 32.0, 0.92))
+                    .collect();
+            ui.text(
+                &subtitle,
+                x + 16.0,
+                y + 32.0,
+                0.92,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
             ui.text(
                 "INSTALLED COLLECTION (selected profile)",
                 x + 16.0,
@@ -17410,7 +20532,11 @@ impl App {
                     .collect();
                 ui.text(
                     &placeholder,
-                    fx + if self.collections_input_focus { 18.0 } else { 5.0 },
+                    fx + if self.collections_input_focus {
+                        18.0
+                    } else {
+                        5.0
+                    },
                     fy + 5.0,
                     1.0,
                     [0.42, 0.48, 0.55],
@@ -17469,7 +20595,11 @@ impl App {
                 screen,
             );
             ui.text(
-                if self.collections_busy { "..." } else { "Install" },
+                if self.collections_busy {
+                    "..."
+                } else {
+                    "Install"
+                },
                 ix + if self.collections_busy { 32.0 } else { 16.0 },
                 iy + 6.0,
                 1.0,
@@ -17503,8 +20633,7 @@ impl App {
                     "! COLLECTION WARNINGS ({}) - rules from involved mods ignored; remaining/load order applied",
                     warnings.len()
                 );
-                let header: String =
-                    header.chars().take(text_chars(ww - 20.0, 0.92)).collect();
+                let header: String = header.chars().take(text_chars(ww - 20.0, 0.92)).collect();
                 ui.text(
                     &header,
                     wx + 10.0,
@@ -17515,8 +20644,7 @@ impl App {
                 );
                 for (index, warning) in warnings.iter().take(layout.warning_rows).enumerate() {
                     let line = format!("- {warning}");
-                    let line: String =
-                        line.chars().take(text_chars(ww - 20.0, 0.80)).collect();
+                    let line: String = line.chars().take(text_chars(ww - 20.0, 0.80)).collect();
                     ui.text(
                         &line,
                         wx + 10.0,
@@ -17545,7 +20673,14 @@ impl App {
                     .chars()
                     .take(text_chars(width - 32.0, 0.95))
                     .collect();
-                ui.text(&empty, x + 16.0, layout.list_top, 0.95, [0.55, 0.62, 0.68], screen);
+                ui.text(
+                    &empty,
+                    x + 16.0,
+                    layout.list_top,
+                    0.95,
+                    [0.55, 0.62, 0.68],
+                    screen,
+                );
             } else {
                 for row in 0..layout.max_rows {
                     let index = start + row;
@@ -17564,15 +20699,10 @@ impl App {
                             screen,
                         );
                     }
-                    let label = format!(
-                        "[{:>9}] {}",
-                        format_bytes(entry.bytes),
-                        entry.relative_path
-                    );
-                    let label: String = label
-                        .chars()
-                        .take(text_chars(width - 44.0, 0.95))
-                        .collect();
+                    let label =
+                        format!("[{:>9}] {}", format_bytes(entry.bytes), entry.relative_path);
+                    let label: String =
+                        label.chars().take(text_chars(width - 44.0, 0.95)).collect();
                     ui.text(
                         &label,
                         x + 16.0,
@@ -17651,17 +20781,30 @@ impl App {
                 screen,
             );
             if let Some(path) = &self.collections_delete_confirm {
-                ui.rect(0.0, 0.0, state.width, state.height, [0.02, 0.025, 0.04], screen);
+                ui.rect(
+                    0.0,
+                    0.0,
+                    state.width,
+                    state.height,
+                    [0.02, 0.025, 0.04],
+                    screen,
+                );
                 let confirm_width = (state.width - 110.0)
                     .clamp(360.0, 520.0)
                     .min((state.width - 12.0).max(280.0));
                 let confirm_height = 130.0;
                 let cx = (state.width - confirm_width) * 0.5;
                 let cy = (state.height - confirm_height) * 0.5;
-                ui.rect(cx, cy, confirm_width, confirm_height, [0.12, 0.14, 0.18], screen);
+                ui.rect(
+                    cx,
+                    cy,
+                    confirm_width,
+                    confirm_height,
+                    [0.12, 0.14, 0.18],
+                    screen,
+                );
                 ui.rect(cx, cy, confirm_width, 2.0, [0.35, 0.42, 0.50], screen);
-                let title_chars = (((confirm_width - 32.0)
-                    / (1.4 * DIALOG_FONT_SCALE * 6.3))
+                let title_chars = (((confirm_width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3))
                     .floor() as usize)
                     .max(10);
                 let confirm_title: String = "Delete downloaded archive?"
@@ -17676,8 +20819,7 @@ impl App {
                     [0.96, 0.96, 0.96],
                     screen,
                 );
-                let detail_chars = (((confirm_width - 32.0)
-                    / (1.0 * DIALOG_FONT_SCALE * 6.3))
+                let detail_chars = (((confirm_width - 32.0) / (1.0 * DIALOG_FONT_SCALE * 6.3))
                     .floor() as usize)
                     .max(10);
                 let shown: String = Path::new(path)
@@ -17688,8 +20830,7 @@ impl App {
                     .take(detail_chars)
                     .collect();
                 ui.text(&shown, cx + 16.0, cy + 48.0, 1.0, [1.0, 0.72, 0.50], screen);
-                let hint_chars = (((confirm_width - 32.0)
-                    / (1.05 * DIALOG_FONT_SCALE * 6.3))
+                let hint_chars = (((confirm_width - 32.0) / (1.05 * DIALOG_FONT_SCALE * 6.3))
                     .floor() as usize)
                     .max(10);
                 let hint: String = "ENTER / Y = DELETE      ESC / N = CANCEL"
@@ -17715,7 +20856,14 @@ impl App {
             let text_chars = |pixel_width: f32, scale: f32| -> usize {
                 ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
-            ui.rect(0.0, 0.0, state.width, state.height, [0.02, 0.025, 0.04], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.02, 0.025, 0.04],
+                screen,
+            );
             ui.rect(x, y, width, height, [0.10, 0.12, 0.16], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
             let title: String = "Collection Tools"
@@ -17731,7 +20879,14 @@ impl App {
             .chars()
             .take(text_chars(width - 32.0, 0.92))
             .collect();
-            ui.text(&subtitle, x + 16.0, y + 34.0, 0.92, [0.65, 0.72, 0.80], screen);
+            ui.text(
+                &subtitle,
+                x + 16.0,
+                y + 34.0,
+                0.92,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
             let len = dialog.tools.len();
             let max_scroll = len.saturating_sub(layout.max_rows);
             let start = dialog
@@ -17763,10 +20918,7 @@ impl App {
                     tool.resolved_exe,
                     if tool.exists { "" } else { "  (missing)" }
                 );
-                let label: String = label
-                    .chars()
-                    .take(text_chars(width - 40.0, 0.95))
-                    .collect();
+                let label: String = label.chars().take(text_chars(width - 40.0, 0.95)).collect();
                 ui.text(
                     &label,
                     x + 16.0,
@@ -17934,7 +21086,14 @@ impl App {
                 ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
             let rows = fomod_rows(dialog);
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
             let title: String = format!("Configure FOMOD: {}", dialog.module_name)
@@ -17950,13 +21109,28 @@ impl App {
             .chars()
             .take(text_chars(width - 32.0, 0.95))
             .collect();
-            ui.text(&subtitle, x + 16.0, y + 34.0, 0.95, [0.65, 0.72, 0.80], screen);
-            let hint: String = "Up/Down select option | Space/click toggles | Enter applies | Esc cancels"
-                .chars()
-                .take(text_chars(width - 32.0, 0.92))
-                .collect();
+            ui.text(
+                &subtitle,
+                x + 16.0,
+                y + 34.0,
+                0.95,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
+            let hint: String =
+                "Up/Down select option | Space/click toggles | Enter applies | Esc cancels"
+                    .chars()
+                    .take(text_chars(width - 32.0, 0.92))
+                    .collect();
             ui.text(&hint, x + 16.0, y + 54.0, 0.92, [0.62, 0.70, 0.78], screen);
-            ui.rect(x + 12.0, layout.list_top - 8.0, width - 24.0, 1.0, [0.24, 0.29, 0.35], screen);
+            ui.rect(
+                x + 12.0,
+                layout.list_top - 8.0,
+                width - 24.0,
+                1.0,
+                [0.24, 0.29, 0.35],
+                screen,
+            );
             let max_scroll = rows.len().saturating_sub(layout.max_rows);
             let start = dialog.scroll.min(max_scroll);
             if rows.is_empty() {
@@ -17977,18 +21151,21 @@ impl App {
                     let row_y = layout.list_top + row_index as f32 * layout.row_height;
                     match row {
                         FomodRow::Step(label) => {
-                            let text: String = label
-                                .chars()
-                                .take(text_chars(width - 32.0, 1.0))
-                                .collect();
+                            let text: String =
+                                label.chars().take(text_chars(width - 32.0, 1.0)).collect();
                             ui.text(&text, x + 16.0, row_y + 2.0, 1.0, [1.0, 0.88, 0.62], screen);
                         }
                         FomodRow::Group(label) => {
-                            let text: String = label
-                                .chars()
-                                .take(text_chars(width - 32.0, 0.95))
-                                .collect();
-                            ui.text(&text, x + 24.0, row_y + 2.0, 0.95, [0.62, 0.82, 0.92], screen);
+                            let text: String =
+                                label.chars().take(text_chars(width - 32.0, 0.95)).collect();
+                            ui.text(
+                                &text,
+                                x + 24.0,
+                                row_y + 2.0,
+                                0.95,
+                                [0.62, 0.82, 0.92],
+                                screen,
+                            );
                         }
                         FomodRow::Option {
                             flat,
@@ -18007,10 +21184,8 @@ impl App {
                                     screen,
                                 );
                             }
-                            let text: String = label
-                                .chars()
-                                .take(text_chars(width - 64.0, 1.0))
-                                .collect();
+                            let text: String =
+                                label.chars().take(text_chars(width - 64.0, 1.0)).collect();
                             let color = if !*toggleable {
                                 if *selected {
                                     [0.62, 0.72, 0.68]
@@ -18064,10 +21239,24 @@ impl App {
             );
             let (ax, ay, aw, ah) = layout.apply;
             ui.rect(ax, ay, aw, ah, [0.14, 0.30, 0.22], screen);
-            ui.text("Apply", ax + 24.0, ay + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
+            ui.text(
+                "Apply",
+                ax + 24.0,
+                ay + 6.0,
+                1.0,
+                [0.78, 0.96, 0.84],
+                screen,
+            );
             let (cx, cy, cw, ch) = layout.cancel;
             ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
-            ui.text("Cancel", cx + 16.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
+            ui.text(
+                "Cancel",
+                cx + 16.0,
+                cy + 6.0,
+                1.0,
+                [0.88, 0.92, 0.96],
+                screen,
+            );
         }
         if let Some(dialog) = &self.nexus_dialog {
             let layout = nexus_layout(state.width, state.height);
@@ -18078,7 +21267,14 @@ impl App {
             let text_chars = |pixel_width: f32, scale: f32| -> usize {
                 ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
             let title: String = "Nexus Download"
@@ -18098,7 +21294,14 @@ impl App {
             .chars()
             .take(text_chars(width - 32.0, 0.92))
             .collect();
-            ui.text(&target, x + 16.0, y + 34.0, 0.92, [0.65, 0.72, 0.80], screen);
+            ui.text(
+                &target,
+                x + 16.0,
+                y + 34.0,
+                0.92,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
             let (fx, fy, fw, fh) = layout.field;
             ui.rect(fx, fy, fw, fh, [0.055, 0.07, 0.09], screen);
             let field_chars = text_chars((fw - 10.0).max(20.0), 1.0);
@@ -18108,7 +21311,14 @@ impl App {
                         .chars()
                         .take(field_chars)
                         .collect();
-                ui.text(&placeholder, fx + 5.0, fy + 5.0, 1.0, [0.42, 0.48, 0.55], screen);
+                ui.text(
+                    &placeholder,
+                    fx + 5.0,
+                    fy + 5.0,
+                    1.0,
+                    [0.42, 0.48, 0.55],
+                    screen,
+                );
             } else {
                 let mut shown: String = dialog
                     .input
@@ -18173,13 +21383,34 @@ impl App {
             ui.text(&info, x + 16.0, y + height - 64.0, 0.95, info_color, screen);
             let (bx, by, bw, bh) = layout.fetch;
             ui.rect(bx, by, bw, bh, [0.14, 0.24, 0.30], screen);
-            ui.text("Fetch", bx + 16.0, by + 6.0, 1.0, [0.80, 0.93, 0.98], screen);
+            ui.text(
+                "Fetch",
+                bx + 16.0,
+                by + 6.0,
+                1.0,
+                [0.80, 0.93, 0.98],
+                screen,
+            );
             let (dx, dy, dw, dh) = layout.download;
             ui.rect(dx, dy, dw, dh, [0.14, 0.30, 0.22], screen);
-            ui.text("Download", dx + 16.0, dy + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
+            ui.text(
+                "Download",
+                dx + 16.0,
+                dy + 6.0,
+                1.0,
+                [0.78, 0.96, 0.84],
+                screen,
+            );
             let (cx, cy, cw, ch) = layout.cancel;
             ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
-            ui.text("Cancel", cx + 14.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
+            ui.text(
+                "Cancel",
+                cx + 14.0,
+                cy + 6.0,
+                1.0,
+                [0.88, 0.92, 0.96],
+                screen,
+            );
         }
         self.build_archive_layout_dialog_ui(&mut *ui, state, screen);
         ui.font_scale = 1.0;
@@ -18202,7 +21433,14 @@ impl App {
         let text_chars = |pixel_width: f32, scale: f32| -> usize {
             ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
         };
-        ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            state.height,
+            [0.025, 0.03, 0.045],
+            screen,
+        );
         ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
         ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
         let title: String = "Select Data folder in archive"
@@ -18227,14 +21465,28 @@ impl App {
         .chars()
         .take(text_chars(width - 32.0, 0.95))
         .collect();
-        ui.text(&archive_line, x + 16.0, y + 54.0, 0.95, [0.88, 0.78, 0.52], screen);
+        ui.text(
+            &archive_line,
+            x + 16.0,
+            y + 54.0,
+            0.95,
+            [0.88, 0.78, 0.52],
+            screen,
+        );
         if !dialog.message.is_empty() {
             let message: String = dialog
                 .message
                 .chars()
                 .take(text_chars(width - 32.0, 0.92))
                 .collect();
-            ui.text(&message, x + 16.0, y + 76.0, 0.92, [1.0, 0.62, 0.48], screen);
+            ui.text(
+                &message,
+                x + 16.0,
+                y + 76.0,
+                0.92,
+                [1.0, 0.62, 0.48],
+                screen,
+            );
         }
         let list_top = layout.list_top;
         let start = dialog.scroll;
@@ -18262,7 +21514,11 @@ impl App {
             };
             let line1 = format!(
                 "{}{}",
-                if candidate.recommended { "[recommended] " } else { "" },
+                if candidate.recommended {
+                    "[recommended] "
+                } else {
+                    ""
+                },
                 path_label
             );
             let line1: String = line1.chars().take(text_chars(width - 44.0, 1.0)).collect();
@@ -18289,7 +21545,11 @@ impl App {
                 "{} file(s)  |  {}{}{}",
                 candidate.files,
                 indicators,
-                if candidate.has_fomod { "  |  +fomod" } else { "" },
+                if candidate.has_fomod {
+                    "  |  +fomod"
+                } else {
+                    ""
+                },
                 if candidate.mixed_data_root {
                     "  |  mixed Data + game root"
                 } else {
@@ -18297,14 +21557,35 @@ impl App {
                 }
             );
             let line2: String = line2.chars().take(text_chars(width - 44.0, 0.82)).collect();
-            ui.text(&line2, x + 18.0, row_y + 19.0, 0.82, [0.64, 0.72, 0.80], screen);
+            ui.text(
+                &line2,
+                x + 18.0,
+                row_y + 19.0,
+                0.82,
+                [0.64, 0.72, 0.80],
+                screen,
+            );
         }
         let (ix, iy, iw, ih) = layout.install;
         ui.rect(ix, iy, iw, ih, [0.14, 0.30, 0.22], screen);
-        ui.text("Install", ix + 16.0, iy + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
+        ui.text(
+            "Install",
+            ix + 16.0,
+            iy + 6.0,
+            1.0,
+            [0.78, 0.96, 0.84],
+            screen,
+        );
         let (cx, cy, cw, ch) = layout.cancel;
         ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
-        ui.text("Cancel", cx + 12.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
+        ui.text(
+            "Cancel",
+            cx + 12.0,
+            cy + 6.0,
+            1.0,
+            [0.88, 0.92, 0.96],
+            screen,
+        );
     }
 
     fn build_materials_workspace_ui(
@@ -18318,9 +21599,23 @@ impl App {
         if self.material_dialog.is_some() {
             let (px, py, pw, ph) = layout.preview_rect;
             ui.rect(0.0, 0.0, state.width, py, bg, screen);
-            ui.rect(0.0, py + ph, state.width, (state.height - (py + ph)).max(0.0), bg, screen);
+            ui.rect(
+                0.0,
+                py + ph,
+                state.width,
+                (state.height - (py + ph)).max(0.0),
+                bg,
+                screen,
+            );
             ui.rect(0.0, py, px, ph, bg, screen);
-            ui.rect(px + pw, py, (state.width - (px + pw)).max(0.0), ph, bg, screen);
+            ui.rect(
+                px + pw,
+                py,
+                (state.width - (px + pw)).max(0.0),
+                ph,
+                bg,
+                screen,
+            );
             let border = [0.36, 0.43, 0.52];
             ui.rect(px - 1.0, py - 1.0, pw + 2.0, 1.0, border, screen);
             ui.rect(px - 1.0, py + ph, pw + 2.0, 1.0, border, screen);
@@ -18362,13 +21657,21 @@ impl App {
             ];
             let mut y = MENU_HEIGHT + 28.0;
             for (index, line) in lines.iter().enumerate() {
-                let text = fit(line, state.width - 60.0, if index == 0 { 1.15 } else { 1.0 });
+                let text = fit(
+                    line,
+                    state.width - 60.0,
+                    if index == 0 { 1.15 } else { 1.0 },
+                );
                 ui.text(
                     &text,
                     28.0,
                     y,
                     if index == 0 { 1.15 } else { 1.0 },
-                    if index == 0 { [1.0, 0.92, 0.66] } else { [0.72, 0.80, 0.88] },
+                    if index == 0 {
+                        [1.0, 0.92, 0.66]
+                    } else {
+                        [0.72, 0.80, 0.88]
+                    },
                     screen,
                 );
                 y += if index == 0 { 28.0 } else { 22.0 };
@@ -18446,11 +21749,32 @@ impl App {
             let row_y = sy + row as f32 * MATERIAL_ROW_H;
             let selected = index == dialog.selected_slot;
             if selected {
-                ui.rect(sx + 2.0, row_y + 1.0, sw - 4.0, MATERIAL_ROW_H - 2.0, [0.18, 0.24, 0.33], screen);
-                ui.rect(sx + 2.0, row_y + 1.0, 3.0, MATERIAL_ROW_H - 2.0, [0.62, 0.86, 1.0], screen);
+                ui.rect(
+                    sx + 2.0,
+                    row_y + 1.0,
+                    sw - 4.0,
+                    MATERIAL_ROW_H - 2.0,
+                    [0.18, 0.24, 0.33],
+                    screen,
+                );
+                ui.rect(
+                    sx + 2.0,
+                    row_y + 1.0,
+                    3.0,
+                    MATERIAL_ROW_H - 2.0,
+                    [0.62, 0.86, 1.0],
+                    screen,
+                );
             }
             draw_material_swatch(ui, sx + 8.0, row_y + 11.0, 26.0, &slot.swatch, screen);
-            ui.text(">", sx + 37.0, row_y + 15.0, 0.90, [0.65, 0.72, 0.80], screen);
+            ui.text(
+                ">",
+                sx + 37.0,
+                row_y + 15.0,
+                0.90,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
             let replacement_grid = slot.replacement.and_then(|library_index| {
                 let entry = dialog.library.get(library_index)?;
                 let key = format!("{}|{}", entry.data_path, entry.source_label);
@@ -18459,13 +21783,37 @@ impl App {
             if let Some(grid) = replacement_grid {
                 draw_material_swatch(ui, sx + 50.0, row_y + 11.0, 26.0, grid, screen);
             } else {
-                ui.rect(sx + 49.0, row_y + 10.0, 28.0, 28.0, [0.25, 0.30, 0.36], screen);
-                ui.rect(sx + 50.0, row_y + 11.0, 26.0, 26.0, [0.09, 0.11, 0.14], screen);
+                ui.rect(
+                    sx + 49.0,
+                    row_y + 10.0,
+                    28.0,
+                    28.0,
+                    [0.25, 0.30, 0.36],
+                    screen,
+                );
+                ui.rect(
+                    sx + 50.0,
+                    row_y + 11.0,
+                    26.0,
+                    26.0,
+                    [0.09, 0.11, 0.14],
+                    screen,
+                );
             }
             let shape_label = fit(&slot.shapes.join(", "), sw - 88.0, 0.94);
-            ui.text(&shape_label, sx + 82.0, row_y + 3.0, 0.94, [1.0, 0.96, 0.84], screen);
-            let material_label = if slot.normalized_material.is_some() || !slot.material.is_empty() {
-                slot.normalized_material.clone().unwrap_or_else(|| slot.material.clone())
+            ui.text(
+                &shape_label,
+                sx + 82.0,
+                row_y + 3.0,
+                0.94,
+                [1.0, 0.96, 0.84],
+                screen,
+            );
+            let material_label = if slot.normalized_material.is_some() || !slot.material.is_empty()
+            {
+                slot.normalized_material
+                    .clone()
+                    .unwrap_or_else(|| slot.material.clone())
             } else {
                 "(no material; NIF textures only)".to_owned()
             };
@@ -18528,7 +21876,11 @@ impl App {
             format!(
                 "Filter: {}{}",
                 dialog.filter,
-                if dialog.focus == MaterialFocus::Filter { "_" } else { "" }
+                if dialog.focus == MaterialFocus::Filter {
+                    "_"
+                } else {
+                    ""
+                }
             )
         };
         ui.text(
@@ -18573,10 +21925,31 @@ impl App {
             let selected = dialog.selected_material == Some(library_index);
             let assigned = selected_replacement == Some(library_index);
             if selected {
-                ui.rect(lx + 2.0, row_y + 1.0, lw - 4.0, MATERIAL_ROW_H - 2.0, [0.18, 0.24, 0.33], screen);
-                ui.rect(lx + 2.0, row_y + 1.0, 3.0, MATERIAL_ROW_H - 2.0, [0.62, 0.86, 1.0], screen);
+                ui.rect(
+                    lx + 2.0,
+                    row_y + 1.0,
+                    lw - 4.0,
+                    MATERIAL_ROW_H - 2.0,
+                    [0.18, 0.24, 0.33],
+                    screen,
+                );
+                ui.rect(
+                    lx + 2.0,
+                    row_y + 1.0,
+                    3.0,
+                    MATERIAL_ROW_H - 2.0,
+                    [0.62, 0.86, 1.0],
+                    screen,
+                );
             } else if assigned {
-                ui.rect(lx + 2.0, row_y + 1.0, lw - 4.0, MATERIAL_ROW_H - 2.0, [0.12, 0.20, 0.15], screen);
+                ui.rect(
+                    lx + 2.0,
+                    row_y + 1.0,
+                    lw - 4.0,
+                    MATERIAL_ROW_H - 2.0,
+                    [0.12, 0.20, 0.15],
+                    screen,
+                );
             }
             let key = format!("{}|{}", entry.data_path, entry.source_label);
             let fallback = materials::fallback_swatch(&entry.data_path);
@@ -18592,7 +21965,11 @@ impl App {
                 lx + 48.0,
                 row_y + 4.0,
                 0.94,
-                if assigned { [0.66, 0.96, 0.72] } else { [0.94, 0.96, 0.98] },
+                if assigned {
+                    [0.66, 0.96, 0.72]
+                } else {
+                    [0.94, 0.96, 0.98]
+                },
                 screen,
             );
             let diffuse_name = entry
@@ -18778,7 +22155,14 @@ impl App {
             },
             screen,
         );
-        ui.text("CLEAR", cx + 16.0, cy + 6.0, 0.92, [0.88, 0.92, 0.96], screen);
+        ui.text(
+            "CLEAR",
+            cx + 16.0,
+            cy + 6.0,
+            0.92,
+            [0.88, 0.92, 0.96],
+            screen,
+        );
     }
 
     fn build_ui(&self, state: &WindowState) -> Vec<UiVertex> {
@@ -18804,23 +22188,68 @@ impl App {
             self.draw_dialog_close_button(&mut ui, state, screen);
             return ui.vertices;
         }
+        if self.workspace == Workspace::Menu {
+            self.build_menu_workspace_ui(&mut ui, state, screen);
+            self.build_common_dialogs(&mut ui, state, screen);
+            self.draw_dialog_close_button(&mut ui, state, screen);
+            return ui.vertices;
+        }
         let count = self.session.slider_count();
-        let list_top = if self.mode == Mode::Edit { EDIT_LIST_TOP } else { LIST_TOP };
-        let visible = ((state.height - list_top - 8.0) / ROW_HEIGHT).floor().max(1.0) as usize;
-        ui.rect(0.0, 0.0, self.studio_sidebar_width(), state.height, [0.07, 0.08, 0.10], screen);
-        ui.rect(self.studio_sidebar_width() - 2.0, 0.0, 2.0, state.height, [0.22, 0.26, 0.32], screen);
-        ui.rect(0.0, 0.0, state.width, MENU_HEIGHT, [0.075, 0.085, 0.11], screen);
-        ui.rect(0.0, MENU_HEIGHT - 1.0, state.width, 1.0, [0.22, 0.26, 0.32], screen);
+        let list_top = if self.mode == Mode::Edit {
+            EDIT_LIST_TOP
+        } else {
+            LIST_TOP
+        };
+        let visible = ((state.height - list_top - 8.0) / ROW_HEIGHT)
+            .floor()
+            .max(1.0) as usize;
+        ui.rect(
+            0.0,
+            0.0,
+            self.studio_sidebar_width(),
+            state.height,
+            [0.07, 0.08, 0.10],
+            screen,
+        );
+        ui.rect(
+            self.studio_sidebar_width() - 2.0,
+            0.0,
+            2.0,
+            state.height,
+            [0.22, 0.26, 0.32],
+            screen,
+        );
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            MENU_HEIGHT,
+            [0.075, 0.085, 0.11],
+            screen,
+        );
+        ui.rect(
+            0.0,
+            MENU_HEIGHT - 1.0,
+            state.width,
+            1.0,
+            [0.22, 0.26, 0.32],
+            screen,
+        );
         self.draw_topbar(&mut ui, state, screen, "RMB: hide layers", "RMB: layers");
         if self.workspace == Workspace::Studio {
             let (bx, by, bw, bh) = self.studio_load_body_button_rect();
-            let hovered = self.studio_load_body_button_hit(self.cursor.x as f32, self.cursor.y as f32);
+            let hovered =
+                self.studio_load_body_button_hit(self.cursor.x as f32, self.cursor.y as f32);
             ui.rect(
                 bx,
                 by,
                 bw,
                 bh,
-                if hovered { [0.20, 0.34, 0.46] } else { [0.14, 0.24, 0.34] },
+                if hovered {
+                    [0.20, 0.34, 0.46]
+                } else {
+                    [0.14, 0.24, 0.34]
+                },
                 screen,
             );
             let label = ui.fit_text("LOAD BODY / SET...", bw - 16.0, 1.0);
@@ -18850,273 +22279,383 @@ impl App {
         );
         let sidebar_expanded = self.studio_sidebar_expanded();
         if sidebar_expanded {
-        if self.mode == Mode::Edit {
-            let shapes = &self.session.set().shapes;
-            let title = format!(
-                "EDIT {}  {}/{}",
-                self.edit_tool.label(),
-                self.selected_shape_index().map(|i| i + 1).unwrap_or(0),
-                shapes.len()
-            );
-            ui.text(&title, 10.0, TITLE_Y, 1.4, [0.95, 0.95, 0.95], screen);
-            let sub = if matches!(self.edit_tool, EditTool::Brush | EditTool::Lasso) {
-                format!(
-                    "SEL {}  RAD {:.0} [ ]  A ALL  C CLEAR",
-                    self.edit_selection.len(),
-                    self.brush_radius
-                )
-            } else {
-                format!(
-                    "SEL {} verts  A ALL  C CLEAR  +/- NUDGE",
-                    self.edit_selection.len()
-                )
-            };
-            ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.95, 0.72, 0.58], screen);
-            let tools = [
-                (Some(EditTool::Select), "SELECT"),
-                (Some(EditTool::Move), "MOVE"),
-                (Some(EditTool::Inflate), "INFLATE"),
-                (Some(EditTool::Deflate), "DEFLATE"),
-                (Some(EditTool::Smooth), "SMOOTH"),
-                (Some(EditTool::Lasso), "LASSO"),
-                (Some(EditTool::Brush), "BRUSH"),
-                (Some(EditTool::Flatten), "FLATTEN"),
-                (Some(EditTool::Pinch), "PINCH"),
-                (None, "DELETE"),
-                (None, "CONFORM"),
-            ];
-            let pad = 4.0f32;
-            let gap = 3.0f32;
-            let button_width = (STUDIO_SIDEBAR_WIDTH
-                - pad * 2.0
-                - gap * (EDIT_TOOL_COLS as f32 - 1.0))
-                / EDIT_TOOL_COLS as f32;
-            for (index, (tool, label)) in tools.iter().enumerate() {
-                let row = index / EDIT_TOOL_COLS;
-                let col = index % EDIT_TOOL_COLS;
-                let x = pad + col as f32 * (button_width + gap);
-                let y = EDIT_TOOLS_Y + row as f32 * (EDIT_TOOL_HEIGHT + EDIT_TOOL_GAP);
-                let active = tool.is_some_and(|tool| self.edit_tool == tool);
-                ui.rect(
-                    x,
-                    y,
-                    button_width,
-                    EDIT_TOOL_HEIGHT,
-                    if active { [0.24, 0.34, 0.42] } else { [0.12, 0.14, 0.18] },
-                    screen,
+            if self.mode == Mode::Edit {
+                let shapes = &self.session.set().shapes;
+                let title = format!(
+                    "EDIT {}  {}/{}",
+                    self.edit_tool.label(),
+                    self.selected_shape_index().map(|i| i + 1).unwrap_or(0),
+                    shapes.len()
                 );
-                let scale = 0.86;
-                let text = ui.fit_text(label, button_width - 4.0, scale);
-                let text_width = ui.text_width(&text, scale);
-                ui.text(
-                    &text,
-                    x + ((button_width - text_width) * 0.5).max(2.0),
-                    y + 6.0,
-                    scale,
-                    if active { [1.0, 0.95, 0.75] } else { [0.82, 0.86, 0.91] },
-                    screen,
-                );
-            }
-            for row in 0..visible {
-                let index = self.scroll + row;
-                if index >= shapes.len() {
-                    break;
-                }
-                let y = list_top + row as f32 * ROW_HEIGHT;
-                let selected = shapes[index].name.eq_ignore_ascii_case(&self.edit_shape);
-                if selected {
-                    ui.rect(4.0, y - 2.0, STUDIO_SIDEBAR_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.20, 0.17, 0.12], screen);
-                }
-                let label: String = shapes[index].name.chars().take(30).collect();
-                ui.text(
-                    &label,
-                    10.0,
-                    y + 5.0,
-                    1.4,
-                    if selected { [1.0, 0.9, 0.8] } else { [0.8, 0.8, 0.82] },
-                    screen,
-                );
-            }
-        } else if self.mode == Mode::Weights {
-            let bone_count = self.editor.as_ref().map(|e| e.bones().len()).unwrap_or(0);
-            let title = format!("WEIGHTS  {}/{}", self.paint_bone + 1, bone_count);
-            ui.text(&title, 10.0, TITLE_Y, 1.4, [0.95, 0.95, 0.95], screen);
-            let sub = format!(
-                "MODE {}  STR {:.2}  RAD {:.0}  ARROWS/[] ADJ  M MODE  S SAVE  TAB",
-                self.paint_mode, self.brush_strength, self.brush_radius
-            );
-            ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.95, 0.72, 0.58], screen);
-            let bones = self.editor.as_ref().map(|e| e.bones().to_vec()).unwrap_or_default();
-            for row in 0..visible {
-                let index = self.scroll + row;
-                if index >= bones.len() {
-                    break;
-                }
-                let y = LIST_TOP + row as f32 * ROW_HEIGHT;
-                if index == self.paint_bone {
-                    ui.rect(4.0, y - 2.0, STUDIO_SIDEBAR_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.24, 0.14, 0.12], screen);
-                }
-                let label: String = bones[index].chars().take(30).collect();
-                ui.text(
-                    &label,
-                    10.0,
-                    y + 5.0,
-                    1.4,
-                    if index == self.paint_bone { [1.0, 0.9, 0.8] } else { [0.8, 0.8, 0.82] },
-                    screen,
-                );
-            }
-        } else if count == 0 {
-            let empty_outfit = self.session.set().shapes.is_empty();
-            if empty_outfit {
-                ui.text("EMPTY OUTFIT", 10.0, TITLE_Y, 1.4, [0.95, 0.95, 0.95], screen);
-                ui.text(
-                    "EMPTY - File > Import Clothing... (Ctrl+I)",
-                    10.0,
-                    SUBTITLE_Y,
-                    0.95,
-                    [1.0, 0.86, 0.55],
-                    screen,
-                );
-                let hint_lines = [
-                    "New empty outfit project",
-                    "File > Import Clothing... adds a piece",
-                    "or paste a .nif path in the import dialog",
-                    "TAB: Edit mode once a piece is imported",
-                    "F1: help",
+                ui.text(&title, 10.0, TITLE_Y, 1.4, [0.95, 0.95, 0.95], screen);
+                let sub = if matches!(self.edit_tool, EditTool::Brush | EditTool::Lasso) {
+                    format!(
+                        "SEL {}  RAD {:.0} [ ]  A ALL  C CLEAR",
+                        self.edit_selection.len(),
+                        self.brush_radius
+                    )
+                } else {
+                    format!(
+                        "SEL {} verts  A ALL  C CLEAR  +/- NUDGE",
+                        self.edit_selection.len()
+                    )
+                };
+                ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.95, 0.72, 0.58], screen);
+                let tools = [
+                    (Some(EditTool::Select), "SELECT"),
+                    (Some(EditTool::Move), "MOVE"),
+                    (Some(EditTool::Inflate), "INFLATE"),
+                    (Some(EditTool::Deflate), "DEFLATE"),
+                    (Some(EditTool::Smooth), "SMOOTH"),
+                    (Some(EditTool::Lasso), "LASSO"),
+                    (Some(EditTool::Brush), "BRUSH"),
+                    (Some(EditTool::Flatten), "FLATTEN"),
+                    (Some(EditTool::Pinch), "PINCH"),
+                    (None, "DELETE"),
+                    (None, "CONFORM"),
                 ];
-                for (index, line) in hint_lines.iter().enumerate() {
-                    let text: String = line.chars().take(44).collect();
+                let pad = 4.0f32;
+                let gap = 3.0f32;
+                let button_width =
+                    (STUDIO_SIDEBAR_WIDTH - pad * 2.0 - gap * (EDIT_TOOL_COLS as f32 - 1.0))
+                        / EDIT_TOOL_COLS as f32;
+                for (index, (tool, label)) in tools.iter().enumerate() {
+                    let row = index / EDIT_TOOL_COLS;
+                    let col = index % EDIT_TOOL_COLS;
+                    let x = pad + col as f32 * (button_width + gap);
+                    let y = EDIT_TOOLS_Y + row as f32 * (EDIT_TOOL_HEIGHT + EDIT_TOOL_GAP);
+                    let active = tool.is_some_and(|tool| self.edit_tool == tool);
+                    ui.rect(
+                        x,
+                        y,
+                        button_width,
+                        EDIT_TOOL_HEIGHT,
+                        if active {
+                            [0.24, 0.34, 0.42]
+                        } else {
+                            [0.12, 0.14, 0.18]
+                        },
+                        screen,
+                    );
+                    let scale = 0.86;
+                    let text = ui.fit_text(label, button_width - 4.0, scale);
+                    let text_width = ui.text_width(&text, scale);
                     ui.text(
                         &text,
-                        10.0,
-                        LIST_TOP + index as f32 * 22.0,
-                        1.0,
-                        if index == 0 { [0.82, 0.88, 0.94] } else { [0.65, 0.72, 0.80] },
+                        x + ((button_width - text_width) * 0.5).max(2.0),
+                        y + 6.0,
+                        scale,
+                        if active {
+                            [1.0, 0.95, 0.75]
+                        } else {
+                            [0.82, 0.86, 0.91]
+                        },
                         screen,
                     );
                 }
-            } else {
-                ui.text("STATIC OUTFIT", 10.0, TITLE_Y, 1.4, [0.95, 0.95, 0.95], screen);
-                ui.text(
-                    "STATIC - no sliders; TAB: Edit  F1: help",
-                    10.0,
-                    SUBTITLE_Y,
-                    0.95,
-                    [1.0, 0.86, 0.55],
-                    screen,
-                );
-                let hint_lines = [
-                    "No BodySlide slider data for this outfit",
-                    "TAB: Edit mode to sculpt/delete/conform",
-                    "Import Clothing... appends more pieces",
-                    "Build Mod... packages this static outfit",
-                ];
-                for (index, line) in hint_lines.iter().enumerate() {
-                    let text: String = line.chars().take(44).collect();
+                for row in 0..visible {
+                    let index = self.scroll + row;
+                    if index >= shapes.len() {
+                        break;
+                    }
+                    let y = list_top + row as f32 * ROW_HEIGHT;
+                    let selected = shapes[index].name.eq_ignore_ascii_case(&self.edit_shape);
+                    if selected {
+                        ui.rect(
+                            4.0,
+                            y - 2.0,
+                            STUDIO_SIDEBAR_WIDTH - 10.0,
+                            ROW_HEIGHT - 4.0,
+                            [0.20, 0.17, 0.12],
+                            screen,
+                        );
+                    }
+                    let label: String = shapes[index].name.chars().take(30).collect();
                     ui.text(
-                        &text,
+                        &label,
                         10.0,
-                        LIST_TOP + index as f32 * 22.0,
-                        1.0,
-                        if index == 0 { [0.82, 0.88, 0.94] } else { [0.65, 0.72, 0.80] },
+                        y + 5.0,
+                        1.4,
+                        if selected {
+                            [1.0, 0.9, 0.8]
+                        } else {
+                            [0.8, 0.8, 0.82]
+                        },
                         screen,
                     );
                 }
-            }
-        } else {
-            let title = format!("SLIDER MODE  {}/{}", self.selected + 1, count);
-            ui.text(&title, 10.0, TITLE_Y, 1.45, [0.95, 0.95, 0.95], screen);
-            let variant = if self.session.set().gen_weights {
-                if self.small_mode { " SMALL" } else { " BIG" }
-            } else {
-                ""
-            };
-            let sub = format!(
-                "VALUE {:.0}%{}  UP/DN  DRAG TRACK  TAB EDIT  R RESET",
-                self.current_value(self.selected), variant
-            );
-            ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.65, 0.72, 0.78], screen);
-            let (px, py, pw, ph) = self.studio_preset_button_rect();
-            let hovered = self.studio_preset_button_hit(self.cursor.x as f32, self.cursor.y as f32);
-            ui.rect(
-                px,
-                py,
-                pw,
-                ph,
-                if hovered { [0.20, 0.27, 0.36] } else { [0.12, 0.15, 0.20] },
-                screen,
-            );
-            ui.rect(px, py, 2.0, ph, [0.35, 0.58, 0.74], screen);
-            let hint = "P next  L load";
-            let hint_scale = 0.88;
-            let hint_width = ui.text_width(hint, hint_scale);
-            let hint_x = px + pw - 7.0 - hint_width;
-            ui.text(hint, hint_x, py + 4.0, hint_scale, [0.68, 0.80, 0.90], screen);
-            let preset_raw = match self.preset_index.and_then(|index| {
-                self.presets
-                    .get(index)
-                    .map(|preset| (index, preset))
-            }) {
-                Some((index, preset)) => format!(
-                    "PRESET {}/{}: {}",
-                    index + 1,
-                    self.presets.len(),
-                    preset.name
-                ),
-                None => {
-                    if self.presets.is_empty() {
-                        "PRESET: defaults (none loaded)".to_owned()
-                    } else {
-                        format!("PRESET: defaults ({} loaded)", self.presets.len())
+            } else if self.mode == Mode::Weights {
+                let bone_count = self.editor.as_ref().map(|e| e.bones().len()).unwrap_or(0);
+                let title = format!("WEIGHTS  {}/{}", self.paint_bone + 1, bone_count);
+                ui.text(&title, 10.0, TITLE_Y, 1.4, [0.95, 0.95, 0.95], screen);
+                let sub = format!(
+                    "MODE {}  STR {:.2}  RAD {:.0}  ARROWS/[] ADJ  M MODE  S SAVE  TAB",
+                    self.paint_mode, self.brush_strength, self.brush_radius
+                );
+                ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.95, 0.72, 0.58], screen);
+                let bones = self
+                    .editor
+                    .as_ref()
+                    .map(|e| e.bones().to_vec())
+                    .unwrap_or_default();
+                for row in 0..visible {
+                    let index = self.scroll + row;
+                    if index >= bones.len() {
+                        break;
+                    }
+                    let y = LIST_TOP + row as f32 * ROW_HEIGHT;
+                    if index == self.paint_bone {
+                        ui.rect(
+                            4.0,
+                            y - 2.0,
+                            STUDIO_SIDEBAR_WIDTH - 10.0,
+                            ROW_HEIGHT - 4.0,
+                            [0.24, 0.14, 0.12],
+                            screen,
+                        );
+                    }
+                    let label: String = bones[index].chars().take(30).collect();
+                    ui.text(
+                        &label,
+                        10.0,
+                        y + 5.0,
+                        1.4,
+                        if index == self.paint_bone {
+                            [1.0, 0.9, 0.8]
+                        } else {
+                            [0.8, 0.8, 0.82]
+                        },
+                        screen,
+                    );
+                }
+            } else if count == 0 {
+                let empty_outfit = self.session.set().shapes.is_empty();
+                if empty_outfit {
+                    ui.text(
+                        "EMPTY OUTFIT",
+                        10.0,
+                        TITLE_Y,
+                        1.4,
+                        [0.95, 0.95, 0.95],
+                        screen,
+                    );
+                    ui.text(
+                        "EMPTY - File > Import Clothing... (Ctrl+I)",
+                        10.0,
+                        SUBTITLE_Y,
+                        0.95,
+                        [1.0, 0.86, 0.55],
+                        screen,
+                    );
+                    let hint_lines = [
+                        "New empty outfit project",
+                        "File > Import Clothing... adds a piece",
+                        "or paste a .nif path in the import dialog",
+                        "TAB: Edit mode once a piece is imported",
+                        "F1: help",
+                    ];
+                    for (index, line) in hint_lines.iter().enumerate() {
+                        let text: String = line.chars().take(44).collect();
+                        ui.text(
+                            &text,
+                            10.0,
+                            LIST_TOP + index as f32 * 22.0,
+                            1.0,
+                            if index == 0 {
+                                [0.82, 0.88, 0.94]
+                            } else {
+                                [0.65, 0.72, 0.80]
+                            },
+                            screen,
+                        );
+                    }
+                } else {
+                    ui.text(
+                        "STATIC OUTFIT",
+                        10.0,
+                        TITLE_Y,
+                        1.4,
+                        [0.95, 0.95, 0.95],
+                        screen,
+                    );
+                    ui.text(
+                        "STATIC - no sliders; TAB: Edit  F1: help",
+                        10.0,
+                        SUBTITLE_Y,
+                        0.95,
+                        [1.0, 0.86, 0.55],
+                        screen,
+                    );
+                    let hint_lines = [
+                        "No BodySlide slider data for this outfit",
+                        "TAB: Edit mode to sculpt/delete/conform",
+                        "Import Clothing... appends more pieces",
+                        "Build Mod... packages this static outfit",
+                    ];
+                    for (index, line) in hint_lines.iter().enumerate() {
+                        let text: String = line.chars().take(44).collect();
+                        ui.text(
+                            &text,
+                            10.0,
+                            LIST_TOP + index as f32 * 22.0,
+                            1.0,
+                            if index == 0 {
+                                [0.82, 0.88, 0.94]
+                            } else {
+                                [0.65, 0.72, 0.80]
+                            },
+                            screen,
+                        );
                     }
                 }
-            };
-            let label_width = (hint_x - 8.0 - (px + 8.0)).max(40.0);
-            let preset_label = ui.fit_text(&preset_raw, label_width, 0.92);
-            ui.text(
-                &preset_label,
-                px + 8.0,
-                py + 4.0,
-                0.92,
-                if self.preset_index.is_some() {
-                    [0.94, 0.96, 0.98]
+            } else {
+                let title = format!("SLIDER MODE  {}/{}", self.selected + 1, count);
+                ui.text(&title, 10.0, TITLE_Y, 1.45, [0.95, 0.95, 0.95], screen);
+                let variant = if self.session.set().gen_weights {
+                    if self.small_mode { " SMALL" } else { " BIG" }
                 } else {
-                    [0.72, 0.78, 0.84]
+                    ""
+                };
+                let sub = format!(
+                    "VALUE {:.0}%{}  UP/DN  DRAG TRACK  TAB EDIT  R RESET",
+                    self.current_value(self.selected),
+                    variant
+                );
+                ui.text(&sub, 10.0, SUBTITLE_Y, 1.1, [0.65, 0.72, 0.78], screen);
+                let (px, py, pw, ph) = self.studio_preset_button_rect();
+                let hovered =
+                    self.studio_preset_button_hit(self.cursor.x as f32, self.cursor.y as f32);
+                ui.rect(
+                    px,
+                    py,
+                    pw,
+                    ph,
+                    if hovered {
+                        [0.20, 0.27, 0.36]
+                    } else {
+                        [0.12, 0.15, 0.20]
+                    },
+                    screen,
+                );
+                ui.rect(px, py, 2.0, ph, [0.35, 0.58, 0.74], screen);
+                let hint = "P next  L load";
+                let hint_scale = 0.88;
+                let hint_width = ui.text_width(hint, hint_scale);
+                let hint_x = px + pw - 7.0 - hint_width;
+                ui.text(
+                    hint,
+                    hint_x,
+                    py + 4.0,
+                    hint_scale,
+                    [0.68, 0.80, 0.90],
+                    screen,
+                );
+                let preset_raw = match self
+                    .preset_index
+                    .and_then(|index| self.presets.get(index).map(|preset| (index, preset)))
+                {
+                    Some((index, preset)) => format!(
+                        "PRESET {}/{}: {}",
+                        index + 1,
+                        self.presets.len(),
+                        preset.name
+                    ),
+                    None => {
+                        if self.presets.is_empty() {
+                            "PRESET: defaults (none loaded)".to_owned()
+                        } else {
+                            format!("PRESET: defaults ({} loaded)", self.presets.len())
+                        }
+                    }
+                };
+                let label_width = (hint_x - 8.0 - (px + 8.0)).max(40.0);
+                let preset_label = ui.fit_text(&preset_raw, label_width, 0.92);
+                ui.text(
+                    &preset_label,
+                    px + 8.0,
+                    py + 4.0,
+                    0.92,
+                    if self.preset_index.is_some() {
+                        [0.94, 0.96, 0.98]
+                    } else {
+                        [0.72, 0.78, 0.84]
+                    },
+                    screen,
+                );
+                for row in 0..visible {
+                    let index = self.scroll + row;
+                    if index >= count {
+                        break;
+                    }
+                    let y = LIST_TOP + row as f32 * ROW_HEIGHT;
+                    let slider = &self.session.set().sliders[index];
+                    let selected = index == self.selected;
+                    if selected {
+                        ui.rect(
+                            4.0,
+                            y - 2.0,
+                            STUDIO_SIDEBAR_WIDTH - 10.0,
+                            ROW_HEIGHT - 4.0,
+                            [0.16, 0.20, 0.26],
+                            screen,
+                        );
+                    }
+                    let label: String = slider.name.chars().take(22).collect();
+                    let label_color = if slider.zap {
+                        [1.0, 0.6, 0.3]
+                    } else if selected {
+                        [1.0, 1.0, 1.0]
+                    } else {
+                        [0.78, 0.82, 0.86]
+                    };
+                    ui.text(&label, 10.0, y + 5.0, 1.4, label_color, screen);
+                    let track_y = y + 11.0;
+                    let value = self.current_value(index).clamp(0.0, 100.0);
+                    ui.rect(
+                        TRACK_LEFT,
+                        track_y,
+                        TRACK_RIGHT - TRACK_LEFT,
+                        6.0,
+                        [0.22, 0.25, 0.30],
+                        screen,
+                    );
+                    let fill = (TRACK_RIGHT - TRACK_LEFT) * value / 100.0;
+                    ui.rect(TRACK_LEFT, track_y, fill, 6.0, [0.25, 0.75, 0.85], screen);
+                    ui.rect(
+                        TRACK_LEFT + fill - 2.0,
+                        track_y - 3.0,
+                        4.0,
+                        12.0,
+                        [1.0, 0.85, 0.35],
+                        screen,
+                    );
+                }
+            }
+            let pin_active = self.studio_sidebar_pinned;
+            ui.rect(
+                STUDIO_SIDEBAR_WIDTH - 28.0,
+                TITLE_Y - 3.0,
+                22.0,
+                19.0,
+                if pin_active {
+                    [0.26, 0.34, 0.42]
+                } else {
+                    [0.14, 0.16, 0.20]
                 },
                 screen,
             );
-            for row in 0..visible {
-                let index = self.scroll + row;
-                if index >= count {
-                    break;
-                }
-                let y = LIST_TOP + row as f32 * ROW_HEIGHT;
-                let slider = &self.session.set().sliders[index];
-                let selected = index == self.selected;
-                if selected {
-                    ui.rect(4.0, y - 2.0, STUDIO_SIDEBAR_WIDTH - 10.0, ROW_HEIGHT - 4.0, [0.16, 0.20, 0.26], screen);
-                }
-                let label: String = slider.name.chars().take(22).collect();
-                let label_color = if slider.zap {
-                    [1.0, 0.6, 0.3]
-                } else if selected {
-                    [1.0, 1.0, 1.0]
+            ui.text(
+                "P",
+                STUDIO_SIDEBAR_WIDTH - 21.0,
+                TITLE_Y + 1.0,
+                1.0,
+                if pin_active {
+                    [1.0, 0.90, 0.55]
                 } else {
-                    [0.78, 0.82, 0.86]
-                };
-                ui.text(&label, 10.0, y + 5.0, 1.4, label_color, screen);
-                let track_y = y + 11.0;
-                let value = self.current_value(index).clamp(0.0, 100.0);
-                ui.rect(TRACK_LEFT, track_y, TRACK_RIGHT - TRACK_LEFT, 6.0, [0.22, 0.25, 0.30], screen);
-                let fill = (TRACK_RIGHT - TRACK_LEFT) * value / 100.0;
-                ui.rect(TRACK_LEFT, track_y, fill, 6.0, [0.25, 0.75, 0.85], screen);
-                ui.rect(TRACK_LEFT + fill - 2.0, track_y - 3.0, 4.0, 12.0, [1.0, 0.85, 0.35], screen);
-            }
-        }
-            let pin_active = self.studio_sidebar_pinned;
-            ui.rect(STUDIO_SIDEBAR_WIDTH - 28.0, TITLE_Y - 3.0, 22.0, 19.0, if pin_active { [0.26, 0.34, 0.42] } else { [0.14, 0.16, 0.20] }, screen);
-            ui.text("P", STUDIO_SIDEBAR_WIDTH - 21.0, TITLE_Y + 1.0, 1.0, if pin_active { [1.0, 0.90, 0.55] } else { [0.70, 0.75, 0.80] }, screen);
+                    [0.70, 0.75, 0.80]
+                },
+                screen,
+            );
         } else {
             ui.rect(0.0, TITLE_Y, 6.0, 46.0, [0.20, 0.26, 0.33], screen);
         }
@@ -19133,10 +22672,16 @@ impl App {
         };
         let max_footer_chars = (footer_width / 8.0).max(16.0) as usize;
         let footer: String = footer.chars().take(max_footer_chars).collect();
-        ui.text(&footer, 10.0, state.height - 22.0, 1.15, [0.55, 0.62, 0.68], screen);
+        ui.text(
+            &footer,
+            10.0,
+            state.height - 22.0,
+            1.15,
+            [0.55, 0.62, 0.68],
+            screen,
+        );
         if show_batch_button {
-            let (bx, by, bw, bh) =
-                self.studio_batch_button_rect(state.width, state.height);
+            let (bx, by, bw, bh) = self.studio_batch_button_rect(state.width, state.height);
             let hovered = self.studio_batch_button_hit(
                 self.cursor.x as f32,
                 self.cursor.y as f32,
@@ -19148,7 +22693,11 @@ impl App {
                 by,
                 bw,
                 bh,
-                if hovered { [0.24, 0.38, 0.52] } else { [0.16, 0.27, 0.38] },
+                if hovered {
+                    [0.24, 0.38, 0.52]
+                } else {
+                    [0.16, 0.27, 0.38]
+                },
                 screen,
             );
             ui.rect(bx, by, 2.0, bh, [0.45, 0.72, 0.90], screen);
@@ -19217,9 +22766,23 @@ impl App {
             let color = [1.0, 0.85, 0.30];
             let thickness = 2.0;
             ui.rect(min_x, min_y, max_x - min_x, thickness, color, screen);
-            ui.rect(min_x, max_y - thickness, max_x - min_x, thickness, color, screen);
+            ui.rect(
+                min_x,
+                max_y - thickness,
+                max_x - min_x,
+                thickness,
+                color,
+                screen,
+            );
             ui.rect(min_x, min_y, thickness, max_y - min_y, color, screen);
-            ui.rect(max_x - thickness, min_y, thickness, max_y - min_y, color, screen);
+            ui.rect(
+                max_x - thickness,
+                min_y,
+                thickness,
+                max_y - min_y,
+                color,
+                screen,
+            );
         }
         if self.dragging_lasso && self.lasso_points.len() >= 2 {
             for pair in self.lasso_points.windows(2) {
@@ -19233,8 +22796,17 @@ impl App {
                     screen,
                 );
             }
-            if let (Some(first), Some(last)) = (self.lasso_points.first(), self.lasso_points.last()) {
-                ui.line(first.0, first.1, last.0, last.1, 1.0, [0.95, 0.72, 0.25], screen);
+            if let (Some(first), Some(last)) = (self.lasso_points.first(), self.lasso_points.last())
+            {
+                ui.line(
+                    first.0,
+                    first.1,
+                    last.0,
+                    last.1,
+                    1.0,
+                    [0.95, 0.72, 0.25],
+                    screen,
+                );
             }
         }
         if self.mode == Mode::Edit
@@ -19271,28 +22843,50 @@ impl App {
         }
         if self.layers_open && !self.settings_open && self.prompt.is_none() {
             let (layer_x, layer_y) = self.layers_origin(state.width);
-            let layer_height = LAYERS_HEADER_HEIGHT
-                + self.layer_count() as f32 * LAYER_ROW_HEIGHT
-                + 6.0;
-            ui.rect(layer_x, layer_y, LAYERS_WIDTH, layer_height, [0.065, 0.08, 0.105], screen);
-            ui.rect(layer_x, layer_y, LAYERS_WIDTH, 1.0, [0.30, 0.36, 0.44], screen);
-            ui.text("LAYERS  (click to toggle)", layer_x + 10.0, layer_y + 6.0, 1.1, [0.85, 0.90, 0.95], screen);
+            let layer_height =
+                LAYERS_HEADER_HEIGHT + self.layer_count() as f32 * LAYER_ROW_HEIGHT + 6.0;
+            ui.rect(
+                layer_x,
+                layer_y,
+                LAYERS_WIDTH,
+                layer_height,
+                [0.065, 0.08, 0.105],
+                screen,
+            );
+            ui.rect(
+                layer_x,
+                layer_y,
+                LAYERS_WIDTH,
+                1.0,
+                [0.30, 0.36, 0.44],
+                screen,
+            );
+            ui.text(
+                "LAYERS  (click to toggle)",
+                layer_x + 10.0,
+                layer_y + 6.0,
+                1.1,
+                [0.85, 0.90, 0.95],
+                screen,
+            );
             let mut row = 0usize;
             for shape in &self.session.set().shapes {
                 let row_y = layer_y + LAYERS_HEADER_HEIGHT + row as f32 * LAYER_ROW_HEIGHT;
-                let visible = !self.hidden_shapes.contains(&shape.name.to_ascii_lowercase());
-                let label = format!(
-                    "[{}] {}",
-                    if visible { "x" } else { " " },
-                    shape.name
-                );
+                let visible = !self
+                    .hidden_shapes
+                    .contains(&shape.name.to_ascii_lowercase());
+                let label = format!("[{}] {}", if visible { "x" } else { " " }, shape.name);
                 let short: String = label.chars().take(26).collect();
                 ui.text(
                     &short,
                     layer_x + 10.0,
                     row_y + 3.0,
                     1.0,
-                    if visible { [0.86, 0.90, 0.94] } else { [0.45, 0.50, 0.55] },
+                    if visible {
+                        [0.86, 0.90, 0.94]
+                    } else {
+                        [0.45, 0.50, 0.55]
+                    },
                     screen,
                 );
                 row += 1;
@@ -19310,7 +22904,11 @@ impl App {
                     layer_x + 10.0,
                     row_y + 3.0,
                     1.0,
-                    if mannequin.visible { [0.86, 0.90, 0.94] } else { [0.45, 0.50, 0.55] },
+                    if mannequin.visible {
+                        [0.86, 0.90, 0.94]
+                    } else {
+                        [0.45, 0.50, 0.55]
+                    },
                     screen,
                 );
                 row += 1;
@@ -19321,34 +22919,80 @@ impl App {
                 layer_x + 10.0,
                 row_y + 3.0,
                 1.0,
-                if self.show_textures { [0.86, 0.90, 0.94] } else { [0.45, 0.50, 0.55] },
+                if self.show_textures {
+                    [0.86, 0.90, 0.94]
+                } else {
+                    [0.45, 0.50, 0.55]
+                },
                 screen,
             );
             row += 1;
             let row_y = layer_y + LAYERS_HEADER_HEIGHT + row as f32 * LAYER_ROW_HEIGHT;
             ui.text(
-                &format!("[{}] Alpha cutout", if self.alpha_cutout { "x" } else { " " }),
+                &format!(
+                    "[{}] Alpha cutout",
+                    if self.alpha_cutout { "x" } else { " " }
+                ),
                 layer_x + 10.0,
                 row_y + 3.0,
                 1.0,
-                if self.alpha_cutout { [0.86, 0.90, 0.94] } else { [0.45, 0.50, 0.55] },
+                if self.alpha_cutout {
+                    [0.86, 0.90, 0.94]
+                } else {
+                    [0.45, 0.50, 0.55]
+                },
                 screen,
             );
         }
         if self.menu_open {
             let popup_height = MenuAction::ALL.len() as f32 * MENU_ITEM_HEIGHT;
-            ui.rect(0.0, MENU_HEIGHT, MENU_WIDTH, popup_height, [0.10, 0.12, 0.16], screen);
-            ui.rect(0.0, MENU_HEIGHT, MENU_WIDTH, 1.0, [0.30, 0.35, 0.42], screen);
-            ui.rect(MENU_WIDTH - 1.0, MENU_HEIGHT, 1.0, popup_height, [0.30, 0.35, 0.42], screen);
+            ui.rect(
+                0.0,
+                MENU_HEIGHT,
+                MENU_WIDTH,
+                popup_height,
+                [0.10, 0.12, 0.16],
+                screen,
+            );
+            ui.rect(
+                0.0,
+                MENU_HEIGHT,
+                MENU_WIDTH,
+                1.0,
+                [0.30, 0.35, 0.42],
+                screen,
+            );
+            ui.rect(
+                MENU_WIDTH - 1.0,
+                MENU_HEIGHT,
+                1.0,
+                popup_height,
+                [0.30, 0.35, 0.42],
+                screen,
+            );
             for (index, action) in MenuAction::ALL.iter().enumerate() {
                 let y = MENU_HEIGHT + index as f32 * MENU_ITEM_HEIGHT;
                 let hovered = (self.cursor.x as f32) <= MENU_WIDTH
                     && (self.cursor.y as f32) >= y
                     && (self.cursor.y as f32) < y + MENU_ITEM_HEIGHT;
                 if hovered {
-                    ui.rect(0.0, y, MENU_WIDTH, MENU_ITEM_HEIGHT, [0.20, 0.25, 0.32], screen);
+                    ui.rect(
+                        0.0,
+                        y,
+                        MENU_WIDTH,
+                        MENU_ITEM_HEIGHT,
+                        [0.20, 0.25, 0.32],
+                        screen,
+                    );
                 }
-                ui.text(action.label(), 10.0, y + 5.0, 1.15, [0.92, 0.94, 0.96], screen);
+                ui.text(
+                    action.label(),
+                    10.0,
+                    y + 5.0,
+                    1.15,
+                    [0.92, 0.94, 0.96],
+                    screen,
+                );
             }
         }
         self.build_common_dialogs(&mut ui, state, screen);
@@ -19356,12 +23000,7 @@ impl App {
         ui.vertices
     }
 
-    fn build_common_dialogs(
-        &self,
-        ui: &mut UiBuilder,
-        state: &WindowState,
-        screen: (f32, f32),
-    ) {
+    fn build_common_dialogs(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
         ui.font_scale = DIALOG_FONT_SCALE;
         if let Some(dialog) = &self.games_dialog {
             let layout = games_dialog_layout(state.width, state.height);
@@ -19372,7 +23011,14 @@ impl App {
             let text_chars = |pixel_width: f32, scale: f32| -> usize {
                 ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             ui.rect(x, y, width, height, [0.10, 0.12, 0.16], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
             let title: String = "Games & managed libraries"
@@ -19384,7 +23030,14 @@ impl App {
                 .chars()
                 .take(text_chars(width - 32.0, 0.85))
                 .collect();
-            ui.text(&subtitle, x + 16.0, y + 38.0, 0.85, [0.66, 0.74, 0.82], screen);
+            ui.text(
+                &subtitle,
+                x + 16.0,
+                y + 38.0,
+                0.85,
+                [0.66, 0.74, 0.82],
+                screen,
+            );
             for (index, row) in dialog.rows.iter().take(layout.max_rows).enumerate() {
                 let row_y = layout.list_top + index as f32 * layout.row_height;
                 let selected = index == dialog.selected;
@@ -19408,12 +23061,13 @@ impl App {
                     } else {
                         "  (detect only; deploy not supported yet)"
                     },
-                    if row.managed { "managed" } else { "not managed" }
+                    if row.managed {
+                        "managed"
+                    } else {
+                        "not managed"
+                    }
                 );
-                let line1: String = line1
-                    .chars()
-                    .take(text_chars(width - 44.0, 1.0))
-                    .collect();
+                let line1: String = line1.chars().take(text_chars(width - 44.0, 1.0)).collect();
                 ui.text(
                     &line1,
                     x + 18.0,
@@ -19431,8 +23085,7 @@ impl App {
                 let line2 = match (&row.install_dir, &row.install_source) {
                     (Some(dir), Some(source)) => format!(
                         "install: {dir}  [{source}]{}",
-                        if row.configured_path.is_some() && !source.starts_with("config")
-                        {
+                        if row.configured_path.is_some() && !source.starts_with("config") {
                             "  (manual path configured)"
                         } else {
                             ""
@@ -19450,11 +23103,15 @@ impl App {
                 } else {
                     line2
                 };
-                let line2: String = line2
-                    .chars()
-                    .take(text_chars(width - 44.0, 0.84))
-                    .collect();
-                ui.text(&line2, x + 18.0, row_y + 24.0, 0.84, [0.62, 0.70, 0.78], screen);
+                let line2: String = line2.chars().take(text_chars(width - 44.0, 0.84)).collect();
+                ui.text(
+                    &line2,
+                    x + 18.0,
+                    row_y + 24.0,
+                    0.84,
+                    [0.62, 0.70, 0.78],
+                    screen,
+                );
             }
             let message: String = dialog
                 .message
@@ -19507,7 +23164,14 @@ impl App {
             }
         }
         if let Some(prompt) = &self.prompt {
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             let width = (state.width - 80.0)
                 .clamp(360.0, 720.0)
                 .min((state.width - 12.0).max(260.0));
@@ -19515,20 +23179,25 @@ impl App {
             let y = (state.height * 0.30).max(MENU_HEIGHT + 40.0);
             ui.rect(x, y, width, 128.0, [0.12, 0.14, 0.18], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            let title_chars = (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(12);
+            let title_chars =
+                (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
             let title: String = prompt.title.chars().take(title_chars).collect();
             ui.text(&title, x + 16.0, y + 12.0, 1.4, [0.96, 0.96, 0.96], screen);
-            ui.rect(x + 16.0, y + 40.0, width - 32.0, 30.0, [0.05, 0.06, 0.08], screen);
+            ui.rect(
+                x + 16.0,
+                y + 40.0,
+                width - 32.0,
+                30.0,
+                [0.05, 0.06, 0.08],
+                screen,
+            );
             let mut text_value = if prompt.secret {
                 "*".repeat(prompt.value.chars().count())
             } else {
                 prompt.value.clone()
             };
-            let value_chars = (((width - 44.0) / (1.3 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(12);
+            let value_chars =
+                (((width - 44.0) / (1.3 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
             if text_value.chars().count() > value_chars {
                 text_value = text_value
                     .chars()
@@ -19541,10 +23210,16 @@ impl App {
                 text_value = format!("..{text_value}");
             }
             text_value.push('_');
-            ui.text(&text_value, x + 22.0, y + 48.0, 1.3, [1.0, 0.92, 0.68], screen);
-            let hint_chars = (((width - 32.0) / (1.0 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(12);
+            ui.text(
+                &text_value,
+                x + 22.0,
+                y + 48.0,
+                1.3,
+                [1.0, 0.92, 0.68],
+                screen,
+            );
+            let hint_chars =
+                (((width - 32.0) / (1.0 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
             let hint: String = prompt.hint.chars().take(hint_chars).collect();
             ui.text(&hint, x + 16.0, y + 82.0, 1.0, [0.68, 0.74, 0.80], screen);
             ui.text(
@@ -19557,7 +23232,14 @@ impl App {
             );
         }
         if self.settings_open {
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             let width = (state.width - 80.0)
                 .clamp(420.0, 720.0)
                 .min((state.width - 12.0).max(280.0));
@@ -19568,18 +23250,20 @@ impl App {
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            let title_chars = (((width - 32.0) / (1.45 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(12);
-            let title: String = "Settings - controls & feel".chars().take(title_chars).collect();
-            ui.text(&title, x + 16.0, y + 12.0, 1.45, [0.96, 0.96, 0.96], screen);
-            let hint_chars = (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(12);
-            let hint: String = "UP/DOWN SELECT   ENTER REBIND KEY   LEFT/RIGHT ADJUST VALUE   ESC CLOSE/SAVE"
+            let title_chars =
+                (((width - 32.0) / (1.45 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
+            let title: String = "Settings - controls & feel"
                 .chars()
-                .take(hint_chars)
+                .take(title_chars)
                 .collect();
+            ui.text(&title, x + 16.0, y + 12.0, 1.45, [0.96, 0.96, 0.96], screen);
+            let hint_chars =
+                (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
+            let hint: String =
+                "UP/DOWN SELECT   ENTER REBIND KEY   LEFT/RIGHT ADJUST VALUE   ESC CLOSE/SAVE"
+                    .chars()
+                    .take(hint_chars)
+                    .collect();
             ui.text(&hint, x + 16.0, y + 34.0, 0.95, [0.65, 0.72, 0.80], screen);
             let row_height = 22.0f32;
             let max_rows = ((height - 68.0) / row_height).floor().max(1.0) as usize;
@@ -19644,14 +23328,13 @@ impl App {
                 } else {
                     [0.70, 0.82, 0.88]
                 };
-                let label_chars = (((width - 235.0) / (1.05 * DIALOG_FONT_SCALE * 6.3))
-                    .floor() as usize)
-                    .max(10);
+                let label_chars =
+                    (((width - 235.0) / (1.05 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(10);
                 let label_short: String = label.chars().take(label_chars).collect();
                 ui.text(&label_short, x + 18.0, row_y, 1.05, color, screen);
                 let value_x = x + width - 195.0;
-                let value_chars = ((180.0 / (1.05 * DIALOG_FONT_SCALE * 6.3)).floor() as usize)
-                    .max(8);
+                let value_chars =
+                    ((180.0 / (1.05 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(8);
                 let truncated_tail = if (index == ACTION_COUNT + 8
                     || index == ACTION_COUNT + 9
                     || index == ACTION_COUNT + 10)
@@ -19669,13 +23352,12 @@ impl App {
                 } else {
                     None
                 };
-                let value_short: String = truncated_tail
-                    .unwrap_or_else(|| value.chars().take(value_chars).collect());
+                let value_short: String =
+                    truncated_tail.unwrap_or_else(|| value.chars().take(value_chars).collect());
                 ui.text(&value_short, value_x, row_y, 1.05, color, screen);
             }
-            let path_chars = (((width - 32.0) / (0.9 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(12);
+            let path_chars =
+                (((width - 32.0) / (0.9 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
             let path_text: String = format!("config: {}", self.settings_path.display())
                 .chars()
                 .take(path_chars)
@@ -19690,7 +23372,14 @@ impl App {
             );
         }
         if self.controls_open {
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             let width = (state.width - 60.0)
                 .clamp(520.0, 1180.0)
                 .min((state.width - 12.0).max(300.0));
@@ -19716,7 +23405,14 @@ impl App {
                 [0.66, 0.74, 0.82],
                 screen,
             );
-            ui.rect(x + 18.0, y + 68.0, width - 36.0, 1.0, [0.24, 0.29, 0.36], screen);
+            ui.rect(
+                x + 18.0,
+                y + 68.0,
+                width - 36.0,
+                1.0,
+                [0.24, 0.29, 0.36],
+                screen,
+            );
             let body_scale = 1.06;
             let header_scale = 1.28;
             let wrapped: Vec<String> = self
@@ -19777,7 +23473,14 @@ impl App {
             );
         }
         if let Some(dialog) = &self.batch_dialog {
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             let width = (state.width - 80.0)
                 .clamp(440.0, 800.0)
                 .min((state.width - 12.0).max(300.0));
@@ -19788,9 +23491,8 @@ impl App {
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            let title_chars = (((width - 32.0) / (1.35 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(12);
+            let title_chars =
+                (((width - 32.0) / (1.35 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
             let title: String = if dialog.busy {
                 "Batch Build - running (progress updates live below)"
             } else {
@@ -19800,9 +23502,8 @@ impl App {
             .take(title_chars)
             .collect();
             ui.text(&title, x + 16.0, y + 12.0, 1.35, [0.96, 0.96, 0.96], screen);
-            let hint_chars = (((width - 32.0) / (0.86 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(12);
+            let hint_chars =
+                (((width - 32.0) / (0.86 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
             let hint: String = if dialog.busy {
                 "BATCH BUILD RUNNING   BUILDING SETS   PROGRESS BELOW"
             } else {
@@ -19827,9 +23528,8 @@ impl App {
                     );
                 }
                 let reserved = if index == 5 { 170.0 } else { 24.0 };
-                let label_chars = (((width - reserved)
-                    / (0.95 * DIALOG_FONT_SCALE * 6.3))
-                    .floor() as usize)
+                let label_chars = (((width - reserved) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor()
+                    as usize)
                     .max(10);
                 let label_source = if index == 8 && dialog.busy {
                     "BUILDING...".to_owned()
@@ -19857,7 +23557,14 @@ impl App {
                         button_bg,
                         screen,
                     );
-                    ui.rect(x + 16.0, row_y - 2.0, 3.0, row_height - 3.0, button_edge, screen);
+                    ui.rect(
+                        x + 16.0,
+                        row_y - 2.0,
+                        3.0,
+                        row_height - 3.0,
+                        button_edge,
+                        screen,
+                    );
                 }
                 let label_color = if index == 8 && !dialog.busy {
                     [1.0, 0.96, 0.82]
@@ -19893,9 +23600,8 @@ impl App {
                             }
                         }
                     };
-                    let value_chars = (((width - 44.0)
-                        / (0.92 * DIALOG_FONT_SCALE * 6.3))
-                        .floor() as usize)
+                    let value_chars = (((width - 44.0) / (0.92 * DIALOG_FONT_SCALE * 6.3)).floor()
+                        as usize)
                         .max(10);
                     let mut shown: String = if index == 5 || index == 6 {
                         if selected {
@@ -19999,10 +23705,8 @@ impl App {
                         progress.failed
                     )
                 };
-                let status_chars = (((width - 32.0)
-                    / (0.95 * DIALOG_FONT_SCALE * 6.3))
-                    .floor() as usize)
-                    .max(12);
+                let status_chars =
+                    (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
                 let status_line: String = status_line.chars().take(status_chars).collect();
                 ui.text(
                     &status_line,
@@ -20023,9 +23727,8 @@ impl App {
                 }
                 ui.rect(bar_x, bar_y, bar_w, 1.0, [0.32, 0.40, 0.48], screen);
             } else if !dialog.message.is_empty() {
-                let error_chars = (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor()
-                    as usize)
-                    .max(12);
+                let error_chars =
+                    (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
                 let error_short: String = dialog.message.chars().take(error_chars).collect();
                 ui.text(
                     &error_short,
@@ -20049,7 +23752,14 @@ impl App {
             let text_chars = |pixel_width: f32, scale: f32| -> usize {
                 ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
             let title: String = "Convert to Body (CBBE Physics / 3BBB compatible sets)"
@@ -20075,7 +23785,14 @@ impl App {
             .chars()
             .take(text_chars(width - 32.0, 0.90))
             .collect();
-            ui.text(&source_line, x + 16.0, y + 50.0, 0.90, [0.86, 0.78, 0.56], screen);
+            ui.text(
+                &source_line,
+                x + 16.0,
+                y + 50.0,
+                0.90,
+                [0.86, 0.78, 0.56],
+                screen,
+            );
             let body_mode = dialog.mode.min(1) == 0;
             let preview_line = if body_mode {
                 if let Some(plan) = &dialog.plan {
@@ -20099,7 +23816,14 @@ impl App {
             } else {
                 [0.68, 0.86, 0.78]
             };
-            ui.text(&preview_line, x + 16.0, y + 66.0, 0.88, preview_color, screen);
+            ui.text(
+                &preview_line,
+                x + 16.0,
+                y + 66.0,
+                0.88,
+                preview_color,
+                screen,
+            );
             if let Some(plan) = &dialog.plan
                 && !plan.warnings.is_empty()
             {
@@ -20116,16 +23840,33 @@ impl App {
                 .chars()
                 .take(text_chars(width - 32.0, 0.84))
                 .collect();
-                ui.text(&warning_line, x + 16.0, y + 82.0, 0.84, [1.0, 0.76, 0.42], screen);
+                ui.text(
+                    &warning_line,
+                    x + 16.0,
+                    y + 82.0,
+                    0.84,
+                    [1.0, 0.76, 0.42],
+                    screen,
+                );
                 let extra_warning: String = if plan.warnings.len() > 2 {
-                    format!("! +{} more warning(s); see CONVERT result/CLI studio convert --dry-run", plan.warnings.len() - 2)
+                    format!(
+                        "! +{} more warning(s); see CONVERT result/CLI studio convert --dry-run",
+                        plan.warnings.len() - 2
+                    )
                 } else {
                     String::new()
                 }
                 .chars()
                 .take(text_chars(width - 32.0, 0.84))
                 .collect();
-                ui.text(&extra_warning, x + 16.0, y + 96.0, 0.84, [0.92, 0.72, 0.44], screen);
+                ui.text(
+                    &extra_warning,
+                    x + 16.0,
+                    y + 96.0,
+                    0.84,
+                    [0.92, 0.72, 0.44],
+                    screen,
+                );
             }
             let row_start = y + 114.0;
             let row_height = ((height - 148.0) / CONVERT_FIELD_COUNT as f32).clamp(22.0, 28.0);
@@ -20214,8 +23955,8 @@ impl App {
                         );
                         continue;
                     }
-                    let cycle = matches!(index, 1 | 2 | 5)
-                        || (index == 0 && dialog.target_dir.is_empty());
+                    let cycle =
+                        matches!(index, 1 | 2 | 5) || (index == 0 && dialog.target_dir.is_empty());
                     let shown_value = if dimmed {
                         "(body mode only)".to_owned()
                     } else if cycle {
@@ -20223,21 +23964,25 @@ impl App {
                     } else {
                         value
                     };
-                    let mut shown: String = if index == 3 && body_mode && dialog.mod_name.trim().is_empty() {
-                        "(NIF only)".to_owned()
-                    } else if index == 4
-                        && body_mode
-                        && dialog.out_nif.trim().is_empty()
-                        && !dialog.mod_name.trim().is_empty()
+                    let mut shown: String =
+                        if index == 3 && body_mode && dialog.mod_name.trim().is_empty() {
+                            "(NIF only)".to_owned()
+                        } else if index == 4
+                            && body_mode
+                            && dialog.out_nif.trim().is_empty()
+                            && !dialog.mod_name.trim().is_empty()
+                        {
+                            "(mod only)".to_owned()
+                        } else {
+                            shown_value
+                        }
+                        .chars()
+                        .take(value_chars)
+                        .collect();
+                    if selected
+                        && !matches!(index, 1 | 2 | 5)
+                        && !(index == 0 && dialog.target_dir.is_empty())
                     {
-                        "(mod only)".to_owned()
-                    } else {
-                        shown_value
-                    }
-                    .chars()
-                    .take(value_chars)
-                    .collect();
-                    if selected && !matches!(index, 1 | 2 | 5) && !(index == 0 && dialog.target_dir.is_empty()) {
                         shown.push('_');
                     }
                     ui.rect(
@@ -20272,11 +24017,25 @@ impl App {
                     .chars()
                     .take(text_chars(width - 32.0, 0.92))
                     .collect();
-                ui.text(&error, x + 16.0, y + height - 22.0, 0.92, [1.0, 0.60, 0.46], screen);
+                ui.text(
+                    &error,
+                    x + 16.0,
+                    y + height - 22.0,
+                    0.92,
+                    [1.0, 0.60, 0.46],
+                    screen,
+                );
             }
         }
         if let Some(dialog) = &self.build_dialog {
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             let width = (state.width - 90.0)
                 .clamp(440.0, 760.0)
                 .min((state.width - 12.0).max(300.0));
@@ -20287,17 +24046,15 @@ impl App {
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            let title_chars = (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(12);
+            let title_chars =
+                (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
             let title: String = "Build Mod from current Slider/Edit state"
                 .chars()
                 .take(title_chars)
                 .collect();
             ui.text(&title, x + 16.0, y + 12.0, 1.4, [0.96, 0.96, 0.96], screen);
-            let hint_chars = (((width - 32.0) / (0.92 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(12);
+            let hint_chars =
+                (((width - 32.0) / (0.92 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
             let hint: String = "UP/DOWN FIELD   TYPE EDIT   ENTER NEXT/TOGGLE/BUILD   LEFT/RIGHT PROFILE   ESC CANCEL"
                 .chars()
                 .take(hint_chars)
@@ -20317,14 +24074,17 @@ impl App {
                         screen,
                     );
                 }
-                let label_chars = (((width - 36.0) / (1.0 * DIALOG_FONT_SCALE * 6.3)).floor()
-                    as usize)
-                    .max(12);
+                let label_chars =
+                    (((width - 36.0) / (1.0 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
                 let label: String = BuildDialog::field_label(index)
                     .chars()
                     .take(label_chars)
                     .collect();
-                let label_color = if selected { [1.0, 0.92, 0.72] } else { [0.75, 0.82, 0.88] };
+                let label_color = if selected {
+                    [1.0, 0.92, 0.72]
+                } else {
+                    [0.75, 0.82, 0.88]
+                };
                 ui.text(&label, x + 18.0, row_y, 1.0, label_color, screen);
                 if index < 4 {
                     let value = match index {
@@ -20339,9 +24099,8 @@ impl App {
                             }
                         }
                     };
-                    let value_chars = (((width - 44.0)
-                        / (0.95 * DIALOG_FONT_SCALE * 6.3))
-                        .floor() as usize)
+                    let value_chars = (((width - 44.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor()
+                        as usize)
                         .max(10);
                     let mut shown: String = if index == 3 {
                         if selected {
@@ -20366,7 +24125,14 @@ impl App {
                         [0.055, 0.07, 0.09],
                         screen,
                     );
-                    ui.text(&shown, x + 22.0, row_y + 14.0, 0.95, [1.0, 0.94, 0.78], screen);
+                    ui.text(
+                        &shown,
+                        x + 22.0,
+                        row_y + 14.0,
+                        0.95,
+                        [1.0, 0.94, 0.78],
+                        screen,
+                    );
                 } else if index == 4 {
                     let state_text = if dialog.bundle_textures { "on" } else { "off" };
                     ui.text(
@@ -20388,11 +24154,17 @@ impl App {
                 }
             }
             if !dialog.message.is_empty() {
-                let error_chars = (((width - 32.0) / (0.98 * DIALOG_FONT_SCALE * 6.3)).floor()
-                    as usize)
-                    .max(12);
+                let error_chars =
+                    (((width - 32.0) / (0.98 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
                 let error_short: String = dialog.message.chars().take(error_chars).collect();
-                ui.text(&error_short, x + 16.0, y + height - 24.0, 0.98, [1.0, 0.55, 0.42], screen);
+                ui.text(
+                    &error_short,
+                    x + 16.0,
+                    y + height - 24.0,
+                    0.98,
+                    [1.0, 0.55, 0.42],
+                    screen,
+                );
             }
         }
         if let Some(dialog) = &self.import_dialog {
@@ -20404,7 +24176,14 @@ impl App {
             let text_chars = |pixel_width: f32, scale: f32| -> usize {
                 ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
             let title: String = "Import Clothing from Mods"
@@ -20417,7 +24196,14 @@ impl App {
                 .chars()
                 .take(text_chars(width - 32.0, 0.92))
                 .collect();
-            ui.text(&subtitle, x + 16.0, y + 34.0, 0.92, [0.65, 0.72, 0.80], screen);
+            ui.text(
+                &subtitle,
+                x + 16.0,
+                y + 34.0,
+                0.92,
+                [0.65, 0.72, 0.80],
+                screen,
+            );
             let (fx, fy, fw, fh) = layout.field;
             ui.rect(fx, fy, fw, fh, [0.055, 0.07, 0.09], screen);
             let field_chars = text_chars((fw - 10.0).max(20.0), 1.0);
@@ -20426,7 +24212,14 @@ impl App {
                     .chars()
                     .take(field_chars)
                     .collect();
-                ui.text(&placeholder, fx + 5.0, fy + 5.0, 1.0, [0.42, 0.48, 0.55], screen);
+                ui.text(
+                    &placeholder,
+                    fx + 5.0,
+                    fy + 5.0,
+                    1.0,
+                    [0.42, 0.48, 0.55],
+                    screen,
+                );
             } else {
                 let mut shown: String = dialog
                     .filter
@@ -20447,7 +24240,14 @@ impl App {
                 .chars()
                 .take(text_chars(width - 32.0, 0.98))
                 .collect();
-                ui.text(&empty, x + 16.0, layout.list_top, 0.98, [0.60, 0.68, 0.76], screen);
+                ui.text(
+                    &empty,
+                    x + 16.0,
+                    layout.list_top,
+                    0.98,
+                    [0.60, 0.68, 0.76],
+                    screen,
+                );
             } else {
                 for row in 0..layout.max_rows {
                     let position = start + row;
@@ -20510,10 +24310,24 @@ impl App {
             ui.text(&info, x + 16.0, y + height - 64.0, 0.95, info_color, screen);
             let (ix, iy, iw, ih) = layout.import;
             ui.rect(ix, iy, iw, ih, [0.14, 0.30, 0.22], screen);
-            ui.text("Import", ix + 16.0, iy + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
+            ui.text(
+                "Import",
+                ix + 16.0,
+                iy + 6.0,
+                1.0,
+                [0.78, 0.96, 0.84],
+                screen,
+            );
             let (cx, cy, cw, ch) = layout.cancel;
             ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
-            ui.text("Cancel", cx + 14.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
+            ui.text(
+                "Cancel",
+                cx + 14.0,
+                cy + 6.0,
+                1.0,
+                [0.88, 0.92, 0.96],
+                screen,
+            );
         }
         if let Some(dialog) = &self.preset_dialog {
             let layout = preset_layout(state.width, state.height);
@@ -20525,7 +24339,14 @@ impl App {
                 ((pixel_width / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(4)
             };
             let target_outfit = self.preset_target_is_outfit();
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
             let title: String = "Load Preset"
@@ -20568,7 +24389,14 @@ impl App {
                     .chars()
                     .take(field_chars)
                     .collect();
-                ui.text(&placeholder, fx + 5.0, fy + 5.0, 1.0, [0.42, 0.48, 0.55], screen);
+                ui.text(
+                    &placeholder,
+                    fx + 5.0,
+                    fy + 5.0,
+                    1.0,
+                    [0.42, 0.48, 0.55],
+                    screen,
+                );
             } else {
                 let mut shown: String = dialog
                     .filter
@@ -20589,7 +24417,14 @@ impl App {
                 .chars()
                 .take(text_chars(width - 32.0, 0.98))
                 .collect();
-                ui.text(&empty, x + 16.0, layout.list_top, 0.98, [0.60, 0.68, 0.76], screen);
+                ui.text(
+                    &empty,
+                    x + 16.0,
+                    layout.list_top,
+                    0.98,
+                    [0.60, 0.68, 0.76],
+                    screen,
+                );
             } else {
                 for row in 0..layout.max_rows {
                     let position = start + row;
@@ -20626,10 +24461,8 @@ impl App {
                         preset.name,
                         preset.values.len()
                     );
-                    let label: String = label
-                        .chars()
-                        .take(text_chars(width - 44.0, 0.96))
-                        .collect();
+                    let label: String =
+                        label.chars().take(text_chars(width - 44.0, 0.96)).collect();
                     ui.text(
                         &label,
                         x + 16.0,
@@ -20668,13 +24501,27 @@ impl App {
             ui.text(&info, x + 16.0, y + height - 64.0, 0.95, info_color, screen);
             let (bx, by, bw, bh) = layout.browse;
             ui.rect(bx, by, bw, bh, [0.16, 0.22, 0.30], screen);
-            ui.text("Browse...", bx + 12.0, by + 6.0, 1.0, [0.82, 0.90, 0.98], screen);
+            ui.text(
+                "Browse...",
+                bx + 12.0,
+                by + 6.0,
+                1.0,
+                [0.82, 0.90, 0.98],
+                screen,
+            );
             let (lx, ly, lw, lh) = layout.load;
             ui.rect(lx, ly, lw, lh, [0.14, 0.30, 0.22], screen);
             ui.text("Load", lx + 16.0, ly + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
             let (cx, cy, cw, ch) = layout.cancel;
             ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
-            ui.text("Cancel", cx + 12.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
+            ui.text(
+                "Cancel",
+                cx + 12.0,
+                cy + 6.0,
+                1.0,
+                [0.88, 0.92, 0.96],
+                screen,
+            );
         }
         if let Some(dialog) = &self.set_dialog {
             let layout = preset_layout(state.width, state.height);
@@ -20682,7 +24529,14 @@ impl App {
             let y = layout.y;
             let width = layout.width;
             let height = layout.height;
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
             let title = ui.fit_text("Load Body / Slider Set", width - 84.0, 1.4);
@@ -20722,11 +24576,7 @@ impl App {
                     screen,
                 );
             } else {
-                let shown = ui.fit_text(
-                    &format!("{}_", dialog.filter),
-                    fw - 10.0,
-                    1.0,
-                );
+                let shown = ui.fit_text(&format!("{}_", dialog.filter), fw - 10.0, 1.0);
                 ui.text(&shown, fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
             }
             let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
@@ -20738,7 +24588,14 @@ impl App {
                     "no sets match the filter"
                 };
                 let empty = ui.fit_text(empty, width - 32.0, 0.98);
-                ui.text(&empty, x + 16.0, layout.list_top, 0.98, [0.60, 0.68, 0.76], screen);
+                ui.text(
+                    &empty,
+                    x + 16.0,
+                    layout.list_top,
+                    0.98,
+                    [0.60, 0.68, 0.76],
+                    screen,
+                );
             } else {
                 for row in 0..layout.max_rows {
                     let position = start + row;
@@ -20817,10 +24674,24 @@ impl App {
             ui.text("Load", lx + 16.0, ly + 6.0, 1.0, [0.78, 0.96, 0.84], screen);
             let (cx, cy, cw, ch) = layout.cancel;
             ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
-            ui.text("Cancel", cx + 12.0, cy + 6.0, 1.0, [0.88, 0.92, 0.96], screen);
+            ui.text(
+                "Cancel",
+                cx + 12.0,
+                cy + 6.0,
+                1.0,
+                [0.88, 0.92, 0.96],
+                screen,
+            );
         }
         if self.confirm_quit_open {
-            ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
             let width = (state.width - 100.0)
                 .clamp(380.0, 560.0)
                 .min((state.width - 12.0).max(280.0));
@@ -20829,38 +24700,43 @@ impl App {
             let y = (state.height - height) * 0.5;
             ui.rect(x, y, width, height, [0.12, 0.14, 0.18], screen);
             ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
-            let title_chars = (((width - 32.0) / (1.45 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(10);
+            let title_chars =
+                (((width - 32.0) / (1.45 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(10);
             let title: String = "Quit ModSmith Studio?".chars().take(title_chars).collect();
             ui.text(&title, x + 16.0, y + 14.0, 1.45, [0.96, 0.96, 0.96], screen);
-            let detail_chars = (((width - 32.0) / (1.05 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(10);
+            let detail_chars =
+                (((width - 32.0) / (1.05 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(10);
             if self.edit_dirty {
-                let detail: String = "There are unsaved mesh edits. They will be lost if you quit now."
-                    .chars()
-                    .take(detail_chars)
-                    .collect();
+                let detail: String =
+                    "There are unsaved mesh edits. They will be lost if you quit now."
+                        .chars()
+                        .take(detail_chars)
+                        .collect();
                 ui.text(&detail, x + 16.0, y + 44.0, 1.05, [1.0, 0.72, 0.50], screen);
             } else {
-                let detail: String = "No unsaved mesh edits (sliders/presets are saved separately)."
-                    .chars()
-                    .take(detail_chars)
-                    .collect();
-                ui.text(&detail, x + 16.0, y + 44.0, 1.05, [0.72, 0.78, 0.84], screen);
+                let detail: String =
+                    "No unsaved mesh edits (sliders/presets are saved separately)."
+                        .chars()
+                        .take(detail_chars)
+                        .collect();
+                ui.text(
+                    &detail,
+                    x + 16.0,
+                    y + 44.0,
+                    1.05,
+                    [0.72, 0.78, 0.84],
+                    screen,
+                );
             }
-            let hint_chars = (((width - 32.0) / (1.15 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(10);
+            let hint_chars =
+                (((width - 32.0) / (1.15 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(10);
             let hint: String = "ENTER / Y = QUIT        ESC / N = CANCEL"
                 .chars()
                 .take(hint_chars)
                 .collect();
             ui.text(&hint, x + 16.0, y + 92.0, 1.15, [0.85, 0.90, 0.95], screen);
-            let note_chars = (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor()
-                as usize)
-                .max(10);
+            let note_chars =
+                (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(10);
             let note: String = "(you can turn this confirmation off in File -> Settings)"
                 .chars()
                 .take(note_chars)
@@ -20885,6 +24761,12 @@ impl App {
         }
         if self.records_navmesh_confirm.is_some() {
             return Some(navmesh_confirm_layout(width, height));
+        }
+        if self.menu_confirm_delete.is_some() {
+            let w = (width - 100.0)
+                .clamp(360.0, 560.0)
+                .min((width - 12.0).max(280.0));
+            return Some(centered(w, 146.0));
         }
         if self.games_dialog.is_some() {
             let l = games_dialog_layout(width, height);
@@ -21035,8 +24917,12 @@ impl App {
         }
         if self.records_navmesh_confirm.is_some() {
             self.records_navmesh_confirm = None;
-            self.records_status =
-                "clean cancelled; deleted NAVM records left untouched".to_owned();
+            self.records_status = "clean cancelled; deleted NAVM records left untouched".to_owned();
+            return;
+        }
+        if self.menu_confirm_delete.is_some() {
+            self.menu_confirm_delete = None;
+            self.menu_status = "delete cancelled".to_owned();
             return;
         }
         if self.games_dialog.is_some() {
@@ -21054,11 +24940,7 @@ impl App {
             return;
         }
         if self.batch_dialog.is_some() {
-            if !self
-                .batch_dialog
-                .as_ref()
-                .is_some_and(|dialog| dialog.busy)
-            {
+            if !self.batch_dialog.as_ref().is_some_and(|dialog| dialog.busy) {
                 self.batch_dialog = None;
                 self.status = "batch build cancelled".to_owned();
             }
@@ -21154,6 +25036,39 @@ impl App {
 
     fn render(&mut self, state: &mut WindowState) {
         self.enforce_workspace_for_profile();
+        if self.workspace == Workspace::Menu
+            && self.menu_preview_uploaded != self.menu_preview_revision
+        {
+            let upload = self
+                .menu_preview_rgba
+                .as_ref()
+                .map(|(width, height, rgba)| (*width, *height, rgba.clone()));
+            if let Some((width, height, rgba)) = upload
+                && width == 320
+                && height == 240
+            {
+                state.gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &state.gpu.ui.preview_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            self.menu_preview_uploaded = self.menu_preview_revision;
+        }
         self.ensure_material_dialog_swatches(state);
         let preview = self.prepare_material_preview(state);
         let (mvp, model) = if let Some(preview) = &preview {
@@ -21161,11 +25076,22 @@ impl App {
         } else {
             (self.compute_mvp(state), self.compute_model())
         };
-        let uniforms = Uniforms { mvp: mvp.to_cols_array_2d(), model: model.to_cols_array_2d() };
-        state.gpu.queue.write_buffer(&state.gpu.mesh.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        let uniforms = Uniforms {
+            mvp: mvp.to_cols_array_2d(),
+            model: model.to_cols_array_2d(),
+        };
+        state.gpu.queue.write_buffer(
+            &state.gpu.mesh.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&uniforms),
+        );
         let ui_vertices = self.build_ui(state);
         if ui_vertices.len() * std::mem::size_of::<UiVertex>() <= 8 * 1024 * 1024 {
-            state.gpu.queue.write_buffer(&state.gpu.ui.buffer, 0, bytemuck::cast_slice(&ui_vertices));
+            state.gpu.queue.write_buffer(
+                &state.gpu.ui.buffer,
+                0,
+                bytemuck::cast_slice(&ui_vertices),
+            );
         }
         let frame = match state.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -21209,8 +25135,12 @@ impl App {
                     let y0 = ry.max(0.0).round() as u32;
                     let x1 = ((rx + rw).min(state.width)).max(0.0).round() as u32;
                     let y1 = ((ry + rh).min(state.height)).max(0.0).round() as u32;
-                    let scissor_w = x1.saturating_sub(x0).min(state.config.width.saturating_sub(x0));
-                    let scissor_h = y1.saturating_sub(y0).min(state.config.height.saturating_sub(y0));
+                    let scissor_w = x1
+                        .saturating_sub(x0)
+                        .min(state.config.width.saturating_sub(x0));
+                    let scissor_h = y1
+                        .saturating_sub(y0)
+                        .min(state.config.height.saturating_sub(y0));
                     if scissor_w > 0 && scissor_h > 0 {
                         pass.set_scissor_rect(x0, y0, scissor_w, scissor_h);
                         pass.set_vertex_buffer(0, state.preview_vertex_buffer.slice(..));
@@ -21239,17 +25169,15 @@ impl App {
                                 0..1,
                             );
                         }
-                        pass.set_scissor_rect(
-                            0,
-                            0,
-                            state.config.width,
-                            state.config.height,
-                        );
+                        pass.set_scissor_rect(0, 0, state.config.width, state.config.height);
                     }
                 }
             } else {
                 pass.set_vertex_buffer(0, state.gpu.mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(state.gpu.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_index_buffer(
+                    state.gpu.mesh.index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
                 if state.draw_ranges.is_empty() {
                     pass.set_bind_group(0, &state.gpu.mesh.bind_group, &[]);
                     pass.draw_indexed(0..state.gpu.mesh.index_count, 0, 0..1);
@@ -21310,7 +25238,9 @@ impl ApplicationHandler for App {
             .with_inner_size(LogicalSize::new(initial_size.0, initial_size.1));
         let window = Arc::new(event_loop.create_window(attributes).expect("create window"));
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let surface = instance.create_surface(window.clone()).expect("create wayland surface");
+        let surface = instance
+            .create_surface(window.clone())
+            .expect("create wayland surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
@@ -21445,7 +25375,12 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
         let Some(mut state) = self.state.take() else {
             return;
         };
@@ -21460,6 +25395,7 @@ impl ApplicationHandler for App {
         self.poll_nexus_result();
         self.poll_mod_update_result();
         self.poll_records_result();
+        self.poll_menu_background();
         self.poll_batch_result();
         let now = Instant::now();
         let over_mod_list = if let Some(state) = &self.state {
@@ -21510,10 +25446,7 @@ impl ApplicationHandler for App {
                 .collection_tools_dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.busy);
-        let batch_active = self
-            .batch_dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.busy);
+        let batch_active = self.batch_dialog.as_ref().is_some_and(|dialog| dialog.busy);
         event_loop.set_control_flow(
             if collection_tool_active
                 || mod_drag_autoscroll
@@ -21537,7 +25470,12 @@ impl ApplicationHandler for App {
 }
 
 impl App {
-    fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, state: &mut WindowState, event: WindowEvent) {
+    fn handle_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        state: &mut WindowState,
+        event: WindowEvent,
+    ) {
         match event {
             WindowEvent::CloseRequested => self.request_quit(),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
@@ -21632,7 +25570,9 @@ impl App {
                     let x = position.x as f32;
                     let state = &mut *state;
                     if (TRACK_LEFT - 8.0..=TRACK_RIGHT + 8.0).contains(&x) {
-                        let value = ((x - TRACK_LEFT) / (TRACK_RIGHT - TRACK_LEFT) * 100.0).clamp(0.0, 100.0).round();
+                        let value = ((x - TRACK_LEFT) / (TRACK_RIGHT - TRACK_LEFT) * 100.0)
+                            .clamp(0.0, 100.0)
+                            .round();
                         self.set_current_value(self.selected, value);
                         self.apply_values_from_session(state);
                     }
@@ -21650,7 +25590,11 @@ impl App {
                     self.pan_y += dy * scale;
                 }
             }
-            WindowEvent::MouseInput { state: button_state, button, .. } => {
+            WindowEvent::MouseInput {
+                state: button_state,
+                button,
+                ..
+            } => {
                 if button_state == ElementState::Released && self.mod_drag.is_some() {
                     if button == MouseButton::Left {
                         let st = &*state;
@@ -21737,7 +25681,12 @@ impl App {
                         }
                         return;
                     }
-                    if self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() || self.convert_dialog.is_some() {
+                    if self.settings_open
+                        || self.confirm_quit_open
+                        || self.controls_open
+                        || self.build_dialog.is_some()
+                        || self.convert_dialog.is_some()
+                    {
                         return;
                     }
                     if button == MouseButton::Left {
@@ -21765,6 +25714,14 @@ impl App {
                                 if !self.records_busy && self.records_index.is_none() {
                                     self.start_records_index();
                                 }
+                            } else if self.studio_tools_available()
+                                && (MENUMAKER_TAB_X..MENUMAKER_TAB_X + MENUMAKER_TAB_W).contains(&x)
+                            {
+                                self.menu_open = false;
+                                self.workspace = Workspace::Menu;
+                                self.menu_search_active = false;
+                                self.menu_confirm_delete = None;
+                                self.open_menu_workspace();
                             } else if (MODS_TAB_X..MODS_TAB_X + MODS_TAB_W).contains(&x) {
                                 self.workspace = Workspace::Mods;
                                 if !self.mods_loaded {
@@ -21797,6 +25754,12 @@ impl App {
                     if self.workspace == Workspace::Records {
                         if button == MouseButton::Left {
                             self.handle_records_click(x, y, state);
+                        }
+                        return;
+                    }
+                    if self.workspace == Workspace::Menu {
+                        if button == MouseButton::Left {
+                            self.handle_menu_click(x, y, state);
                         }
                         return;
                     }
@@ -21858,8 +25821,12 @@ impl App {
                             if self.mod_search_active {
                                 self.mod_search_active = false;
                             }
-                            if self.mods_sidebar_expanded() && x <= MODS_PANEL_WIDTH && y >= LIST_TOP - 8.0 {
-                                let row = ((y - (LIST_TOP - 8.0)) / self.profile_row_height()).floor();
+                            if self.mods_sidebar_expanded()
+                                && x <= MODS_PANEL_WIDTH
+                                && y >= LIST_TOP - 8.0
+                            {
+                                let row =
+                                    ((y - (LIST_TOP - 8.0)) / self.profile_row_height()).floor();
                                 if row >= 0.0 {
                                     let index = row as usize;
                                     if let Some(profile) = self.profiles.get(index) {
@@ -21899,11 +25866,13 @@ impl App {
                                 self.mod_search_active = false;
                             }
                             if self.mods_sidebar_expanded() && x <= MODS_PANEL_WIDTH {
-                                let row = ((y - (LIST_TOP - 8.0)) / self.profile_row_height()).floor();
+                                let row =
+                                    ((y - (LIST_TOP - 8.0)) / self.profile_row_height()).floor();
                                 if y >= LIST_TOP - 8.0 && row >= 0.0 {
                                     let index = row as usize;
                                     if index < self.profiles.len() {
-                                        let row_y = LIST_TOP - 8.0 + index as f32 * self.profile_row_height();
+                                        let row_y = LIST_TOP - 8.0
+                                            + index as f32 * self.profile_row_height();
                                         let (bx, by, bw, bh) = self.profile_play_rect(row_y);
                                         if x >= bx && x <= bx + bw && y >= by && y <= by + bh {
                                             let name = self.profiles[index].name.clone();
@@ -21955,7 +25924,8 @@ impl App {
                                         self.menu_open = false;
                                     }
                                     6 => {
-                                        self.settings.mods_group_by_category = !self.settings.mods_group_by_category;
+                                        self.settings.mods_group_by_category =
+                                            !self.settings.mods_group_by_category;
                                         self.save_settings();
                                         self.mod_scroll = 0;
                                         self.mods_status = if self.settings.mods_group_by_category {
@@ -21974,11 +25944,15 @@ impl App {
                                     _ => {}
                                 }
                             } else if y >= self.mods_list_top(state.width) {
-                                let row = ((y - self.mods_list_top(state.width)) / self.mod_row_height()).floor() as usize;
+                                let row = ((y - self.mods_list_top(state.width))
+                                    / self.mod_row_height())
+                                .floor() as usize;
                                 let index = self.mod_scroll + row;
                                 let rows_list = self.mods_display_rows();
                                 match rows_list.get(index) {
-                                    Some(ModsRow::Mod { record, enabled, .. }) => {
+                                    Some(ModsRow::Mod {
+                                        record, enabled, ..
+                                    }) => {
                                         let mod_id = record.id.clone();
                                         let mod_name = record.name.clone();
                                         let drag_enabled = *enabled;
@@ -22062,14 +26036,12 @@ impl App {
                                     ..=EDIT_TOOLS_Y + 2.0 * EDIT_TOOL_HEIGHT + EDIT_TOOL_GAP)
                                     .contains(&y)
                             {
-                                let row = ((y - EDIT_TOOLS_Y)
-                                    / (EDIT_TOOL_HEIGHT + EDIT_TOOL_GAP))
+                                let row = ((y - EDIT_TOOLS_Y) / (EDIT_TOOL_HEIGHT + EDIT_TOOL_GAP))
                                     .floor() as usize;
-                                let row_y = EDIT_TOOLS_Y
-                                    + row as f32 * (EDIT_TOOL_HEIGHT + EDIT_TOOL_GAP);
+                                let row_y =
+                                    EDIT_TOOLS_Y + row as f32 * (EDIT_TOOL_HEIGHT + EDIT_TOOL_GAP);
                                 if y <= row_y + EDIT_TOOL_HEIGHT {
-                                    let col = (((x - pad) / (button_width + gap)).floor()
-                                        as usize)
+                                    let col = (((x - pad) / (button_width + gap)).floor() as usize)
                                         .min(EDIT_TOOL_COLS - 1);
                                     let index = row * EDIT_TOOL_COLS + col;
                                     if index < tools.len() {
@@ -22117,7 +26089,11 @@ impl App {
                                         self.status = format!(
                                             "brush select ({:.0}px): drag to {} vertices; [ / ] radius",
                                             self.brush_radius,
-                                            if self.brush_select_subtract { "remove" } else { "add" }
+                                            if self.brush_select_subtract {
+                                                "remove"
+                                            } else {
+                                                "add"
+                                            }
                                         );
                                     }
                                     EditTool::Move | EditTool::Inflate | EditTool::Deflate => {
@@ -22143,11 +26119,8 @@ impl App {
                             if x <= self.studio_sidebar_width() && y >= LIST_TOP {
                                 let row = ((y - LIST_TOP) / ROW_HEIGHT).floor() as usize;
                                 let index = self.scroll + row;
-                                let bone_count = self
-                                    .editor
-                                    .as_ref()
-                                    .map(|e| e.bones().len())
-                                    .unwrap_or(0);
+                                let bone_count =
+                                    self.editor.as_ref().map(|e| e.bones().len()).unwrap_or(0);
                                 if index < bone_count {
                                     self.paint_bone = index;
                                     let st = &mut *state;
@@ -22166,7 +26139,10 @@ impl App {
                         && x > self.studio_sidebar_width()
                     {
                         self.dragging_pan = true;
-                    } else if button == MouseButton::Left && x <= self.studio_sidebar_width() && y >= LIST_TOP {
+                    } else if button == MouseButton::Left
+                        && x <= self.studio_sidebar_width()
+                        && y >= LIST_TOP
+                    {
                         let row = ((y - LIST_TOP) / ROW_HEIGHT).floor() as usize;
                         let index = self.scroll + row;
                         if index < self.session.slider_count() {
@@ -22174,7 +26150,9 @@ impl App {
                             if x >= TRACK_LEFT - 8.0 {
                                 self.push_history();
                                 self.dragging_slider = true;
-                                let value = ((x - TRACK_LEFT) / (TRACK_RIGHT - TRACK_LEFT) * 100.0).clamp(0.0, 100.0).round();
+                                let value = ((x - TRACK_LEFT) / (TRACK_RIGHT - TRACK_LEFT) * 100.0)
+                                    .clamp(0.0, 100.0)
+                                    .round();
                                 self.set_current_value(self.selected, value);
                             }
                             let st = &mut *state;
@@ -22266,10 +26244,14 @@ impl App {
                     let y = self.cursor.y as f32;
                     if let Some(dialog) = self.material_dialog.as_mut() {
                         let in_rect = |rect: (f32, f32, f32, f32)| {
-                            x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
+                            x >= rect.0
+                                && x <= rect.0 + rect.2
+                                && y >= rect.1
+                                && y <= rect.1 + rect.3
                         };
                         if in_rect(layout.library_rect) {
-                            let max_scroll = dialog.filtered.len().saturating_sub(layout.library_rows);
+                            let max_scroll =
+                                dialog.filtered.len().saturating_sub(layout.library_rows);
                             if dy < 0.0 {
                                 dialog.library_scroll = (dialog.library_scroll + 3).min(max_scroll);
                             } else if dy > 0.0 {
@@ -22354,17 +26336,21 @@ impl App {
                             && !dialog.tools.is_empty()
                         {
                             if dy < 0.0 {
-                                dialog.selected =
-                                    (dialog.selected + 1).min(dialog.tools.len() - 1);
+                                dialog.selected = (dialog.selected + 1).min(dialog.tools.len() - 1);
                             } else if dy > 0.0 {
                                 dialog.selected = dialog.selected.saturating_sub(1);
                             }
                             dialog.confirm = false;
-                            dialog.message = format!("selected '{}'", dialog.tools[dialog.selected].name);
+                            dialog.message =
+                                format!("selected '{}'", dialog.tools[dialog.selected].name);
                         }
                         return;
                     }
-                    let layout = collections_layout(state.width, state.height, self.collection_warning_lines().len());
+                    let layout = collections_layout(
+                        state.width,
+                        state.height,
+                        self.collection_warning_lines().len(),
+                    );
                     let max_scroll = self
                         .collections_downloads
                         .len()
@@ -22378,13 +26364,29 @@ impl App {
                 }
                 if self.controls_open {
                     if dy < 0.0 {
-                        self.controls_scroll = self.controls_scroll.saturating_add(((-dy).ceil() as usize).max(1));
+                        self.controls_scroll = self
+                            .controls_scroll
+                            .saturating_add(((-dy).ceil() as usize).max(1));
                     } else if dy > 0.0 {
-                        self.controls_scroll = self.controls_scroll.saturating_sub((dy.ceil() as usize).max(1));
+                        self.controls_scroll = self
+                            .controls_scroll
+                            .saturating_sub((dy.ceil() as usize).max(1));
                     }
                     return;
                 }
-                if self.prompt.is_some() || self.settings_open || self.confirm_quit_open || self.build_dialog.is_some() || self.batch_dialog.is_some() || self.convert_dialog.is_some() {
+                if self.prompt.is_some()
+                    || self.settings_open
+                    || self.confirm_quit_open
+                    || self.build_dialog.is_some()
+                    || self.batch_dialog.is_some()
+                    || self.convert_dialog.is_some()
+                {
+                    return;
+                }
+                if self.workspace == Workspace::Menu {
+                    if self.prompt.is_none() && self.menu_confirm_delete.is_none() {
+                        self.scroll_menu_workspace(dy, self.cursor.x as f32, state);
+                    }
                     return;
                 }
                 if self.workspace == Workspace::Mods {
@@ -22392,7 +26394,10 @@ impl App {
                         return;
                     }
                     let list_len = self.mods_display_rows().len();
-                    let visible = ((state.height - self.mods_list_top(state.width) - 34.0) / self.mod_row_height()).floor().max(1.0) as usize;
+                    let visible = ((state.height - self.mods_list_top(state.width) - 34.0)
+                        / self.mod_row_height())
+                    .floor()
+                    .max(1.0) as usize;
                     let max_scroll = list_len.saturating_sub(visible);
                     if dy < 0.0 {
                         self.mod_scroll = (self.mod_scroll + 3).min(max_scroll);
@@ -22410,7 +26415,13 @@ impl App {
                         }
                         return;
                     }
-                    let factor = if dy > 0.0 { 1.1 } else if dy < 0.0 { 0.9 } else { 1.0 };
+                    let factor = if dy > 0.0 {
+                        1.1
+                    } else if dy < 0.0 {
+                        0.9
+                    } else {
+                        1.0
+                    };
                     self.zoom = (self.zoom * factor).clamp(0.25, 6.0);
                     return;
                 }
@@ -22433,9 +26444,7 @@ impl App {
                     return;
                 }
                 if self.confirm_quit_open {
-                    if matches!(&key, Key::Named(NamedKey::Escape))
-                        || key_is(&key, "n")
-                    {
+                    if matches!(&key, Key::Named(NamedKey::Escape)) || key_is(&key, "n") {
                         self.confirm_quit_open = false;
                         self.status = "quit cancelled".to_owned();
                     } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
@@ -22476,8 +26485,8 @@ impl App {
                         }
                         Key::Named(NamedKey::ArrowDown) => {
                             if let Some(dialog) = self.games_dialog.as_mut() {
-                                dialog.selected = (dialog.selected + 1)
-                                    .min(dialog.rows.len().saturating_sub(1));
+                                dialog.selected =
+                                    (dialog.selected + 1).min(dialog.rows.len().saturating_sub(1));
                                 if let Some(row) = dialog.rows.get(dialog.selected) {
                                     dialog.message =
                                         format!("selected '{}' ({})", row.name, row.id);
@@ -22494,8 +26503,7 @@ impl App {
                             self.open_selected_game_path_prompt();
                         }
                         Key::Character(text)
-                            if text.eq_ignore_ascii_case("c")
-                                || text.eq_ignore_ascii_case("d") =>
+                            if text.eq_ignore_ascii_case("c") || text.eq_ignore_ascii_case("d") =>
                         {
                             self.clear_selected_game_path();
                         }
@@ -22505,6 +26513,10 @@ impl App {
                 }
                 if self.workspace == Workspace::Records {
                     self.handle_records_key(&key, state.height);
+                    return;
+                }
+                if self.workspace == Workspace::Menu {
+                    self.handle_menu_key(&key, state.height);
                     return;
                 }
                 if self.workspace == Workspace::Materials {
@@ -22579,9 +26591,7 @@ impl App {
                                 dialog.message.clear();
                             }
                         }
-                        Key::Character(_)
-                            if self.modifiers.control_key() && key_is(&key, "v") =>
-                        {
+                        Key::Character(_) if self.modifiers.control_key() && key_is(&key, "v") => {
                             match read_clipboard_text() {
                                 Ok(text) => {
                                     if let Some(dialog) = self.nexus_dialog.as_mut() {
@@ -22748,8 +26758,10 @@ impl App {
                                 if let Some(dialog) = self.collection_tools_dialog.as_mut() {
                                     dialog.selected = dialog.selected.saturating_sub(1);
                                     dialog.confirm = false;
-                                    dialog.message =
-                                        format!("selected '{}'", dialog.tools[dialog.selected].name);
+                                    dialog.message = format!(
+                                        "selected '{}'",
+                                        dialog.tools[dialog.selected].name
+                                    );
                                 }
                             }
                             Key::Named(NamedKey::ArrowDown) if !busy => {
@@ -22757,8 +26769,10 @@ impl App {
                                     dialog.selected = (dialog.selected + 1)
                                         .min(dialog.tools.len().saturating_sub(1));
                                     dialog.confirm = false;
-                                    dialog.message =
-                                        format!("selected '{}'", dialog.tools[dialog.selected].name);
+                                    dialog.message = format!(
+                                        "selected '{}'",
+                                        dialog.tools[dialog.selected].name
+                                    );
                                 }
                             }
                             _ => {}
@@ -22769,9 +26783,7 @@ impl App {
                         if matches!(&key, Key::Named(NamedKey::Escape)) || key_is(&key, "n") {
                             self.collections_delete_confirm = None;
                             self.collections_message = "delete cancelled".to_owned();
-                        } else if matches!(&key, Key::Named(NamedKey::Enter))
-                            || key_is(&key, "y")
-                        {
+                        } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
                             self.collections_delete_confirm = None;
                             if self.collections_busy {
                                 self.collections_message =
@@ -22786,13 +26798,8 @@ impl App {
                         self.collections_input_focus = true;
                         match read_clipboard_text() {
                             Ok(text) => {
-                                let cleaned = text
-                                    .trim()
-                                    .lines()
-                                    .next()
-                                    .unwrap_or("")
-                                    .trim()
-                                    .to_owned();
+                                let cleaned =
+                                    text.trim().lines().next().unwrap_or("").trim().to_owned();
                                 if cleaned.is_empty() {
                                     self.collections_message =
                                         "clipboard contains no text".to_owned();
@@ -22824,7 +26831,11 @@ impl App {
                             self.collections_message.clear();
                         }
                         Key::Named(NamedKey::ArrowUp) => {
-                            let layout = collections_layout(state.width, state.height, self.collection_warning_lines().len());
+                            let layout = collections_layout(
+                                state.width,
+                                state.height,
+                                self.collection_warning_lines().len(),
+                            );
                             let max_scroll = self
                                 .collections_downloads
                                 .len()
@@ -22833,13 +26844,16 @@ impl App {
                                 self.collections_scroll.saturating_sub(1).min(max_scroll);
                         }
                         Key::Named(NamedKey::ArrowDown) => {
-                            let layout = collections_layout(state.width, state.height, self.collection_warning_lines().len());
+                            let layout = collections_layout(
+                                state.width,
+                                state.height,
+                                self.collection_warning_lines().len(),
+                            );
                             let max_scroll = self
                                 .collections_downloads
                                 .len()
                                 .saturating_sub(layout.max_rows);
-                            self.collections_scroll =
-                                (self.collections_scroll + 1).min(max_scroll);
+                            self.collections_scroll = (self.collections_scroll + 1).min(max_scroll);
                         }
                         Key::Character(text)
                             if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
@@ -22856,8 +26870,11 @@ impl App {
                     let mut run_convert = false;
                     let mut cancel_convert = false;
                     let mut refresh_convert = false;
-                    let profile_names: Vec<String> =
-                        self.profiles.iter().map(|profile| profile.name.clone()).collect();
+                    let profile_names: Vec<String> = self
+                        .profiles
+                        .iter()
+                        .map(|profile| profile.name.clone())
+                        .collect();
                     let candidates: Vec<String> = self
                         .convert_dialog
                         .as_ref()
@@ -22896,8 +26913,7 @@ impl App {
                                 8 => cancel_convert = true,
                                 _ => {}
                             },
-                            Key::Named(NamedKey::ArrowLeft)
-                            | Key::Named(NamedKey::ArrowRight) => {
+                            Key::Named(NamedKey::ArrowLeft) | Key::Named(NamedKey::ArrowRight) => {
                                 let left = matches!(&key, Key::Named(NamedKey::ArrowLeft));
                                 match dialog.selected {
                                     1 => {
@@ -22909,9 +26925,11 @@ impl App {
                                                 name.eq_ignore_ascii_case(&dialog.target_set)
                                             });
                                             let next = match current {
-                                                Some(index) => ((index as i32 + delta)
-                                                    .rem_euclid(candidates.len() as i32))
-                                                    as usize,
+                                                Some(index) => {
+                                                    ((index as i32 + delta)
+                                                        .rem_euclid(candidates.len() as i32))
+                                                        as usize
+                                                }
                                                 None => {
                                                     if left {
                                                         candidates.len() - 1
@@ -22952,8 +26970,7 @@ impl App {
                                 _ => {}
                             },
                             Key::Character(text)
-                                if !self.modifiers.control_key()
-                                    && !self.modifiers.alt_key() =>
+                                if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
                             {
                                 match dialog.selected {
                                     0 => dialog.target_dir.push_str(text),
@@ -22981,17 +26998,16 @@ impl App {
                     return;
                 }
                 if self.batch_dialog.is_some() {
-                    if self
-                        .batch_dialog
-                        .as_ref()
-                        .is_some_and(|dialog| dialog.busy)
-                    {
+                    if self.batch_dialog.as_ref().is_some_and(|dialog| dialog.busy) {
                         return;
                     }
                     let mut run_build = false;
                     let mut cancel_build = false;
-                    let profile_names: Vec<String> =
-                        self.profiles.iter().map(|profile| profile.name.clone()).collect();
+                    let profile_names: Vec<String> = self
+                        .profiles
+                        .iter()
+                        .map(|profile| profile.name.clone())
+                        .collect();
                     if let Some(dialog) = &mut self.batch_dialog {
                         match &key {
                             Key::Named(NamedKey::Escape) => cancel_build = true,
@@ -22999,8 +27015,7 @@ impl App {
                                 dialog.selected = dialog.selected.saturating_sub(1);
                             }
                             Key::Named(NamedKey::ArrowDown) => {
-                                dialog.selected =
-                                    (dialog.selected + 1).min(BATCH_FIELD_COUNT - 1);
+                                dialog.selected = (dialog.selected + 1).min(BATCH_FIELD_COUNT - 1);
                             }
                             Key::Named(NamedKey::Enter) => match dialog.selected {
                                 0..=4 => dialog.selected += 1,
@@ -23085,8 +27100,11 @@ impl App {
                 if self.build_dialog.is_some() {
                     let mut run_build = false;
                     let mut cancel_build = false;
-                    let profile_names: Vec<String> =
-                        self.profiles.iter().map(|profile| profile.name.clone()).collect();
+                    let profile_names: Vec<String> = self
+                        .profiles
+                        .iter()
+                        .map(|profile| profile.name.clone())
+                        .collect();
                     if let Some(dialog) = &mut self.build_dialog {
                         match &key {
                             Key::Named(NamedKey::Escape) => cancel_build = true,
@@ -23201,8 +27219,8 @@ impl App {
                             self.settings_selected = self.settings_selected.saturating_sub(1);
                         }
                         Key::Named(NamedKey::ArrowDown) => {
-                            self.settings_selected = (self.settings_selected + 1)
-                                .min(Settings::row_count() - 1);
+                            self.settings_selected =
+                                (self.settings_selected + 1).min(Settings::row_count() - 1);
                         }
                         Key::Named(NamedKey::Enter) => {
                             if self.settings_selected < ACTION_COUNT {
@@ -23211,7 +27229,8 @@ impl App {
                                 self.settings.confirm_on_quit = !self.settings.confirm_on_quit;
                                 self.save_settings();
                             } else if self.settings_selected == ACTION_COUNT + 7 {
-                                self.settings.mods_group_by_category = !self.settings.mods_group_by_category;
+                                self.settings.mods_group_by_category =
+                                    !self.settings.mods_group_by_category;
                                 self.save_settings();
                             } else if self.settings_selected == ACTION_COUNT + 6 {
                                 self.settings_open = false;
@@ -23409,8 +27428,12 @@ impl App {
                             self.mods_confirm = None;
                             match confirm {
                                 ModsConfirm::Purge => self.purge_profile(),
-                                ModsConfirm::RemoveMod(mod_id) => self.remove_mod_confirmed(&mod_id),
-                                ModsConfirm::DeleteProfile(name) => self.delete_profile_confirmed(&name),
+                                ModsConfirm::RemoveMod(mod_id) => {
+                                    self.remove_mod_confirmed(&mod_id)
+                                }
+                                ModsConfirm::DeleteProfile(name) => {
+                                    self.delete_profile_confirmed(&name)
+                                }
                                 ModsConfirm::ExportProfileOverwrite(path) => {
                                     self.export_profile_to(&path, true);
                                 }
@@ -23479,7 +27502,9 @@ impl App {
                         self.request_quit();
                         return;
                     }
-                    Key::Character(_) if plain_keys && key_is(&key, &self.settings.camera_reset) => {
+                    Key::Character(_)
+                        if plain_keys && key_is(&key, &self.settings.camera_reset) =>
+                    {
                         self.yaw = DEFAULT_YAW;
                         self.pitch = DEFAULT_PITCH;
                         self.pan_x = 0.0;
@@ -23501,7 +27526,9 @@ impl App {
                         self.apply_values_from_session(st);
                         return;
                     }
-                    Key::Character(_) if plain_keys && key_is(&key, &self.settings.toggle_variant) => {
+                    Key::Character(_)
+                        if plain_keys && key_is(&key, &self.settings.toggle_variant) =>
+                    {
                         if self.session.set().gen_weights {
                             self.small_mode = !self.small_mode;
                             self.status = if self.small_mode {
@@ -23563,11 +27590,7 @@ impl App {
                     _ => {}
                 }
                 if self.mode == Mode::Weights {
-                    let bone_count = self
-                        .editor
-                        .as_ref()
-                        .map(|e| e.bones().len())
-                        .unwrap_or(0);
+                    let bone_count = self.editor.as_ref().map(|e| e.bones().len()).unwrap_or(0);
                     match key {
                         Key::Named(NamedKey::ArrowUp) => {
                             if self.paint_bone > 0 {
@@ -23583,7 +27606,8 @@ impl App {
                             self.paint_bone = self.paint_bone.saturating_sub(5);
                         }
                         Key::Named(NamedKey::PageDown) => {
-                            self.paint_bone = (self.paint_bone + 5).min(bone_count.saturating_sub(1));
+                            self.paint_bone =
+                                (self.paint_bone + 5).min(bone_count.saturating_sub(1));
                         }
                         Key::Named(NamedKey::ArrowLeft) => {
                             self.brush_strength = (self.brush_strength - 0.05).clamp(0.05, 1.0);
@@ -23645,41 +27669,59 @@ impl App {
                                 self.set_edit_shape(&name);
                             }
                         }
-                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.tool_select) => {
+                        Key::Character(_)
+                            if plain_keys && key_is(&key, &self.settings.tool_select) =>
+                        {
                             self.edit_tool = EditTool::Select;
                             self.status = "tool SELECT (drag a box)".to_owned();
                         }
-                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.tool_move) => {
+                        Key::Character(_)
+                            if plain_keys && key_is(&key, &self.settings.tool_move) =>
+                        {
                             self.edit_tool = EditTool::Move;
                             self.status = "tool MOVE (drag selected vertices)".to_owned();
                         }
-                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.tool_inflate) => {
+                        Key::Character(_)
+                            if plain_keys && key_is(&key, &self.settings.tool_inflate) =>
+                        {
                             self.edit_tool = EditTool::Inflate;
-                            self.status = "tool INFLATE (drag up/right; +/- one-pixel nudge)".to_owned();
+                            self.status =
+                                "tool INFLATE (drag up/right; +/- one-pixel nudge)".to_owned();
                         }
-                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.tool_deflate) => {
+                        Key::Character(_)
+                            if plain_keys && key_is(&key, &self.settings.tool_deflate) =>
+                        {
                             self.edit_tool = EditTool::Deflate;
-                            self.status = "tool DEFLATE (drag up/right; +/- one-pixel nudge)".to_owned();
+                            self.status =
+                                "tool DEFLATE (drag up/right; +/- one-pixel nudge)".to_owned();
                         }
-                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.tool_smooth) => {
+                        Key::Character(_)
+                            if plain_keys && key_is(&key, &self.settings.tool_smooth) =>
+                        {
                             self.edit_tool = EditTool::Smooth;
                             self.status = "tool SMOOTH (click selected region)".to_owned();
                         }
                         Key::Character(ref ch) if plain_keys && ch == "6" => {
                             self.edit_tool = EditTool::Lasso;
-                            self.status = "tool LASSO (drag loop; Shift add / Ctrl subtract)".to_owned();
+                            self.status =
+                                "tool LASSO (drag loop; Shift add / Ctrl subtract)".to_owned();
                         }
                         Key::Character(ref ch) if plain_keys && ch == "7" => {
                             self.edit_tool = EditTool::Brush;
-                            self.status = "tool BRUSH SELECT (drag; Shift/Ctrl subtract; [ ] radius)".to_owned();
+                            self.status =
+                                "tool BRUSH SELECT (drag; Shift/Ctrl subtract; [ ] radius)"
+                                    .to_owned();
                         }
                         Key::Character(ref ch) if plain_keys && ch == "8" => {
                             self.edit_tool = EditTool::Flatten;
-                            self.status = "tool FLATTEN (click selection to flatten toward average plane)".to_owned();
+                            self.status =
+                                "tool FLATTEN (click selection to flatten toward average plane)"
+                                    .to_owned();
                         }
                         Key::Character(ref ch) if plain_keys && ch == "9" => {
                             self.edit_tool = EditTool::Pinch;
-                            self.status = "tool PINCH (click selection to tighten toward center)".to_owned();
+                            self.status =
+                                "tool PINCH (click selection to tighten toward center)".to_owned();
                         }
                         Key::Character(ref ch) if plain_keys && ch == "[" => {
                             self.brush_radius = (self.brush_radius - 5.0).clamp(5.0, 200.0);
@@ -23689,20 +27731,32 @@ impl App {
                             self.brush_radius = (self.brush_radius + 5.0).clamp(5.0, 200.0);
                             self.status = format!("brush radius {:.0}px", self.brush_radius);
                         }
-                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.nudge_plus) => {
+                        Key::Character(_)
+                            if plain_keys && key_is(&key, &self.settings.nudge_plus) =>
+                        {
                             let step = self.one_pixel_step(state);
                             self.nudge_selected(state, step);
                         }
-                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.nudge_minus) => {
+                        Key::Character(_)
+                            if plain_keys && key_is(&key, &self.settings.nudge_minus) =>
+                        {
                             let step = self.one_pixel_step(state);
                             self.nudge_selected(state, -step);
                         }
-                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.select_all) => {
-                            let count = self.current_edit_mesh().map(|mesh| mesh.positions.len()).unwrap_or(0);
+                        Key::Character(_)
+                            if plain_keys && key_is(&key, &self.settings.select_all) =>
+                        {
+                            let count = self
+                                .current_edit_mesh()
+                                .map(|mesh| mesh.positions.len())
+                                .unwrap_or(0);
                             self.edit_selection = (0..count as u16).collect();
-                            self.status = format!("selected all {count} vertices on {}", self.edit_shape);
+                            self.status =
+                                format!("selected all {count} vertices on {}", self.edit_shape);
                         }
-                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.clear_selection) => {
+                        Key::Character(_)
+                            if plain_keys && key_is(&key, &self.settings.clear_selection) =>
+                        {
                             self.edit_selection.clear();
                             self.status = "selection cleared".to_owned();
                         }
@@ -23740,7 +27794,9 @@ impl App {
                             let value = (self.current_value(self.selected) + 1.0).clamp(0.0, 100.0);
                             self.set_current_value(self.selected, value);
                         }
-                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.save_preset) => {
+                        Key::Character(_)
+                            if plain_keys && key_is(&key, &self.settings.save_preset) =>
+                        {
                             let (big_values, small_values) = self.session.values_snapshot();
                             let set = self.session.set();
                             let mut values = Vec::new();
@@ -23775,7 +27831,9 @@ impl App {
                                 }
                             }
                         }
-                        Key::Character(_) if plain_keys && key_is(&key, &self.settings.reset_sliders) => {
+                        Key::Character(_)
+                            if plain_keys && key_is(&key, &self.settings.reset_sliders) =>
+                        {
                             self.push_history();
                             self.session.reset_defaults();
                         }
@@ -23842,7 +27900,6 @@ impl App {
             _ => {}
         }
     }
-
 }
 
 fn merge_presets(target: &mut Vec<slider::Preset>, extra: &[slider::Preset]) {
@@ -23873,11 +27930,7 @@ fn preset_slider_overlap(preset: &slider::Preset, set: &slider::SliderSet) -> us
         .count()
 }
 
-fn mannequin_preset_score(
-    preset: &slider::Preset,
-    set: &slider::SliderSet,
-    overlap: usize,
-) -> i32 {
+fn mannequin_preset_score(preset: &slider::Preset, set: &slider::SliderSet, overlap: usize) -> i32 {
     let mut score = overlap as i32 * 2;
     if preset.set.eq_ignore_ascii_case(&set.name) {
         score += 100;
@@ -23948,7 +28001,13 @@ fn choose_mannequin_preset(
     presets
         .iter()
         .filter(|preset| compatible(preset))
-        .max_by_key(|preset| mannequin_preset_score(preset, mannequin_set, preset_slider_overlap(preset, mannequin_set)))
+        .max_by_key(|preset| {
+            mannequin_preset_score(
+                preset,
+                mannequin_set,
+                preset_slider_overlap(preset, mannequin_set),
+            )
+        })
         .map(|preset| preset.name.clone())
 }
 
@@ -23981,7 +28040,11 @@ fn apply_setup(
 fn load_aux_texture(resolver: &AssetResolver, relative: &str) -> Option<TexturePixels> {
     match resolver.read(relative) {
         Ok(Some(bytes)) => match dds::decode_dds(&bytes) {
-            Ok((width, height, rgba)) => Some(TexturePixels { width, height, rgba }),
+            Ok((width, height, rgba)) => Some(TexturePixels {
+                width,
+                height,
+                rgba,
+            }),
             Err(error) => {
                 eprintln!("texture '{relative}': {error}");
                 None
@@ -24131,8 +28194,11 @@ fn main() {
         "mods" => Workspace::Mods,
         "materials" => Workspace::Materials,
         "records" => Workspace::Records,
+        "menu" | "menus" | "menumaker" => Workspace::Menu,
         other => {
-            eprintln!("invalid --start-workspace '{other}' (use mods, studio, materials or records)");
+            eprintln!(
+                "invalid --start-workspace '{other}' (use mods, studio, materials, records or menu)"
+            );
             std::process::exit(2);
         }
     };
@@ -24147,7 +28213,9 @@ fn main() {
         "flatten" => EditTool::Flatten,
         "pinch" => EditTool::Pinch,
         other => {
-            eprintln!("invalid --start-tool '{other}' (use select, move, inflate, deflate, smooth, lasso, brush, flatten or pinch)");
+            eprintln!(
+                "invalid --start-tool '{other}' (use select, move, inflate, deflate, smooth, lasso, brush, flatten or pinch)"
+            );
             std::process::exit(2);
         }
     };
@@ -24282,10 +28350,7 @@ fn main() {
         .weights_out
         .clone()
         .unwrap_or_else(|| PathBuf::from("studio_painted.nif"));
-    let settings_path = args
-        .settings
-        .clone()
-        .unwrap_or_else(default_settings_path);
+    let settings_path = args.settings.clone().unwrap_or_else(default_settings_path);
     let settings = Settings::load(&settings_path);
     let nexus_key_set = nexus::read_api_key().is_ok();
     let nexus_usage = nexus::cached_nexus_usage();
@@ -24456,6 +28521,28 @@ fn main() {
         records_navmesh_confirm: None,
         records_marked: BTreeSet::new(),
         override_dialog: None,
+        menu_catalog: None,
+        menu_catalog_busy: false,
+        menu_catalog_profile: None,
+        menu_catalog_result: std::sync::Arc::new(Mutex::new(None)),
+        menu_state: None,
+        menu_loaded: false,
+        menu_status: String::new(),
+        menu_filter: String::new(),
+        menu_search_active: false,
+        menu_filtered: Vec::new(),
+        menu_selected: 0,
+        menu_scroll: 0,
+        menu_selected_menu: 0,
+        menu_selected_items_scroll: 0,
+        menu_confirm_delete: None,
+        menu_preview_key: None,
+        menu_preview_rgba: None,
+        menu_preview_revision: 0,
+        menu_preview_uploaded: 0,
+        menu_preview_pending: None,
+        menu_preview_result: std::sync::Arc::new(Mutex::new(None)),
+        menu_preview_cache: HashMap::new(),
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
@@ -24473,6 +28560,9 @@ fn main() {
         } else if app.workspace == Workspace::Records {
             app.refresh_mods();
             app.start_records_index();
+        } else if app.workspace == Workspace::Menu {
+            app.refresh_mods();
+            app.open_menu_workspace();
         }
     }
     if app.args.open_collections {
@@ -24501,6 +28591,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menu_workspace_layout_stays_inside_window() {
+        for (width, height) in [(1180.0, 720.0), (1024.0, 600.0), (640.0, 480.0)] {
+            let layout = menu_workspace_layout(width, height);
+            for rect in [
+                layout.sidebar,
+                layout.new_button,
+                layout.search,
+                layout.preview,
+            ] {
+                assert!(rect.0 >= 0.0 && rect.1 >= 0.0);
+                assert!(
+                    rect.0 + rect.2 <= width + 0.01,
+                    "width overflow at {width}: {rect:?}"
+                );
+                assert!(
+                    rect.1 + rect.3 <= height + 0.01,
+                    "height overflow at {height}: {rect:?}"
+                );
+            }
+            assert!(layout.catalog.4 >= 1);
+            assert!(layout.selected_list.4 >= 1);
+            assert!(layout.menu_list.4 >= 2);
+        }
+    }
+
+    #[test]
     fn studio_tabs_are_hidden_for_non_fallout_profiles() {
         assert!(studio_available_for_profile_game(None));
         assert!(studio_available_for_profile_game(Some("fo4")));
@@ -24526,9 +28642,14 @@ mod tests {
         assert_eq!(loaded.mods_font_px, 14.0);
         assert_eq!(loaded.last_profile, None);
         let mut collapse_test = Settings::default();
-        collapse_test.collapsed_categories.push("FOUNDATION".to_owned());
+        collapse_test
+            .collapsed_categories
+            .push("FOUNDATION".to_owned());
         collapse_test.save(&path).unwrap();
-        assert_eq!(Settings::load(&path).collapsed_categories, vec!["FOUNDATION".to_owned()]);
+        assert_eq!(
+            Settings::load(&path).collapsed_categories,
+            vec!["FOUNDATION".to_owned()]
+        );
         let legacy = r#"{"mods_font_px":10.0}"#;
         std::fs::write(&path, legacy).unwrap();
         let migrated = Settings::load(&path);
@@ -24552,12 +28673,14 @@ mod tests {
             Some("abc123")
         );
         assert_eq!(
-            collection_slug_from_input("nxm://fallout4/collections/slug-1/revisions/42")
-                .as_deref(),
+            collection_slug_from_input("nxm://fallout4/collections/slug-1/revisions/42").as_deref(),
             Some("slug-1")
         );
         assert_eq!(collection_slug_from_input("bad slug"), None);
-        assert_eq!(collection_slug_from_input("nxm://fallout4/mods/1/files/2"), None);
+        assert_eq!(
+            collection_slug_from_input("nxm://fallout4/mods/1/files/2"),
+            None
+        );
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
@@ -24566,7 +28689,11 @@ mod tests {
         assert!(layout.x + layout.width <= 1280.0);
         assert!(layout.y + layout.height <= 800.0);
         assert!(layout.max_rows >= 1);
-        assert!(hit_rect(layout.install.0 + 1.0, layout.install.1 + 1.0, layout.install));
+        assert!(hit_rect(
+            layout.install.0 + 1.0,
+            layout.install.1 + 1.0,
+            layout.install
+        ));
         let small = collections_layout(500.0, 360.0, 0);
         assert!(small.x >= 0.0 && small.y >= 0.0);
         assert!(small.x + small.width <= 500.0);
@@ -24590,12 +28717,8 @@ mod tests {
             for action in &dialog.actions {
                 assert!(action.0 >= dialog.x && action.0 + action.2 <= dialog.x + dialog.width);
             }
-            let (cx, cy, cw, ch) = dialog_close_button_rect(
-                dialog.x,
-                dialog.y,
-                dialog.width,
-                dialog.height,
-            );
+            let (cx, cy, cw, ch) =
+                dialog_close_button_rect(dialog.x, dialog.y, dialog.width, dialog.height);
             assert!(cx >= dialog.x && cx + cw <= dialog.x + dialog.width);
             assert!(cy >= dialog.y && cy + ch <= dialog.y + dialog.height);
         }
@@ -24716,7 +28839,11 @@ mod tests {
         assert!(layout.x + layout.width <= 1280.0);
         assert!(layout.y + layout.height <= 800.0);
         assert!(layout.max_rows >= 1);
-        assert!(hit_rect(layout.import.0 + 1.0, layout.import.1 + 1.0, layout.import));
+        assert!(hit_rect(
+            layout.import.0 + 1.0,
+            layout.import.1 + 1.0,
+            layout.import
+        ));
         let small = import_layout(400.0, 300.0);
         assert!(small.x + small.width <= 400.0);
         assert!(small.y + small.height <= 300.0);
@@ -24748,7 +28875,11 @@ mod tests {
             output_file: "FemaleBody".to_owned(),
             gen_weights: false,
             prevent_morph_file: false,
-            shapes: vec![ShapeAttribute { name: "CBBE".to_owned(), target: "CBBE".to_owned(), data_folder: None }],
+            shapes: vec![ShapeAttribute {
+                name: "CBBE".to_owned(),
+                target: "CBBE".to_owned(),
+                data_folder: None,
+            }],
             sliders: ["Breasts", "Waist", "Hips", "Butt", "Thighs", "Arms"]
                 .into_iter()
                 .map(slider)
@@ -24763,13 +28894,34 @@ mod tests {
                 .collect(),
         };
         let presets = vec![
-            preset("Demo Preset", "Demo Armor", &[("Breasts", 40.0), ("Arms", 20.0)]),
+            preset(
+                "Demo Preset",
+                "Demo Armor",
+                &[("Breasts", 40.0), ("Arms", 20.0)],
+            ),
             preset(
                 "CBBE Curvy",
                 "CBBE Body",
-                &[("Breasts", 30.0), ("Waist", 75.0), ("Hips", 20.0), ("Butt", 60.0), ("Thighs", 25.0)],
+                &[
+                    ("Breasts", 30.0),
+                    ("Waist", 75.0),
+                    ("Hips", 20.0),
+                    ("Butt", 60.0),
+                    ("Thighs", 25.0),
+                ],
             ),
-            preset("Ess", "CBBE Pussy", &[("Breasts", 36.0), ("Waist", 50.0), ("Hips", 15.0), ("Butt", 100.0), ("Thighs", 25.0), ("Arms", 25.0)]),
+            preset(
+                "Ess",
+                "CBBE Pussy",
+                &[
+                    ("Breasts", 36.0),
+                    ("Waist", 50.0),
+                    ("Hips", 15.0),
+                    ("Butt", 100.0),
+                    ("Thighs", 25.0),
+                    ("Arms", 25.0),
+                ],
+            ),
         ];
         // A small outfit test preset must not warp the body; game/body preset wins.
         assert_eq!(
@@ -24786,7 +28938,10 @@ mod tests {
             choose_mannequin_preset(&body, &presets, Some("Demo Preset"), Some("Ess")).as_deref(),
             Some("Ess")
         );
-        assert_eq!(choose_mannequin_preset(&body, &presets, Some("CBBE Curvy"), Some("none")), None);
+        assert_eq!(
+            choose_mannequin_preset(&body, &presets, Some("CBBE Curvy"), Some("none")),
+            None
+        );
         // A tiny demo mannequin with only two synthetic sliders gets no wrong preset.
         let demo = SliderSet {
             name: "Demo Mannequin".to_owned(),
@@ -24802,9 +28957,16 @@ mod tests {
         let demo_presets = vec![preset(
             "Demo Preset",
             "Demo Armor",
-            &[("Demo Width", 40.0), ("Demo Lift", 30.0), ("Demo Body Depth", 25.0)],
+            &[
+                ("Demo Width", 40.0),
+                ("Demo Lift", 30.0),
+                ("Demo Body Depth", 25.0),
+            ],
         )];
-        assert_eq!(choose_mannequin_preset(&demo, &demo_presets, Some("Demo Preset"), None), None);
+        assert_eq!(
+            choose_mannequin_preset(&demo, &demo_presets, Some("Demo Preset"), None),
+            None
+        );
     }
 
     #[test]
@@ -24820,7 +28982,11 @@ mod tests {
                 "wrapped row exceeds width: {row:?}"
             );
         }
-        let fitted = ui.fit_text("CBBE Vanilla - Vault 111 Suit with a very long outfit name", 180.0, 1.0);
+        let fitted = ui.fit_text(
+            "CBBE Vanilla - Vault 111 Suit with a very long outfit name",
+            180.0,
+            1.0,
+        );
         assert!(fitted.ends_with("..."));
         assert!(ui.text_width(&fitted, 1.0) <= 181.0);
     }
@@ -24829,7 +28995,10 @@ mod tests {
     fn body_set_picker_prioritizes_body_and_filters() {
         assert!(set_is_body("CBBE Body", "CBBE"));
         assert!(set_is_body("CBBE NeverNude", "CBBE"));
-        assert!(!set_is_body("CBBE Vanilla - Vault 111 Suit", "CBBE Vanilla"));
+        assert!(!set_is_body(
+            "CBBE Vanilla - Vault 111 Suit",
+            "CBBE Vanilla"
+        ));
         let entries = vec![
             SetEntry {
                 name: "CBBE Vanilla - Vault 111 Suit".to_owned(),
@@ -24890,7 +29059,9 @@ mod tests {
             assert!(layout.slots_rect.1 >= layout.preview_rect.1 + layout.preview_rect.3);
             assert!(layout.filter_rect.0 >= layout.preview_rect.0 + layout.preview_rect.2);
             assert!(layout.workbench_rect.0 >= layout.toggle_rect.0 + layout.toggle_rect.2 - 0.01);
-            assert!(layout.apply_rect.0 >= layout.workbench_rect.0 + layout.workbench_rect.2 - 0.01);
+            assert!(
+                layout.apply_rect.0 >= layout.workbench_rect.0 + layout.workbench_rect.2 - 0.01
+            );
             assert!(layout.cancel_rect.0 + layout.cancel_rect.2 <= layout.x + layout.width);
             assert!(layout.apply_rect.1 + layout.apply_rect.3 <= height);
         }
@@ -24901,7 +29072,10 @@ mod tests {
         let list_top = 170.0;
         let height = 1080.0;
         assert_eq!(mod_drag_scroll_direction(20.0, list_top, height), -1);
-        assert_eq!(mod_drag_scroll_direction(list_top + 48.0, list_top, height), -1);
+        assert_eq!(
+            mod_drag_scroll_direction(list_top + 48.0, list_top, height),
+            -1
+        );
         assert_eq!(mod_drag_scroll_direction(400.0, list_top, height), 0);
         assert_eq!(
             mod_drag_scroll_direction(height - MOD_DRAG_SCROLL_MARGIN, list_top, height),
@@ -24935,8 +29109,12 @@ mod tests {
 
     #[test]
     fn detects_texture_alpha_for_cutout() {
-        assert!(!texture_has_cutout_alpha(&[10, 20, 30, 255, 40, 50, 60, 250]));
-        assert!(texture_has_cutout_alpha(&[10, 20, 30, 255, 40, 50, 60, 127]));
+        assert!(!texture_has_cutout_alpha(&[
+            10, 20, 30, 255, 40, 50, 60, 250
+        ]));
+        assert!(texture_has_cutout_alpha(&[
+            10, 20, 30, 255, 40, 50, 60, 127
+        ]));
         assert!(!texture_has_cutout_alpha(&[]));
     }
 
@@ -24999,7 +29177,9 @@ mod tests {
     #[test]
     fn nexus_mod_input_parsing_and_layout() {
         assert_eq!(
-            parse_nexus_mod_input("https://www.nexusmods.com/fallout4/mods/12345?tab=files&file_id=678"),
+            parse_nexus_mod_input(
+                "https://www.nexusmods.com/fallout4/mods/12345?tab=files&file_id=678"
+            ),
             Some(("fallout4".to_owned(), 12345, Some(678)))
         );
         assert_eq!(
@@ -25016,8 +29196,16 @@ mod tests {
         assert!(layout.x >= 0.0 && layout.y >= 0.0);
         assert!(layout.x + layout.width <= 1280.0);
         assert!(layout.y + layout.height <= 800.0);
-        assert!(hit_rect(layout.fetch.0 + 1.0, layout.fetch.1 + 1.0, layout.fetch));
-        assert!(hit_rect(layout.download.0 + 1.0, layout.download.1 + 1.0, layout.download));
+        assert!(hit_rect(
+            layout.fetch.0 + 1.0,
+            layout.fetch.1 + 1.0,
+            layout.fetch
+        ));
+        assert!(hit_rect(
+            layout.download.0 + 1.0,
+            layout.download.1 + 1.0,
+            layout.download
+        ));
         assert!(layout.fetch.0 + layout.fetch.2 <= layout.download.0);
         assert!(layout.download.0 + layout.download.2 <= layout.cancel.0);
         let small = nexus_layout(400.0, 300.0);
@@ -25088,8 +29276,16 @@ mod tests {
         assert!(layout.x + layout.width <= 1280.0);
         assert!(layout.y + layout.height <= 800.0);
         assert!(layout.max_rows >= 1);
-        assert!(hit_rect(layout.browse.0 + 1.0, layout.browse.1 + 1.0, layout.browse));
-        assert!(hit_rect(layout.load.0 + 1.0, layout.load.1 + 1.0, layout.load));
+        assert!(hit_rect(
+            layout.browse.0 + 1.0,
+            layout.browse.1 + 1.0,
+            layout.browse
+        ));
+        assert!(hit_rect(
+            layout.load.0 + 1.0,
+            layout.load.1 + 1.0,
+            layout.load
+        ));
         assert!(layout.browse.0 + layout.browse.2 <= layout.load.0);
         assert!(layout.load.0 + layout.load.2 <= layout.cancel.0);
         let small = preset_layout(400.0, 300.0);
@@ -25166,11 +29362,17 @@ mod tests {
         assert!(layout.x + layout.width <= 1280.0);
         assert!(layout.y + layout.height <= 800.0);
         assert!(layout.max_rows >= 1);
-        assert!(hit_rect(layout.apply.0 + 1.0, layout.apply.1 + 1.0, layout.apply));
+        assert!(hit_rect(
+            layout.apply.0 + 1.0,
+            layout.apply.1 + 1.0,
+            layout.apply
+        ));
         let small = fomod_layout(400.0, 300.0);
         assert!(small.x + small.width <= 400.0);
         assert!(small.y + small.height <= 300.0);
-        assert!(small.apply.0 >= small.x && small.cancel.0 + small.cancel.2 <= small.x + small.width);
+        assert!(
+            small.apply.0 >= small.x && small.cancel.0 + small.cancel.2 <= small.x + small.width
+        );
     }
 
     #[test]
@@ -25206,8 +29408,14 @@ mod tests {
         assert!(!locked);
         assert_eq!(reference_col, 0);
         assert_eq!(source_col, 0);
-        let names: Vec<&str> = ordered.iter().map(|column| column.plugin_name.as_str()).collect();
-        assert_eq!(names, vec!["Tweaks.esp", "SettlementMod.esp", "Fallout4.esm"]);
+        let names: Vec<&str> = ordered
+            .iter()
+            .map(|column| column.plugin_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Tweaks.esp", "SettlementMod.esp", "Fallout4.esm"]
+        );
         let rows = rebuild_compare_rows(&ordered, reference_col, source_col);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].cells, vec![Some(0), Some(0), Some(0)]);
@@ -25353,7 +29561,10 @@ mod tests {
             format_field_codec(fnam, &[0x03]),
             "flags: Visible | Can Travel To"
         );
-        assert_eq!(format_field_codec_edit(fnam, &[0x03]), "Visible | Can Travel To");
+        assert_eq!(
+            format_field_codec_edit(fnam, &[0x03]),
+            "Visible | Can Travel To"
+        );
         assert_eq!(
             parse_field_codec(fnam, "Visible | Use Location Name", 1).unwrap(),
             vec![0x09]
@@ -25369,8 +29580,7 @@ mod tests {
         assert_eq!(parse_field_codec(glob, "0x62", 1).unwrap(), b"b");
 
         let cell = field_codec("CELL", "DATA", 2).unwrap();
-        let encoded =
-            parse_field_codec(cell, "Has Water | Show Sky", 2).unwrap();
+        let encoded = parse_field_codec(cell, "Has Water | Show Sky", 2).unwrap();
         assert_eq!(encoded, vec![0x82, 0x00]);
         assert_eq!(
             format_field_codec(cell, &encoded),

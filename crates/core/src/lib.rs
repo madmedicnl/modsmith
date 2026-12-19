@@ -11,6 +11,7 @@ pub mod ini;
 pub mod launch;
 pub mod loadorder;
 pub mod loot;
+pub mod menus;
 pub mod migration;
 pub mod nexus;
 pub mod nxm;

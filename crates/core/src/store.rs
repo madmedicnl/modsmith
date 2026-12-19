@@ -288,6 +288,9 @@ impl Store {
     pub fn remove_mod(&self, mod_id: &str) -> Result<ModRecord> {
         validate_mod_id(mod_id)?;
         let record = self.load_mod(mod_id)?;
+        // MenuMaker: a removed mod must never leave orphan items in custom
+        // menus. Prune its menu entries before deleting the mod files.
+        crate::menus::prune_removed_mod(self, mod_id)?;
         let dir = self.mods_dir().join(mod_id);
         if dir.is_dir() {
             std::fs::remove_dir_all(&dir)?;

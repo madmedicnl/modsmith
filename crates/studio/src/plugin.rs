@@ -1569,7 +1569,7 @@ fn ctda_param_kinds(function: u16) -> u8 {
         .unwrap_or(0)
 }
 
-fn known_formid_offsets(record_signature: &str, field_signature: &str, data: &[u8]) -> Vec<usize> {
+pub(crate) fn known_formid_offsets(record_signature: &str, field_signature: &str, data: &[u8]) -> Vec<usize> {
     let len = data.len();
     let single_if = |condition: bool| {
         if condition && len == 4 {

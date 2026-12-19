@@ -123,6 +123,12 @@ pub fn extract_asset_from_ba2(ba2_path: &Path, rel: &str, dest: &Path) -> Result
     source.extract(rel, dest)
 }
 
+/// Read one Data-relative file from a FO4 BA2 archive (GNRL/DX10).
+pub fn read_asset_from_ba2(ba2_path: &Path, rel: &str) -> Result<Option<Vec<u8>>, StudioError> {
+    let source = Ba2Source::open(ba2_path)?;
+    source.read_bytes(rel)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AssetMergeReport {
     pub name: String,

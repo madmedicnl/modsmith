@@ -307,7 +307,7 @@ The path prompt works with typing, `Backspace`, `Enter` (OK), and `Esc` (cancel)
 - **Settings**: `File → Settings...` opens a settings panel (↑/↓ selects row, Enter = record keyboard binding or toggle boolean, ←/→ = adjust value, Esc = close/save). At the bottom are **Fallout 4 install path**, **Fallout 4 Proton/Wine prefix path**, **Fallout 4 launch command** (Enter opens a path/command prompt; empty Enter clears to auto-detection; see 7n) and **Games: add/manage installed games** (Enter opens the Games manager). All action keys are rebindable (mannequin, camera reset, variant, undo/redo, preset save/next/reset, select/move/inflate/deflate/smooth, select-all/clear, nudge +/-) plus sensitivities: wheel nudge pixels per click, camera rotation speed, smooth strength, inflate/deflate drag scale, and **Confirm before quitting** (default `on`). If it is on, `Esc`, `Q`, `Ctrl+Q`, File → Quit, and closing the window first ask for confirmation (`Enter`/`Y` = stop, `Esc`/`N` = cancel; with unsaved mesh edits a clear warning is shown). If you set it to `off` in Settings, everything closes immediately as before. Settings are stored in `$XDG_CONFIG_HOME/modsmith/studio-gui.json` (or `~/.config/modsmith/studio-gui.json`), overridable with `--settings <file>`; the Tab mode order remains fixed (Sliders → Edit → Weights).
 ## 7j. Mods & Profiles workspace in the GUI
 
-At the top of the GUI there are now three tabs: **Mods** (default on open), **Studio** and **Materials** (material swap; click the tab, `--start-workspace materials` starts directly in it; `Tab` switches from Mods back to Studio, `--start-workspace studio` starts directly in Studio). **For a Cyberpunk 2077 or Starfield profile, Studio and Materials are hidden**: those tools work on Fallout 4 NIF/plugin formats, not on the CP2077 engine. Only the **Mods** tab then remains visible; `Tab`, `Ctrl+2`, `Ctrl+M`, the Materials button and File menu actions for Studio give a clear message instead of switching to Studio. For a Fallout 4 profile (or with no profile selected), all three tabs remain visible. Also with `--new-empty` the GUI starts in **Mods** by default; the empty mannequin (with game/body preset) is ready as soon as you go to Studio. Only explicit Studio actions (`--start-workspace studio`, `--open-import`, `--open-preset`, File → New or Ctrl+I/N in Mods) switch to Studio.
+At the top of the GUI there are tabs for **Mods** (default on open), **Studio**, **Materials** (material swap; `--start-workspace materials`), **Records** (xEdit-style records/conflicts; see 7t) and **MenuMaker** (custom workshop menus; `--start-workspace menu`, see 7u). `Tab` switches from Mods to Studio; `--start-workspace studio` opens Studio directly. **For a Cyberpunk 2077 or Starfield profile, Studio, Materials, Records and MenuMaker are hidden**: those tools work on Fallout 4 NIF/plugin formats, not on the CP2077 engine. Only the **Mods** tab then remains visible; `Tab`, `Ctrl+2`, `Ctrl+M`, the Materials button and File menu actions for Studio give a clear message instead of switching to Studio. For a Fallout 4 profile (or with no profile selected), all tabs remain visible. Also with `--new-empty` the GUI starts in **Mods** by default; the empty mannequin (with game/body preset) is ready as soon as you go to Studio. Only explicit Studio actions (`--start-workspace studio`, `--open-import`, `--open-preset`, File → New or Ctrl+I/N in Mods) switch to Studio.
 - **Studio header**: the active mode appears on the left in the sidebar (`SLIDER MODE`, `EDIT`, `WEIGHTS`, `STATIC OUTFIT`, `EMPTY OUTFIT`); the outfit name is centered above the 3D viewport (with `*` for unsaved mesh edits). The sidebar texts remain within the column and the PRESET bar shows the active preset and `P next / L load`.
 - **Dialog windows close with X**: every modal window (Prompt, Settings, Controls/Help, Build Mod, Batch Build, Convert to Body, Import Clothing, FOMOD, Load Preset, Nexus Download, Collections, Collection Tools, Archive layout, Games, confirmations and Quit confirmation) has a red **X** button at the top right. Clicking it closes or cancels the window exactly like `Esc` (on a confirmation: cancel; on Collection Tools during confirmation: abort confirmation). Shared windows (Prompt/Settings/Controls/Games) are now also drawn above the Mods and Materials tabs.
 - **Manage and add games**: `File → Settings → Games: add/manage installed games` or right-click a profile → **Manage games...** opens the modal **Games & managed libraries** dialog. It shows Fallout 4, Cyberpunk 2077 and Starfield with a `[x]` managed flag, the detected/configured install path and source. `↑`/`↓` or click selects a game; `Enter`/`Space` or **Toggle managed** toggles it on/off; `P`/click **Set path...** opens a prompt to add an installation folder (or `Data` folder) and automatically turns managed on; empty Enter or **Clear path**/`Backspace` clears the manual path (back to auto-detection). `Esc`/**Close**/X closes. By default every game is managed (`true`, existing auto-detection behaviour); a disabled game is not auto-detected and **Deploy** refuses it without an explicit `--game-path` (profiles are preserved). Manual paths for CP2077/Starfield are stored in `game_paths.json` under `games.<id>.install_dir`/`prefix_dir`, FO4 uses the existing `fo4_game_path`/`fo4_prefix_path` (plus `games.fo4.managed`). Starfield is detected/configured but deploying is not yet supported. Headless: `games add`, `games enable`, `games disable` and `config show`.
@@ -784,6 +784,50 @@ modsmith --json plugins conflicts --profile fallout4 --limit 20 [--filter <text>
 ```
 
 JSON includes `plugins`, `scanned_records`, `total_conflicts`, `matching_conflicts`, the limited `conflicts` (providers with plugin order/name, raw FormID, offset, signature, identifiers) and `warnings`. On the reference Fallout 4 setup this indexed 299 active plugins / ~2.48M records in a few seconds and found ~64.7k multi-provider records.
+
+## 7u. MenuMaker: custom Fallout 4 workshop menus
+
+MenuMaker creates custom tiles in the Fallout 4 workshop build menu from existing workshop `COBJ` recipes, without editing the source plugins or mods.
+
+**MenuMaker tab (GUI)**
+- Click the **MenuMaker** tab (Fallout 4 profiles; hidden for Cyberpunk 2077/Starfield profiles). `--start-workspace menu` opens it directly. The tab scans the active profile in a background thread (base game, DLC, Creation Club and enabled store mods) and lists workshop menu items (`COBJ` records whose `BNAM` is a `WorkshopWorkbench*` keyword or whose `FNAM` filter keyword is in the `WorkshopMenuMain` FLST tree). Each row shows the item name, source mod/plugin, workbench and existing menu path; the right pane shows a **3D preview** rendered offscreen from the created object's model (`MODL`, resolved from loose Data/store files or game BA2 archives) plus source, workbench, existing menu, model path and description.
+- **Custom menus (left):** `N` or **+ New menu... (N)** opens a name prompt (max 80 characters). `[` / `]` or clicking a row switches the selected menu; the lower list shows that menu's configured items with an **x** button to remove one. `D` deletes the selected custom menu after an `ENTER / Y` confirmation (`ESC` / `N` cancels).
+- **Catalog (middle):** `Ctrl+F` or `/` focuses search (name, editor ID, key, source mod/plugin, workbench, existing menu path; multiple terms = AND). `↑`/`↓`/`PageUp`/`PageDown`/`Home`/`End` select; wheel scrolls; click a row to select it, click **+ Add** / **- Remove** (or press `Space`/`Enter`) to toggle the selected item in the selected custom menu. `F5` rescans the profile catalog and rebuilds the generated plugin; `Esc` clears search or returns to Mods.
+- **Generated plugin:** MenuMaker keeps its state in `<store>/state/menumaker.json` and writes/reuses a store mod named **MenuMaker** (category `OVERWRITE`) containing `ModSmith_MenuMaker.esp`. Creating a menu enables that mod last in the selected profile. The plugin contains one `KYWD` filter and one `FLST` menu record per custom menu, duplicated `COBJ` recipes with unique names and `FNAM` pointing at the custom filter, and an override of `WorkshopMenuMain` that preserves existing menu entries and appends the custom menu FLSTs. Masters are `Fallout4.esm` plus each active source plugin (and its masters); FormIDs in copied COBJ fields are remapped to the generated plugin's master slots. Source mods/plugins are never modified. Run **Deploy** and **Sync Plugins** afterwards to make the generated plugin active in Fallout 4.
+- **Orphan check / removed mods:** when a mod is removed from the store (right-click → **Remove mod from store...**), ModSmith immediately prunes its MenuMaker items from state and rebuilds the generated plugin so no orphan item is left in a custom menu (the status line reports how many orphan items were removed). A disabled/inactive source mod's items are kept in state for later re-enabling but are temporarily omitted from the generated plugin and reported as inactive; `F5` refreshes after re-enabling. CLI `menumaker check` performs the same prune/rebuild check.
+- **Readability:** the MenuMaker workspace uses the same 1.42× base text scale as Records (~14 px minimum at the normal window size) and dialogs/confirmations use the shared readable dialog scale.
+
+**CLI parity**
+```sh
+# list workshop items in a profile (filter substring; limit 0 = all)
+modsmith --json menumaker items --profile fallout4 --filter chair --limit 50
+
+# create a custom menu (enabled last in the profile unless --no-enable)
+modsmith --json menumaker create --name "My Chairs" --profile fallout4
+
+# add items by catalog key, editor ID or exact item name (repeatable --item)
+modsmith --json menumaker add "My Chairs" --profile fallout4 \
+    --item "fallout4.esm:23843b" --item "workshop_co_Beachchair"
+
+# remove one item, delete a whole menu, inspect state
+modsmith --json menumaker remove "My Chairs" --item "fallout4.esm:23843b" --profile fallout4
+modsmith --json menumaker delete "My Chairs" --profile fallout4
+modsmith --json menumaker menus
+
+# prune removed-mod orphans + rebuild, or force rebuild after source changes
+modsmith --json menumaker check --profile fallout4
+modsmith --json menumaker rebuild --profile fallout4
+
+# render a preview PNG for an item (uses its created object's model)
+modsmith --json menumaker preview --profile fallout4 --item "fallout4.esm:23843b" \
+    --out /tmp/chair.png --width 512 --height 384
+```
+
+**Limits and notes**
+- The generated plugin exposes existing workshop menu items; it does not create new buildable objects, scripts, perks or crafting recipes. Duplicating a recipe adds the item to the custom menu while leaving the original recipe in its original menu.
+- Source plugins that are regular `.esp` files are added as masters with a warning (Fallout 4 may require an ESM-flagged source plugin or an ESL/ESM version for reliable loading). Items whose source plugin is inactive in the profile are skipped until their mod is enabled again.
+- The generated plugin overwrites `WorkshopMenuMain`, preserving entries from the current winning record and appending custom menus at the end; other mods loading later may override the root menu list.
+- 3D previews require a model path on the created object and a readable NIF (loose files or game Data BA2); unsupported/missing models show a placeholder. MenuMaker has been validated with catalog, plugin-structure, CLI, GUI and orphan-cleanup tests, but **not yet launched inside Fallout 4** on this machine.
 
 ## 8. Command overview
 

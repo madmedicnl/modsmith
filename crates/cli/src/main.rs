@@ -6,17 +6,22 @@ use modsmith_core::deploy::{self, DeployOptions};
 use modsmith_core::error::Error as CoreError;
 use modsmith_core::games;
 use modsmith_core::launch;
+use modsmith_core::menus;
 use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
 use modsmith_core::nxm;
 use modsmith_core::plugins;
 use modsmith_core::store::Store;
 use modsmith_studio::weights::{self, VertexSelection};
-use modsmith_studio::{assets, materials, morph, plugin, render, slider};
+use modsmith_studio::{assets, materials, menu, morph, plugin, render, slider};
 
 const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Parser)]
-#[command(name = "modsmith", version, about = "Linux-native mod manager and 3D studio")]
+#[command(
+    name = "modsmith",
+    version,
+    about = "Linux-native mod manager and 3D studio"
+)]
 struct Cli {
     /// Emit a single machine-readable JSON envelope on stdout
     #[arg(long, global = true)]
@@ -47,6 +52,12 @@ enum Command {
     Mods {
         #[command(subcommand)]
         command: ModsCommand,
+    },
+    /// MenuMaker: custom Fallout 4 workshop menus from cataloged COBJ items
+    #[command(name = "menumaker")]
+    MenuMaker {
+        #[command(subcommand)]
+        command: MenuMakerCommand,
     },
     /// Manage profiles
     Profiles {
@@ -912,10 +923,7 @@ enum NexusCommand {
     /// Validate the configured API key against the Nexus API
     Status,
     /// List the files of a Nexus mod (game accepts domain or internal id)
-    Files {
-        game: String,
-        mod_id: u64,
-    },
+    Files { game: String, mod_id: u64 },
 }
 
 #[derive(Subcommand)]
@@ -1032,6 +1040,81 @@ enum ModsCommand {
         /// Show what would be merged without adding a store mod
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MenuMakerCommand {
+    /// List cataloged workshop menu items (COBJ recipes) in a Fallout 4 profile
+    Items {
+        /// Fallout 4 profile (defaults to the last MenuMaker profile / first FO4 profile)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Filter on item name, editor ID, FormID key, workbench, source mod or menu path
+        #[arg(long)]
+        filter: Option<String>,
+        /// Maximum items to return (0 = all) [default: 200]
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// List custom menus and their configured items
+    Menus,
+    /// Create a custom workshop menu and rebuild the generated plugin
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        profile: Option<String>,
+        /// Do not enable the generated MenuMaker mod in the profile
+        #[arg(long)]
+        no_enable: bool,
+    },
+    /// Add cataloged items to a custom menu and rebuild the generated plugin
+    Add {
+        /// Custom menu name, id or editor ID
+        menu: String,
+        /// Catalog key (plugin:formid), editor ID or exact item name (repeatable)
+        #[arg(long = "item", required = true)]
+        items: Vec<String>,
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Remove items from a custom menu and rebuild the generated plugin
+    Remove {
+        menu: String,
+        #[arg(long = "item", required = true)]
+        items: Vec<String>,
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Delete a custom menu and rebuild the generated plugin
+    Delete {
+        menu: String,
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Check for orphan/inactive menu items and rebuild (prunes removed mods)
+    Check {
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Rebuild the generated MenuMaker plugin from saved state
+    Rebuild {
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Render a preview PNG for one catalog item
+    Preview {
+        #[arg(long)]
+        item: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long, default_value_t = 512)]
+        width: u32,
+        #[arg(long, default_value_t = 384)]
+        height: u32,
     },
 }
 
@@ -1187,7 +1270,9 @@ struct Output {
     human: String,
 }
 
-fn read_choices_file(path: Option<&std::path::Path>) -> Result<Option<serde_json::Value>, AppError> {
+fn read_choices_file(
+    path: Option<&std::path::Path>,
+) -> Result<Option<serde_json::Value>, AppError> {
     let Some(path) = path else {
         return Ok(None);
     };
@@ -1209,10 +1294,12 @@ fn fomod_notice_text(mod_id: &str, fomod: &modsmith_core::fomod::FomodApplied) -
             fomod.module_name
         )
     } else {
-        format!("FOMOD '{}' configured with supplied choices", fomod.module_name)
+        format!(
+            "FOMOD '{}' configured with supplied choices",
+            fomod.module_name
+        )
     }
 }
-
 
 type StudioValueMaps = (
     std::collections::BTreeMap<String, f32>,
@@ -1221,11 +1308,14 @@ type StudioValueMaps = (
     Vec<String>,
 );
 
-
 fn manager_import_human(report: &modsmith_core::migration::ManagerImportReport) -> String {
     let mut human = format!(
         "{} profile '{}' -> ModSmith profile '{}' ({}): {} mod(s) available ({} enabled), {} new, {} reused, {} overwritten, {} missing, {} disabled skipped; {} file(s), {:.1} MB",
-        if report.dry_run { "would import" } else { "imported" },
+        if report.dry_run {
+            "would import"
+        } else {
+            "imported"
+        },
         report.source_profile,
         report.profile,
         report.game,
@@ -1276,7 +1366,11 @@ fn manager_import_human(report: &modsmith_core::migration::ManagerImportReport) 
         human.push_str(&format!(
             "\n  {:<5} {} -> {} ({} mod{}{})",
             alias.source,
-            if alias.alias.is_empty() { "(none)" } else { &alias.alias },
+            if alias.alias.is_empty() {
+                "(none)"
+            } else {
+                &alias.alias
+            },
             alias.target,
             alias.mods,
             if alias.mods == 1 { "" } else { "s" },
@@ -1291,11 +1385,7 @@ fn manager_import_human(report: &modsmith_core::migration::ManagerImportReport) 
 
 fn normalize_craft_plugin_name(raw: &str) -> Result<String, AppError> {
     let base = raw.trim();
-    if base.is_empty()
-        || base.contains('/')
-        || base.contains('\\')
-        || base.contains("..")
-    {
+    if base.is_empty() || base.contains('/') || base.contains('\\') || base.contains("..") {
         return Err(CoreError::Invalid(format!(
             "invalid --craft-plugin '{raw}' (expected a file name such as MyOutfit.esl or MyOutfit.esp)"
         ))
@@ -1327,7 +1417,11 @@ fn default_craft_plugin_name(display_name: &str) -> String {
         }
     }
     let base = base.trim_matches(|c| c == '.' || c == '_');
-    let base = if base.is_empty() { "CraftedClothing" } else { base };
+    let base = if base.is_empty() {
+        "CraftedClothing"
+    } else {
+        base
+    };
     let base: String = base.chars().take(60).collect();
     format!("{base}.esl")
 }
@@ -1422,21 +1516,15 @@ fn run_conform_project(
         .values()
         .find(|s| s.name.eq_ignore_ascii_case(set))
         .ok_or_else(|| CoreError::NotFound(format!("slider set '{set}' not found")))?;
-    let body_sets = slider::load_slider_sets(body_dir)
-        .map_err(|e| CoreError::Other(e.to_string()))?;
+    let body_sets =
+        slider::load_slider_sets(body_dir).map_err(|e| CoreError::Other(e.to_string()))?;
     let body_found = body_sets
         .values()
         .find(|s| s.name.eq_ignore_ascii_case(body_set))
         .ok_or_else(|| CoreError::NotFound(format!("body set '{body_set}' not found")))?;
-    let (new_set, report, osd) = morph::conform_set(
-        dir,
-        found,
-        body_dir,
-        body_found,
-        max_results,
-        smooth,
-    )
-    .map_err(|e| CoreError::Other(e.to_string()))?;
+    let (new_set, report, osd) =
+        morph::conform_set(dir, found, body_dir, body_found, max_results, smooth)
+            .map_err(|e| CoreError::Other(e.to_string()))?;
     let target_root = match out_dir {
         Some(dest) => {
             if !dry_run {
@@ -1455,13 +1543,13 @@ fn run_conform_project(
     }
     let mut osd_path_str = None;
     if !osd.data.is_empty() {
-        let shape_dir = target_root.join("ShapeData").join(
-            if new_set.data_folder.is_empty() {
+        let shape_dir = target_root
+            .join("ShapeData")
+            .join(if new_set.data_folder.is_empty() {
                 "."
             } else {
                 new_set.data_folder.as_str()
-            },
-        );
+            });
         let osd_path = shape_dir.join(&report.osd_file);
         osd.write(&osd_path)
             .map_err(|e| CoreError::Other(e.to_string()))?;
@@ -1490,10 +1578,7 @@ fn run_conform_project(
 }
 
 fn small_sibling_path(big: &std::path::Path) -> PathBuf {
-    let stem = big
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
+    let stem = big.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
     let small_stem = if let Some(prefix) = stem.strip_suffix("_1") {
         format!("{prefix}_0")
     } else {
@@ -1563,7 +1648,13 @@ fn copy_project_tree(src: &std::path::Path, dest: &std::path::Path) -> Result<()
         }
         Ok(())
     }
-    for sub in ["SliderSets", "ShapeData", "SliderPresets", "SliderGroups", "SliderCategories"] {
+    for sub in [
+        "SliderSets",
+        "ShapeData",
+        "SliderPresets",
+        "SliderGroups",
+        "SliderCategories",
+    ] {
         let from = src.join(sub);
         if from.is_dir() {
             copy_dir(&from, &dest.join(sub)).map_err(CoreError::from)?;
@@ -1680,8 +1771,7 @@ fn material_asset_resolver(
             ancestor = dir.parent().map(Path::to_path_buf);
         }
     }
-    assets::AssetResolver::new(&dirs, ba2s)
-        .map_err(|error| CoreError::Other(error.to_string()))
+    assets::AssetResolver::new(&dirs, ba2s).map_err(|error| CoreError::Other(error.to_string()))
 }
 
 fn resolve_armor_override_arg(
@@ -1744,23 +1834,21 @@ fn resolve_armor_override_arg(
     let form_id = match selector {
         None => None,
         Some(text) => {
-            let hex_text = text
-                .strip_prefix("0x")
-                .or_else(|| text.strip_prefix("0X"));
+            let hex_text = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
             if let Some(hex_text) = hex_text {
                 let id = u32::from_str_radix(hex_text, 16).map_err(|_| {
-                    CoreError::Invalid(format!("invalid ARMO FormID '{text}' (expected hex like 0x01000802)"))
+                    CoreError::Invalid(format!(
+                        "invalid ARMO FormID '{text}' (expected hex like 0x01000802)"
+                    ))
                 })?;
                 Some(id)
             } else if text.chars().all(|ch| ch.is_ascii_digit()) && text.len() <= 8 {
-                let id = u32::from_str_radix(text, 16).map_err(|_| {
-                    CoreError::Invalid(format!("invalid ARMO FormID '{text}'"))
-                })?;
+                let id = u32::from_str_radix(text, 16)
+                    .map_err(|_| CoreError::Invalid(format!("invalid ARMO FormID '{text}'")))?;
                 Some(id)
             } else if text.len() == 8 && text.chars().all(|ch| ch.is_ascii_hexdigit()) {
-                let id = u32::from_str_radix(text, 16).map_err(|_| {
-                    CoreError::Invalid(format!("invalid ARMO FormID '{text}'"))
-                })?;
+                let id = u32::from_str_radix(text, 16)
+                    .map_err(|_| CoreError::Invalid(format!("invalid ARMO FormID '{text}'")))?;
                 Some(id)
             } else {
                 return Ok(plugin::ArmorOverrideSpec {
@@ -1834,10 +1922,7 @@ fn parse_cli_override_field_spec(input: &str) -> Result<(String, Vec<u8>), CoreE
         )));
     };
     let sig = sig_raw.trim();
-    if sig.len() != 4
-        || !sig.is_ascii()
-        || !sig.bytes().all(|byte| (0x20..=0x7E).contains(&byte))
-    {
+    if sig.len() != 4 || !sig.is_ascii() || !sig.bytes().all(|byte| (0x20..=0x7E).contains(&byte)) {
         return Err(CoreError::Invalid(format!(
             "invalid subrecord signature '{}'",
             sig
@@ -1879,7 +1964,10 @@ fn parse_cli_override_field_spec(input: &str) -> Result<(String, Vec<u8>), CoreE
 }
 
 fn default_override_plugin_name(owner: &str) -> String {
-    let stem = owner.rsplit_once('.').map(|(name, _)| name).unwrap_or(owner);
+    let stem = owner
+        .rsplit_once('.')
+        .map(|(name, _)| name)
+        .unwrap_or(owner);
     let clean: String = stem
         .chars()
         .map(|ch| {
@@ -2028,11 +2116,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     "managed": true,
                     "registry": registry,
                 }))?;
-                out.human = format!(
-                    "game '{}' ({}) is now managed",
-                    games::display_name(id),
-                    id
-                );
+                out.human = format!("game '{}' ({}) is now managed", games::display_name(id), id);
                 Ok(out)
             }
             GamesCommand::Disable { game } => {
@@ -2098,7 +2182,10 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             entry
                                 .install
                                 .as_ref()
-                                .map(|install| format!("{} ({})", install.install_dir, install.source))
+                                .map(|install| format!(
+                                    "{} ({})",
+                                    install.install_dir, install.source
+                                ))
                                 .unwrap_or_else(|| "(not detected)".to_owned())
                         ));
                     }
@@ -2167,7 +2254,10 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     "saved game paths to {config_path}: game={} prefix={} launch_command={}",
                     paths.fo4_game_path.as_deref().unwrap_or("(auto)"),
                     paths.fo4_prefix_path.as_deref().unwrap_or("(auto)"),
-                    paths.fo4_launch_command.as_deref().unwrap_or("(Steam default)")
+                    paths
+                        .fo4_launch_command
+                        .as_deref()
+                        .unwrap_or("(Steam default)")
                 );
                 let mut out = json_output(&serde_json::json!({
                     "config_path": config_path,
@@ -2290,8 +2380,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 }
                 ModsCommand::Categories => {
                     let custom = store.list_custom_categories()?;
-                    let mut categories =
-                        vec![modsmith_core::loadorder::UNCATEGORIZED.to_owned()];
+                    let mut categories = vec![modsmith_core::loadorder::UNCATEGORIZED.to_owned()];
                     categories.extend(
                         modsmith_core::loadorder::DEFAULT_CATEGORIES
                             .iter()
@@ -2316,10 +2405,9 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     dry_run,
                 } => {
                     if *enable && profile.is_none() {
-                        return Err(CoreError::Invalid(
-                            "--enable requires --profile".to_owned(),
-                        )
-                        .into());
+                        return Err(
+                            CoreError::Invalid("--enable requires --profile".to_owned()).into()
+                        );
                     }
                     let report = assets::merge_mod_assets(
                         &store,
@@ -2417,6 +2505,436 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 }
             }
         }
+        Command::MenuMaker { command } => {
+            let store = Store::open_default()?;
+            match command {
+                MenuMakerCommand::Items {
+                    profile,
+                    filter,
+                    limit,
+                } => {
+                    let state = menus::load_state(&store)?;
+                    let profile_name = menu::resolve_profile(&store, &state, profile.as_deref())
+                        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    let catalog = menus::catalog_for_profile(&store, &profile_name)?;
+                    let terms: Vec<String> = filter
+                        .as_deref()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .map(str::to_ascii_lowercase)
+                        .collect();
+                    let matching: Vec<&menus::MenuItemCatalogEntry> = catalog
+                        .items
+                        .iter()
+                        .filter(|item| {
+                            if terms.is_empty() {
+                                return true;
+                            }
+                            let haystack = format!(
+                                "{} {} {} {} {} {:08X} {} {}",
+                                item.name,
+                                item.editor_id.as_deref().unwrap_or(""),
+                                item.key,
+                                item.source_mod_name,
+                                item.source_plugin,
+                                item.source_form_id,
+                                item.workbench_name.as_deref().unwrap_or(""),
+                                item.existing_menus.join(" ")
+                            )
+                            .to_ascii_lowercase();
+                            terms.iter().all(|term| haystack.contains(term))
+                        })
+                        .collect();
+                    let total_matching = matching.len();
+                    let limit = if *limit == 0 { total_matching } else { *limit };
+                    let selected: Vec<&menus::MenuItemCatalogEntry> =
+                        matching.into_iter().take(limit).collect();
+                    let mut lines = Vec::new();
+                    for item in &selected {
+                        lines.push(format!(
+                            "{}  {}  [{}]  source={} ({})  {}{}",
+                            item.key,
+                            item.name,
+                            item.workbench_name
+                                .as_deref()
+                                .or(item.workbench_editor_id.as_deref())
+                                .unwrap_or("?"),
+                            item.source_mod_name,
+                            item.source_plugin,
+                            item.existing_menus
+                                .first()
+                                .map(|path| format!("menu={path}"))
+                                .unwrap_or_else(|| "no existing menu".to_owned()),
+                            if item.model_path.is_some() {
+                                "  [model]"
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
+                    if lines.is_empty() {
+                        lines.push("no workshop menu items matched".to_owned());
+                    }
+                    let data = serde_json::json!({
+                        "profile": profile_name,
+                        "plugins_scanned": catalog.plugins_scanned,
+                        "total_items": catalog.items.len(),
+                        "matching_items": total_matching,
+                        "shown": selected.len(),
+                        "items": selected,
+                        "warnings": catalog.warnings,
+                    });
+                    Ok(Output {
+                        data,
+                        human: format!(
+                            "{} workshop menu item(s) in '{}' ({} matching, showing {}){}{}",
+                            catalog.items.len(),
+                            profile_name,
+                            total_matching,
+                            selected.len(),
+                            if catalog.warnings.is_empty() {
+                                ""
+                            } else {
+                                "\nwarnings:\n"
+                            },
+                            catalog.warnings.join("\n")
+                        ) + "\n"
+                            + &lines.join("\n"),
+                    })
+                }
+                MenuMakerCommand::Menus => {
+                    let state = menus::load_state(&store)?;
+                    let human = if state.menus.is_empty() {
+                        "no custom menus yet (use `menumaker create --name <name> --profile <profile>`)".to_owned()
+                    } else {
+                        state
+                            .menus
+                            .iter()
+                            .map(|menu| {
+                                let items = if menu.items.is_empty() {
+                                    "(no items)".to_owned()
+                                } else {
+                                    menu.items
+                                        .iter()
+                                        .map(|item| format!("{} [{}]", item.name, item.key))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                format!(
+                                    "{}  {}  {}  [{}]  {} item(s): {}",
+                                    menu.id,
+                                    menu.name,
+                                    menu.editor_id,
+                                    menu.id,
+                                    menu.items.len(),
+                                    items
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    Ok(Output {
+                        data: serde_json::json!({
+                            "state_path": menus::state_path(&store).display().to_string(),
+                            "plugin_name": state.plugin_name,
+                            "mod_id": state.mod_id,
+                            "plugin_dirty": state.plugin_dirty,
+                            "profile": state.profile,
+                            "enabled_in_profile": state.enabled_in_profile,
+                            "menus": state.menus,
+                        }),
+                        human,
+                    })
+                }
+                MenuMakerCommand::Create {
+                    name,
+                    profile,
+                    no_enable,
+                } => {
+                    let (created, report) = menu::create_menu_and_rebuild(
+                        &store,
+                        name,
+                        profile.as_deref(),
+                        !*no_enable,
+                    )
+                    .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    let human = format!(
+                        "created custom menu '{}' ({}) with {} item(s); generated {} '{}' ({} bytes, {} master(s)){}{}",
+                        created.name,
+                        created.id,
+                        created.items.len(),
+                        report.plugin_path.as_deref().unwrap_or("?"),
+                        report.mod_name,
+                        report.bytes,
+                        report.masters.len(),
+                        if report.enabled_in.is_some() {
+                            format!("; enabled last in '{}'", report.profile)
+                        } else {
+                            String::new()
+                        },
+                        if report.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nwarnings:\n{}", report.warnings.join("\n"))
+                        }
+                    );
+                    Ok(Output {
+                        data: serde_json::json!({ "menu": created, "build": report }),
+                        human,
+                    })
+                }
+                MenuMakerCommand::Add {
+                    menu,
+                    items,
+                    profile,
+                } => {
+                    let state = menus::load_state(&store)?;
+                    let profile_name = menu::resolve_profile(&store, &state, profile.as_deref())
+                        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    let catalog = menus::catalog_for_profile(&store, &profile_name)?;
+                    let mut added = Vec::new();
+                    let mut already = Vec::new();
+                    for reference in items {
+                        let Some(entry) = menus::find_catalog_item(&catalog, reference) else {
+                            return Err(CoreError::NotFound(format!(
+                                "catalog item '{reference}' not found in profile '{profile_name}'"
+                            ))
+                            .into());
+                        };
+                        if menu::add_item_to_menu(&store, menu, entry)
+                            .map_err(|error| CoreError::Invalid(error.to_string()))?
+                        {
+                            added.push(entry.key.clone());
+                        } else {
+                            already.push(entry.key.clone());
+                        }
+                    }
+                    let report = menu::rebuild_menu_plugin(&store, Some(&profile_name), false)
+                        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    let mut human = format!(
+                        "added {} item(s) to menu '{}'{}; generated {} ({} active item(s), {} inactive)",
+                        added.len(),
+                        menu,
+                        if already.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({} already present)", already.len())
+                        },
+                        report.plugin_path.as_deref().unwrap_or("?"),
+                        report.active_items,
+                        report.inactive_items
+                    );
+                    if !report.warnings.is_empty() {
+                        human.push_str(&format!("\nwarnings:\n{}", report.warnings.join("\n")));
+                    }
+                    for note in &report.inactive {
+                        human.push_str(&format!("\ninactive: {note}"));
+                    }
+                    Ok(Output {
+                        data: serde_json::json!({
+                            "menu": menu,
+                            "added": added,
+                            "already_present": already,
+                            "build": report,
+                        }),
+                        human,
+                    })
+                }
+                MenuMakerCommand::Remove {
+                    menu,
+                    items,
+                    profile,
+                } => {
+                    let mut removed = Vec::new();
+                    let mut missing = Vec::new();
+                    for reference in items {
+                        match menu::remove_item_from_menu(&store, menu, reference)
+                            .map_err(|error| CoreError::Invalid(error.to_string()))?
+                        {
+                            Some(item) => removed.push(item),
+                            None => missing.push(reference.clone()),
+                        }
+                    }
+                    let report = menu::rebuild_menu_plugin(&store, profile.as_deref(), false)
+                        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    let human = format!(
+                        "removed {} item(s) from menu '{}'{}; generated {} ({} active item(s))",
+                        removed.len(),
+                        menu,
+                        if missing.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({} not found: {})", missing.len(), missing.join(", "))
+                        },
+                        report.plugin_path.as_deref().unwrap_or("?"),
+                        report.active_items
+                    );
+                    Ok(Output {
+                        data: serde_json::json!({
+                            "menu": menu,
+                            "removed": removed,
+                            "not_found": missing,
+                            "build": report,
+                        }),
+                        human,
+                    })
+                }
+                MenuMakerCommand::Delete { menu, profile } => {
+                    let removed = menu::delete_menu(&store, menu)
+                        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    let mut state = menus::load_state(&store)?;
+                    let removed_mod = if state.menus.is_empty() {
+                        menu::remove_generated_mod_if_unused(&store, &mut state)
+                            .map_err(|error| CoreError::Invalid(error.to_string()))?
+                    } else {
+                        false
+                    };
+                    let report = if removed_mod {
+                        None
+                    } else {
+                        Some(
+                            menu::rebuild_menu_plugin(&store, profile.as_deref(), false)
+                                .map_err(|error| CoreError::Invalid(error.to_string()))?,
+                        )
+                    };
+                    let human = format!(
+                        "deleted menu '{}' ({} item(s)){}",
+                        removed.name,
+                        removed.items.len(),
+                        if removed_mod {
+                            "; removed unused generated MenuMaker mod".to_owned()
+                        } else {
+                            format!(
+                                "; generated {} now has {} active item(s)",
+                                report
+                                    .as_ref()
+                                    .and_then(|report| report.plugin_path.as_deref())
+                                    .unwrap_or("?"),
+                                report
+                                    .as_ref()
+                                    .map(|report| report.active_items)
+                                    .unwrap_or(0)
+                            )
+                        }
+                    );
+                    Ok(Output {
+                        data: serde_json::json!({
+                            "deleted": removed,
+                            "generated_mod_removed": removed_mod,
+                            "build": report,
+                        }),
+                        human,
+                    })
+                }
+                MenuMakerCommand::Check { profile } => {
+                    let report = menu::rebuild_menu_plugin(&store, profile.as_deref(), false)
+                        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    let human = format!(
+                        "check profile '{}': {} orphan item(s) pruned, {} active item(s), {} inactive{}",
+                        report.profile,
+                        report.pruned_orphans.len(),
+                        report.active_items,
+                        report.inactive_items,
+                        if report.pruned_orphans.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\npruned:\n{}", report.pruned_orphans.join("\n"))
+                        }
+                    );
+                    Ok(Output {
+                        data: serde_json::to_value(&report)
+                            .map_err(|error| CoreError::Other(error.to_string()))?,
+                        human,
+                    })
+                }
+                MenuMakerCommand::Rebuild { profile } => {
+                    let report = menu::rebuild_menu_plugin(&store, profile.as_deref(), false)
+                        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    let human = format!(
+                        "rebuilt {} for profile '{}' ({} menu(s), {} active item(s), {} inactive, {} master(s), {} bytes){}",
+                        report.plugin_path.as_deref().unwrap_or("?"),
+                        report.profile,
+                        report.menus,
+                        report.active_items,
+                        report.inactive_items,
+                        report.masters.len(),
+                        report.bytes,
+                        if report.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nwarnings:\n{}", report.warnings.join("\n"))
+                        }
+                    );
+                    Ok(Output {
+                        data: serde_json::to_value(&report)
+                            .map_err(|error| CoreError::Other(error.to_string()))?,
+                        human,
+                    })
+                }
+                MenuMakerCommand::Preview {
+                    item,
+                    out,
+                    profile,
+                    width,
+                    height,
+                } => {
+                    let state = menus::load_state(&store)?;
+                    let profile_name = menu::resolve_profile(&store, &state, profile.as_deref())
+                        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    let catalog = menus::catalog_for_profile(&store, &profile_name)?;
+                    let Some(entry) = menus::find_catalog_item(&catalog, item) else {
+                        return Err(CoreError::NotFound(format!(
+                            "catalog item '{item}' not found in profile '{profile_name}'"
+                        ))
+                        .into());
+                    };
+                    let Some(model_path) = entry.model_path.as_deref() else {
+                        return Err(CoreError::NotFound(format!(
+                            "item '{}' has no model path in its created object",
+                            entry.name
+                        ))
+                        .into());
+                    };
+                    let Some((rel, meshes)) =
+                        menu::load_item_model_meshes(&store, &profile_name, model_path)
+                            .map_err(|error| CoreError::Other(error.to_string()))?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "model '{}' for item '{}' was not found in game Data or BA2 archives",
+                            model_path, entry.name
+                        ))
+                        .into());
+                    };
+                    if let Some(parent) = out.parent() {
+                        std::fs::create_dir_all(parent).map_err(CoreError::from)?;
+                    }
+                    render::render_meshes_to_png(&meshes, *width, *height, out)
+                        .map_err(|error| CoreError::Other(error.to_string()))?;
+                    let data = serde_json::json!({
+                        "item": entry.key,
+                        "name": entry.name,
+                        "model_path": model_path,
+                        "resolved_asset": rel,
+                        "meshes": meshes.len(),
+                        "out": out.display().to_string(),
+                        "width": width,
+                        "height": height,
+                    });
+                    Ok(Output {
+                        human: format!(
+                            "rendered preview for {} '{}' ({} mesh(es), {}x{}) to {}",
+                            entry.key,
+                            entry.name,
+                            meshes.len(),
+                            width,
+                            height,
+                            out.display()
+                        ),
+                        data,
+                    })
+                }
+            }
+        }
         Command::Profiles { command } => {
             let store = Store::open_default()?;
             match command {
@@ -2460,10 +2978,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             parked.len()
                         );
                         for item in &parked {
-                            text.push_str(&format!(
-                                "\n  {} -> {}",
-                                item.target, item.parked_path
-                            ));
+                            text.push_str(&format!("\n  {} -> {}", item.target, item.parked_path));
                         }
                         text
                     };
@@ -2512,7 +3027,12 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         .collect();
                     let human = entries
                         .iter()
-                        .map(|e| format!("{:>3}  {:<21}  {}  {}", e.position, e.category, e.mod_id, e.name))
+                        .map(|e| {
+                            format!(
+                                "{:>3}  {:<21}  {}  {}",
+                                e.position, e.category, e.mod_id, e.name
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
                     Ok(Output {
@@ -2524,14 +3044,9 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         human,
                     })
                 }
-                ProfilesCommand::Export {
-                    profile,
-                    out,
-                    yes,
-                } => {
-                    let report = modsmith_core::portability::export_profile(
-                        &store, profile, out, *yes,
-                    )?;
+                ProfilesCommand::Export { profile, out, yes } => {
+                    let report =
+                        modsmith_core::portability::export_profile(&store, profile, out, *yes)?;
                     let mut human = format!(
                         "exported profile '{}' ({}) to {}: {} mod(s), {} file(s), {:.1} MB{}",
                         report.profile,
@@ -2615,10 +3130,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             .ini_tweaks_applied
                             .iter()
                             .map(|applied| {
-                                format!(
-                                    "{} ({} key(s))",
-                                    applied.target_file, applied.keys_set
-                                )
+                                format!("{} ({} key(s))", applied.target_file, applied.keys_set)
                             })
                             .collect();
                         human.push_str(&format!(
@@ -2755,7 +3267,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
             )?;
             let mut human = format!(
                 "{} profile '{}' ({}): {} hardlink(s), {} copy(ies), {} unchanged, {} removed",
-                if report.dry_run { "dry-run" } else { "deployed and launched" },
+                if report.dry_run {
+                    "dry-run"
+                } else {
+                    "deployed and launched"
+                },
                 report.profile,
                 report.game,
                 report.deploy.linked,
@@ -2929,8 +3445,9 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 "no installed collection state for profile '{profile}'"
                             ))
                         })?;
-                    let report =
-                        collections::apply_collection_mod_rules(&store, profile, &mut state, *dry_run)?;
+                    let report = collections::apply_collection_mod_rules(
+                        &store, profile, &mut state, *dry_run,
+                    )?;
                     let human = format!(
                         "{}collection modRules for profile '{}': {} applied, {} conflict(s), {} warning(s){}{}",
                         if *dry_run { "(dry-run) " } else { "" },
@@ -2938,7 +3455,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         report.applied.len(),
                         report.conflicts.len(),
                         report.warnings.len(),
-                        if report.reordered { ", mod order updated" } else { "" },
+                        if report.reordered {
+                            ", mod order updated"
+                        } else {
+                            ""
+                        },
                         if report.warnings.is_empty() {
                             String::new()
                         } else {
@@ -2949,16 +3470,10 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     out.human = human;
                     Ok(out)
                 }
-                CollectionsCommand::Tools {
-                    profile,
-                    game_path,
-                } => {
+                CollectionsCommand::Tools { profile, game_path } => {
                     let store = Store::open_default()?;
-                    let report = collections::list_collection_tools(
-                        &store,
-                        profile,
-                        game_path.as_deref(),
-                    )?;
+                    let report =
+                        collections::list_collection_tools(&store, profile, game_path.as_deref())?;
                     let mut human = format!(
                         "collection '{}' ({} r{}): {} tool(s){}",
                         report.name,
@@ -3067,7 +3582,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         format!(
                             "collection tool '{}' {} (exit {}) [{}]: {}",
                             report.name,
-                            if report.success { "succeeded" } else { "failed" },
+                            if report.success {
+                                "succeeded"
+                            } else {
+                                "failed"
+                            },
                             report
                                 .exit_code
                                 .map(|code| code.to_string())
@@ -3088,8 +3607,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
         }
         Command::Studio { command } => match command {
             StudioCommand::Slidersets { dir } => {
-                let sets = slider::load_slider_sets(dir)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let sets =
+                    slider::load_slider_sets(dir).map_err(|e| CoreError::Other(e.to_string()))?;
                 let list: Vec<serde_json::Value> = sets
                     .values()
                     .map(|set| {
@@ -3111,7 +3630,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             v["sliders"],
                             v["shapes"]
                                 .as_array()
-                                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
+                                .map(|a| a
+                                    .iter()
+                                    .filter_map(|x| x.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", "))
                                 .unwrap_or_default()
                         )
                     })
@@ -3123,8 +3646,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 })
             }
             StudioCommand::Show { dir, set, filter } => {
-                let sets = slider::load_slider_sets(dir)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let sets =
+                    slider::load_slider_sets(dir).map_err(|e| CoreError::Other(e.to_string()))?;
                 let found = sets
                     .values()
                     .find(|s| s.name.eq_ignore_ascii_case(set))
@@ -3144,9 +3667,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     .sliders
                     .iter()
                     .filter(|s| {
-                        filter
-                            .as_deref()
-                            .is_none_or(|f| s.name.to_ascii_lowercase().contains(&f.to_ascii_lowercase()))
+                        filter.as_deref().is_none_or(|f| {
+                            s.name
+                                .to_ascii_lowercase()
+                                .contains(&f.to_ascii_lowercase())
+                        })
                     })
                     .map(|s| {
                         format!(
@@ -3156,7 +3681,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             s.invert,
                             s.zap,
                             s.hidden,
-                            s.data.iter().map(|d| d.target.as_str()).collect::<Vec<_>>().join(",")
+                            s.data
+                                .iter()
+                                .map(|d| d.target.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
                         )
                     })
                     .collect::<Vec<_>>()
@@ -3196,8 +3725,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 if trimmed_name.is_empty() {
                     return Err(CoreError::Invalid("preset name is empty".to_owned()).into());
                 }
-                let sets = slider::load_slider_sets(dir)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let sets =
+                    slider::load_slider_sets(dir).map_err(|e| CoreError::Other(e.to_string()))?;
                 let presets = slider::load_presets(dir);
                 let base = match base_preset {
                     Some(base_name) => Some(
@@ -3245,7 +3774,9 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         }
                     }
                 }
-                let parse_pairs = |raw_values: &[String], size: &str| -> Result<Vec<(String, f32, String)>, AppError> {
+                let parse_pairs = |raw_values: &[String],
+                                   size: &str|
+                 -> Result<Vec<(String, f32, String)>, AppError> {
                     let mut parsed = Vec::new();
                     for pair in raw_values {
                         let Some((slider_name, value_text)) = pair.split_once('=') else {
@@ -3268,8 +3799,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         return Err(CoreError::Invalid("slider name is empty".to_owned()).into());
                     }
                     if let Some(existing) = entries.iter_mut().find(|(n, _, s)| {
-                        n.eq_ignore_ascii_case(&slider_name)
-                            && s.eq_ignore_ascii_case(&size)
+                        n.eq_ignore_ascii_case(&slider_name) && s.eq_ignore_ascii_case(&size)
                     }) {
                         existing.1 = value;
                     } else {
@@ -3278,7 +3808,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 }
                 if entries.is_empty() {
                     return Err(CoreError::Invalid(
-                        "nothing to save: provide --base-preset, --defaults and/or --value".to_owned(),
+                        "nothing to save: provide --base-preset, --defaults and/or --value"
+                            .to_owned(),
                     )
                     .into());
                 }
@@ -3316,8 +3847,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
             }
             StudioCommand::PresetImport { dir, file, yes } => {
                 let text = std::fs::read_to_string(file).map_err(CoreError::from)?;
-                let presets = slider::parse_presets(&text)
-                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
+                let presets =
+                    slider::parse_presets(&text).map_err(|e| CoreError::Invalid(e.to_string()))?;
                 if presets.is_empty() {
                     return Err(CoreError::Invalid(format!(
                         "preset file {} contains no <Preset> entries",
@@ -3391,8 +3922,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 Ok(out)
             }
             StudioCommand::PluginInfo { file } => {
-                let info = plugin::inspect_plugin(file)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let info =
+                    plugin::inspect_plugin(file).map_err(|e| CoreError::Other(e.to_string()))?;
                 let human = format!(
                     "{}: master={} light={} records={} masters={:?} signatures={:?}",
                     info.path,
@@ -3431,15 +3962,19 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     Some("esp") => false,
                     _ => {
                         return Err(CoreError::Invalid(
-                            "output plugin path must end in .esl (light master) or .esp"
-                                .to_owned(),
+                            "output plugin path must end in .esl (light master) or .esp".to_owned(),
                         )
                         .into());
                     }
                 };
-                let slot_text = slot_mask.trim().trim_start_matches("0x").trim_start_matches("0X");
+                let slot_text = slot_mask
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X");
                 let slot_mask_value = u32::from_str_radix(slot_text, 16).map_err(|_| {
-                    CoreError::Invalid(format!("invalid slot mask '{slot_mask}' (expected hex, e.g. 7c8)"))
+                    CoreError::Invalid(format!(
+                        "invalid slot mask '{slot_mask}' (expected hex, e.g. 7c8)"
+                    ))
                 })?;
                 let parsed_components = components
                     .iter()
@@ -3488,8 +4023,9 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 author,
                 description,
             } => {
-                let report = plugin::write_carrier_esl(out, author.as_deref(), description.as_deref())
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let report =
+                    plugin::write_carrier_esl(out, author.as_deref(), description.as_deref())
+                        .map_err(|e| CoreError::Other(e.to_string()))?;
                 let human = format!(
                     "wrote carrier ESL {} ({} bytes, master={}, light={})",
                     report.path, report.bytes, report.is_master, report.is_light
@@ -3562,12 +4098,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         .split(',')
                         .map(|v| v.trim().parse::<f32>())
                         .collect::<Result<_, _>>()
-                        .map_err(|_| CoreError::Invalid(format!("invalid center '{center_spec}'")))?;
+                        .map_err(|_| {
+                            CoreError::Invalid(format!("invalid center '{center_spec}'"))
+                        })?;
                     if parts.len() != 3 {
-                        return Err(CoreError::Invalid(
-                            "--center expects x,y,z".to_owned(),
-                        )
-                        .into());
+                        return Err(CoreError::Invalid("--center expects x,y,z".to_owned()).into());
                     }
                     VertexSelection::Sphere {
                         center: [parts[0], parts[1], parts[2]],
@@ -3681,7 +4216,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     }
                     if !dry_run && out_dir.is_none() && !*in_place {
                         return Err(CoreError::Invalid(
-                            "pass --out-dir <dir> (copy) or --in-place for outfit conversion".to_owned(),
+                            "pass --out-dir <dir> (copy) or --in-place for outfit conversion"
+                                .to_owned(),
                         )
                         .into());
                     }
@@ -3718,8 +4254,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     output.human = human;
                     return Ok(output);
                 }
-                let sets = slider::load_slider_sets(dir)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let sets =
+                    slider::load_slider_sets(dir).map_err(|e| CoreError::Other(e.to_string()))?;
                 let found = sets
                     .values()
                     .find(|s| s.name.eq_ignore_ascii_case(set))
@@ -3855,8 +4391,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             .map_err(|e| CoreError::Other(format!("finish zip: {e}")))?;
                         let store = Store::open_default()?;
                         let outcome = store.add_archive(&zip_path, Some(&name))?;
-                        let record = store
-                            .set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))?;
+                        let record =
+                            store.set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))?;
                         let mut enabled_in = None;
                         if let Some(profile_name) = profile {
                             let prof = store.load_profile(profile_name)?;
@@ -3936,7 +4472,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 .map_err(|error| CoreError::Other(error.to_string()))?;
                 let human = format!(
                     "{} {} clothing shape(s) -> {}, {} total shape(s) in set '{}'",
-                    if report.appended { "appended" } else { "imported" },
+                    if report.appended {
+                        "appended"
+                    } else {
+                        "imported"
+                    },
                     report.shapes_added,
                     report.project_dir,
                     report.shapes_total,
@@ -3963,17 +4503,16 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         ))
                     })?;
                     let shapes_part = iter.next().unwrap_or("");
-                    let shapes: Vec<String> = if shapes_part.trim().is_empty()
-                        || shapes_part.trim() == "*"
-                    {
-                        Vec::new()
-                    } else {
-                        shapes_part
-                            .split(',')
-                            .map(|s| s.trim().to_owned())
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    };
+                    let shapes: Vec<String> =
+                        if shapes_part.trim().is_empty() || shapes_part.trim() == "*" {
+                            Vec::new()
+                        } else {
+                            shapes_part
+                                .split(',')
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        };
                     specs.push(modsmith_studio::mashup::MashupPartSpec {
                         source_dir: PathBuf::from(dir),
                         set_name: set_name.trim().to_owned(),
@@ -4032,8 +4571,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 width,
                 height,
             } => {
-                let sets = slider::load_slider_sets(dir)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let sets =
+                    slider::load_slider_sets(dir).map_err(|e| CoreError::Other(e.to_string()))?;
                 let found = sets
                     .values()
                     .find(|s| s.name.eq_ignore_ascii_case(set))
@@ -4149,28 +4688,48 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 let tri_meta = if found.prevent_morph_file {
                     None
                 } else {
-                    Some(tri_data_relative_path(&found.output_path, &found.output_file))
+                    Some(tri_data_relative_path(
+                        &found.output_path,
+                        &found.output_file,
+                    ))
                 };
                 if let Some(out_path) = out {
-                    morph::write_morphed_nif(dir, found, meshes_for(false), out_path, tri_meta.as_deref(), &zaps_big)
-                        .map_err(|e| CoreError::Other(e.to_string()))?;
+                    morph::write_morphed_nif(
+                        dir,
+                        found,
+                        meshes_for(false),
+                        out_path,
+                        tri_meta.as_deref(),
+                        &zaps_big,
+                    )
+                    .map_err(|e| CoreError::Other(e.to_string()))?;
                     if let Some(report) = apply_weights(out_path)? {
                         weights_json = serde_json::to_value(&report).map_err(CoreError::from)?;
                     }
                     written_outputs.push(out_path.display().to_string());
                     if found.gen_weights {
                         let small_path = small_sibling_path(out_path);
-                        morph::write_morphed_nif(dir, found, meshes_for(true), &small_path, tri_meta.as_deref(), &zaps_small)
-                            .map_err(|e| CoreError::Other(e.to_string()))?;
+                        morph::write_morphed_nif(
+                            dir,
+                            found,
+                            meshes_for(true),
+                            &small_path,
+                            tri_meta.as_deref(),
+                            &zaps_small,
+                        )
+                        .map_err(|e| CoreError::Other(e.to_string()))?;
                         if let Some(report) = apply_weights(&small_path)? {
-                            weights_json = serde_json::to_value(&report).map_err(CoreError::from)?;
+                            weights_json =
+                                serde_json::to_value(&report).map_err(CoreError::from)?;
                         }
                         written_outputs.push(small_path.display().to_string());
                     }
                     if !found.prevent_morph_file {
                         let tri_path = match out_path.file_stem().and_then(|s| s.to_str()) {
                             Some(stem) if stem.ends_with("_1") => {
-                                let parent = out_path.parent().unwrap_or_else(|| std::path::Path::new(""));
+                                let parent = out_path
+                                    .parent()
+                                    .unwrap_or_else(|| std::path::Path::new(""));
                                 parent.join(format!("{}.tri", &stem[..stem.len() - 2]))
                             }
                             _ => out_path.with_extension("tri"),
@@ -4184,22 +4743,31 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     }
                 }
                 if let Some(name) = mod_name {
-                    let temp_dir = std::env::temp_dir().join(format!(
-                        "modsmith-studio-build-{}",
-                        std::process::id()
-                    ));
+                    let temp_dir = std::env::temp_dir()
+                        .join(format!("modsmith-studio-build-{}", std::process::id()));
                     std::fs::create_dir_all(&temp_dir).map_err(CoreError::from)?;
                     for (small, filename) in &variant_names {
                         let built = temp_dir.join(filename);
-                        morph::write_morphed_nif(dir, found, meshes_for(*small), &built, tri_meta.as_deref(), if *small { &zaps_small } else { &zaps_big })
-                            .map_err(|e| CoreError::Other(e.to_string()))?;
+                        morph::write_morphed_nif(
+                            dir,
+                            found,
+                            meshes_for(*small),
+                            &built,
+                            tri_meta.as_deref(),
+                            if *small { &zaps_small } else { &zaps_big },
+                        )
+                        .map_err(|e| CoreError::Other(e.to_string()))?;
                         if let Some(report) = apply_weights(&built)? {
-                            weights_json = serde_json::to_value(&report).map_err(CoreError::from)?;
+                            weights_json =
+                                serde_json::to_value(&report).map_err(CoreError::from)?;
                         }
                     }
                     let tri_filename = format!(
                         "{}.tri",
-                        found.output_file.trim_end_matches(".nif").trim_end_matches(".NIF")
+                        found
+                            .output_file
+                            .trim_end_matches(".nif")
+                            .trim_end_matches(".NIF")
                     );
                     let temp_tri = if found.prevent_morph_file {
                         None
@@ -4274,7 +4842,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                     .map_err(|e| CoreError::Invalid(e.to_string()))
                             })
                             .collect::<Result<Vec<_>, _>>()?;
-                        let mut spec = plugin::ClothingPluginSpec::new(craft_display, mesh_relative);
+                        let mut spec =
+                            plugin::ClothingPluginSpec::new(craft_display, mesh_relative);
                         spec.editor_id = craft_editor_id.clone();
                         spec.value = *craft_value;
                         spec.weight = *craft_weight;
@@ -4334,7 +4903,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                     .into());
                                 }
                                 let female_name = format!("{base_stem}_1st_f.nif");
-                                let staged_female = temp_dir.join(format!("fp_female_{female_name}"));
+                                let staged_female =
+                                    temp_dir.join(format!("fp_female_{female_name}"));
                                 if *first_person_raw {
                                     std::fs::copy(female_fp, &staged_female)
                                         .map_err(CoreError::from)?;
@@ -4349,11 +4919,10 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                     fp_report.output = format!("Data/{relative_dir}/{female_name}");
                                     fp_reports.push(fp_report);
                                 }
-                                extra_files.push((
-                                    format!("{relative_dir}/{female_name}"),
-                                    staged_female,
-                                ));
-                                spec.first_person_female = Some(format!("{model_dir}{female_name}"));
+                                extra_files
+                                    .push((format!("{relative_dir}/{female_name}"), staged_female));
+                                spec.first_person_female =
+                                    Some(format!("{model_dir}{female_name}"));
                             }
                         }
                         let plugin_path = temp_dir.join(&filename);
@@ -4491,8 +5060,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                     .map_err(|e| CoreError::Other(format!("zip entry: {e}")))?;
                                 let mut source =
                                     std::fs::File::open(source_path).map_err(CoreError::from)?;
-                                std::io::copy(&mut source, &mut writer)
-                                    .map_err(CoreError::from)?;
+                                std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
                             }
                         }
                         writer
@@ -4524,8 +5092,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     }
                     if let Some((filename, _, report, _, fp_reports)) = &craft_entry {
                         craft_json = serde_json::to_value(report).map_err(CoreError::from)?;
-                        first_person_json = serde_json::to_value(fp_reports)
-                            .map_err(CoreError::from)?;
+                        first_person_json =
+                            serde_json::to_value(fp_reports).map_err(CoreError::from)?;
                         let fp_note = if report.first_person_male.is_some() {
                             if *first_person_raw {
                                 ", first-person NIF copied".to_owned()
@@ -4703,8 +5271,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     }
                     let store = Store::open_default()?;
                     let outcome = store.add_archive(&zip_path, Some(&name))?;
-                    let record = store
-                        .set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))?;
+                    let record =
+                        store.set_category(&outcome.record.id, Some("OUTFITS & APPEARANCE"))?;
                     let mut enabled_in = None;
                     if let Some(profile_name) = profile {
                         let prof = store.load_profile(profile_name)?;
@@ -4765,13 +5333,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 } => {
                     let material_roots = collect_material_roots(roots, game_path.as_deref());
                     let entries = materials::scan_materials(&material_roots);
-                    let filtered: Vec<materials::MaterialEntry> = materials::filter_materials(
-                        &entries,
-                        filter.as_deref().unwrap_or(""),
-                    )
-                    .into_iter()
-                    .cloned()
-                    .collect();
+                    let filtered: Vec<materials::MaterialEntry> =
+                        materials::filter_materials(&entries, filter.as_deref().unwrap_or(""))
+                            .into_iter()
+                            .cloned()
+                            .collect();
                     let human = format!(
                         "{} material(s) in {} root(s){}",
                         filtered.len(),
@@ -4802,9 +5368,13 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 format!(
                                     "{}  material={}  textures={}",
                                     slot.shape,
-                                    slot.normalized_material
-                                        .as_deref()
-                                        .unwrap_or(if slot.material.is_empty() { "(none)" } else { slot.material.as_str() }),
+                                    slot.normalized_material.as_deref().unwrap_or(
+                                        if slot.material.is_empty() {
+                                            "(none)"
+                                        } else {
+                                            slot.material.as_str()
+                                        }
+                                    ),
                                     slot.texture_paths.len()
                                 )
                             })
@@ -4912,9 +5482,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         let entry = materials::resolve_material(&library, &replacement_spec)
                             .map_err(|error| CoreError::Invalid(error.to_string()))?;
                         if !used_entries.iter().any(|existing| {
-                            existing
-                                .data_path
-                                .eq_ignore_ascii_case(&entry.data_path)
+                            existing.data_path.eq_ignore_ascii_case(&entry.data_path)
                         }) {
                             used_entries.push(entry.clone());
                         }
@@ -4923,12 +5491,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             replacement: entry.data_path.clone(),
                         });
                     }
-                    let resolver = material_asset_resolver(
-                        &material_roots,
-                        Some(nif),
-                        &used_entries,
-                        ba2s,
-                    )?;
+                    let resolver =
+                        material_asset_resolver(&material_roots, Some(nif), &used_entries, ba2s)?;
                     let mut output_nif = None;
                     let mut swap_report = None;
                     if let Some(out_path) = out {
@@ -4954,7 +5518,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         }
                     }
                     let mut built_zip_report: Option<serde_json::Value> = None;
-                    let mut workbench_build_report: Option<materials::WorkbenchSwapBuildReport> = None;
+                    let mut workbench_build_report: Option<materials::WorkbenchSwapBuildReport> =
+                        None;
                     let mut installed_json = serde_json::Value::Null;
                     if let Some(name) = install_mod {
                         let mesh_path = match mesh_path {
@@ -4994,21 +5559,15 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             ));
                         }
                         if *workbench {
-                            let item_name = workbench_item
-                                .clone()
-                                .unwrap_or_else(|| name.clone());
-                            let skin_name = workbench_skin
-                                .clone()
-                                .unwrap_or_else(|| {
-                                    used_entries
-                                        .first()
-                                        .map(|entry| entry.name.clone())
-                                        .unwrap_or_else(|| "Workbench Skin".to_owned())
-                                });
-                            let mut spec = materials::WorkbenchSwapSpec::new(
-                                item_name.clone(),
-                                skin_name,
-                            );
+                            let item_name = workbench_item.clone().unwrap_or_else(|| name.clone());
+                            let skin_name = workbench_skin.clone().unwrap_or_else(|| {
+                                used_entries
+                                    .first()
+                                    .map(|entry| entry.name.clone())
+                                    .unwrap_or_else(|| "Workbench Skin".to_owned())
+                            });
+                            let mut spec =
+                                materials::WorkbenchSwapSpec::new(item_name.clone(), skin_name);
                             spec.attach_point_label = workbench_label
                                 .clone()
                                 .unwrap_or_else(|| "Appearance".to_owned());
@@ -5030,10 +5589,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             spec.first_person_female = workbench_first_person_female.clone();
                             spec.auto_first_person = !*no_auto_first_person;
                             if let Some(raw) = workbench_existing_armor {
-                                spec.armor_override = Some(resolve_armor_override_arg(
-                                    raw,
-                                    game_path.as_deref(),
-                                )?);
+                                spec.armor_override =
+                                    Some(resolve_armor_override_arg(raw, game_path.as_deref())?);
                             }
                             let report = materials::build_material_swap_workbench_zip(
                                 &zip_path,
@@ -5157,7 +5714,10 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                     if report.unmatched.is_empty() {
                                         String::new()
                                     } else {
-                                        format!(", unmatched selectors: {}", report.unmatched.join(", "))
+                                        format!(
+                                            ", unmatched selectors: {}",
+                                            report.unmatched.join(", ")
+                                        )
                                     }
                                 )
                             })
@@ -5205,8 +5765,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 width,
                 height,
             } => {
-                let sets = slider::load_slider_sets(dir)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+                let sets =
+                    slider::load_slider_sets(dir).map_err(|e| CoreError::Other(e.to_string()))?;
                 let found = sets
                     .values()
                     .find(|s| s.name.eq_ignore_ascii_case(set))
@@ -5409,14 +5969,12 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 return true;
                             };
                             record.signature.to_ascii_lowercase().contains(needle)
-                                || record
-                                    .editor_id
-                                    .as_deref()
-                                    .is_some_and(|value| value.to_ascii_lowercase().contains(needle))
-                                || record
-                                    .full_name
-                                    .as_deref()
-                                    .is_some_and(|value| value.to_ascii_lowercase().contains(needle))
+                                || record.editor_id.as_deref().is_some_and(|value| {
+                                    value.to_ascii_lowercase().contains(needle)
+                                })
+                                || record.full_name.as_deref().is_some_and(|value| {
+                                    value.to_ascii_lowercase().contains(needle)
+                                })
                                 || format!("{:08X}", record.raw_form_id)
                                     .to_ascii_lowercase()
                                     .contains(needle)
@@ -5438,7 +5996,9 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         .unwrap_or_default();
                     let mut human = format!(
                         "'{}' ({} record(s){})",
-                        plugin.name, all_records.len(), human_filter
+                        plugin.name,
+                        all_records.len(),
+                        human_filter
                     );
                     for record in &shown {
                         human.push_str(&format!(
@@ -5526,9 +6086,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         .conflicts
                         .iter()
                         .flat_map(|conflict| conflict.providers.iter())
-                        .filter(|provider| {
-                            provider.plugin_order == plugin.order && provider.itm
-                        })
+                        .filter(|provider| provider.plugin_order == plugin.order && provider.itm)
                         .map(|provider| provider.offset)
                         .collect();
                     let udr_offsets: std::collections::HashSet<u64> = index
@@ -5589,7 +6147,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 if let Some(parent) = out_path.parent()
                                     && !parent.as_os_str().is_empty()
                                 {
-                                    std::fs::create_dir_all(parent)?;
+                                    std::fs::create_dir_all(parent).map_err(CoreError::from)?;
                                 }
                                 std::fs::copy(&cleaned, out_path)?;
                                 wrote_out = Some(out_path.display().to_string());
@@ -5614,8 +6172,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                     &zip_path,
                                     Some(&format!("Cleaned {}", plugin.name)),
                                 )?;
-                                let record = store
-                                    .set_category(&outcome.record.id, Some("PATCHES"))?;
+                                let record =
+                                    store.set_category(&outcome.record.id, Some("PATCHES"))?;
                                 let _ = store.enable_mod_last(profile, &record.id)?;
                                 installed = serde_json::json!({
                                     "mod_id": record.id,
@@ -5722,12 +6280,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         )
                         .into());
                     }
-                    let mut master_paths: std::collections::BTreeMap<String, PathBuf> =
-                        index
-                            .plugins
-                            .iter()
-                            .map(|entry| (entry.name.clone(), PathBuf::from(&entry.path)))
-                            .collect();
+                    let mut master_paths: std::collections::BTreeMap<String, PathBuf> = index
+                        .plugins
+                        .iter()
+                        .map(|entry| (entry.name.clone(), PathBuf::from(&entry.path)))
+                        .collect();
                     if let Some(parent) = Path::new(&plugin.path).parent() {
                         for master in &plugin.masters {
                             let candidate = parent.join(master);
@@ -5760,7 +6317,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 if let Some(parent) = out_path.parent()
                                     && !parent.as_os_str().is_empty()
                                 {
-                                    std::fs::create_dir_all(parent)?;
+                                    std::fs::create_dir_all(parent).map_err(CoreError::from)?;
                                 }
                                 std::fs::copy(&cleaned, out_path)?;
                                 wrote_out = Some(out_path.display().to_string());
@@ -5785,8 +6342,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                     &zip_path,
                                     Some(&format!("Clean Masters {}", plugin.name)),
                                 )?;
-                                let record = store
-                                    .set_category(&outcome.record.id, Some("PATCHES"))?;
+                                let record =
+                                    store.set_category(&outcome.record.id, Some("PATCHES"))?;
                                 let _ = store.enable_mod_last(profile, &record.id)?;
                                 installed = serde_json::json!({
                                     "mod_id": record.id,
@@ -5876,9 +6433,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         .iter()
                         .find(|conflict| conflict.key.eq_ignore_ascii_case(record_key))
                         .ok_or_else(|| {
-                            CoreError::NotFound(format!(
-                                "conflict record '{record_key}' not found"
-                            ))
+                            CoreError::NotFound(format!("conflict record '{record_key}' not found"))
                         })?;
                     let provider = if let Some(source) = source_plugin {
                         conflict
@@ -5904,10 +6459,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             CoreError::NotFound("source plugin not found in index".to_owned())
                         })?;
                     let source_path = PathBuf::from(&source_info.path);
-                    let raw = modsmith_core::records::read_raw_record(
-                        &source_path,
-                        provider.offset,
-                    )?;
+                    let raw =
+                        modsmith_core::records::read_raw_record(&source_path, provider.offset)?;
                     let mut field_values: Vec<plugin::OverrideField> = raw
                         .fields
                         .iter()
@@ -5984,7 +6537,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             if let Some(parent) = out_path.parent()
                                 && !parent.as_os_str().is_empty()
                             {
-                                std::fs::create_dir_all(parent)?;
+                                std::fs::create_dir_all(parent).map_err(CoreError::from)?;
                             }
                             std::fs::copy(&plugin_temp, out_path)?;
                             wrote_out = Some(out_path.display().to_string());
@@ -5998,21 +6551,15 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 .compression_method(zip::CompressionMethod::Deflated);
                             writer
                                 .start_file(format!("Data/{plugin_name}"), options)
-                                .map_err(|error| {
-                                    CoreError::Other(format!("zip error: {error}"))
-                                })?;
-                            let mut source =
-                                std::fs::File::open(&plugin_temp)?;
+                                .map_err(|error| CoreError::Other(format!("zip error: {error}")))?;
+                            let mut source = std::fs::File::open(&plugin_temp)?;
                             std::io::copy(&mut source, &mut writer)?;
                             writer.finish().map_err(|error| {
                                 CoreError::Other(format!("zip finish error: {error}"))
                             })?;
-                            let outcome = store.add_archive(
-                                &zip_path,
-                                Some(&format!("Override {plugin_name}")),
-                            )?;
-                            let record = store
-                                .set_category(&outcome.record.id, Some("PATCHES"))?;
+                            let outcome = store
+                                .add_archive(&zip_path, Some(&format!("Override {plugin_name}")))?;
+                            let record = store.set_category(&outcome.record.id, Some("PATCHES"))?;
                             let _ = store.enable_mod_last(profile, &record.id)?;
                             installed = serde_json::json!({
                                 "mod_id": record.id,
@@ -6060,11 +6607,8 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             )
                             .map_err(|error| CoreError::Other(error.to_string()))?;
                             let bytes = std::fs::read(&working)?;
-                            let updated = store.write_mod_file(
-                                &base_record.id,
-                                base_plugin_name,
-                                &bytes,
-                            )?;
+                            let updated =
+                                store.write_mod_file(&base_record.id, base_plugin_name, &bytes)?;
                             base_report = serde_json::json!({
                                 "mod_id": updated.id,
                                 "mod_name": updated.name,
@@ -6176,8 +6720,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     ));
                     let result = (|| -> Result<(serde_json::Value, String), CoreError> {
                         std::fs::create_dir_all(&temp_dir)?;
-                        let base_path =
-                            store.mod_content_path(&base_record.id, base_plugin_name);
+                        let base_path = store.mod_content_path(&base_record.id, base_plugin_name);
                         if !base_path.is_file() {
                             return Err(CoreError::NotFound(format!(
                                 "base plugin file {} not found",
@@ -6265,25 +6808,23 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             };
                             conflict.key.to_ascii_lowercase().contains(needle)
                                 || conflict.signature.to_ascii_lowercase().contains(needle)
-                                || conflict
-                                    .editor_id
-                                    .as_deref()
-                                    .is_some_and(|value| value.to_ascii_lowercase().contains(needle))
-                                || conflict
-                                    .full_name
-                                    .as_deref()
-                                    .is_some_and(|value| value.to_ascii_lowercase().contains(needle))
+                                || conflict.editor_id.as_deref().is_some_and(|value| {
+                                    value.to_ascii_lowercase().contains(needle)
+                                })
+                                || conflict.full_name.as_deref().is_some_and(|value| {
+                                    value.to_ascii_lowercase().contains(needle)
+                                })
                                 || conflict.providers.iter().any(|provider| {
-                                    provider
-                                        .plugin_name
-                                        .to_ascii_lowercase()
-                                        .contains(needle)
+                                    provider.plugin_name.to_ascii_lowercase().contains(needle)
                                 })
                         })
                         .collect();
                     let total_matches = matches.len();
-                    let shown: Vec<&modsmith_core::records::ConflictRecord> =
-                        if *limit == 0 { matches } else { matches.into_iter().take(*limit).collect() };
+                    let shown: Vec<&modsmith_core::records::ConflictRecord> = if *limit == 0 {
+                        matches
+                    } else {
+                        matches.into_iter().take(*limit).collect()
+                    };
                     let mut human = format!(
                         "{} active plugin(s), {} record(s) scanned, {} conflict(s){}",
                         index.plugins.len(),
