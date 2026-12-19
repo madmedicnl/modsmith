@@ -708,6 +708,29 @@ enum PluginsCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Remove provably-unused trailing masters from one active mod plugin
+    CleanMasters {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        plugin: String,
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        #[arg(long)]
+        loot: bool,
+        #[arg(long)]
+        loot_masterlist: Option<PathBuf>,
+        #[arg(long)]
+        loot_userlist: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        install_mod: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Create or append a single-record override (with optional field/flag edits) from a conflict
     Override {
         #[arg(long)]
@@ -5500,6 +5523,165 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             report.removed_groups,
                             report.bytes_before,
                             report.bytes_after,
+                            wrote_out
+                                .as_deref()
+                                .map(|path| format!("; wrote {path}"))
+                                .unwrap_or_default(),
+                            if *dry_run { " (dry-run)" } else { "" }
+                        );
+                        Ok((
+                            serde_json::json!({
+                                "profile": profile,
+                                "report": report,
+                                "out": wrote_out,
+                                "installed": installed,
+                                "dry_run": dry_run,
+                            }),
+                            human,
+                        ))
+                    })();
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    let (data, human) = result?;
+                    let mut out = json_output(&data)?;
+                    out.human = human;
+                    Ok(out)
+                }
+                PluginsCommand::CleanMasters {
+                    profile,
+                    plugin: plugin_name,
+                    game_path,
+                    prefix_path,
+                    loot,
+                    loot_masterlist,
+                    loot_userlist,
+                    out,
+                    install_mod,
+                    dry_run,
+                } => {
+                    let loot_enabled =
+                        *loot || loot_masterlist.is_some() || loot_userlist.is_some();
+                    let index = modsmith_core::records::index_profile_plugins(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                        &plugins::PluginsSyncOptions {
+                            loot: loot_enabled,
+                            loot_masterlist: loot_masterlist.clone(),
+                            loot_userlist: loot_userlist.clone(),
+                        },
+                        |_| {},
+                    )?;
+                    let plugin = index
+                        .plugins
+                        .iter()
+                        .find(|candidate| candidate.name.eq_ignore_ascii_case(plugin_name))
+                        .cloned()
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "active plugin '{plugin_name}' not found in profile '{profile}'"
+                            ))
+                        })?;
+                    if plugin.base_game {
+                        return Err(CoreError::Invalid(format!(
+                            "refusing to clean masters of official base plugin '{}'",
+                            plugin.name
+                        ))
+                        .into());
+                    }
+                    if !*dry_run && out.is_none() && !*install_mod {
+                        return Err(CoreError::Invalid(
+                            "specify --out <path>, --install-mod, or --dry-run".to_owned(),
+                        )
+                        .into());
+                    }
+                    let mut master_paths: std::collections::BTreeMap<String, PathBuf> =
+                        index
+                            .plugins
+                            .iter()
+                            .map(|entry| (entry.name.clone(), PathBuf::from(&entry.path)))
+                            .collect();
+                    if let Some(parent) = Path::new(&plugin.path).parent() {
+                        for master in &plugin.masters {
+                            let candidate = parent.join(master);
+                            if candidate.is_file() {
+                                master_paths.insert(master.clone(), candidate);
+                            }
+                        }
+                    }
+                    let temp_dir = std::env::temp_dir().join(format!(
+                        "modsmith-cli-clean-masters-{}-{}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|duration| duration.as_nanos())
+                            .unwrap_or(0)
+                    ));
+                    let result = (|| -> Result<(serde_json::Value, String), CoreError> {
+                        std::fs::create_dir_all(&temp_dir)?;
+                        let cleaned = temp_dir.join(&plugin.name);
+                        let report = modsmith_core::records::clean_plugin_masters(
+                            Path::new(&plugin.path),
+                            &cleaned,
+                            &master_paths,
+                        )?;
+                        let mut installed = serde_json::Value::Null;
+                        let mut wrote_out = None;
+                        if !*dry_run {
+                            if let Some(out_path) = out {
+                                if let Some(parent) = out_path.parent()
+                                    && !parent.as_os_str().is_empty()
+                                {
+                                    std::fs::create_dir_all(parent)?;
+                                }
+                                std::fs::copy(&cleaned, out_path)?;
+                                wrote_out = Some(out_path.display().to_string());
+                            }
+                            if *install_mod {
+                                let zip_path = temp_dir.join("clean-masters.zip");
+                                let file = std::fs::File::create(&zip_path)?;
+                                let mut writer = zip::ZipWriter::new(file);
+                                let options = zip::write::SimpleFileOptions::default()
+                                    .compression_method(zip::CompressionMethod::Deflated);
+                                writer
+                                    .start_file(format!("Data/{}", plugin.name), options)
+                                    .map_err(|error| {
+                                        CoreError::Other(format!("zip error: {error}"))
+                                    })?;
+                                let mut source = std::fs::File::open(&cleaned)?;
+                                std::io::copy(&mut source, &mut writer)?;
+                                writer.finish().map_err(|error| {
+                                    CoreError::Other(format!("zip finish error: {error}"))
+                                })?;
+                                let outcome = store.add_archive(
+                                    &zip_path,
+                                    Some(&format!("Clean Masters {}", plugin.name)),
+                                )?;
+                                let record = store
+                                    .set_category(&outcome.record.id, Some("PATCHES"))?;
+                                let _ = store.enable_mod_last(profile, &record.id)?;
+                                installed = serde_json::json!({
+                                    "mod_id": record.id,
+                                    "mod_name": record.name,
+                                    "category": record.category,
+                                    "enabled_last_in": profile,
+                                });
+                            }
+                        }
+                        let human = format!(
+                            "{}: removed {} trailing master(s) [{}], {} remaining{}{}{}",
+                            plugin.name,
+                            report.removed_masters.len(),
+                            report.removed_masters.join(", "),
+                            report.remaining_masters.len(),
+                            if report.skipped_unused_masters.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    "; non-trailing unused left in place: {}",
+                                    report.skipped_unused_masters.join(", ")
+                                )
+                            },
                             wrote_out
                                 .as_deref()
                                 .map(|path| format!("; wrote {path}"))

@@ -1516,7 +1516,7 @@ pub fn write_empty_plugin(
     let mut plugin = Plugin::new(Game::Fallout4)
         .light(light)
         .master_flag(light)
-        .next_object_id(1);
+        .next_object_id(0x800);
     if let Some(author) = author.map(str::trim).filter(|author| !author.is_empty()) {
         plugin = plugin.author(author);
     }
@@ -1757,25 +1757,52 @@ pub fn write_new_record_to_plugin(
             "too many master files to allocate a new record slot".to_owned(),
         ));
     }
-    let mut next_object_id = target_header.next_object_id.max(1);
-    let mut form_id = (own_slot << 24) | (next_object_id & 0x00FF_FFFF);
+    let object_mask = if light { 0x0FFF } else { 0x00FF_FFFF };
+    let existing_max = existing
+        .iter()
+        .filter(|(_, record)| record.raw_form_id >> 24 == own_slot)
+        .map(|(_, record)| record.raw_form_id & object_mask)
+        .filter(|object_id| *object_id >= 0x800)
+        .max();
+    let header_next = target_header.next_object_id & object_mask;
+    let mut object_id = if header_next >= 0x800 {
+        header_next
+    } else {
+        existing_max
+            .map(|value| value.saturating_add(1))
+            .unwrap_or(0x800)
+            .max(0x800)
+    };
+    if let Some(existing_max) = existing_max {
+        object_id = object_id.max(existing_max.saturating_add(1));
+    }
+    if object_id > object_mask {
+        object_id = 0x800;
+    }
+    let mut form_id = (own_slot << 24) | object_id;
     let mut attempts = 0u32;
+    let range = object_mask - 0x800 + 1;
     while existing
         .iter()
         .any(|(_, record)| record.signature == signature_trimmed && record.raw_form_id == form_id)
     {
         attempts += 1;
-        if attempts > 0x00FF_FFFF {
+        if attempts >= range {
             return Err(StudioError::Invalid(
                 "no free FormID available in target plugin".to_owned(),
             ));
         }
-        next_object_id = next_object_id.wrapping_add(1);
-        if next_object_id & 0x00FF_FFFF == 0 {
-            next_object_id = next_object_id.wrapping_add(1);
+        object_id += 1;
+        if object_id > object_mask {
+            object_id = 0x800;
         }
-        form_id = (own_slot << 24) | (next_object_id & 0x00FF_FFFF);
+        form_id = (own_slot << 24) | object_id;
     }
+    let next_object_id = if object_id + 1 > object_mask {
+        0x800
+    } else {
+        object_id + 1
+    };
     let mut record_fields: Vec<OverrideField> = Vec::new();
     let trimmed_editor_id = editor_id.map(str::trim).filter(|value| !value.is_empty());
     if let Some(editor_id) = trimmed_editor_id {
@@ -1843,7 +1870,7 @@ pub fn write_new_record_to_plugin(
     let mut plugin = Plugin::new(Game::Fallout4)
         .light(light)
         .master_flag(light || target_header.is_master)
-        .next_object_id(next_object_id.saturating_add(1));
+        .next_object_id(next_object_id);
     for master in &target_header.masters {
         plugin = plugin.master(master.as_str());
     }
@@ -2480,20 +2507,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.signature, "KYWD");
-        assert_eq!(report.form_id, 0x0100_0001);
+        assert_eq!(report.form_id, 0x0100_0800);
         assert_eq!(report.total_records, 2);
         assert_eq!(report.field_count, 2);
         let header = modsmith_core::records::read_plugin_header(&base).unwrap();
-        assert_eq!(header.next_object_id, 2);
+        assert_eq!(header.next_object_id, 0x801);
         let records = modsmith_core::records::read_plugin_records(&base).unwrap();
         let new_record = records
             .iter()
             .find(|(_, record)| record.signature == "KYWD")
             .unwrap();
-        assert_eq!(new_record.1.raw_form_id, 0x0100_0001);
+        assert_eq!(new_record.1.raw_form_id, 0x0100_0800);
         assert!(new_record.1.fields.iter().any(|field| {
             field.signature == "EDID" && field.data == b"NewKeyword\0"
         }));
+
+        let base_esl = dir.join("BaseNew.esl");
+        write_empty_plugin(&base_esl, Some("ModSmith")).unwrap();
+        append_record_override_plugin(
+            &base_esl,
+            &seed,
+            seed_offset,
+            0,
+            &[OverrideField {
+                signature: "EDID".to_owned(),
+                data: b"SeedArmor\0".to_vec(),
+            }],
+            Some("ModSmith"),
+        )
+        .unwrap();
+        let esl_first = write_new_record_to_plugin(
+            &base_esl,
+            "KYWD",
+            Some("EslKeyOne"),
+            0,
+            &[],
+            Some("ModSmith"),
+        )
+        .unwrap();
+        assert_eq!(esl_first.form_id, 0x0100_0800);
+        assert_eq!(esl_first.form_id & 0x00FF_F000, 0);
+        let esl_second = write_new_record_to_plugin(
+            &base_esl,
+            "KYWD",
+            Some("EslKeyTwo"),
+            0,
+            &[],
+            Some("ModSmith"),
+        )
+        .unwrap();
+        assert_eq!(esl_second.form_id, 0x0100_0801);
+        assert_eq!(
+            modsmith_core::records::read_plugin_header(&base_esl)
+                .unwrap()
+                .next_object_id,
+            0x802
+        );
 
         let own_source = dir.join("Own.esp");
         let own_bytes = Plugin::new(Game::Fallout4)

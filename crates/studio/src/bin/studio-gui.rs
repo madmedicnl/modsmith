@@ -5324,6 +5324,7 @@ impl App {
             "    batch errors go to state/batch_append_last.json; records/clean/override/new-record are also available via CLI plugins.".to_owned(),
             "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
             "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename; C also works in B browse mode).".to_owned(),
+            "    Shift+C cleans provably-unused trailing masters (new Clean Masters <plugin> PATCHES mod; non-trailing unused reported only).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
             "    right-click > Open Nexus page opens the mod page in the browser for instructions (no API key needed).".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
@@ -8481,7 +8482,11 @@ impl App {
                 self.clear_conflict_marks();
             }
             Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("c") => {
-                self.clean_selected_plugin_itm();
+                if self.modifiers.shift_key() {
+                    self.clean_masters_action();
+                } else {
+                    self.clean_selected_plugin_itm();
+                }
             }
             Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("p") => {
                 self.handle_batch_append_key();
@@ -9028,6 +9033,171 @@ impl App {
                     detail.fields.len()
                 );
                 ui.text(&range, detail_x, height - 20.0, 0.82, [0.58, 0.68, 0.76], screen);
+            }
+        }
+    }
+
+    fn clean_masters_action(&mut self) {
+        let order = if let Some(browse) = &self.records_browse {
+            Some(browse.plugin_order)
+        } else if let Some(index) = &self.records_index {
+            self.records_filtered
+                .get(self.records_selected)
+                .and_then(|&conflict_index| index.conflicts.get(conflict_index))
+                .and_then(|conflict| {
+                    if conflict.providers.is_empty() {
+                        None
+                    } else {
+                        let provider_index = self
+                            .records_provider_selected
+                            .min(conflict.providers.len() - 1);
+                        conflict
+                            .providers
+                            .get(provider_index)
+                            .map(|provider| provider.plugin_order)
+                    }
+                })
+                .or(self.records_plugin_filter)
+        } else {
+            self.records_plugin_filter
+        };
+        let Some(order) = order else {
+            self.records_status =
+                "select a mod provider/plugin, filter a plugin, or browse a plugin first"
+                    .to_owned();
+            return;
+        };
+        self.clean_masters_by_order(order);
+    }
+
+    fn clean_masters_by_order(&mut self, plugin_order: usize) {
+        let Some(index) = &self.records_index else {
+            self.records_status = "no Records index loaded".to_owned();
+            return;
+        };
+        let Some(plugin) = index
+            .plugins
+            .iter()
+            .find(|plugin| plugin.order == plugin_order)
+            .cloned()
+        else {
+            self.records_status = "selected provider plugin not found in index".to_owned();
+            return;
+        };
+        if plugin.base_game {
+            self.records_status = format!(
+                "refusing to clean masters of official base plugin '{}' (select a mod plugin)",
+                plugin.name
+            );
+            return;
+        }
+        let mut master_paths: BTreeMap<String, PathBuf> = index
+            .plugins
+            .iter()
+            .map(|entry| (entry.name.clone(), PathBuf::from(&entry.path)))
+            .collect();
+        if let Some(parent) = Path::new(&plugin.path).parent() {
+            for master in &plugin.masters {
+                let candidate = parent.join(master);
+                if candidate.is_file() {
+                    master_paths.insert(master.clone(), candidate);
+                }
+            }
+        }
+        let profile_name = self.mods_profile_name().unwrap_or_default();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "modsmith-gui-clean-masters-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let plugin_name = plugin.name.clone();
+        let source_path = PathBuf::from(&plugin.path);
+        let result = (|| -> Result<(String, bool), String> {
+            std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+            let cleaned = temp_dir.join(&plugin_name);
+            let report = records::clean_plugin_masters(&source_path, &cleaned, &master_paths)
+                .map_err(|error| error.to_string())?;
+            if report.removed_masters.is_empty() {
+                let skipped = if report.skipped_unused_masters.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; non-trailing unused masters left in place: {}",
+                        report.skipped_unused_masters.join(", ")
+                    )
+                };
+                return Ok((
+                    format!(
+                        "no removable trailing unused masters for '{}'{}",
+                        plugin_name, skipped
+                    ),
+                    false,
+                ));
+            }
+            let zip_path = temp_dir.join("clean-masters.zip");
+            let file = std::fs::File::create(&zip_path).map_err(|error| error.to_string())?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file(format!("Data/{plugin_name}"), options)
+                .map_err(|error| error.to_string())?;
+            let mut source = std::fs::File::open(&cleaned).map_err(|error| error.to_string())?;
+            std::io::copy(&mut source, &mut writer).map_err(|error| error.to_string())?;
+            writer.finish().map_err(|error| error.to_string())?;
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let mod_name = format!("Clean Masters {plugin_name}");
+            let outcome = store
+                .add_archive(&zip_path, Some(&mod_name))
+                .map_err(|error| error.to_string())?;
+            let record = store
+                .set_category(&outcome.record.id, Some("PATCHES"))
+                .map_err(|error| error.to_string())?;
+            let mut enabled_note = String::new();
+            if !profile_name.is_empty() {
+                store
+                    .enable_mod_last(&profile_name, &record.id)
+                    .map_err(|error| error.to_string())?;
+                enabled_note = format!(", enabled last in '{profile_name}'");
+            }
+            let skipped = if report.skipped_unused_masters.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; non-trailing unused left in place: {}",
+                    report.skipped_unused_masters.join(", ")
+                )
+            };
+            Ok((
+                format!(
+                    "created clean-masters mod {} '{}': removed {} trailing master(s) [{}], {} remaining{} ({} byte(s) saved) from '{}'{}; run Deploy + Sync Plugins, then F5",
+                    record.id,
+                    record.name,
+                    report.removed_masters.len(),
+                    report.removed_masters.join(", "),
+                    report.remaining_masters.len(),
+                    skipped,
+                    report.bytes_before.saturating_sub(report.bytes_after),
+                    plugin_name,
+                    enabled_note
+                ),
+                true,
+            ))
+        })();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        match result {
+            Ok((message, installed)) => {
+                if installed {
+                    self.refresh_mods();
+                    self.mods_status = message.clone();
+                }
+                self.records_status = message;
+            }
+            Err(error) => {
+                self.records_status = format!("clean masters failed: {error}");
             }
         }
     }

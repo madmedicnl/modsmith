@@ -1156,6 +1156,185 @@ pub fn clean_plugin_records(
     })
 }
 
+/// Collect the low-24-bit object IDs of records owned by a plugin (its own
+/// master slot = master count), without decompressing record payloads.
+pub fn plugin_record_form_ids(plugin_path: &Path) -> Result<Vec<u32>> {
+    let bytes = std::fs::read(plugin_path)?;
+    let header = parse_header(&bytes)?;
+    let own_slot = header.masters.len() as u32;
+    let mut ids = Vec::new();
+    scan_records(
+        &bytes,
+        header.data_end,
+        bytes.len(),
+        &mut |_sig, form_id, _flags, _offset, _data_size, _data| {
+            if form_id >> 24 == own_slot {
+                ids.push(form_id & 0x00FF_FFFF);
+            }
+        },
+    )?;
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MasterCleanupReport {
+    pub source_plugin: String,
+    pub output_plugin: String,
+    pub bytes_before: usize,
+    pub bytes_after: usize,
+    pub removed_masters: Vec<String>,
+    pub remaining_masters: Vec<String>,
+    /// Masters before the trailing removals that appear unused too, but cannot
+    /// be removed without index remapping of higher masters.
+    pub skipped_unused_masters: Vec<String>,
+}
+
+fn field_uses_master(
+    records: &[(u64, RawRecord)],
+    master_index: u32,
+    master_ids: &[u32],
+) -> bool {
+    if master_ids.is_empty() {
+        return false;
+    }
+    let id_set: HashSet<u32> = master_ids.iter().copied().collect();
+    for (_, record) in records {
+        if record.raw_form_id >> 24 == master_index {
+            return true;
+        }
+        for field in &record.fields {
+            let data = &field.data;
+            if data.len() < 4 {
+                continue;
+            }
+            for window in data.windows(4) {
+                let value = u32::from_le_bytes([window[0], window[1], window[2], window[3]]);
+                if value >> 24 == master_index && id_set.contains(&(value & 0x00FF_FFFF)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Remove only provably-unused trailing masters from a plugin. Middle masters
+/// are left in place because removing them would require remapping FormIDs
+/// inside arbitrary subrecord payloads (not schema-safe without xEdit record
+/// definitions). Field payloads are scanned at every byte offset against all
+/// object IDs owned by each candidate master; false positives may retain a
+/// master but never remove a referenced one, and trailing removal does not
+/// shift any remaining master index.
+pub fn clean_plugin_masters(
+    source_path: &Path,
+    output_path: &Path,
+    master_paths: &BTreeMap<String, PathBuf>,
+) -> Result<MasterCleanupReport> {
+    let bytes = std::fs::read(source_path)?;
+    let header = parse_header(&bytes)?;
+    let masters = header.masters.clone();
+    let records = read_plugin_records(source_path)?;
+    let mut used = vec![false; masters.len()];
+    for (_, record) in &records {
+        let high = (record.raw_form_id >> 24) as usize;
+        if high < used.len() {
+            used[high] = true;
+        }
+    }
+    let lowered_paths: BTreeMap<String, PathBuf> = master_paths
+        .iter()
+        .map(|(name, path)| (name.to_ascii_lowercase(), path.clone()))
+        .collect();
+    let mut keep = masters.len();
+    while keep > 0 {
+        let index = keep - 1;
+        if used[index] {
+            break;
+        }
+        let name = &masters[index];
+        let Some(path) = lowered_paths.get(&name.to_ascii_lowercase()) else {
+            break;
+        };
+        if !path.is_file() {
+            break;
+        }
+        let master_ids = plugin_record_form_ids(path)?;
+        if field_uses_master(&records, index as u32, &master_ids) {
+            break;
+        }
+        keep -= 1;
+    }
+    let skipped_unused_masters: Vec<String> = (0..keep)
+        .filter(|index| !used[*index])
+        .map(|index| masters[index].clone())
+        .collect();
+    let mut output = Vec::with_capacity(bytes.len());
+    if keep == masters.len() {
+        output.extend_from_slice(&bytes);
+    } else {
+        let mut header_fields: Vec<(bool, &[u8])> = Vec::new();
+        let mut offset = 24usize;
+        let mut master_index = 0usize;
+        let mut skip_data = false;
+        while offset + 6 <= header.data_end {
+            let sig = &bytes[offset..offset + 4];
+            let size = u16::from_le_bytes([bytes[offset + 4], bytes[offset + 5]]) as usize;
+            let end = offset + 6 + size;
+            if end > header.data_end {
+                return Err(Error::Invalid("truncated TES4 header field".to_owned()));
+            }
+            let include = if sig == b"MAST" {
+                let include = master_index < keep;
+                master_index += 1;
+                skip_data = !include;
+                include
+            } else if sig == b"DATA" && skip_data {
+                false
+            } else {
+                skip_data = false;
+                true
+            };
+            header_fields.push((include, &bytes[offset..end]));
+            offset = end;
+        }
+        let new_header_payload: usize =
+            header_fields.iter().filter(|(include, _)| *include).map(|(_, bytes)| bytes.len()).sum();
+        output.extend_from_slice(&bytes[0..4]);
+        output.extend_from_slice(&(new_header_payload as u32).to_le_bytes());
+        output.extend_from_slice(&bytes[8..24]);
+        for (include, field) in header_fields {
+            if include {
+                output.extend_from_slice(field);
+            }
+        }
+        output.extend_from_slice(&bytes[header.data_end..]);
+    }
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = output_path.with_extension(format!(
+        "{}.tmp-{}",
+        output_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("tmp"),
+        std::process::id()
+    ));
+    std::fs::write(&temp, &output)?;
+    std::fs::rename(&temp, output_path)?;
+    Ok(MasterCleanupReport {
+        source_plugin: source_path.display().to_string(),
+        output_plugin: output_path.display().to_string(),
+        bytes_before: bytes.len(),
+        bytes_after: output.len(),
+        removed_masters: masters[keep..].to_vec(),
+        remaining_masters: masters[..keep].to_vec(),
+        skipped_unused_masters,
+    })
+}
+
 /// Remove ITM records only (kept for API compatibility); see
 /// [`clean_plugin_records`] for ITM + UDR cleaning.
 pub fn clean_plugin_itm(
@@ -1390,6 +1569,89 @@ mod tests {
         bytes.extend_from_slice(&record_data);
         let _ = header_size;
         bytes
+    }
+
+    #[test]
+    fn cleans_trailing_unused_masters_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "modsmith-clean-masters-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let unused_master = dir.join("Unused.esm");
+        let master_bytes = build_plugin_in_groups(
+            &["Fallout4.esm"],
+            &[(
+                b"KYWD",
+                vec![(b"KYWD", 0x0100_0800, Some("MasterKeyword"), None)],
+            )],
+        );
+        std::fs::write(&unused_master, master_bytes).unwrap();
+        let mut paths = BTreeMap::new();
+        paths.insert("Unused.esm".to_owned(), unused_master);
+
+        let make_source = |reference: Option<u32>| -> Vec<u8> {
+            let mut header = Vec::new();
+            let mut add_header = |sig: &[u8; 4], payload: &[u8]| {
+                header.extend_from_slice(sig);
+                header.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                header.extend_from_slice(payload);
+            };
+            add_header(b"HEDR", &[0u8; 12]);
+            add_header(b"MAST", b"Fallout4.esm\0");
+            add_header(b"MAST", b"Unused.esm\0");
+            let mut fields = Vec::new();
+            fields.extend_from_slice(b"EDID");
+            fields.extend_from_slice(&5u16.to_le_bytes());
+            fields.extend_from_slice(b"Test\0");
+            if let Some(reference) = reference {
+                fields.extend_from_slice(b"DATA");
+                fields.extend_from_slice(&4u16.to_le_bytes());
+                fields.extend_from_slice(&reference.to_le_bytes());
+            }
+            let mut record = Vec::new();
+            record.extend_from_slice(b"ARMO");
+            record.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            record.extend_from_slice(&0u32.to_le_bytes());
+            record.extend_from_slice(&0x0012_3456u32.to_le_bytes());
+            record.extend_from_slice(&[0u8; 8]);
+            record.extend_from_slice(&fields);
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"TES4");
+            bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 16]);
+            bytes.extend_from_slice(&header);
+            bytes.extend_from_slice(b"GRUP");
+            bytes.extend_from_slice(&((24 + record.len()) as u32).to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 16]);
+            bytes.extend_from_slice(&record);
+            bytes
+        };
+
+        let clean_source = dir.join("CleanSource.esp");
+        std::fs::write(&clean_source, make_source(None)).unwrap();
+        let clean_out = dir.join("CleanOut.esp");
+        let report = clean_plugin_masters(&clean_source, &clean_out, &paths).unwrap();
+        assert_eq!(report.removed_masters, vec!["Unused.esm".to_owned()]);
+        assert_eq!(report.remaining_masters, vec!["Fallout4.esm".to_owned()]);
+        let out_header = read_plugin_header(&clean_out).unwrap();
+        assert_eq!(out_header.masters, vec!["Fallout4.esm".to_owned()]);
+        assert_eq!(read_plugin_records(&clean_out).unwrap().len(), 1);
+
+        let ref_source = dir.join("RefSource.esp");
+        std::fs::write(&ref_source, make_source(Some(0x0100_0800))).unwrap();
+        let ref_out = dir.join("RefOut.esp");
+        let report = clean_plugin_masters(&ref_source, &ref_out, &paths).unwrap();
+        assert!(report.removed_masters.is_empty());
+        assert_eq!(
+            read_plugin_header(&ref_out).unwrap().masters,
+            vec!["Fallout4.esm".to_owned(), "Unused.esm".to_owned()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
