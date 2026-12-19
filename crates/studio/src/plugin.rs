@@ -1533,6 +1533,121 @@ pub fn write_empty_plugin(
 /// remapping inside subrecord payloads. Source-plugin-owned records require
 /// that plugin to occupy the raw FormID's master slot or be appended at the
 /// next slot.
+fn known_formid_offsets(record_signature: &str, field_signature: &str, len: usize) -> Vec<usize> {
+    let single_if = |condition: bool| {
+        if condition && len == 4 {
+            vec![0]
+        } else {
+            Vec::new()
+        }
+    };
+    match field_signature {
+        "KWDA" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
+        "EFID" => single_if(true),
+        "LNAM" if record_signature == "FLST" => single_if(true),
+        _ => match record_signature {
+            "COBJ" => match field_signature {
+                "FVPA" if len.is_multiple_of(8) => (0..len).step_by(8).collect(),
+                "FNAM" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
+                "YNAM" | "ZNAM" | "CNAM" | "BNAM" | "ANAM" => single_if(true),
+                _ => Vec::new(),
+            },
+            "ALCH" => match field_signature {
+                "YNAM" | "ZNAM" | "CUSD" => single_if(true),
+                "ENIT" if len >= 20 => vec![8, 16],
+                _ => Vec::new(),
+            },
+            "AMMO" => match field_signature {
+                "YNAM" | "ZNAM" => single_if(true),
+                "DNAM" if len >= 4 => vec![0],
+                _ => Vec::new(),
+            },
+            "ARMO" => match field_signature {
+                "YNAM" | "ZNAM" | "BIDS" | "BAMT" | "INRD" | "RNAM" => single_if(true),
+                "KWDA" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
+                _ => Vec::new(),
+            },
+            "REFR" | "ACHR" => match field_signature {
+                "NAME" | "XLCN" | "XLRL" | "XOWN" | "XEMI" | "XMBR" | "XLYR" | "XRFG" => {
+                    single_if(true)
+                }
+                "XESP" if len >= 4 => vec![0],
+                "XLKR" if len >= 8 => vec![0, 4],
+                "XLRT" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
+                _ => Vec::new(),
+            },
+            "WRLD" => match field_signature {
+                "LTMP" | "XEZN" | "XLCN" | "CNAM" | "NAM2" | "NAM3" => single_if(true),
+                _ => Vec::new(),
+            },
+            "CELL" => match field_signature {
+                "LTMP" => single_if(true),
+                _ => Vec::new(),
+            },
+            "FURN" => match field_signature {
+                "WNAM" => single_if(true),
+                _ => Vec::new(),
+            },
+            "CONT" => match field_signature {
+                "ONAM" => single_if(true),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        },
+    }
+}
+
+fn remap_fields_formid_references(
+    record_signature: &str,
+    fields: &[OverrideField],
+    changed_slots: &[(usize, usize, Vec<u32>)],
+) -> Result<Vec<OverrideField>, String> {
+    let sets: Vec<(u8, u8, HashSet<u32>)> = changed_slots
+        .iter()
+        .map(|(old_slot, new_slot, ids)| {
+            (
+                *old_slot as u8,
+                *new_slot as u8,
+                ids.iter().copied().collect(),
+            )
+        })
+        .collect();
+    let mut remapped = fields.to_vec();
+    for field in &mut remapped {
+        let offsets = known_formid_offsets(record_signature, &field.signature, field.data.len());
+        for offset in offsets {
+            if offset + 4 > field.data.len() {
+                continue;
+            }
+            let value = u32::from_le_bytes([
+                field.data[offset],
+                field.data[offset + 1],
+                field.data[offset + 2],
+                field.data[offset + 3],
+            ]);
+            let old_slot = (value >> 24) as u8;
+            let Some((_, new_slot, ids)) =
+                sets.iter().find(|(candidate, _, _)| *candidate == old_slot)
+            else {
+                continue;
+            };
+            if ids.contains(&(value & 0x00FF_FFFF)) {
+                let updated = ((u32::from(*new_slot)) << 24) | (value & 0x00FF_FFFF);
+                field.data[offset..offset + 4].copy_from_slice(&updated.to_le_bytes());
+            }
+        }
+    }
+    for (old_slot, _, ids) in changed_slots {
+        if let Some(field) = fields_reference_master_slot(&remapped, *old_slot as u8, ids) {
+            return Err(format!(
+                "field {} still contains FormID references to remapped source master slot {}; deep FormID remapping inside that subrecord is not implemented yet",
+                field, old_slot
+            ));
+        }
+    }
+    Ok(remapped)
+}
+
 fn fields_reference_master_slot(
     fields: &[OverrideField],
     slot: u8,
@@ -1652,13 +1767,10 @@ pub fn append_record_override_plugin(
     let written_form_id =
         ((target_high as u32) << 24) | (raw.raw_form_id & 0x00FF_FFFF);
 
-    // Embedded FormIDs inside arbitrary subrecord payloads can only be kept
-    // byte-identical when their source master index maps to the same target
-    // index. When an index changes, scan every byte offset against the full
-    // object-ID set of that source slot: any reference blocks the append
-    // (schema-level deep FormID remapping is not implemented), while a record
-    // with no such references can safely take the remapped header FormID.
-    let mut remapped_slots: Vec<(usize, Vec<u32>)> = Vec::new();
+    // When a source master index changes in the target, remap known FormID
+    // fields and then verify at every byte offset that no reference to the old
+    // slot/object IDs remains. Unknown layouts are refused instead of guessed.
+    let mut remapped_slots: Vec<(usize, usize, Vec<u32>)> = Vec::new();
     for (source_index, target_index) in source_slot_target.iter().enumerate() {
         if source_index == *target_index {
             continue;
@@ -1676,7 +1788,7 @@ pub fn append_record_override_plugin(
         }
         let ids = modsmith_core::records::plugin_record_form_ids(&master_path)
             .map_err(|error| StudioError::Invalid(error.to_string()))?;
-        remapped_slots.push((source_index, ids));
+        remapped_slots.push((source_index, *target_index, ids));
     }
     let source_name_target_position = masters
         .iter()
@@ -1686,7 +1798,7 @@ pub fn append_record_override_plugin(
             .map_err(|error| StudioError::Invalid(error.to_string()))?;
     match source_name_target_position {
         Some(target_position) if target_position != source_masters.len() => {
-            remapped_slots.push((source_masters.len(), source_self_ids));
+            remapped_slots.push((source_masters.len(), target_position, source_self_ids));
         }
         None => {
             if let Some(field) = fields_reference_master_slot(
@@ -1704,17 +1816,20 @@ pub fn append_record_override_plugin(
         }
         _ => {}
     }
-    for (slot, ids) in &remapped_slots {
-        if let Some(field) = fields_reference_master_slot(fields, *slot as u8, ids) {
-            return Err(StudioError::Invalid(format!(
-                "cannot append record from '{}' to '{}': field {} references FormIDs from remapped master slot {}; deep FormID remapping inside subrecords is not implemented yet",
-                source_name,
-                target_plugin.display(),
-                field,
-                slot
-            )));
-        }
-    }
+    let remapped_fields = if remapped_slots.is_empty() {
+        fields.to_vec()
+    } else {
+        remap_fields_formid_references(&raw.signature, fields, &remapped_slots).map_err(
+            |error| {
+                StudioError::Invalid(format!(
+                    "cannot append record from '{}' to '{}': {}",
+                    source_name,
+                    target_plugin.display(),
+                    error
+                ))
+            },
+        )?
+    };
     let mut replaced = false;
     let mut groups: BTreeMap<String, Vec<esl_writer::Record>> = BTreeMap::new();
     for (_offset, record) in existing {
@@ -1744,7 +1859,7 @@ pub fn append_record_override_plugin(
         written_form_id,
         flags,
         raw.form_version,
-        fields,
+        &remapped_fields,
     )?;
     groups
         .entry(raw.signature.clone())
@@ -2958,7 +3073,55 @@ mod tests {
             Some("ModSmith"),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("deep FormID remapping"));
+        assert!(error.to_string().contains("FormID"));
+
+        let known = dir.join("KnownField.esp");
+        let known_bytes = Plugin::new(Game::Fallout4)
+            .master("Fallout4.esm")
+            .master("MasterA.esm")
+            .master("MasterB.esm")
+            .group(Group::top(b"ALCH").record(
+                Record::new(b"ALCH", 0x0100_0801)
+                    .field(b"EDID", b"MasterPotion\0")
+                    .field(b"YNAM", 0x0100_0800u32.to_le_bytes()),
+            ))
+            .to_bytes()
+            .unwrap();
+        std::fs::write(&known, known_bytes).unwrap();
+        let (known_offset, _) =
+            modsmith_core::records::read_plugin_records(&known).unwrap()[0];
+        let known_fields = vec![
+            OverrideField {
+                signature: "EDID".to_owned(),
+                data: b"MasterPotion\0".to_vec(),
+            },
+            OverrideField {
+                signature: "YNAM".to_owned(),
+                data: 0x0100_0800u32.to_le_bytes().to_vec(),
+            },
+        ];
+        let report = append_record_override_plugin(
+            &target,
+            &known,
+            known_offset,
+            0,
+            &known_fields,
+            Some("ModSmith"),
+        )
+        .unwrap();
+        assert_eq!(report.form_id, 0x0200_0801);
+        let records = modsmith_core::records::read_plugin_records(&target).unwrap();
+        let alch = records
+            .iter()
+            .find(|(_, record)| record.signature == "ALCH")
+            .unwrap();
+        let ynam = alch
+            .1
+            .fields
+            .iter()
+            .find(|field| field.signature == "YNAM")
+            .unwrap();
+        assert_eq!(ynam.data, 0x0200_0800u32.to_le_bytes());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
