@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,9 @@ pub struct PluginFileInfo {
     pub record_count: usize,
     pub size_bytes: u64,
     pub base_game: bool,
+    /// Number of providers in this plugin flagged as identical-to-master.
+    #[serde(default)]
+    pub itm_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -506,6 +510,7 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
             record_count: 0,
             size_bytes: *size,
             base_game,
+            itm_count: 0,
         });
     }
     // Scan mod plugins first to collect every record they touch, then scan the
@@ -677,6 +682,17 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
             .cmp(&right.key.to_ascii_lowercase())
             .then_with(|| left.signature.cmp(&right.signature))
     });
+    for conflict in &conflicts {
+        for provider in &conflict.providers {
+            if provider.itm
+                && let Some(plugin) = plugin_infos
+                    .iter_mut()
+                    .find(|plugin| plugin.order == provider.plugin_order)
+            {
+                plugin.itm_count += 1;
+            }
+        }
+    }
     plugin_infos.sort_by_key(|info| info.order);
     index.plugins = plugin_infos;
     index.conflicts = conflicts;
@@ -787,11 +803,276 @@ pub fn read_record_detail(plugin_path: &Path, offset: u64) -> Result<RecordDetai
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanItmReport {
+    pub source_plugin: String,
+    pub output_plugin: String,
+    pub bytes_before: usize,
+    pub bytes_after: usize,
+    pub removed_records: usize,
+    pub removed_groups: usize,
+    pub remaining_records: usize,
+}
+
+struct CleanStats {
+    removed_records: usize,
+    removed_groups: usize,
+    remaining_records: usize,
+}
+
+fn rewrite_clean_range(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    remove_offsets: &HashSet<u64>,
+    stats: &mut CleanStats,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let limit = end.min(bytes.len());
+    let mut pos = start;
+    while pos + 4 <= limit {
+        if &bytes[pos..pos + 4] == b"GRUP" {
+            if pos + 24 > limit {
+                return Err(Error::Invalid("truncated GRUP header".to_owned()));
+            }
+            let group_size = u32_at(bytes, pos + 4)
+                .ok_or_else(|| Error::Invalid("bad GRUP size".to_owned()))?
+                as usize;
+            if group_size < 24 || pos + group_size > limit {
+                return Err(Error::Invalid("GRUP extends past end of plugin".to_owned()));
+            }
+            let mut children = Vec::new();
+            rewrite_clean_range(
+                bytes,
+                pos + 24,
+                pos + group_size,
+                remove_offsets,
+                stats,
+                &mut children,
+            )?;
+            if children.is_empty() {
+                stats.removed_groups += 1;
+            } else {
+                let group_start = out.len();
+                out.extend_from_slice(&bytes[pos..pos + 24]);
+                out.extend_from_slice(&children);
+                let new_size = (out.len() - group_start) as u32;
+                out[group_start + 4..group_start + 8].copy_from_slice(&new_size.to_le_bytes());
+            }
+            pos += group_size;
+            continue;
+        }
+        if pos + 24 > limit {
+            break;
+        }
+        let data_size = u32_at(bytes, pos + 4)
+            .ok_or_else(|| Error::Invalid("bad record size".to_owned()))? as usize;
+        let next = pos
+            .checked_add(24)
+            .and_then(|value| value.checked_add(data_size))
+            .ok_or_else(|| Error::Invalid("record size overflow".to_owned()))?;
+        if next > limit {
+            return Err(Error::Invalid("record extends past end of plugin".to_owned()));
+        }
+        if remove_offsets.contains(&(pos as u64)) {
+            stats.removed_records += 1;
+        } else {
+            out.extend_from_slice(&bytes[pos..next]);
+            stats.remaining_records += 1;
+        }
+        pos = next;
+    }
+    Ok(())
+}
+
+/// Copy a plugin while removing records at `remove_offsets` (file offsets
+/// reported by [`index_profile_plugins`]) and pruning groups that become empty.
+/// The TES4 header, masters, flags and all kept records remain byte-identical;
+/// the HEDR record counter is reduced by the removed record count.
+pub fn clean_plugin_itm(
+    source_path: &Path,
+    output_path: &Path,
+    remove_offsets: &HashSet<u64>,
+) -> Result<CleanItmReport> {
+    let bytes = std::fs::read(source_path)?;
+    let header = parse_header(&bytes)?;
+    let mut stats = CleanStats {
+        removed_records: 0,
+        removed_groups: 0,
+        remaining_records: 0,
+    };
+    let mut content = Vec::new();
+    rewrite_clean_range(
+        &bytes,
+        header.data_end,
+        bytes.len(),
+        remove_offsets,
+        &mut stats,
+        &mut content,
+    )?;
+    let mut out = bytes[..header.data_end].to_vec();
+    let mut pos = 24usize;
+    while pos + 6 <= header.data_end {
+        let size = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]) as usize;
+        let start = pos + 6;
+        let Some(end) = start.checked_add(size) else {
+            break;
+        };
+        if end > header.data_end {
+            break;
+        }
+        if &bytes[pos..pos + 4] == b"HEDR" && size >= 12 {
+            let old_count = u32_at(&out, start + 4).unwrap_or(0);
+            let new_count = old_count.saturating_sub(stats.removed_records as u32);
+            out[start + 4..start + 8].copy_from_slice(&new_count.to_le_bytes());
+            break;
+        }
+        pos = end;
+    }
+    out.extend_from_slice(&content);
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let extension = output_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("tmp");
+    let temp = output_path.with_extension(format!("{extension}.tmp"));
+    std::fs::write(&temp, &out)?;
+    std::fs::rename(&temp, output_path)?;
+    Ok(CleanItmReport {
+        source_plugin: source_path.display().to_string(),
+        output_plugin: output_path.display().to_string(),
+        bytes_before: bytes.len(),
+        bytes_after: out.len(),
+        removed_records: stats.removed_records,
+        removed_groups: stats.removed_groups,
+        remaining_records: stats.remaining_records,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     type TestRecord<'a> = (&'a [u8; 4], u32, Option<&'a str>, Option<&'a str>);
+
+    fn build_plugin_in_groups(
+        masters: &[&str],
+        groups: &[(&[u8; 4], Vec<TestRecord<'_>>)],
+    ) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut add_sub = |kind: &[u8; 4], payload: &[u8]| {
+            data.extend_from_slice(kind);
+            data.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            data.extend_from_slice(payload);
+        };
+        add_sub(b"HEDR", &[0u8; 12]);
+        for master in masters {
+            let mut payload = master.as_bytes().to_vec();
+            payload.push(0);
+            add_sub(b"MAST", &payload);
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"TES4");
+        bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        bytes.extend_from_slice(&data);
+        for (group_sig, records) in groups {
+            let mut record_data = Vec::new();
+            for (sig, form_id, editor, full) in records {
+                let mut fields = Vec::new();
+                let mut add_field = |kind: &[u8; 4], value: &str| {
+                    fields.extend_from_slice(kind);
+                    let mut payload = value.as_bytes().to_vec();
+                    payload.push(0);
+                    fields.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                    fields.extend_from_slice(&payload);
+                };
+                if let Some(editor) = editor {
+                    add_field(b"EDID", editor);
+                }
+                if let Some(full) = full {
+                    add_field(b"FULL", full);
+                }
+                record_data.extend_from_slice(*sig);
+                record_data.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+                record_data.extend_from_slice(&0u32.to_le_bytes());
+                record_data.extend_from_slice(&form_id.to_le_bytes());
+                record_data.extend_from_slice(&[0u8; 8]);
+                record_data.extend_from_slice(&fields);
+            }
+            let group_size = 24 + record_data.len();
+            bytes.extend_from_slice(b"GRUP");
+            bytes.extend_from_slice(&(group_size as u32).to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 16]);
+            bytes.extend_from_slice(&record_data);
+            let _ = group_sig;
+        }
+        bytes
+    }
+
+    #[test]
+    fn cleans_itm_records_and_prunes_empty_groups() {
+        let dir = std::env::temp_dir().join(format!(
+            "modsmith-clean-itm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Source.esp");
+        let bytes = build_plugin_in_groups(
+            &["Fallout4.esm"],
+            &[
+                (
+                    b"ARMO",
+                    vec![
+                        (b"ARMO", 0x00111111, Some("One"), Some("One")),
+                        (b"ARMO", 0x00222222, Some("Two"), Some("Two")),
+                    ],
+                ),
+                (
+                    b"WEAP",
+                    vec![(b"WEAP", 0x00333333, Some("Gun"), Some("Gun"))],
+                ),
+            ],
+        );
+        std::fs::write(&source, &bytes).unwrap();
+        let header = parse_header(&bytes).unwrap();
+        let mut offsets = Vec::new();
+        let mut on_record = |_sig: &[u8; 4],
+                             _form_id: u32,
+                             _flags: u32,
+                             offset: usize,
+                             _data_size: u32,
+                             _data: &[u8]| {
+            offsets.push(offset as u64);
+        };
+        scan_records(&bytes, header.data_end, bytes.len(), &mut on_record).unwrap();
+        assert_eq!(offsets.len(), 3);
+        let remove: HashSet<u64> = [offsets[0], offsets[2]].into_iter().collect();
+        let out = dir.join("Cleaned.esp");
+        let report = clean_plugin_itm(&source, &out, &remove).unwrap();
+        assert_eq!(report.removed_records, 2);
+        assert_eq!(report.removed_groups, 1);
+        assert_eq!(report.remaining_records, 1);
+        assert!(report.bytes_after < report.bytes_before);
+        let cleaned = std::fs::read(&out).unwrap();
+        let cleaned_header = parse_header(&cleaned).unwrap();
+        let mut found = Vec::new();
+        let mut on_cleaned = |sig: &[u8; 4],
+                              form_id: u32,
+                              _flags: u32,
+                              _offset: usize,
+                              _size: u32,
+                              _data: &[u8]| { found.push((*sig, form_id)); };
+        scan_records(&cleaned, cleaned_header.data_end, cleaned.len(), &mut on_cleaned).unwrap();
+        assert_eq!(found, vec![(*b"ARMO", 0x00222222)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn build_plugin(masters: &[&str], records: &[TestRecord<'_>]) -> Vec<u8> {
         let mut data = Vec::new();

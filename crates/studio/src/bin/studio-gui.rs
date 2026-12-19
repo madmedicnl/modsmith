@@ -4157,6 +4157,7 @@ impl App {
             "    click a provider row or [ / ] selects the source provider; [ITM] marks identical-to-master records.".to_owned(),
             "    detail pane shows provider chain (last = winner) and selected provider subrecords; O or CREATE OVERRIDE copies the".to_owned(),
             "    selected provider into a new .esp/.esl mod in category PATCHES with safe field/flags edits (source plugins untouched).".to_owned(),
+            "    C writes a cleaned copy of a mod plugin with ITM records removed (empty groups pruned; source untouched).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
             "    right-click > Open Nexus page opens the mod page in the browser for instructions (no API key needed).".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
@@ -7103,6 +7104,9 @@ impl App {
                 self.records_search.push_str(text);
                 self.refresh_records_filter();
             }
+            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("c") => {
+                self.clean_selected_plugin_itm();
+            }
             Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("o") => {
                 self.open_override_dialog();
             }
@@ -7166,11 +7170,16 @@ impl App {
                     "mod"
                 };
                 let label = format!(
-                    "#{:03} {} [{}] {}{}",
+                    "#{:03} {} [{}] {}{}{}",
                     plugin.order + 1,
                     plugin.name,
                     marker,
                     plugin.record_count,
+                    if plugin.itm_count > 0 {
+                        format!(" itm:{}", plugin.itm_count)
+                    } else {
+                        String::new()
+                    },
                     if active { " *" } else { "" }
                 );
                 let label = ui.fit_text(&label, RECORDS_PLUGIN_W - 16.0, 0.82);
@@ -7366,8 +7375,16 @@ impl App {
             if let Some(provider) = selected_provider
                 && provider.itm
             {
+                let plugin_itm = index
+                    .plugins
+                    .iter()
+                    .find(|plugin| plugin.order == provider.plugin_order)
+                    .map(|plugin| plugin.itm_count)
+                    .unwrap_or(0);
                 ui.text(
-                    "ITM: identical to the owner/master record (no effective change)",
+                    &format!(
+                        "ITM: identical to owner/master (no effect) - press C to clean {plugin_itm} ITM(s) in this plugin"
+                    ),
                     detail_x,
                     detail_y,
                     0.88,
@@ -7405,6 +7422,123 @@ impl App {
                     detail.fields.len()
                 );
                 ui.text(&range, detail_x, height - 20.0, 0.82, [0.58, 0.68, 0.76], screen);
+            }
+        }
+    }
+
+    fn clean_selected_plugin_itm(&mut self) {
+        let Some(index) = &self.records_index else {
+            self.records_status = "no Records index loaded".to_owned();
+            return;
+        };
+        let Some(&conflict_index) = self.records_filtered.get(self.records_selected) else {
+            self.records_status = "select a conflict first".to_owned();
+            return;
+        };
+        let Some(conflict) = index.conflicts.get(conflict_index) else {
+            return;
+        };
+        if conflict.providers.is_empty() {
+            return;
+        }
+        let provider_index = self
+            .records_provider_selected
+            .min(conflict.providers.len() - 1);
+        let Some(provider) = conflict.providers.get(provider_index) else {
+            return;
+        };
+        let Some(plugin) = index
+            .plugins
+            .iter()
+            .find(|plugin| plugin.order == provider.plugin_order)
+        else {
+            self.records_status = "selected provider plugin not found in index".to_owned();
+            return;
+        };
+        if plugin.base_game {
+            self.records_status = format!(
+                "refusing to clean official base plugin '{}' (select a mod plugin)",
+                plugin.name
+            );
+            return;
+        }
+        let offsets: std::collections::HashSet<u64> = index
+            .conflicts
+            .iter()
+            .flat_map(|conflict| conflict.providers.iter())
+            .filter(|provider| provider.plugin_order == plugin.order && provider.itm)
+            .map(|provider| provider.offset)
+            .collect();
+        if offsets.is_empty() {
+            self.records_status = format!(
+                "no ITM records found for '{}'; nothing to clean",
+                plugin.name
+            );
+            return;
+        }
+        let source_path = std::path::PathBuf::from(&plugin.path);
+        let plugin_name = plugin.name.clone();
+        let profile_name = self.mods_profile_name().unwrap_or_default();
+        let mod_name = format!("Cleaned {plugin_name}");
+        let temp_dir = std::env::temp_dir().join(format!(
+            "modsmith-gui-clean-itm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let result = (|| -> Result<String, String> {
+            std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+            let cleaned_plugin = temp_dir.join(&plugin_name);
+            let report = records::clean_plugin_itm(&source_path, &cleaned_plugin, &offsets)
+                .map_err(|error| error.to_string())?;
+            let zip_path = temp_dir.join("cleaned.zip");
+            let file = std::fs::File::create(&zip_path).map_err(|error| error.to_string())?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file(format!("Data/{plugin_name}"), options)
+                .map_err(|error| error.to_string())?;
+            let mut source =
+                std::fs::File::open(&cleaned_plugin).map_err(|error| error.to_string())?;
+            std::io::copy(&mut source, &mut writer).map_err(|error| error.to_string())?;
+            writer.finish().map_err(|error| error.to_string())?;
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let outcome = store
+                .add_archive(&zip_path, Some(&mod_name))
+                .map_err(|error| error.to_string())?;
+            let record = store
+                .set_category(&outcome.record.id, Some("PATCHES"))
+                .map_err(|error| error.to_string())?;
+            let mut enabled_note = String::new();
+            if !profile_name.is_empty() {
+                store
+                    .enable_mod_last(&profile_name, &record.id)
+                    .map_err(|error| error.to_string())?;
+                enabled_note = format!(", enabled last in '{profile_name}'");
+            }
+            Ok(format!(
+                "created cleaned mod {} '{}': removed {} ITM record(s) ({} byte(s) saved, {} group(s) pruned) from '{}'{}; run Deploy + Sync Plugins, then F5",
+                record.id,
+                record.name,
+                report.removed_records,
+                report.bytes_before.saturating_sub(report.bytes_after),
+                report.removed_groups,
+                plugin_name,
+                enabled_note
+            ))
+        })();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        match result {
+            Ok(message) => {
+                self.refresh_mods();
+                self.records_status = message.clone();
+                self.mods_status = message;
+            }
+            Err(error) => {
+                self.records_status = format!("clean ITM failed: {error}");
             }
         }
     }
