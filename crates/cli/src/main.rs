@@ -1015,6 +1015,24 @@ enum ModsCommand {
     AddCategory { name: String },
     /// List built-in and custom load-order categories
     Categories,
+    /// Merge non-plugin assets (loose files + extracted BA2 contents) from selected mods into a new PATCHES mod
+    MergeAssets {
+        /// New store mod title
+        #[arg(long)]
+        name: String,
+        /// Source mod id or exact title (repeatable; later mods override earlier paths)
+        #[arg(long = "mod", required = true)]
+        mods: Vec<String>,
+        /// Profile to enable the merged mod last in (optional)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Enable the merged mod last in --profile
+        #[arg(long)]
+        enable: bool,
+        /// Show what would be merged without adding a store mod
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2288,6 +2306,70 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     });
                     let mut out = json_output(&data)?;
                     out.human = categories.join("\n");
+                    Ok(out)
+                }
+                ModsCommand::MergeAssets {
+                    name,
+                    mods,
+                    profile,
+                    enable,
+                    dry_run,
+                } => {
+                    if *enable && profile.is_none() {
+                        return Err(CoreError::Invalid(
+                            "--enable requires --profile".to_owned(),
+                        )
+                        .into());
+                    }
+                    let report = assets::merge_mod_assets(
+                        &store,
+                        name,
+                        mods,
+                        if *enable { profile.as_deref() } else { None },
+                        *dry_run,
+                    )
+                    .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    let mut human = if report.dry_run {
+                        format!(
+                            "dry-run merge '{}': {} output file(s) ({} loose copied, {} BA2 archive(s)/{} entry(ies) extracted, {} overridden, {} plugin(s) skipped) from {} source(s)",
+                            report.name,
+                            report.output_files,
+                            report.copied_loose_files,
+                            report.extracted_ba2_archives,
+                            report.extracted_ba2_files,
+                            report.overridden_files,
+                            report.skipped_plugin_files,
+                            report.sources.len()
+                        )
+                    } else {
+                        format!(
+                            "created merged mod {} '{}' in PATCHES: {} output file(s) ({} loose copied, {} BA2 archive(s)/{} entry(ies) extracted, {} overridden, {} plugin(s) skipped){}",
+                            report.mod_id.as_deref().unwrap_or("?"),
+                            report.mod_name.as_deref().unwrap_or(&report.name),
+                            report.output_files,
+                            report.copied_loose_files,
+                            report.extracted_ba2_archives,
+                            report.extracted_ba2_files,
+                            report.overridden_files,
+                            report.skipped_plugin_files,
+                            if let Some(profile) = &report.enabled_in {
+                                format!(", enabled last in '{profile}'")
+                            } else {
+                                String::new()
+                            }
+                        )
+                    };
+                    if report.skipped_game_root_files > 0 {
+                        human.push_str(&format!(
+                            "\nskipped {} game-root file(s) (asset merge covers Data assets)",
+                            report.skipped_game_root_files
+                        ));
+                    }
+                    for warning in &report.warnings {
+                        human.push_str(&format!("\nwarning: {warning}"));
+                    }
+                    let mut out = json_output(&report)?;
+                    out.human = human;
                     Ok(out)
                 }
                 ModsCommand::Configure {

@@ -709,6 +709,8 @@ modsmith --json plugins sync --profile fallout4 --loot \
 
 ## 7t. Records & Conflicts workspace (xEdit-style browser + safe overrides)
 
+**Merge mod assets (CLI):** `modsmith --json mods merge-assets --name "Merged Assets" [--profile <profile>] [--enable] [--dry-run] --mod <id-or-title> --mod <id-or-title>...` combines non-plugin assets from selected store mods into a new store mod in `PATCHES` (optionally enabled last in `--profile`). Resolve plugins/records with the Records tools separately. Source order follows the `--mod` arguments (later mods override earlier paths case-insensitively); plugin files (`.esp`/`.esm`/`.esl`) are skipped. Loose scripts (`.pex`/`.psc`), facegen/mesh/texture files are copied; Fallout 4 `.ba2` archives with an embedded filename table are extracted entry-by-entry to loose `Data/` files so the merged mod no longer depends on the source plugin to load its archives. BA2 archives without a filename table are copied unchanged with a warning (they may still require the source plugin to load); game-root files are skipped with a warning. Source mods are never modified.
+
 Phase 2 adds safe single-record override creation with field editing while keeping the source plugins untouched.
 
 **Inspector**
