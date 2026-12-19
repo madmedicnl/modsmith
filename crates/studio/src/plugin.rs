@@ -1533,6 +1533,42 @@ pub fn write_empty_plugin(
 /// remapping inside subrecord payloads. Source-plugin-owned records require
 /// that plugin to occupy the raw FormID's master slot or be appended at the
 /// next slot.
+// CTDA condition function index -> param1/param2 encoding (bit 0-1 param1,
+// bit 2-3 param2): 0 = not a FormID, 1 = always FormID, 2 = reference-like
+// (FormID unless the aliases/packdata flags in the CTDA type byte are set).
+// Derived from the Fallout 4 condition function definitions (0..810 indices).
+const CTDA_PARAM_KINDS: &[(u16, u8)] = &[
+    (1, 2), (27, 2), (32, 2), (42, 2), (43, 2), (44, 2), (45, 2), (47, 1),
+    (56, 1), (58, 1), (59, 1), (60, 9), (66, 2), (67, 1), (68, 1), (69, 1),
+    (71, 1), (72, 1), (73, 1), (74, 1), (79, 2), (84, 1), (99, 2), (117, 1),
+    (122, 2), (131, 1), (132, 2), (136, 2), (142, 1), (149, 1), (152, 1), (161, 2),
+    (162, 2), (163, 1), (172, 2), (180, 6), (181, 4), (182, 1), (193, 1), (195, 1),
+    (197, 1), (199, 1), (214, 1), (223, 1), (228, 1), (230, 9), (246, 1), (248, 1),
+    (250, 1), (258, 6), (259, 2), (261, 2), (262, 1), (264, 1), (278, 1), (280, 5),
+    (310, 1), (359, 1), (362, 1), (366, 1), (370, 2), (372, 1), (373, 1), (375, 1),
+    (376, 1), (378, 2), (398, 1), (403, 2), (408, 2), (409, 1), (410, 5), (414, 2),
+    (426, 1), (438, 2), (439, 1), (444, 1), (448, 1), (449, 2), (450, 1), (459, 1),
+    (463, 2), (465, 1), (477, 2), (493, 1), (497, 1), (501, 1), (507, 1), (510, 1),
+    (512, 2), (513, 2), (515, 2), (516, 2), (517, 2), (518, 2), (522, 2), (523, 2),
+    (524, 2), (525, 2), (533, 1), (534, 1), (535, 1), (543, 1), (550, 1), (552, 1),
+    (560, 1), (561, 1), (562, 1), (563, 1), (565, 1), (576, 4), (577, 10), (584, 2),
+    (591, 5), (592, 5), (595, 1), (596, 4), (600, 4), (601, 4), (603, 6), (604, 4),
+    (605, 4), (606, 5), (608, 4), (610, 4), (617, 1), (624, 2), (625, 1), (629, 1),
+    (637, 1), (639, 2), (650, 6), (651, 1), (652, 2), (664, 1), (678, 2), (682, 1),
+    (691, 1), (693, 1), (697, 1), (699, 1), (705, 2), (707, 1), (713, 1), (719, 2),
+    (720, 2), (722, 1), (736, 1), (741, 1), (742, 1), (749, 1), (753, 2), (754, 2),
+    (766, 1), (772, 2), (773, 2), (783, 1), (802, 2), (804, 2), (806, 2), (807, 2),
+    (808, 2), (809, 2), (810, 2),
+];
+
+fn ctda_param_kinds(function: u16) -> u8 {
+    CTDA_PARAM_KINDS
+        .iter()
+        .find(|(index, _)| *index == function)
+        .map(|(_, kinds)| *kinds)
+        .unwrap_or(0)
+}
+
 fn known_formid_offsets(record_signature: &str, field_signature: &str, data: &[u8]) -> Vec<usize> {
     let len = data.len();
     let single_if = |condition: bool| {
@@ -1542,6 +1578,29 @@ fn known_formid_offsets(record_signature: &str, field_signature: &str, data: &[u
             Vec::new()
         }
     };
+    if field_signature == "CTDA" && len >= 32 {
+        let type_flags = data[0];
+        let function = u16::from_le_bytes([data[8], data[9]]);
+        let kinds = ctda_param_kinds(function);
+        let flags_use_formid = type_flags & 0x02 == 0 && type_flags & 0x08 == 0;
+        let mut offsets = Vec::new();
+        if type_flags & 0x04 != 0 {
+            offsets.push(4);
+        }
+        let param1 = kinds & 0x03;
+        if param1 == 1 || (param1 == 2 && flags_use_formid) {
+            offsets.push(12);
+        }
+        let param2 = (kinds >> 2) & 0x03;
+        if param2 == 1 || (param2 == 2 && flags_use_formid) {
+            offsets.push(16);
+        }
+        let run_on = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
+        if run_on == 2 {
+            offsets.push(24);
+        }
+        return offsets;
+    }
     match field_signature {
         "KWDA" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
         "EFID" | "FIMD" => single_if(true),
@@ -2966,6 +3025,17 @@ mod tests {
         xcri[0..4].copy_from_slice(&1u32.to_le_bytes());
         xcri[4..8].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(known_formid_offsets("CELL", "XCRI", &xcri), vec![12, 20]);
+
+        let mut ctda = vec![0u8; 32];
+        ctda[0] = 0x04; // comparison value is a Global FormID
+        ctda[8..10].copy_from_slice(&1u16.to_le_bytes()); // GetDistance -> ref-like param1
+        ctda[20..24].copy_from_slice(&2u32.to_le_bytes()); // Run On: Reference
+        assert_eq!(known_formid_offsets("COBJ", "CTDA", &ctda), vec![4, 12, 24]);
+        ctda[0] = 0x06; // aliases flag disables ref-like param1 FormID
+        assert_eq!(known_formid_offsets("COBJ", "CTDA", &ctda), vec![4, 24]);
+        ctda[0] = 0;
+        ctda[8..10].copy_from_slice(&60u16.to_le_bytes()); // param1 FormID + param2 ref-like
+        assert_eq!(known_formid_offsets("COBJ", "CTDA", &ctda), vec![12, 16, 24]);
     }
 
     #[test]
