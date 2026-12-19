@@ -4320,6 +4320,7 @@ struct App {
     records_browse: Option<PluginBrowseState>,
     records_browse_filtered: Vec<usize>,
     records_base: Option<RecordsBaseTarget>,
+    records_batch_confirm: Option<(usize, usize)>,
     override_dialog: Option<OverrideDialog>,
 }
 
@@ -4809,6 +4810,7 @@ impl App {
             "    A adds a new subrecord (SIG:HEXBYTES, SIG:hex:BYTES or SIG:text:TEXT); Delete removes a source field; Ctrl+Z/Y undo/redo;".to_owned(),
             "    Ctrl+S saves the override from EDIT* into a new .esp/.esl mod in PATCHES or appends to the active Ctrl+N base".to_owned(),
             "    (base target persists across restarts; T toggles base/new mod; source plugins are never modified).".to_owned(),
+            "    P twice batch-appends the selected provider's plugin records for all filtered conflicts into the active base;".to_owned(),
             "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
             "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename; C also works in B browse mode).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
@@ -7344,6 +7346,7 @@ impl App {
         self.records_detail_scroll = 0;
         self.records_browse = None;
         self.records_browse_filtered.clear();
+        self.records_batch_confirm = None;
         if let Ok(mut progress) = self.records_progress.lock() {
             *progress = "Indexing plugins...".to_owned();
         }
@@ -7421,6 +7424,7 @@ impl App {
     }
 
     fn refresh_records_filter(&mut self) {
+        self.records_batch_confirm = None;
         if self.records_browse.is_some() {
             let needle = self.records_search.trim().to_ascii_lowercase();
             let mut filtered = Vec::new();
@@ -7503,6 +7507,7 @@ impl App {
     }
 
     fn select_records_provider(&mut self, row: usize) {
+        self.records_batch_confirm = None;
         if self.records_browse.is_some() {
             return;
         }
@@ -7640,6 +7645,7 @@ impl App {
     }
 
     fn select_records_row(&mut self, row: usize, height: f32) {
+        self.records_batch_confirm = None;
         let len = self.records_list_len();
         if row >= len {
             return;
@@ -7659,6 +7665,7 @@ impl App {
     }
 
     fn start_plugin_browse(&mut self, order: usize) {
+        self.records_batch_confirm = None;
         let Some(plugin) = self
             .records_index
             .as_ref()
@@ -7886,6 +7893,14 @@ impl App {
             }
             return;
         }
+        let batch_key = matches!(
+            key,
+            Key::Character(text)
+                if text.eq_ignore_ascii_case("p") && !alt && !self.records_search_active
+        );
+        if !batch_key {
+            self.records_batch_confirm = None;
+        }
         match key {
             Key::Named(NamedKey::F5) => {
                 self.start_records_index();
@@ -7946,6 +7961,9 @@ impl App {
             }
             Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("c") => {
                 self.clean_selected_plugin_itm();
+            }
+            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("p") => {
+                self.handle_batch_append_key();
             }
             Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("o") => {
                 self.open_override_dialog();
@@ -8416,6 +8434,32 @@ impl App {
                     );
                     detail_y += 18.0;
                 }
+                if let Some(base) = &self.records_base {
+                    let batch_count = self
+                        .records_filtered
+                        .iter()
+                        .filter(|&&conflict_index| {
+                            index
+                                .conflicts
+                                .get(conflict_index)
+                                .is_some_and(|entry| {
+                                    entry.providers.iter().any(|candidate| {
+                                        candidate.plugin_order == provider.plugin_order
+                                    })
+                                })
+                        })
+                        .count();
+                    let hint = ui.fit_text(
+                        &format!(
+                            "Press P twice: batch append '{}' for {} filtered conflict(s) into base '{}'",
+                            provider.plugin_name, batch_count, base.plugin_name
+                        ),
+                        detail_w,
+                        0.86,
+                    );
+                    ui.text(&hint, detail_x, detail_y, 0.86, [0.80, 0.84, 1.0], screen);
+                    detail_y += 18.0;
+                }
             }
             let start_field = self.records_detail_scroll.min(detail.fields.len());
             let max_lines = ((height - detail_y - 20.0) / 18.0).floor().max(0.0) as usize;
@@ -8598,6 +8642,241 @@ impl App {
         }
     }
 
+    fn handle_batch_append_key(&mut self) {
+        if self.records_browse.is_some() {
+            self.records_batch_confirm = None;
+            self.records_status =
+                "batch append (P) works in the conflict view; press B or Esc to leave the record browser"
+                    .to_owned();
+            return;
+        }
+        let Some(base) = self.records_base.clone() else {
+            self.records_status =
+                "no active base plugin; press Ctrl+N to create an empty base first".to_owned();
+            return;
+        };
+        let Some(index) = &self.records_index else {
+            self.records_status = "no Records index loaded".to_owned();
+            return;
+        };
+        let Some(&conflict_index) = self.records_filtered.get(self.records_selected) else {
+            self.records_status = "select a conflict first".to_owned();
+            return;
+        };
+        let Some(conflict) = index.conflicts.get(conflict_index) else {
+            return;
+        };
+        if conflict.providers.is_empty() {
+            return;
+        }
+        let provider_index = self
+            .records_provider_selected
+            .min(conflict.providers.len() - 1);
+        let Some(provider) = conflict.providers.get(provider_index) else {
+            return;
+        };
+        let source_order = provider.plugin_order;
+        let source_name = provider.plugin_name.clone();
+        let count = self
+            .records_filtered
+            .iter()
+            .filter(|&&index_value| {
+                index
+                    .conflicts
+                    .get(index_value)
+                    .is_some_and(|entry| {
+                        entry
+                            .providers
+                            .iter()
+                            .any(|candidate| candidate.plugin_order == source_order)
+                    })
+            })
+            .count();
+        if count == 0 {
+            self.records_batch_confirm = None;
+            self.records_status = format!(
+                "no filtered conflicts provide a record from '{source_name}'"
+            );
+            return;
+        }
+        if self.records_batch_confirm != Some((source_order, count)) {
+            self.records_batch_confirm = Some((source_order, count));
+            self.records_status = format!(
+                "press P again to append/replace '{}' records from {} filtered conflict(s) into base '{}' (ITM providers skipped; base masters must be compatible)",
+                source_name, count, base.plugin_name
+            );
+            return;
+        }
+        self.records_batch_confirm = None;
+        self.batch_append_filtered_conflicts(source_order);
+    }
+
+    fn batch_append_filtered_conflicts(&mut self, source_plugin_order: usize) {
+        let Some(index) = &self.records_index else {
+            self.records_status = "no Records index loaded".to_owned();
+            return;
+        };
+        let Some(base) = self.records_base.clone() else {
+            self.records_status =
+                "no active base plugin; press Ctrl+N to create an empty base first".to_owned();
+            return;
+        };
+        let Some(plugin) = index
+            .plugins
+            .iter()
+            .find(|plugin| plugin.order == source_plugin_order)
+            .cloned()
+        else {
+            self.records_status = "batch source plugin not found in index".to_owned();
+            return;
+        };
+        if plugin.base_game {
+            self.records_status =
+                "select a mod provider as the batch source (official base plugins are refused)"
+                    .to_owned();
+            return;
+        }
+        let candidates: Vec<(u64, bool)> = self
+            .records_filtered
+            .iter()
+            .filter_map(|&conflict_index| {
+                let conflict = index.conflicts.get(conflict_index)?;
+                conflict
+                    .providers
+                    .iter()
+                    .find(|provider| provider.plugin_order == source_plugin_order)
+                    .map(|provider| (provider.offset, provider.itm))
+            })
+            .collect();
+        if candidates.is_empty() {
+            self.records_status = format!(
+                "no filtered conflicts provide a record from '{}'",
+                plugin.name
+            );
+            return;
+        }
+        let source_path = std::path::PathBuf::from(&plugin.path);
+        let source_name = plugin.name.clone();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "modsmith-gui-batch-override-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let result = (|| -> Result<String, String> {
+            std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let base_path = store.mod_content_path(&base.mod_id, &base.plugin_name);
+            if !base_path.is_file() {
+                return Err(format!(
+                    "base plugin file '{}' not found in mod {} '{}'",
+                    base.plugin_name, base.mod_id, base.mod_name
+                ));
+            }
+            let working = temp_dir.join(&base.plugin_name);
+            std::fs::copy(&base_path, &working).map_err(|error| error.to_string())?;
+            let mut appended = 0usize;
+            let mut replaced = 0usize;
+            let mut skipped_itm = 0usize;
+            let mut errors = 0usize;
+            let mut first_error: Option<String> = None;
+            let mut total_records = 0usize;
+            for (offset, is_itm) in candidates {
+                if is_itm {
+                    skipped_itm += 1;
+                    continue;
+                }
+                let raw = match records::read_raw_record(Path::new(&source_path), offset) {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        errors += 1;
+                        first_error.get_or_insert_with(|| format!("offset {offset}: {error}"));
+                        continue;
+                    }
+                };
+                let flags = raw.flags;
+                let fields: Vec<plugin::OverrideField> = raw
+                    .fields
+                    .into_iter()
+                    .map(|field| plugin::OverrideField {
+                        signature: field.signature,
+                        data: field.data,
+                    })
+                    .collect();
+                match plugin::append_record_override_plugin(
+                    &working,
+                    &source_path,
+                    offset,
+                    flags,
+                    &fields,
+                    Some("ModSmith"),
+                ) {
+                    Ok(report) => {
+                        if report.replaced {
+                            replaced += 1;
+                        } else {
+                            appended += 1;
+                        }
+                        total_records = report.total_records;
+                    }
+                    Err(error) => {
+                        errors += 1;
+                        first_error.get_or_insert_with(|| error.to_string());
+                    }
+                }
+            }
+            if appended + replaced == 0 {
+                return Err(format!(
+                    "nothing appended ({} ITM skipped, {} error(s){})",
+                    skipped_itm,
+                    errors,
+                    first_error
+                        .map(|error| format!("; first: {error}"))
+                        .unwrap_or_default()
+                ));
+            }
+            let bytes = std::fs::read(&working).map_err(|error| error.to_string())?;
+            let record = store
+                .write_mod_file(&base.mod_id, &base.plugin_name, &bytes)
+                .map_err(|error| error.to_string())?;
+            let error_note = if errors == 0 {
+                String::new()
+            } else {
+                format!(
+                    ", {} error(s){}",
+                    errors,
+                    first_error
+                        .map(|error| format!(" (first: {error})"))
+                        .unwrap_or_default()
+                )
+            };
+            Ok(format!(
+                "batch updated base mod {} '{}': appended {}, replaced {}, skipped {} ITM{} from '{}' ({} record(s) total); run Deploy + Sync Plugins, then F5",
+                record.id,
+                record.name,
+                appended,
+                replaced,
+                skipped_itm,
+                error_note,
+                source_name,
+                total_records
+            ))
+        })();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        match result {
+            Ok(message) => {
+                self.refresh_mods();
+                self.records_status = message.clone();
+                self.mods_status = message;
+            }
+            Err(error) => {
+                self.records_status = format!("batch append failed: {error}");
+            }
+        }
+    }
+
     fn create_empty_base_plugin(&mut self, raw_name: &str) {
         let plugin_name = raw_name.trim();
         if !valid_plugin_filename(plugin_name) {
@@ -8735,6 +9014,7 @@ impl App {
     }
 
     fn open_override_dialog(&mut self) {
+        self.records_batch_confirm = None;
         if self.records_browse.is_some() {
             self.open_override_dialog_for_browse();
             return;
@@ -23041,6 +23321,7 @@ fn main() {
         records_browse: None,
         records_browse_filtered: Vec::new(),
         records_base: load_records_base_target(),
+        records_batch_confirm: None,
         override_dialog: None,
     };
     if app.workspace == Workspace::Mods {
