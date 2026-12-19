@@ -707,17 +707,26 @@ modsmith --json plugins sync --profile fallout4 --loot \
 - If LOOT sorting is enabled but no masterlist is found, sync keeps the normal order and reports a warning (`LOOT sorting skipped...`).
 - The report (`report.loot`) contains `applied`, `masterlist`, `userlist`, `groups`, `metadata_entries`, `constraints_applied`, `plugins_moved`, and `warnings`.
 
-## 7t. Records & Conflicts workspace (read-only xEdit-style browser)
+## 7t. Records & Conflicts workspace (xEdit-style browser + safe overrides)
 
-The **Records** tab in the GUI (Fallout 4 profiles; `--start-workspace records`) loads the active plugins in effective load order and indexes every record header (EDID/FULL identifiers, compressed records via zlib). It never writes plugins or changes load order.
+Phase 2 adds safe single-record override creation with field editing while keeping the source plugins untouched.
 
+**Inspector**
 - **Left sidebar:** active plugins in effective load order (`#order name [base/esl/mod] record-count`). Click a plugin to filter conflicts to records it provides; click again to clear the filter; wheel scrolls.
 - **Conflict list:** every record provided by at least two active plugins, including base-master overrides. Rows show signature, canonical master-independent FormID key (`owner:XXXXXX`), EDID/FULL if available, provider count and winning plugin. Override resolution normalizes FormIDs across master lists, light plugins and ESLs.
 - **Detail pane:** provider chain in load order (last = winner) and the winning record's subrecords (signature, size, text preview or hex). Empty/deleted override records are labelled. Wheel scrolls the subrecord list.
-- **Controls:** `Ctrl+F` or `/` focuses search (FormID, EDID, FULL, signature or plugin name; substring, case-insensitive); `Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End` select; mouse wheel scrolls plugins/list/detail; `F5` or **REFRESH** rebuilds the index in the background (progress shown in the status line); `Esc` clears search, then plugin filter, then returns to Mods.
-- **Read-only:** Phase 1 is an inspector only; no record editing or plugin writing is performed.
+- **Controls:** `Ctrl+F` or `/` focuses search (FormID, EDID, FULL, signature or plugin name; substring, case-insensitive); `Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End` select; mouse wheel scrolls plugins/list/detail; `F5` or **REFRESH** rebuilds the index in the background (progress shown in the status line); `Esc` clears search, then plugin filter, then returns to Mods. All Records/detail/dialog text stays at a readable size (>= 12 px; the workspace uses a larger base scale for dense data).
 
-CLI equivalent for automation/tests:
+**Create Override (Phase 2)**
+- Click **CREATE OVERRIDE (O)** in the detail header or press `O` with a conflict selected. The dialog shows:
+  - `Plugin file (.esp / .esl)` — target filename (`.esl` sets light/ESL flags; `.esp` writes a regular plugin);
+  - `Record flags` — editable `0x` hex value (the compressed bit is always cleared on write);
+  - subrecords of the winning provider (signature, size, preview; `*` marks edited fields).
+- `Up`/`Down` selects a row; `Enter` or `Space` enters edit mode: text/zstring fields are edited as text; binary fields accept hexadecimal bytes and must keep their exact byte length. `Enter` applies, `Esc` cancels the edit.
+- `Ctrl+S` or **CREATE OVERRIDE** writes a single-record plugin using the source master list (plus the source plugin as an extra master when the record belongs to that plugin), preserving raw FormIDs, record form version and field order. Compressed source records are decompressed and written uncompressed. The plugin is packed into a new store mod `Override <plugin>`, category `PATCHES`, enabled last in the selected profile. Run **Deploy** and **Sync Plugins**, then `F5` to re-index the deployed records.
+- **Limits:** copying records owned by light (ESL) plugins and `XXXX` overflow subrecords is rejected for now; new records/FormID remapping and deleting fields are not yet implemented. Source plugins are never modified.
+
+CLI equivalent for the read-only conflict index:
 
 ```sh
 modsmith --json plugins conflicts --profile fallout4 --limit 20 [--filter <text>] [--loot] \

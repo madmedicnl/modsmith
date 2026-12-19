@@ -76,6 +76,30 @@ pub struct RecordDetail {
     pub fields: Vec<RecordFieldDetail>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawSubrecord {
+    pub signature: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawRecord {
+    pub signature: String,
+    pub raw_form_id: u32,
+    pub flags: u32,
+    pub form_version: u16,
+    pub compressed: bool,
+    pub fields: Vec<RawSubrecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawPluginHeader {
+    pub flags: u32,
+    pub masters: Vec<String>,
+    pub is_master: bool,
+    pub is_light: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RecordsIndex {
     pub profile: String,
@@ -610,19 +634,36 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
     Ok(index)
 }
 
-/// Read raw subrecord details of one record at `offset` for the detail pane.
-pub fn read_record_detail(plugin_path: &Path, offset: u64) -> Result<RecordDetail> {
+/// Read header flags and masters from a plugin file without scanning records.
+pub fn read_plugin_header(plugin_path: &Path) -> Result<RawPluginHeader> {
+    let bytes = std::fs::read(plugin_path)?;
+    let header = parse_header(&bytes)?;
+    Ok(RawPluginHeader {
+        flags: header.flags,
+        masters: header.masters,
+        is_master: header.flags & 0x1 != 0,
+        is_light: header.flags & 0x200 != 0,
+    })
+}
+
+/// Read one record at `offset` with decompressed raw subrecords (for editing).
+pub fn read_raw_record(plugin_path: &Path, offset: u64) -> Result<RawRecord> {
     let mut file = std::fs::File::open(plugin_path)?;
     file.seek(SeekFrom::Start(offset))?;
     let mut header = [0u8; 24];
     file.read_exact(&mut header)?;
     if &header[0..4] == b"GRUP" {
-        return Err(Error::Invalid("offset points to a GRUP, not a record".to_owned()));
+        return Err(Error::Invalid(
+            "offset points to a GRUP, not a record".to_owned(),
+        ));
     }
     let signature = String::from_utf8_lossy(&header[0..4]).into_owned();
-    let data_size = u32_at(&header, 4).ok_or_else(|| Error::Invalid("bad record size".to_owned()))? as usize;
+    let data_size =
+        u32_at(&header, 4).ok_or_else(|| Error::Invalid("bad record size".to_owned()))? as usize;
     let flags = u32_at(&header, 8).ok_or_else(|| Error::Invalid("bad record flags".to_owned()))?;
-    let raw_form_id = u32_at(&header, 12).ok_or_else(|| Error::Invalid("bad record FormID".to_owned()))?;
+    let raw_form_id =
+        u32_at(&header, 12).ok_or_else(|| Error::Invalid("bad record FormID".to_owned()))?;
+    let form_version = u16::from_le_bytes([header[20], header[21]]);
     let compressed = flags & RECORD_FLAG_COMPRESSED != 0;
     let mut stored = vec![0u8; data_size];
     file.read_exact(&mut stored)?;
@@ -630,40 +671,68 @@ pub fn read_record_detail(plugin_path: &Path, offset: u64) -> Result<RecordDetai
     let view = record_data_view(&stored, compressed, &mut owned)
         .ok_or_else(|| Error::Invalid("could not decompress record data".to_owned()))?;
     let mut fields = Vec::new();
-    parse_subrecords(view, |sig, payload| {
-        let text_bytes = payload
-            .iter()
-            .take_while(|byte| **byte != 0)
-            .copied()
-            .collect::<Vec<_>>();
-        let preview = if !text_bytes.is_empty()
-            && text_bytes.len() <= 160
-            && text_bytes
-                .iter()
-                .all(|byte| *byte >= 0x20 && *byte < 0x7F || *byte >= 0xA0)
-            && text_bytes.iter().filter(|byte| **byte == 0).count() == 0
-            && payload.last().copied() == Some(0)
-        {
-            decode_bethesda_string(&text_bytes)
-        } else {
-            payload
-                .iter()
-                .take(24)
-                .map(|byte| format!("{byte:02X}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        fields.push(RecordFieldDetail {
+    let parsed = parse_subrecords(view, |sig, payload| {
+        fields.push(RawSubrecord {
             signature: String::from_utf8_lossy(sig).into_owned(),
-            size: payload.len(),
-            preview,
+            data: payload.to_vec(),
         });
     });
-    Ok(RecordDetail {
+    if !parsed {
+        return Err(Error::Invalid(format!(
+            "record '{signature}' at offset {offset} has truncated subrecords"
+        )));
+    }
+    Ok(RawRecord {
         signature,
         raw_form_id,
         flags,
+        form_version,
         compressed,
+        fields,
+    })
+}
+
+/// Read raw subrecord details of one record at `offset` for the detail pane.
+pub fn read_record_detail(plugin_path: &Path, offset: u64) -> Result<RecordDetail> {
+    let raw = read_raw_record(plugin_path, offset)?;
+    let fields = raw
+        .fields
+        .iter()
+        .map(|field| {
+            let payload = field.data.as_slice();
+            let text_bytes = payload
+                .iter()
+                .take_while(|byte| **byte != 0)
+                .copied()
+                .collect::<Vec<_>>();
+            let preview = if !text_bytes.is_empty()
+                && text_bytes.len() <= 160
+                && text_bytes
+                    .iter()
+                    .all(|byte| (*byte >= 0x20 && *byte < 0x7F) || *byte >= 0xA0)
+                && payload.last().copied() == Some(0)
+            {
+                decode_bethesda_string(&text_bytes)
+            } else {
+                payload
+                    .iter()
+                    .take(24)
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            RecordFieldDetail {
+                signature: field.signature.clone(),
+                size: field.data.len(),
+                preview,
+            }
+        })
+        .collect();
+    Ok(RecordDetail {
+        signature: raw.signature,
+        raw_form_id: raw.raw_form_id,
+        flags: raw.flags,
+        compressed: raw.compressed,
         fields,
     })
 }

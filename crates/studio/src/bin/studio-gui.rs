@@ -58,11 +58,89 @@ const WORKSPACE_TITLE_X: f32 = 394.0;
 const RECORDS_PLUGIN_W: f32 = 276.0;
 const RECORDS_SEARCH_Y: f32 = 32.0;
 const RECORDS_SEARCH_H: f32 = 24.0;
-const RECORDS_PLUGIN_TOP: f32 = 62.0;
+const RECORDS_PLUGIN_TOP: f32 = 76.0;
 const RECORDS_PLUGIN_ROW_H: f32 = 18.0;
 const RECORDS_LIST_HEADER_Y: f32 = 84.0;
 const RECORDS_LIST_TOP: f32 = 106.0;
 const RECORDS_ROW_H: f32 = 20.0;
+
+fn override_dialog_layout(width: f32, height: f32) -> (f32, f32, f32, f32) {
+    let w = (width - 70.0)
+        .clamp(520.0, 920.0)
+        .min((width - 12.0).max(320.0));
+    let h = (height - 50.0)
+        .clamp(360.0, 620.0)
+        .min((height - 12.0).max(280.0));
+    ((width - w) * 0.5, (height - h) * 0.5, w, h)
+}
+
+fn override_save_rect(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    (x + w - 154.0, y + h - 76.0, 138.0, 26.0)
+}
+
+fn override_field_is_text(data: &[u8]) -> bool {
+    !data.is_empty()
+        && data.last() == Some(&0)
+        && data[..data.len() - 1]
+            .iter()
+            .all(|byte| (*byte >= 0x20 && *byte < 0x7F) || *byte >= 0xA0)
+}
+
+fn override_field_text(data: &[u8]) -> String {
+    let end = data.iter().position(|byte| *byte == 0).unwrap_or(data.len());
+    String::from_utf8_lossy(&data[..end]).into_owned()
+}
+
+fn override_field_hex(data: &[u8]) -> String {
+    data.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
+fn override_row_count(dialog: &OverrideDialog) -> usize {
+    2 + dialog.fields.len()
+}
+
+fn override_visible_rows(height: f32) -> usize {
+    let (_, _, _, h) = override_dialog_layout(800.0, height);
+    ((h - 80.0 - 112.0) / 20.0).floor().max(3.0) as usize
+}
+
+fn override_row_label(dialog: &OverrideDialog, row: usize) -> (String, String, bool) {
+    match row {
+        0 => (
+            "Plugin file (.esp / .esl)".to_owned(),
+            dialog.plugin_name.clone(),
+            false,
+        ),
+        1 => (
+            "Record flags".to_owned(),
+            dialog.flags_hex.clone(),
+            false,
+        ),
+        _ => {
+            let Some(field) = dialog.fields.get(row - 2) else {
+                return (String::new(), String::new(), true);
+            };
+            let preview = if field.text_mode {
+                format!("text: {}", override_field_text(&field.data))
+            } else {
+                let hex = override_field_hex(&field.data);
+                let shown: String = hex.chars().take(48).collect();
+                format!("hex: {}{}", shown, if hex.len() > 48 { "..." } else { "" })
+            };
+            (
+                format!(
+                    "{:03} {} [{} byte(s)]{}",
+                    row - 2,
+                    field.signature,
+                    field.data.len(),
+                    if field.data != field.original { " *" } else { "" }
+                ),
+                preview,
+                field.text_mode,
+            )
+        }
+    }
+}
 
 fn records_search_rect(width: f32) -> (f32, f32, f32, f32) {
     let x = RECORDS_PLUGIN_W + 12.0;
@@ -689,6 +767,33 @@ struct BatchDialog {
     conflict: usize,
     message: String,
     busy: bool,
+}
+
+#[derive(Clone)]
+struct OverrideFieldState {
+    signature: String,
+    original: Vec<u8>,
+    data: Vec<u8>,
+    text_mode: bool,
+}
+
+#[derive(Clone)]
+struct OverrideDialog {
+    source_plugin_order: usize,
+    source_plugin_name: String,
+    source_plugin_path: String,
+    source_offset: u64,
+    record_key: String,
+    signature: String,
+    raw_form_id: u32,
+    form_version: u16,
+    flags_hex: String,
+    plugin_name: String,
+    fields: Vec<OverrideFieldState>,
+    selected: usize,
+    scroll: usize,
+    edit_buffer: Option<String>,
+    message: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3567,6 +3672,7 @@ struct App {
     records_plugin_filter: Option<usize>,
     records_detail: Option<(String, records::RecordDetail)>,
     records_detail_scroll: usize,
+    override_dialog: Option<OverrideDialog>,
 }
 
 impl App {
@@ -4047,7 +4153,8 @@ impl App {
             "    Settings row 'Plugins: sort with LOOT masterlist' toggles LOOT sorting during Sync Plugins (on by default).".to_owned(),
             "  Records tab (Fallout 4): read-only plugin load order + record conflict browser; F5 refreshes, wheel/click scrolls,".to_owned(),
             "    click a plugin to filter, Ctrl+F or / searches FormID/EDID/FULL/signature/plugin, Up/Down/PageUp/PageDown selects;".to_owned(),
-            "    detail pane shows provider chain (last = winner) and winner subrecords; no plugin files are written.".to_owned(),
+            "    detail pane shows provider chain (last = winner) and winner subrecords; O or CREATE OVERRIDE copies the winner".to_owned(),
+            "    into a new .esp/.esl mod in category PATCHES with safe field/flags edits (source plugins stay untouched).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
             "    right-click > Open Nexus page opens the mod page in the browser for instructions (no API key needed).".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
@@ -6807,6 +6914,23 @@ impl App {
         }
         let list_x = RECORDS_PLUGIN_W + 12.0;
         let list_w = records_list_width(width);
+        let detail_x = list_x + list_w + 10.0;
+        let detail_w = (width - detail_x - 12.0).max(160.0);
+        let override_button = (
+            detail_x + (detail_w - 152.0).max(0.0),
+            RECORDS_LIST_HEADER_Y - 2.0,
+            152.0,
+            20.0,
+        );
+        if x >= override_button.0
+            && x <= override_button.0 + override_button.2
+            && y >= override_button.1
+            && y <= override_button.1 + override_button.3
+            && !self.records_filtered.is_empty()
+        {
+            self.open_override_dialog();
+            return;
+        }
         if x >= list_x && x <= list_x + list_w && y >= RECORDS_LIST_TOP {
             let row = ((y - RECORDS_LIST_TOP) / RECORDS_ROW_H).floor() as usize;
             let position = self.records_scroll + row;
@@ -6945,6 +7069,9 @@ impl App {
                 self.records_search.push_str(text);
                 self.refresh_records_filter();
             }
+            Key::Character(text) if !self.records_search_active && !alt && text.eq_ignore_ascii_case("o") => {
+                self.open_override_dialog();
+            }
             Key::Character(text) if text == "/" && !alt => {
                 self.records_search_active = true;
             }
@@ -6963,6 +7090,9 @@ impl App {
         let width = state.width;
         let height = state.height;
         ui.text("Records & Conflicts", WORKSPACE_TITLE_X, 6.0, 1.15, [0.90, 0.94, 0.98], screen);
+        // Readability floor: never render Records workspace text below 12 px
+        // (BodySlide/plugin data is dense; scales below ~0.82 at 1.0 become <10 px).
+        ui.font_scale = 1.22;
         let progress_state = self
             .records_progress
             .lock()
@@ -7069,8 +7199,11 @@ impl App {
         let list_w = records_list_width(width);
         let detail_x = list_x + list_w + 10.0;
         let detail_w = (width - detail_x - 12.0).max(160.0);
-        ui.text(&format!("CONFLICTS ({})", self.records_filtered.len()), list_x, RECORDS_LIST_HEADER_Y, 1.0, [0.80, 0.88, 0.95], screen);
-        ui.text("order: base -> mod -> winner (last)", list_x + 110.0, RECORDS_LIST_HEADER_Y + 2.0, 0.78, [0.52, 0.62, 0.70], screen);
+        let list_header = ui.fit_text(&format!("CONFLICTS ({})", self.records_filtered.len()), list_w * 0.48, 1.0);
+        ui.text(&list_header, list_x, RECORDS_LIST_HEADER_Y, 1.0, [0.80, 0.88, 0.95], screen);
+        let legend = ui.fit_text("base -> mod -> last wins", list_w * 0.50, 1.0);
+        let legend_w = ui.text_width(&legend, 1.0);
+        ui.text(&legend, list_x + list_w - legend_w, RECORDS_LIST_HEADER_Y, 1.0, [0.56, 0.66, 0.74], screen);
         let visible = self.records_conflict_visible(height);
         let max_scroll = self.records_filtered.len().saturating_sub(visible);
         let start = self.records_scroll.min(max_scroll);
@@ -7112,9 +7245,18 @@ impl App {
             return;
         };
         let label_text = conflict.editor_id.as_deref().or(conflict.full_name.as_deref()).unwrap_or("(no name)");
-        let heading = format!("{}  {}  —  {}", conflict.signature, conflict.key, label_text);
-        let heading = ui.fit_text(&heading, detail_w, 1.08);
-        ui.text(&heading, detail_x, RECORDS_LIST_HEADER_Y, 1.05, [1.0, 0.94, 0.78], screen);
+        let heading = format!("{}  {}  -  {}", conflict.signature, conflict.key, label_text);
+        let heading = ui.fit_text(&heading, (detail_w - 160.0).max(80.0), 1.02);
+        ui.text(&heading, detail_x, RECORDS_LIST_HEADER_Y, 1.02, [1.0, 0.94, 0.78], screen);
+        let obx = detail_x + (detail_w - 152.0).max(0.0);
+        let oby = RECORDS_LIST_HEADER_Y - 2.0;
+        let ob_hover = self.cursor.x as f32 >= obx
+            && self.cursor.x as f32 <= obx + 152.0
+            && self.cursor.y as f32 >= oby
+            && self.cursor.y as f32 <= oby + 20.0;
+        ui.rect(obx, oby, 152.0, 20.0, if ob_hover { [0.18, 0.38, 0.52] } else { [0.14, 0.28, 0.40] }, screen);
+        ui.rect(obx, oby, 3.0, 20.0, [0.48, 0.76, 0.98], screen);
+        ui.text("CREATE OVERRIDE (O)", obx + 9.0, oby + 4.5, 0.82, [1.0, 0.96, 0.82], screen);
         let mut detail_y = RECORDS_LIST_TOP;
         let provider_lines: Vec<String> = conflict
             .providers
@@ -7190,6 +7332,535 @@ impl App {
                 ui.text(&range, detail_x, height - 20.0, 0.82, [0.58, 0.68, 0.76], screen);
             }
         }
+    }
+
+    fn open_override_dialog(&mut self) {
+        let Some(index) = &self.records_index else {
+            self.records_status = "no Records index loaded".to_owned();
+            return;
+        };
+        let Some(&conflict_index) = self.records_filtered.get(self.records_selected) else {
+            self.records_status = "select a conflict first".to_owned();
+            return;
+        };
+        let Some(conflict) = index.conflicts.get(conflict_index) else {
+            return;
+        };
+        let Some(provider) = conflict.providers.last() else {
+            return;
+        };
+        let Some(plugin) = index
+            .plugins
+            .iter()
+            .find(|plugin| plugin.order == provider.plugin_order)
+        else {
+            self.records_status = "source plugin not found in index".to_owned();
+            return;
+        };
+        let raw = match records::read_raw_record(Path::new(&plugin.path), provider.offset) {
+            Ok(raw) => raw,
+            Err(error) => {
+                self.records_status = format!("could not read source record: {error}");
+                return;
+            }
+        };
+        let owner = conflict.key.split(':').next().unwrap_or("Record");
+        let stem = owner.rsplit_once('.').map(|(name, _)| name).unwrap_or(owner);
+        let clean: String = stem
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mut plugin_name = format!("{}_Override.esp", clean.trim_matches('_'));
+        if plugin_name.len() > 80 {
+            plugin_name.truncate(71);
+            plugin_name.push_str("_Override.esp");
+        }
+        if plugin_name.starts_with('_') {
+            plugin_name = format!("Record{plugin_name}");
+        }
+        let fields = raw
+            .fields
+            .into_iter()
+            .map(|field| {
+                let text_mode = override_field_is_text(&field.data);
+                OverrideFieldState {
+                    signature: field.signature,
+                    original: field.data.clone(),
+                    data: field.data,
+                    text_mode,
+                }
+            })
+            .collect();
+        self.records_search_active = false;
+        self.override_dialog = Some(OverrideDialog {
+            source_plugin_order: plugin.order,
+            source_plugin_name: plugin.name.clone(),
+            source_plugin_path: plugin.path.clone(),
+            source_offset: provider.offset,
+            record_key: conflict.key.clone(),
+            signature: raw.signature,
+            raw_form_id: raw.raw_form_id,
+            form_version: raw.form_version,
+            flags_hex: format!("0x{:08X}", raw.flags),
+            plugin_name,
+            fields,
+            selected: 0,
+            scroll: 0,
+            edit_buffer: None,
+            message: String::new(),
+        });
+    }
+
+    fn start_override_edit(&mut self) {
+        let Some(dialog) = self.override_dialog.as_mut() else {
+            return;
+        };
+        dialog.message.clear();
+        dialog.edit_buffer = Some(match dialog.selected {
+            0 => dialog.plugin_name.clone(),
+            1 => dialog.flags_hex.clone(),
+            row => {
+                let Some(field) = dialog.fields.get(row - 2) else {
+                    return;
+                };
+                if field.text_mode {
+                    override_field_text(&field.data)
+                } else {
+                    override_field_hex(&field.data)
+                }
+            }
+        });
+    }
+
+    fn apply_override_edit(&mut self) {
+        let Some(dialog) = self.override_dialog.as_mut() else {
+            return;
+        };
+        let Some(buffer) = dialog.edit_buffer.clone() else {
+            return;
+        };
+        let mut error = None;
+        match dialog.selected {
+            0 => {
+                let name = buffer.trim();
+                let extension_ok = name.to_ascii_lowercase().ends_with(".esp")
+                    || name.to_ascii_lowercase().ends_with(".esl");
+                if name.is_empty()
+                    || !extension_ok
+                    || name.contains('/')
+                    || name.contains('\\')
+                    || name.chars().any(|ch| ch.is_control())
+                {
+                    error = Some("plugin filename must be a plain name ending in .esp or .esl".to_owned());
+                } else {
+                    dialog.plugin_name = name.to_owned();
+                }
+            }
+            1 => {
+                let trimmed = buffer
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X");
+                match u32::from_str_radix(trimmed, 16) {
+                    Ok(flags) => dialog.flags_hex = format!("0x{flags:08X}"),
+                    Err(_) => error = Some("flags must be 8 hexadecimal digits (e.g. 0x00000000)".to_owned()),
+                }
+            }
+            row => {
+                let Some(field) = dialog.fields.get_mut(row - 2) else {
+                    return;
+                };
+                if field.text_mode {
+                    if !buffer.is_ascii() || buffer.chars().any(char::is_control) {
+                        error = Some("text fields accept ASCII printable characters only".to_owned());
+                    } else {
+                        let mut data = buffer.into_bytes();
+                        data.push(0);
+                        field.data = data;
+                    }
+                } else {
+                    let cleaned: String = buffer
+                        .chars()
+                        .filter(|ch| !ch.is_whitespace())
+                        .collect();
+                    let parsed = if cleaned.len().is_multiple_of(2) {
+                        (0..cleaned.len())
+                            .step_by(2)
+                            .map(|index| u8::from_str_radix(&cleaned[index..index + 2], 16))
+                            .collect::<std::result::Result<Vec<u8>, _>>()
+                            .ok()
+                    } else {
+                        None
+                    };
+                    match parsed {
+                        Some(data) if data.len() == field.original.len() => field.data = data,
+                        Some(data) => {
+                            error = Some(format!(
+                                "binary field must keep {} byte(s) (got {})",
+                                field.original.len(),
+                                data.len()
+                            ));
+                        }
+                        None => error = Some("binary field must be hexadecimal bytes".to_owned()),
+                    }
+                }
+            }
+        }
+        if let Some(error) = error {
+            dialog.message = error;
+        } else {
+            dialog.edit_buffer = None;
+            dialog.message.clear();
+        }
+    }
+
+    fn save_override_dialog(&mut self) {
+        let Some(dialog) = self.override_dialog.clone() else {
+            return;
+        };
+        if dialog.plugin_name.trim().is_empty() || dialog.plugin_name.contains('/') || dialog.plugin_name.contains('\\') {
+            if let Some(d)=self.override_dialog.as_mut(){d.message="invalid plugin filename".to_owned();}
+            return;
+        }
+        let flags_text = dialog
+            .flags_hex
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
+        let Ok(flags) = u32::from_str_radix(flags_text, 16) else {
+            if let Some(d)=self.override_dialog.as_mut(){d.message="invalid record flags".to_owned();}
+            return;
+        };
+        let fields: Vec<plugin::OverrideField> = dialog
+            .fields
+            .iter()
+            .map(|field| plugin::OverrideField {
+                signature: field.signature.clone(),
+                data: field.data.clone(),
+            })
+            .collect();
+        let profile_name = self.mods_profile_name().unwrap_or_default();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "modsmith-gui-override-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let result = (|| -> Result<String, String> {
+            std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+            let plugin_temp = temp_dir.join(&dialog.plugin_name);
+            let report = plugin::write_record_override_plugin(
+                Path::new(&dialog.source_plugin_path),
+                dialog.source_offset,
+                &plugin_temp,
+                flags,
+                &fields,
+                Some("ModSmith"),
+            )
+            .map_err(|error| error.to_string())?;
+            let zip_path = temp_dir.join("override.zip");
+            let file = std::fs::File::create(&zip_path).map_err(|error| error.to_string())?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file(format!("Data/{}", dialog.plugin_name), options)
+                .map_err(|error| error.to_string())?;
+            let mut source =
+                std::fs::File::open(&plugin_temp).map_err(|error| error.to_string())?;
+            std::io::copy(&mut source, &mut writer).map_err(|error| error.to_string())?;
+            writer.finish().map_err(|error| error.to_string())?;
+            let store = Store::open_default().map_err(|error| error.to_string())?;
+            let mod_name = format!("Override {}", dialog.plugin_name);
+            let outcome = store
+                .add_archive(&zip_path, Some(&mod_name))
+                .map_err(|error| error.to_string())?;
+            let record = store
+                .set_category(&outcome.record.id, Some("PATCHES"))
+                .map_err(|error| error.to_string())?;
+            let mut enabled_note = String::new();
+            if !profile_name.is_empty() {
+                store
+                    .enable_mod_last(&profile_name, &record.id)
+                    .map_err(|error| error.to_string())?;
+                enabled_note = format!(", enabled last in '{profile_name}'");
+            }
+            Ok(format!(
+                "created override mod {} '{}' ({} byte(s), {} field(s), masters: {}) in category PATCHES{}; run Deploy + Sync Plugins, then F5 in Records",
+                record.id,
+                record.name,
+                report.bytes,
+                report.field_count,
+                report.masters.join(", "),
+                enabled_note
+            ))
+        })();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        match result {
+            Ok(message) => {
+                self.override_dialog = None;
+                self.refresh_mods();
+                self.records_status = message.clone();
+                self.mods_status = message;
+            }
+            Err(error) => {
+                if let Some(dialog) = self.override_dialog.as_mut() {
+                    dialog.message = format!("override save failed: {error}");
+                }
+            }
+        }
+    }
+
+    fn handle_override_key(&mut self, key: &Key) {
+        let Some(dialog) = self.override_dialog.as_ref() else {
+            return;
+        };
+        if dialog.edit_buffer.is_some() {
+            if matches!(key, Key::Named(NamedKey::Escape)) {
+                if let Some(dialog) = self.override_dialog.as_mut() {
+                    dialog.edit_buffer = None;
+                    dialog.message.clear();
+                }
+                return;
+            }
+            if matches!(key, Key::Named(NamedKey::Enter)) {
+                self.apply_override_edit();
+                return;
+            }
+            if matches!(key, Key::Named(NamedKey::Backspace)) {
+                if let Some(dialog) = self.override_dialog.as_mut()
+                    && let Some(buffer) = dialog.edit_buffer.as_mut()
+                {
+                    buffer.pop();
+                }
+                return;
+            }
+            if let Key::Character(text) = key
+                && !self.modifiers.control_key()
+                && !text.chars().any(char::is_control)
+                && let Some(dialog) = self.override_dialog.as_mut()
+                && let Some(buffer) = dialog.edit_buffer.as_mut()
+            {
+                buffer.push_str(text);
+            }
+            return;
+        }
+        let ctrl = self.modifiers.control_key();
+        if ctrl {
+            match key {
+                Key::Character(text) if text.eq_ignore_ascii_case("s") => {
+                    self.save_override_dialog();
+                }
+                Key::Character(text) if text.eq_ignore_ascii_case("q") => self.request_quit(),
+                _ => {}
+            }
+            return;
+        }
+        let state_height = self.state.as_ref().map(|state| state.height).unwrap_or(700.0);
+        let visible = override_visible_rows(state_height);
+        let mut close = false;
+        let mut edit = false;
+        if let Some(dialog) = self.override_dialog.as_mut() {
+            let rows = override_row_count(dialog);
+            match key {
+                Key::Named(NamedKey::Escape) => close = true,
+                Key::Named(NamedKey::ArrowUp) => {
+                    dialog.selected = dialog.selected.saturating_sub(1);
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    dialog.selected = (dialog.selected + 1).min(rows.saturating_sub(1));
+                }
+                Key::Named(NamedKey::Home) => dialog.selected = 0,
+                Key::Named(NamedKey::End) => dialog.selected = rows.saturating_sub(1),
+                Key::Named(NamedKey::Enter) => edit = true,
+                Key::Character(text) if text == " " => edit = true,
+                _ => {}
+            }
+            if dialog.selected < dialog.scroll {
+                dialog.scroll = dialog.selected;
+            } else if dialog.selected >= dialog.scroll + visible {
+                dialog.scroll = dialog.selected + 1 - visible;
+            }
+            let max_scroll = rows.saturating_sub(visible);
+            dialog.scroll = dialog.scroll.min(max_scroll);
+        }
+        if close {
+            self.override_dialog = None;
+            self.records_status = "override dialog cancelled".to_owned();
+        } else if edit {
+            self.start_override_edit();
+        }
+    }
+
+    fn handle_override_click(&mut self, x: f32, y: f32, state: &WindowState) {
+        let Some(dialog) = self.override_dialog.as_ref() else {
+            return;
+        };
+        if dialog.edit_buffer.is_some() {
+            return;
+        }
+        let (px, py, pw, ph) = override_dialog_layout(state.width, state.height);
+        let (sx, sy, sw, sh) = override_save_rect(px, py, pw, ph);
+        if x >= sx && x <= sx + sw && y >= sy && y <= sy + sh {
+            self.save_override_dialog();
+            return;
+        }
+        let rows_top = py + 80.0;
+        if x >= px + 8.0
+            && x <= px + pw - 8.0
+            && y >= rows_top
+            && y < py + ph - 112.0
+        {
+            let row = dialog.scroll + ((y - rows_top) / 20.0).floor() as usize;
+            let rows = override_row_count(dialog);
+            if row < rows
+                && let Some(dialog) = self.override_dialog.as_mut()
+            {
+                dialog.selected = row;
+                dialog.message.clear();
+            }
+        }
+    }
+
+    fn draw_override_dialog_ui(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        let Some(dialog) = &self.override_dialog else {
+            return;
+        };
+        // Dialog font floor: scales down to 0.82 stay >= 12 px.
+        ui.font_scale = 1.24;
+        let (x, y, width, height) = override_dialog_layout(state.width, state.height);
+        ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+        ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+        ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+        let title = ui.fit_text(
+            &format!(
+                "Create Record Override - {} {}",
+                dialog.signature, dialog.record_key
+            ),
+            width - 76.0,
+            1.35,
+        );
+        ui.text(&title, x + 16.0, y + 10.0, 1.35, [0.96, 0.96, 0.96], screen);
+        let hint = ui.fit_text(
+            "UP/DOWN SELECT   ENTER EDIT   CTRL+S CREATE OVERRIDE   ESC CANCEL",
+            width - 32.0,
+            0.86,
+        );
+        ui.text(&hint, x + 16.0, y + 32.0, 0.86, [0.65, 0.72, 0.80], screen);
+        let source = format!(
+            "source: #{} {} @ offset {} (raw {:08X}, form version {}) - copied into a new store mod in category PATCHES",
+            dialog.source_plugin_order + 1,
+            dialog.source_plugin_name,
+            dialog.source_offset,
+            dialog.raw_form_id,
+            dialog.form_version
+        );
+        let source = ui.fit_text(&source, width - 32.0, 0.84);
+        ui.text(&source, x + 16.0, y + 54.0, 0.84, [0.72, 0.80, 0.88], screen);
+        ui.rect(x + 12.0, y + 72.0, width - 24.0, 1.0, [0.28, 0.33, 0.40], screen);
+        let rows_top = y + 80.0;
+        let visible = override_visible_rows(state.height);
+        let rows = override_row_count(dialog);
+        let max_scroll = rows.saturating_sub(visible);
+        let start = dialog.scroll.min(max_scroll);
+        for line in 0..visible {
+            let row = start + line;
+            if row >= rows {
+                break;
+            }
+            let row_y = rows_top + line as f32 * 20.0;
+            let selected = row == dialog.selected;
+            if selected {
+                ui.rect(x + 8.0, row_y - 1.0, width - 16.0, 19.0, [0.20, 0.26, 0.34], screen);
+            }
+            let (label, value, _) = override_row_label(dialog, row);
+            let label = ui.fit_text(&label, (width * 0.44).max(120.0), 0.88);
+            ui.text(
+                &label,
+                x + 16.0,
+                row_y + 2.0,
+                0.88,
+                if selected { [1.0, 0.94, 0.76] } else { [0.84, 0.88, 0.92] },
+                screen,
+            );
+            let value = ui.fit_text(&value, (width * 0.52) - 24.0, 0.88);
+            ui.text(
+                &value,
+                x + width - (width * 0.52),
+                row_y + 2.0,
+                0.88,
+                if selected { [0.95, 0.98, 1.0] } else { [0.72, 0.80, 0.87] },
+                screen,
+            );
+        }
+        if !dialog.message.is_empty() {
+            let message = ui.fit_text(&dialog.message, width - 32.0, 0.88);
+            ui.text(&message, x + 16.0, y + height - 102.0, 0.88, [1.0, 0.62, 0.48], screen);
+        }
+        let (sx, sy, sw, sh) = override_save_rect(x, y, width, height);
+        if let Some(buffer) = &dialog.edit_buffer {
+            ui.rect(x + 14.0, y + height - 76.0, width - 28.0, 26.0, [0.055, 0.07, 0.09], screen);
+            let label = match dialog.selected {
+                0 => "Plugin file".to_owned(),
+                1 => "Flags (hex)".to_owned(),
+                row => dialog
+                    .fields
+                    .get(row - 2)
+                    .map(|field| {
+                        format!(
+                            "{} ({})",
+                            field.signature,
+                            if field.text_mode { "text" } else { "hex bytes" }
+                        )
+                    })
+                    .unwrap_or_else(|| "Field".to_owned()),
+            };
+            let text = format!("{label}: {buffer}_");
+            let text = ui.fit_text(&text, width - 44.0, 0.92);
+            ui.text(&text, x + 20.0, y + height - 70.0, 0.92, [1.0, 0.94, 0.78], screen);
+            let edit_hint = ui.fit_text(
+                "ENTER apply edit   ESC cancel edit",
+                width - 32.0,
+                0.84,
+            );
+            ui.text(&edit_hint, x + 16.0, y + height - 38.0, 0.84, [0.65, 0.72, 0.80], screen);
+        } else {
+            let hovered = self.cursor.x as f32 >= sx
+                && self.cursor.x as f32 <= sx + sw
+                && self.cursor.y as f32 >= sy
+                && self.cursor.y as f32 <= sy + sh;
+            ui.rect(
+                sx,
+                sy,
+                sw,
+                sh,
+                if hovered { [0.18, 0.38, 0.52] } else { [0.14, 0.30, 0.42] },
+                screen,
+            );
+            ui.rect(sx, sy, 3.0, sh, [0.48, 0.76, 0.98], screen);
+            let save_label = ui.fit_text("CREATE OVERRIDE", sw - 16.0, 0.92);
+            ui.text(&save_label, sx + 10.0, sy + 7.0, 0.92, [1.0, 0.96, 0.82], screen);
+            let note = ui.fit_text(
+                "writes 1 override record; copies source fields; text edits or exact-length hex edits",
+                width - 190.0,
+                0.82,
+            );
+            ui.text(&note, x + 16.0, y + height - 38.0, 0.82, [0.60, 0.68, 0.76], screen);
+        }
+        ui.font_scale = 1.0;
     }
 
     fn start_nexus_fetch(&mut self) {
@@ -14654,6 +15325,7 @@ impl App {
         if self.workspace == Workspace::Records {
             self.build_records_workspace_ui(&mut ui, state, screen);
             self.build_common_dialogs(&mut ui, state, screen);
+            self.draw_override_dialog_ui(&mut ui, state, screen);
             self.draw_dialog_close_button(&mut ui, state, screen);
             return ui.vertices;
         }
@@ -16767,6 +17439,9 @@ impl App {
                 .min((height - 12.0).max(280.0));
             return Some(centered(w, h));
         }
+        if self.override_dialog.is_some() {
+            return Some(override_dialog_layout(width, height));
+        }
         if self.convert_dialog.is_some() {
             let w = (width - 70.0)
                 .clamp(480.0, 880.0)
@@ -16903,6 +17578,11 @@ impl App {
                 self.batch_dialog = None;
                 self.status = "batch build cancelled".to_owned();
             }
+            return;
+        }
+        if self.override_dialog.is_some() {
+            self.override_dialog = None;
+            self.records_status = "override dialog cancelled".to_owned();
             return;
         }
         if self.convert_dialog.is_some() {
@@ -17567,6 +18247,12 @@ impl App {
                         }
                         return;
                     }
+                    if self.override_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_override_click(x, y, state);
+                        }
+                        return;
+                    }
                     if self.settings_open || self.confirm_quit_open || self.controls_open || self.build_dialog.is_some() || self.convert_dialog.is_some() {
                         return;
                     }
@@ -18077,6 +18763,9 @@ impl App {
                 if self.layout_dialog.is_some() || self.games_dialog.is_some() {
                     return;
                 }
+                if self.override_dialog.is_some() {
+                    return;
+                }
                 if self.workspace == Workspace::Records {
                     self.handle_records_wheel(
                         dy,
@@ -18255,6 +18944,10 @@ impl App {
                     return;
                 }
                 let key = event.logical_key.clone();
+                if self.override_dialog.is_some() {
+                    self.handle_override_key(&key);
+                    return;
+                }
                 if self.confirm_quit_open {
                     if matches!(&key, Key::Named(NamedKey::Escape))
                         || key_is(&key, "n")
@@ -20303,6 +20996,7 @@ fn main() {
         records_plugin_filter: None,
         records_detail: None,
         records_detail_scroll: 0,
+        override_dialog: None,
     };
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
