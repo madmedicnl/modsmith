@@ -1266,10 +1266,23 @@ pub fn clean_plugin_masters(
         }
         keep -= 1;
     }
-    let skipped_unused_masters: Vec<String> = (0..keep)
-        .filter(|index| !used[*index])
-        .map(|index| masters[index].clone())
-        .collect();
+    let mut skipped_unused_masters: Vec<String> = Vec::new();
+    for index in 0..keep {
+        if used[index] {
+            continue;
+        }
+        let name = &masters[index];
+        let Some(path) = lowered_paths.get(&name.to_ascii_lowercase()) else {
+            continue;
+        };
+        if !path.is_file() {
+            continue;
+        }
+        let master_ids = plugin_record_form_ids(path)?;
+        if !field_uses_master(&records, index as u32, &master_ids) {
+            skipped_unused_masters.push(name.clone());
+        }
+    }
     let mut output = Vec::with_capacity(bytes.len());
     if keep == masters.len() {
         output.extend_from_slice(&bytes);

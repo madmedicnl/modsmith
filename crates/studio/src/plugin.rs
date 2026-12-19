@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -1497,14 +1497,6 @@ fn write_plugin_bytes_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), Studio
     Ok(())
 }
 
-fn masters_prefix(source: &[String], target: &[String]) -> bool {
-    source.len() <= target.len()
-        && source
-            .iter()
-            .zip(target.iter())
-            .all(|(left, right)| left.eq_ignore_ascii_case(right))
-}
-
 /// Create a valid empty TES4 plugin with no masters or records. `.esl`
 /// outputs are light masters, `.esp` outputs regular plugins.
 pub fn write_empty_plugin(
@@ -1541,6 +1533,31 @@ pub fn write_empty_plugin(
 /// remapping inside subrecord payloads. Source-plugin-owned records require
 /// that plugin to occupy the raw FormID's master slot or be appended at the
 /// next slot.
+fn fields_reference_master_slot(
+    fields: &[OverrideField],
+    slot: u8,
+    ids: &[u32],
+) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    let id_set: HashSet<u32> = ids.iter().copied().collect();
+    for field in fields {
+        if field.data.len() < 4 {
+            continue;
+        }
+        for window in field.data.windows(4) {
+            let value = u32::from_le_bytes([window[0], window[1], window[2], window[3]]);
+            if value >> 24 == u32::from(slot)
+                && id_set.contains(&(value & 0x00FF_FFFF))
+            {
+                return Some(field.signature.clone());
+            }
+        }
+    }
+    None
+}
+
 pub fn append_record_override_plugin(
     target_plugin: &Path,
     source_plugin: &Path,
@@ -1570,7 +1587,7 @@ pub fn append_record_override_plugin(
     }
     let existing = modsmith_core::records::read_plugin_records(target_plugin)
         .map_err(|error| StudioError::Invalid(error.to_string()))?;
-    let source_masters = &source_header.masters;
+    let source_masters = source_header.masters.clone();
     if high > source_masters.len() {
         return Err(StudioError::Invalid(format!(
             "record FormID {:08X} references master index {} but '{}' has only {} master(s)",
@@ -1580,59 +1597,128 @@ pub fn append_record_override_plugin(
             source_masters.len()
         )));
     }
+    let old_target_master_count = target_header.masters.len();
     let mut masters = target_header.masters.clone();
-    if masters.is_empty() {
-        masters = source_masters.clone();
-    }
-    if !masters_prefix(source_masters, &masters) {
-        return Err(StudioError::Invalid(format!(
-            "cannot append record from '{}' to '{}': target master list differs from source master list",
-            source_name,
-            target_plugin.display()
-        )));
-    }
-    if high < source_masters.len() {
-        if !masters
-            .get(high)
-            .is_some_and(|master| master.eq_ignore_ascii_case(&source_masters[high]))
+    let mut source_slot_target: Vec<usize> = Vec::with_capacity(source_masters.len());
+    for master in &source_masters {
+        if let Some(position) = masters
+            .iter()
+            .position(|existing| existing.eq_ignore_ascii_case(master))
         {
-            return Err(StudioError::Invalid(format!(
-                "cannot append record from '{}': target master slot {} does not match '{}'",
-                source_name, high, source_masters[high]
-            )));
+            source_slot_target.push(position);
+        } else {
+            source_slot_target.push(masters.len());
+            masters.push(master.clone());
         }
-    } else if high < masters.len() {
-        if !masters[high].eq_ignore_ascii_case(&source_name) {
-            return Err(StudioError::Invalid(format!(
-                "cannot append record from '{}': target master slot {} is '{}', expected '{}'",
-                source_name, high, masters[high], source_name
-            )));
+    }
+    let source_self_target = if high == source_masters.len() {
+        if let Some(position) = masters
+            .iter()
+            .position(|master| master.eq_ignore_ascii_case(&source_name))
+        {
+            position
+        } else {
+            let position = masters.len();
+            masters.push(source_name.clone());
+            position
         }
     } else {
-        // `masters_prefix` guarantees `high == masters.len()` here. Adding a
-        // master at this slot would collide with records owned by the target
-        // plugin itself (for example newly created records).
-        let own_slot = masters.len() as u32;
+        0
+    };
+    if masters.len() > old_target_master_count {
+        // Adding any master at the end would collide with record FormIDs owned
+        // by the target plugin itself (for example newly created records).
+        let own_slot = old_target_master_count as u32;
         if existing
             .iter()
             .any(|(_, record)| record.raw_form_id >> 24 >= own_slot)
         {
             return Err(StudioError::Invalid(format!(
-                "cannot add master '{}' at slot {}: target plugin contains its own/new records at that slot; finalize the master list before creating new records",
+                "cannot extend target master list for '{}': target plugin contains its own/new records at slot {}; finalize the master list before creating new records",
                 source_name, own_slot
             )));
         }
-        masters.push(source_name.clone());
     }
     if masters.len() > 0xFE {
         return Err(StudioError::Invalid(
             "too many master files for a Fallout 4 plugin".to_owned(),
         ));
     }
+    let target_high = if high < source_masters.len() {
+        source_slot_target[high]
+    } else {
+        source_self_target
+    };
+    let written_form_id =
+        ((target_high as u32) << 24) | (raw.raw_form_id & 0x00FF_FFFF);
+
+    // Embedded FormIDs inside arbitrary subrecord payloads can only be kept
+    // byte-identical when their source master index maps to the same target
+    // index. When an index changes, scan every byte offset against the full
+    // object-ID set of that source slot: any reference blocks the append
+    // (schema-level deep FormID remapping is not implemented), while a record
+    // with no such references can safely take the remapped header FormID.
+    let mut remapped_slots: Vec<(usize, Vec<u32>)> = Vec::new();
+    for (source_index, target_index) in source_slot_target.iter().enumerate() {
+        if source_index == *target_index {
+            continue;
+        }
+        let master_name = &source_masters[source_index];
+        let parent = source_plugin.parent().ok_or_else(|| {
+            StudioError::Invalid("source plugin has no parent directory".to_owned())
+        })?;
+        let master_path = parent.join(master_name);
+        if !master_path.is_file() {
+            return Err(StudioError::Invalid(format!(
+                "cannot merge record from '{}': master '{}' was not found next to it to verify embedded FormIDs for remapped master slot {}",
+                source_name, master_name, source_index
+            )));
+        }
+        let ids = modsmith_core::records::plugin_record_form_ids(&master_path)
+            .map_err(|error| StudioError::Invalid(error.to_string()))?;
+        remapped_slots.push((source_index, ids));
+    }
+    let source_name_target_position = masters
+        .iter()
+        .position(|master| master.eq_ignore_ascii_case(&source_name));
+    let source_self_ids =
+        modsmith_core::records::plugin_record_form_ids(source_plugin)
+            .map_err(|error| StudioError::Invalid(error.to_string()))?;
+    match source_name_target_position {
+        Some(target_position) if target_position != source_masters.len() => {
+            remapped_slots.push((source_masters.len(), source_self_ids));
+        }
+        None => {
+            if let Some(field) = fields_reference_master_slot(
+                fields,
+                source_masters.len() as u8,
+                &source_self_ids,
+            ) {
+                return Err(StudioError::Invalid(format!(
+                    "cannot append record from '{}' to '{}': field {} references the source plugin's own forms; add the source plugin as a master first",
+                    source_name,
+                    target_plugin.display(),
+                    field
+                )));
+            }
+        }
+        _ => {}
+    }
+    for (slot, ids) in &remapped_slots {
+        if let Some(field) = fields_reference_master_slot(fields, *slot as u8, ids) {
+            return Err(StudioError::Invalid(format!(
+                "cannot append record from '{}' to '{}': field {} references FormIDs from remapped master slot {}; deep FormID remapping inside subrecords is not implemented yet",
+                source_name,
+                target_plugin.display(),
+                field,
+                slot
+            )));
+        }
+    }
     let mut replaced = false;
     let mut groups: BTreeMap<String, Vec<esl_writer::Record>> = BTreeMap::new();
     for (_offset, record) in existing {
-        if record.signature == raw.signature && record.raw_form_id == raw.raw_form_id {
+        if record.signature == raw.signature && record.raw_form_id == written_form_id {
             replaced = true;
             continue;
         }
@@ -1655,7 +1741,7 @@ pub fn append_record_override_plugin(
     }
     let new_record = override_record_from_fields(
         &raw.signature,
-        raw.raw_form_id,
+        written_form_id,
         flags,
         raw.form_version,
         fields,
@@ -1698,7 +1784,7 @@ pub fn append_record_override_plugin(
         is_light: info.is_light,
         masters: info.masters,
         signature: raw.signature,
-        form_id: raw.raw_form_id,
+        form_id: written_form_id,
         field_count: fields.len(),
         replaced,
         total_records,
@@ -2760,7 +2846,119 @@ mod tests {
             Some("ModSmith"),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("master list"));
+        assert!(
+            error.to_string().contains("master") || error.to_string().contains("FormID")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_remaps_record_formid_when_no_embedded_refs_and_rejects_embedded_refs() {
+        use esl_writer::{Game, Group, Plugin, Record};
+        let dir = std::env::temp_dir().join(format!(
+            "modsmith-remap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let master_a = dir.join("MasterA.esm");
+        let master_b = dir.join("MasterB.esm");
+        let master_a_bytes = Plugin::new(Game::Fallout4)
+            .master("Fallout4.esm")
+            .group(Group::top(b"KYWD").record(
+                Record::new(b"KYWD", 0x0100_0800).field(b"EDID", b"MasterKeyword\0"),
+            ))
+            .to_bytes()
+            .unwrap();
+        let master_b_bytes = Plugin::new(Game::Fallout4)
+            .master("Fallout4.esm")
+            .to_bytes()
+            .unwrap();
+        std::fs::write(&master_a, master_a_bytes).unwrap();
+        std::fs::write(&master_b, master_b_bytes).unwrap();
+        let target = dir.join("TargetBase.esp");
+        let target_bytes = Plugin::new(Game::Fallout4)
+            .master("Fallout4.esm")
+            .master("MasterB.esm")
+            .master("MasterA.esm")
+            .group(Group::top(b"KYWD").record(
+                Record::new(b"KYWD", 0x0200_0800).field(b"EDID", b"Seed\0"),
+            ))
+            .to_bytes()
+            .unwrap();
+        std::fs::write(&target, target_bytes).unwrap();
+        let source = dir.join("RemapSource.esp");
+        let source_bytes = Plugin::new(Game::Fallout4)
+            .master("Fallout4.esm")
+            .master("MasterA.esm")
+            .master("MasterB.esm")
+            .group(Group::top(b"ARMO").record(
+                Record::new(b"ARMO", 0x0100_0800).field(b"EDID", b"VanillaArmor\0"),
+            ))
+            .to_bytes()
+            .unwrap();
+        std::fs::write(&source, source_bytes).unwrap();
+        let (offset, _) = modsmith_core::records::read_plugin_records(&source).unwrap()[0];
+        let fields = vec![OverrideField {
+            signature: "EDID".to_owned(),
+            data: b"VanillaArmor\0".to_vec(),
+        }];
+        let report = append_record_override_plugin(
+            &target,
+            &source,
+            offset,
+            0,
+            &fields,
+            Some("ModSmith"),
+        )
+        .unwrap();
+        assert_eq!(report.form_id, 0x0200_0800);
+        assert_eq!(report.masters, vec!["Fallout4.esm", "MasterB.esm", "MasterA.esm"]);
+        let records = modsmith_core::records::read_plugin_records(&target).unwrap();
+        let armo = records
+            .iter()
+            .find(|(_, record)| record.signature == "ARMO")
+            .unwrap();
+        assert_eq!(armo.1.raw_form_id, 0x0200_0800);
+
+        let embedded = dir.join("Embedded.esp");
+        let embedded_bytes = Plugin::new(Game::Fallout4)
+            .master("Fallout4.esm")
+            .master("MasterA.esm")
+            .master("MasterB.esm")
+            .group(Group::top(b"ARMO").record(
+                Record::new(b"ARMO", 0x0100_0800)
+                    .field(b"EDID", b"VanillaArmor\0")
+                    .field(b"DATA", 0x0100_0800u32.to_le_bytes()),
+            ))
+            .to_bytes()
+            .unwrap();
+        std::fs::write(&embedded, embedded_bytes).unwrap();
+        let (embedded_offset, _) =
+            modsmith_core::records::read_plugin_records(&embedded).unwrap()[0];
+        let embedded_fields = vec![
+            OverrideField {
+                signature: "EDID".to_owned(),
+                data: b"VanillaArmor\0".to_vec(),
+            },
+            OverrideField {
+                signature: "DATA".to_owned(),
+                data: 0x0100_0800u32.to_le_bytes().to_vec(),
+            },
+        ];
+        let error = append_record_override_plugin(
+            &target,
+            &embedded,
+            embedded_offset,
+            0,
+            &embedded_fields,
+            Some("ModSmith"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("deep FormID remapping"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
