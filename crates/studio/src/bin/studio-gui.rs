@@ -106,6 +106,48 @@ fn valid_plugin_filename(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+fn parse_added_override_field(input: &str) -> Result<(String, Vec<u8>, bool), String> {
+    let trimmed = input.trim();
+    let Some((signature_raw, rest_raw)) = trimmed.split_once(':') else {
+        return Err("expected SIG:HEXBYTES, SIG:hex:HEXBYTES or SIG:text:TEXT".to_owned());
+    };
+    let signature = signature_raw.trim();
+    if signature.len() != 4
+        || !signature.is_ascii()
+        || !signature.bytes().all(|byte| (0x20..=0x7E).contains(&byte))
+    {
+        return Err("subrecord signature must be exactly 4 printable ASCII bytes".to_owned());
+    }
+    if signature.eq_ignore_ascii_case("XXXX") {
+        return Err("XXXX overflow subrecords are not supported".to_owned());
+    }
+    let rest = rest_raw.trim_start();
+    if let Some(text) = rest.strip_prefix("text:") {
+        if !text.is_ascii() || text.bytes().any(|byte| !(0x20..=0x7E).contains(&byte)) {
+            return Err("text value must contain printable ASCII characters only".to_owned());
+        }
+        let mut data = text.as_bytes().to_vec();
+        data.push(0);
+        return Ok((signature.to_owned(), data, true));
+    }
+    let hex_source = rest.strip_prefix("hex:").unwrap_or(rest);
+    let cleaned: String = hex_source
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    if !cleaned.is_empty() && !cleaned.len().is_multiple_of(2) {
+        return Err("hex value must have an even number of digits".to_owned());
+    }
+    let mut data = Vec::with_capacity(cleaned.len() / 2);
+    for index in (0..cleaned.len()).step_by(2) {
+        let byte = u8::from_str_radix(&cleaned[index..index + 2], 16)
+            .map_err(|_| "hex value contains non-hexadecimal characters".to_owned())?;
+        data.push(byte);
+    }
+    let text_mode = override_field_is_text(&data);
+    Ok((signature.to_owned(), data, text_mode))
+}
+
 fn compare_field_preview(data: &[u8]) -> String {
     if override_field_is_text(data) {
         let text = override_field_text(data);
@@ -403,6 +445,7 @@ fn restore_override_snapshot(dialog: &mut OverrideDialog, snapshot: OverrideUndo
     dialog.flags_hex = snapshot.flags_hex;
     dialog.fields = snapshot.fields;
     dialog.edit_buffer = None;
+    dialog.add_buffer = None;
     sync_source_compare_fields(dialog);
     let reference_col = dialog.reference_col;
     let source_col = dialog.source_col;
@@ -1391,6 +1434,7 @@ struct OverrideDialog {
     selected: usize,
     scroll: usize,
     edit_buffer: Option<String>,
+    add_buffer: Option<String>,
     message: String,
     undo_stack: Vec<OverrideUndoSnapshot>,
     redo_stack: Vec<OverrideUndoSnapshot>,
@@ -4762,7 +4806,7 @@ impl App {
             "    O opens xEdit-style side-by-side columns: REF column 1 is the master, or the selected mod when the master is".to_owned(),
             "    base game (R cycles the reference mod); EDIT* is the source column whose cells Enter/Space edits; differences are amber;".to_owned(),
             "    Enter on a missing source field copies it from REF/another provider; C copies the REF value over an existing field;".to_owned(),
-            "    Delete removes a source field from the override copy; Ctrl+Z undoes and Ctrl+Y/Ctrl+Shift+Z redoes dialog edits;".to_owned(),
+            "    A adds a new subrecord (SIG:HEXBYTES, SIG:hex:BYTES or SIG:text:TEXT); Delete removes a source field; Ctrl+Z/Y undo/redo;".to_owned(),
             "    Ctrl+S saves the override from EDIT* into a new .esp/.esl mod in PATCHES or appends to the active Ctrl+N base".to_owned(),
             "    (base target persists across restarts; T toggles base/new mod; source plugins are never modified).".to_owned(),
             "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
@@ -8879,6 +8923,7 @@ impl App {
             selected: 0,
             scroll: 0,
             edit_buffer: None,
+            add_buffer: None,
             message: String::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -9015,6 +9060,68 @@ impl App {
             dialog.edit_buffer = None;
             dialog.message.clear();
         }
+    }
+
+    fn apply_override_add_field(&mut self) {
+        let Some(dialog) = self.override_dialog.as_mut() else {
+            return;
+        };
+        let Some(buffer) = dialog.add_buffer.clone() else {
+            return;
+        };
+        let (signature, data, text_mode) = match parse_added_override_field(&buffer) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                dialog.message = format!("add field: {error}");
+                return;
+            }
+        };
+        let snapshot = override_snapshot(dialog);
+        let occurrence = dialog
+            .fields
+            .iter()
+            .filter(|field| field.signature == signature)
+            .count();
+        let data_len = data.len();
+        dialog.fields.push(OverrideFieldState {
+            signature: signature.clone(),
+            original: data.clone(),
+            data,
+            text_mode,
+            added: true,
+        });
+        sync_source_compare_fields(dialog);
+        let reference_col = dialog.reference_col;
+        let source_col = dialog.source_col;
+        dialog.field_rows = rebuild_compare_rows(&dialog.columns, reference_col, source_col);
+        let new_index = dialog
+            .field_rows
+            .iter()
+            .position(|row| row.signature == signature && row.occurrence == occurrence)
+            .unwrap_or_else(|| dialog.field_rows.len().saturating_sub(1));
+        push_override_undo(dialog, snapshot);
+        dialog.add_buffer = None;
+        dialog.selected = if dialog.field_rows.is_empty() {
+            1
+        } else {
+            2 + new_index.min(dialog.field_rows.len() - 1)
+        };
+        let visible = self
+            .state
+            .as_ref()
+            .map(|state| override_visible_rows(state.height))
+            .unwrap_or(10);
+        if new_index < dialog.scroll {
+            dialog.scroll = new_index;
+        } else if new_index >= dialog.scroll + visible {
+            dialog.scroll = new_index + 1 - visible;
+        }
+        let max_scroll = dialog.field_rows.len().saturating_sub(visible);
+        dialog.scroll = dialog.scroll.min(max_scroll);
+        dialog.message = format!(
+            "added new subrecord {} [{} byte(s)] to editable override copy; Ctrl+Z undoes, Enter edits, Ctrl+S saves",
+            signature, data_len
+        );
     }
 
     fn save_override_dialog(&mut self) {
@@ -9172,6 +9279,44 @@ impl App {
         let Some(dialog) = self.override_dialog.as_ref() else {
             return;
         };
+        if dialog.add_buffer.is_some() {
+            match key {
+                Key::Named(NamedKey::Escape) => {
+                    if let Some(dialog) = self.override_dialog.as_mut() {
+                        dialog.add_buffer = None;
+                        dialog.message.clear();
+                    }
+                }
+                Key::Named(NamedKey::Enter) => self.apply_override_add_field(),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(dialog) = self.override_dialog.as_mut()
+                        && let Some(buffer) = dialog.add_buffer.as_mut()
+                    {
+                        buffer.pop();
+                    }
+                }
+                Key::Named(NamedKey::Space) => {
+                    if let Some(dialog) = self.override_dialog.as_mut()
+                        && let Some(buffer) = dialog.add_buffer.as_mut()
+                    {
+                        buffer.push(' ');
+                    }
+                }
+                Key::Character(text)
+                    if !self.modifiers.control_key()
+                        && !self.modifiers.alt_key()
+                        && !text.chars().any(char::is_control) =>
+                {
+                    if let Some(dialog) = self.override_dialog.as_mut()
+                        && let Some(buffer) = dialog.add_buffer.as_mut()
+                    {
+                        buffer.push_str(text);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if dialog.edit_buffer.is_some() {
             if matches!(key, Key::Named(NamedKey::Escape)) {
                 if let Some(dialog) = self.override_dialog.as_mut() {
@@ -9236,6 +9381,16 @@ impl App {
                 }
                 Key::Character(text) if text.eq_ignore_ascii_case("q") => self.request_quit(),
                 _ => {}
+            }
+            return;
+        }
+        if let Key::Character(text) = key
+            && text.eq_ignore_ascii_case("a")
+        {
+            if let Some(dialog) = self.override_dialog.as_mut() {
+                dialog.edit_buffer = None;
+                dialog.add_buffer = Some(String::new());
+                dialog.message.clear();
             }
             return;
         }
@@ -9409,7 +9564,7 @@ impl App {
         let Some(dialog) = self.override_dialog.as_ref() else {
             return;
         };
-        if dialog.edit_buffer.is_some() {
+        if dialog.edit_buffer.is_some() || dialog.add_buffer.is_some() {
             return;
         }
         let (px, py, pw, ph) = override_dialog_layout(state.width, state.height);
@@ -9474,7 +9629,7 @@ impl App {
         );
         ui.text(&title, x + 16.0, y + 10.0, 1.35, [0.96, 0.96, 0.96], screen);
         let hint = ui.fit_text(
-            "UP/DOWN ROW  ENTER EDIT/COPY  C COPY-REF  DEL REMOVE  R REF  T TARGET  CTRL+Z/Y  CTRL+S  ESC",
+            "ENTER EDIT/COPY  C COPY-REF  A ADD  DEL REMOVE  R REF  T TARGET  CTRL+Z/Y  CTRL+S  ESC",
             width - 32.0,
             0.86,
         );
@@ -9657,7 +9812,18 @@ impl App {
             ui.text(&message, x + 16.0, y + height - 102.0, 0.88, [1.0, 0.62, 0.48], screen);
         }
         let (sx, sy, sw, sh) = override_save_rect(x, y, width, height);
-        if let Some(buffer) = &dialog.edit_buffer {
+        if let Some(buffer) = &dialog.add_buffer {
+            ui.rect(x + 14.0, y + height - 76.0, width - 28.0, 26.0, [0.055, 0.07, 0.09], screen);
+            let text = format!("Add subrecord SIG:HEXBYTES | SIG:hex:BYTES | SIG:text:VALUE: {buffer}_");
+            let text = ui.fit_text(&text, width - 44.0, 0.88);
+            ui.text(&text, x + 20.0, y + height - 70.0, 0.88, [1.0, 0.94, 0.78], screen);
+            let hint = ui.fit_text(
+                "ENTER add field to EDIT* override copy   ESC cancel add",
+                width - 32.0,
+                0.84,
+            );
+            ui.text(&hint, x + 16.0, y + height - 38.0, 0.84, [0.65, 0.72, 0.80], screen);
+        } else if let Some(buffer) = &dialog.edit_buffer {
             ui.rect(x + 14.0, y + height - 76.0, width - 28.0, 26.0, [0.055, 0.07, 0.09], screen);
             let label = match dialog.selected {
                 0 => "Plugin file".to_owned(),
@@ -23698,6 +23864,7 @@ mod tests {
             selected: 2,
             scroll: 0,
             edit_buffer: None,
+            add_buffer: None,
             message: String::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -23733,5 +23900,25 @@ mod tests {
         assert_eq!(dialog.fields[0].data, b"MySettlement\0");
         assert!(redo_override(&mut dialog));
         assert_eq!(dialog.fields[0].data, b"Edited Settlement\0");
+    }
+
+    #[test]
+    fn parses_added_override_fields() {
+        assert_eq!(
+            parse_added_override_field("FULL:text:Hello World").unwrap(),
+            ("FULL".to_owned(), b"Hello World\0".to_vec(), true)
+        );
+        assert_eq!(
+            parse_added_override_field("DATA:00 01 02").unwrap(),
+            ("DATA".to_owned(), vec![0x00, 0x01, 0x02], false)
+        );
+        assert_eq!(
+            parse_added_override_field("DATA:hex:").unwrap(),
+            ("DATA".to_owned(), Vec::new(), false)
+        );
+        assert!(parse_added_override_field("XXXX:00").is_err());
+        assert!(parse_added_override_field("TOOLONG:00").is_err());
+        assert!(parse_added_override_field("DATA:xyz").is_err());
+        assert!(parse_added_override_field("DATA").is_err());
     }
 }
