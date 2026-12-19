@@ -5228,6 +5228,23 @@ enum IniFocus {
 enum IniConfirm {
     DeleteEntry { section: String, key: String },
     RestoreBackup { path: PathBuf, name: String },
+    ApplyPreset { game: String, preset_id: String, preset_name: String },
+}
+
+struct IniPresetPicker {
+    game: String,
+    presets: Vec<bethesda_ini::IniPreset>,
+    selected: usize,
+}
+
+fn ini_preset_picker_layout(width: f32, height: f32) -> (f32, f32, f32, f32) {
+    let w = (width - 130.0)
+        .clamp(420.0, 780.0)
+        .min((width - 12.0).max(300.0));
+    let h = (height - 100.0)
+        .clamp(320.0, 560.0)
+        .min((height - 12.0).max(260.0));
+    ((width - w) * 0.5, (height - h) * 0.5, w, h)
 }
 
 #[derive(Clone)]
@@ -5256,6 +5273,7 @@ struct IniEditorDialog {
     entry_scroll: usize,
     message: String,
     confirm: Option<IniConfirm>,
+    preset_picker: Option<IniPresetPicker>,
 }
 
 impl IniEditorDialog {
@@ -15354,6 +15372,7 @@ impl App {
             message: "Choose an INI file; select a game and press Enter/D to set a custom INI folder."
                 .to_owned(),
             confirm: None,
+            preset_picker: None,
         });
         self.ini_load_row(selected_row);
         self.mods_status =
@@ -15610,6 +15629,85 @@ impl App {
         self.mods_status = message;
     }
 
+    fn ini_open_preset_picker(&mut self) {
+        let game = self.ini_dialog.as_ref().and_then(|dialog| {
+            dialog.document_game.clone().or_else(|| {
+                dialog
+                    .rows
+                    .get(dialog.selected_row)
+                    .map(|row| row.game.clone())
+            })
+        });
+        let Some(game) = game else {
+            self.ini_set_message("Select an INI file or game first".to_owned());
+            return;
+        };
+        let presets = bethesda_ini::presets_for_game(&game);
+        if presets.is_empty() {
+            self.ini_set_message(format!("No built-in presets for '{game}'"));
+            return;
+        }
+        if let Some(dialog) = self.ini_dialog.as_mut() {
+            dialog.confirm = None;
+            dialog.preset_picker = Some(IniPresetPicker {
+                game,
+                presets,
+                selected: 0,
+            });
+            dialog.message =
+                "Choose an INI preset; Enter shows the confirmation, Esc cancels".to_owned();
+        }
+    }
+
+    fn ini_preset_report_message(&self, report: &bethesda_ini::IniPresetApplyReport, action: &str) -> String {
+        let changed_files = report.files.iter().filter(|file| file.changed).count();
+        let edits = report
+            .files
+            .iter()
+            .flat_map(|file| file.edits.iter())
+            .filter(|edit| edit.changed)
+            .count();
+        let mut message = format!(
+            "{action} preset '{}' for {}: {} edit(s) in {} file(s)",
+            report.preset, report.game, edits, changed_files
+        );
+        if !report.warnings.is_empty() {
+            message.push_str(&format!(
+                "; {} warning(s): {}",
+                report.warnings.len(),
+                report.warnings.join(" | ")
+            ));
+        }
+        message
+    }
+
+    fn ini_apply_preset_now(&mut self, game: &str, preset_id: &str) {
+        match bethesda_ini::apply_preset(game, preset_id, false) {
+            Ok(report) => {
+                let message = self.ini_preset_report_message(&report, "applied");
+                let prefer_path = self
+                    .ini_dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.document_path.clone());
+                self.ini_reload_rows(Some(game), prefer_path.as_deref());
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.message = message.clone();
+                    dialog.confirm = None;
+                    dialog.preset_picker = None;
+                }
+                self.mods_status = message;
+            }
+            Err(error) => {
+                let message = format!("apply preset failed: {error}");
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.message = message.clone();
+                    dialog.confirm = None;
+                }
+                self.mods_status = message;
+            }
+        }
+    }
+
     fn ini_open_folder_prompt(&mut self, game: &str) {
         let Some(record) = bethesda_ini::game(game) else {
             return;
@@ -15767,6 +15865,21 @@ impl App {
             if dialog.confirm.is_some() {
                 return;
             }
+            if dialog.preset_picker.is_some() {
+                let (px, py, pw, ph) = ini_preset_picker_layout(state_width, state_height);
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    let row_y = y - (py + 54.0);
+                    if row_y >= 0.0 {
+                        let index = (row_y / 44.0).floor() as usize;
+                        if let Some(picker) = dialog.preset_picker.as_mut()
+                            && index < picker.presets.len().min(4)
+                        {
+                            picker.selected = index;
+                        }
+                    }
+                }
+                return;
+            }
             if x < layout.x
                 || x > layout.x + layout.width
                 || y < layout.y
@@ -15884,9 +15997,8 @@ impl App {
                             Ok(report) => {
                                 self.ini_reload_current_document();
                                 let message = format!(
-                                    "restored {name} from backup {}{}",
-                                    report.backup_path.as_deref().unwrap_or("?"),
-                                    ""
+                                    "restored {name} from backup {}",
+                                    report.backup_path.as_deref().unwrap_or("?")
                                 );
                                 if let Some(dialog) = self.ini_dialog.as_mut() {
                                     dialog.message = message.clone();
@@ -15898,6 +16010,67 @@ impl App {
                             }
                         }
                     }
+                    IniConfirm::ApplyPreset {
+                        game, preset_id, ..
+                    } => self.ini_apply_preset_now(&game, &preset_id),
+                }
+            }
+            return;
+        }
+        if self
+            .ini_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.preset_picker.is_some())
+        {
+            let mut choose = false;
+            let mut cancel = false;
+            if let Some(dialog) = self.ini_dialog.as_mut()
+                && let Some(picker) = dialog.preset_picker.as_mut()
+            {
+                match key {
+                    Key::Named(NamedKey::Escape) => cancel = true,
+                    Key::Named(NamedKey::ArrowUp) => {
+                        picker.selected = picker.selected.saturating_sub(1);
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        picker.selected =
+                            (picker.selected + 1).min(picker.presets.len().saturating_sub(1));
+                    }
+                    Key::Named(NamedKey::Home) => picker.selected = 0,
+                    Key::Named(NamedKey::End) => {
+                        picker.selected = picker.presets.len().saturating_sub(1);
+                    }
+                    Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => choose = true,
+                    Key::Character(text) if text == " " => choose = true,
+                    _ => {}
+                }
+            }
+            if cancel {
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.preset_picker = None;
+                    dialog.message = "preset picker cancelled".to_owned();
+                }
+            } else if choose {
+                let choice = self.ini_dialog.as_mut().and_then(|dialog| {
+                    let picker = dialog.preset_picker.take()?;
+                    let preset = picker.presets.get(picker.selected).cloned()?;
+                    Some((picker.game, preset))
+                });
+                if let Some((game, preset)) = choice
+                    && let Some(dialog) = self.ini_dialog.as_mut()
+                {
+                    let edits: usize = preset.files.iter().map(|file| file.edits.len()).sum();
+                    dialog.message = format!(
+                        "Apply preset '{}' ({} edit(s) in {} file(s))? ENTER / Y = APPLY   ESC / N = CANCEL",
+                        preset.name,
+                        edits,
+                        preset.files.len()
+                    );
+                    dialog.confirm = Some(IniConfirm::ApplyPreset {
+                        game,
+                        preset_id: preset.id,
+                        preset_name: preset.name,
+                    });
                 }
             }
             return;
@@ -15959,6 +16132,12 @@ impl App {
             return;
         }
         if self.modifiers.control_key() && !key_is(key, "v") {
+            return;
+        }
+        if focus != IniFocus::Filter
+            && matches!(key, Key::Character(text) if text.eq_ignore_ascii_case("p"))
+        {
+            self.ini_open_preset_picker();
             return;
         }
         match focus {
@@ -16406,7 +16585,137 @@ impl App {
         };
         ui.text(&message, layout.x + 16.0, layout.message_y, 0.82, message_color, screen);
 
-        if let Some(confirm) = &dialog.confirm {
+        if let Some(picker) = &dialog.preset_picker {
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
+            let (px, py, pw, ph) = ini_preset_picker_layout(state.width, state.height);
+            ui.rect(px, py, pw, ph, [0.11, 0.13, 0.17], screen);
+            ui.rect(px, py, pw, 2.0, [0.40, 0.46, 0.54], screen);
+            let title = ui.fit_text(
+                &format!("Apply INI preset - {}", picker.game),
+                pw - 32.0,
+                1.25,
+            );
+            ui.text(&title, px + 16.0, py + 12.0, 1.25, [0.96, 0.96, 0.96], screen);
+            let hint = ui.fit_text(
+                "Up/Down select - Enter confirm/apply - Esc cancel",
+                pw - 32.0,
+                0.84,
+            );
+            ui.text(&hint, px + 16.0, py + 34.0, 0.84, [0.66, 0.74, 0.82], screen);
+            let list_top = py + 54.0;
+            let shown = picker.presets.len().min(4);
+            for index in 0..shown {
+                let Some(preset) = picker.presets.get(index) else {
+                    break;
+                };
+                let row_y = list_top + index as f32 * 44.0;
+                let selected = index == picker.selected;
+                ui.rect(
+                    px + 12.0,
+                    row_y,
+                    pw - 24.0,
+                    42.0,
+                    if selected {
+                        [0.19, 0.26, 0.35]
+                    } else {
+                        [0.075, 0.09, 0.115]
+                    },
+                    screen,
+                );
+                if selected {
+                    ui.rect(px + 12.0, row_y, 3.0, 42.0, [0.55, 0.80, 0.95], screen);
+                }
+                let name = ui.fit_text(
+                    &format!("{}  [{}]", preset.name, preset.id),
+                    pw - 50.0,
+                    0.90,
+                );
+                ui.text(
+                    &name,
+                    px + 22.0,
+                    row_y + 4.0,
+                    0.90,
+                    if selected {
+                        [1.0, 0.94, 0.76]
+                    } else {
+                        [0.88, 0.92, 0.96]
+                    },
+                    screen,
+                );
+                let desc = ui.fit_text(&preset.description, pw - 50.0, 0.76);
+                ui.text(&desc, px + 22.0, row_y + 23.0, 0.76, [0.62, 0.70, 0.78], screen);
+            }
+            if let Some(preset) = picker.presets.get(picker.selected) {
+                let mut preview_y = list_top + shown as f32 * 44.0 + 10.0;
+                let heading = ui.fit_text(
+                    &format!("Preview: {}", preset.name),
+                    pw - 32.0,
+                    0.86,
+                );
+                ui.text(
+                    &heading,
+                    px + 16.0,
+                    preview_y,
+                    0.86,
+                    [0.86, 0.92, 0.98],
+                    screen,
+                );
+                preview_y += 18.0;
+                for file in &preset.files {
+                    let file_line = ui.fit_text(
+                        &format!(
+                            "{}:{}",
+                            file.file,
+                            if file.create_missing {
+                                " (creates file if missing)"
+                            } else {
+                                ""
+                            }
+                        ),
+                        pw - 32.0,
+                        0.82,
+                    );
+                    if preview_y + 14.0 > py + ph - 28.0 {
+                        break;
+                    }
+                    ui.text(
+                        &file_line,
+                        px + 16.0,
+                        preview_y,
+                        0.82,
+                        [0.78, 0.86, 0.94],
+                        screen,
+                    );
+                    preview_y += 16.0;
+                    for edit in &file.edits {
+                        if preview_y + 14.0 > py + ph - 28.0 {
+                            break;
+                        }
+                        let line = ui.fit_text(
+                            &format!("  [{}] {}={}", edit.section, edit.key, edit.value),
+                            pw - 40.0,
+                            0.80,
+                        );
+                        ui.text(
+                            &line,
+                            px + 20.0,
+                            preview_y,
+                            0.80,
+                            [0.74, 0.88, 0.80],
+                            screen,
+                        );
+                        preview_y += 15.0;
+                    }
+                }
+            }
+        } else if let Some(confirm) = &dialog.confirm {
             ui.rect(
                 0.0,
                 0.0,
@@ -16431,6 +16740,10 @@ impl App {
                 IniConfirm::RestoreBackup { name, .. } => (
                     "Restore INI backup?".to_owned(),
                     format!("Replaces {name} with its .modsmith.bak backup."),
+                ),
+                IniConfirm::ApplyPreset { preset_name, .. } => (
+                    "Apply INI preset?".to_owned(),
+                    format!("Applies '{preset_name}' to existing game INI file(s); each touched file gets one .modsmith.bak backup first."),
                 ),
             };
             let title = ui.fit_text(&title, width - 32.0, 1.2);
@@ -30967,6 +31280,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ini_preset_picker_layout_stays_inside_window() {
+        for (width, height) in [(1180.0, 720.0), (1024.0, 600.0), (640.0, 480.0)] {
+            let (x, y, w, h) = ini_preset_picker_layout(width, height);
+            assert!(x >= 0.0 && y >= 0.0);
+            assert!(x + w <= width + 0.01);
+            assert!(y + h <= height + 0.01);
+        }
+    }
 
     #[test]
     fn ini_editor_layout_stays_inside_window() {

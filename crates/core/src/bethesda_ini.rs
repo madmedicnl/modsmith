@@ -1010,6 +1010,361 @@ pub fn resolve_game_ini_path(game_id: &str, file: &str) -> Result<(BethesdaIniLo
     Ok((location, dir.join(trimmed)))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IniPresetEdit {
+    pub section: String,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IniPresetFile {
+    pub file: String,
+    pub create_missing: bool,
+    pub edits: Vec<IniPresetEdit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IniPreset {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub game: String,
+    pub files: Vec<IniPresetFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IniPresetEditReport {
+    pub section: String,
+    pub key: String,
+    pub old_value: Option<String>,
+    pub new_value: String,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IniPresetFileReport {
+    pub file: String,
+    pub path: String,
+    pub changed: bool,
+    pub created: bool,
+    pub backup_path: Option<String>,
+    pub edits: Vec<IniPresetEditReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IniPresetApplyReport {
+    pub game: String,
+    pub preset: String,
+    pub preset_name: String,
+    pub dry_run: bool,
+    pub changed: bool,
+    pub files: Vec<IniPresetFileReport>,
+    pub warnings: Vec<String>,
+}
+
+fn edit(section: &str, key: &str, value: &str) -> IniPresetEdit {
+    IniPresetEdit {
+        section: section.to_owned(),
+        key: key.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quality_preset(
+    game: &str,
+    id: &str,
+    name: &str,
+    description: &str,
+    file: &str,
+    shadow_resolution: u32,
+    shadow_distance: &str,
+    grass_entries: Vec<IniPresetEdit>,
+) -> IniPreset {
+    let mut edits = vec![
+        edit("Display", "iShadowMapResolution", &shadow_resolution.to_string()),
+        edit("Display", "fShadowDistance", shadow_distance),
+    ];
+    if game == "fo4" {
+        edits.push(edit("Display", "fDirShadowDistance", shadow_distance));
+    }
+    edits.extend(grass_entries);
+    IniPreset {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        description: description.to_owned(),
+        game: game.to_owned(),
+        files: vec![IniPresetFile {
+            file: file.to_owned(),
+            create_missing: false,
+            edits,
+        }],
+    }
+}
+
+/// Built-in starter presets for a game. These are conservative, explicit
+/// editing presets (shadow/grass quality and loose-file modding readiness), not
+/// the full BethINI tweak database; every apply shows what changes and backs up
+/// each touched file first.
+pub fn presets_for_game(game_id: &str) -> Vec<IniPreset> {
+    let Some(game) = canonical_game_id(game_id) else {
+        return Vec::new();
+    };
+    let mut presets = Vec::new();
+    if matches!(game, "fo4" | "starfield") {
+        let file = if game == "fo4" {
+            "Fallout4Custom.ini"
+        } else {
+            "StarfieldCustom.ini"
+        };
+        presets.push(IniPreset {
+            id: "modding-ready".to_owned(),
+            name: "Modding-ready (loose files)".to_owned(),
+            description: format!(
+                "Creates/updates {file} with [Archive] bInvalidateOlderFiles=1 and sResourceDataDirsFinal= so loose Data files load."
+            ),
+            game: game.to_owned(),
+            files: vec![IniPresetFile {
+                file: file.to_owned(),
+                create_missing: true,
+                edits: vec![
+                    edit("Archive", "bInvalidateOlderFiles", "1"),
+                    edit("Archive", "sResourceDataDirsFinal", ""),
+                ],
+            }],
+        });
+    }
+    if game == "fo4" {
+        let grass = |start: &str, max: &str| {
+            vec![
+                edit("Grass", "fGrassStartFadeDistance", start),
+                edit("Grass", "fGrassMaxStartFadeDistance", max),
+                edit("Grass", "fGrassMinStartFadeDistance", "400.0000"),
+            ]
+        };
+        presets.push(quality_preset(
+            game,
+            "performance",
+            "Performance (shadows/grass)",
+            "Lower shadow resolution/distance and grass fade distances in Fallout4Prefs.ini.",
+            "Fallout4Prefs.ini",
+            1024,
+            "6000.0000",
+            grass("3000.0000", "3000.0000"),
+        ));
+        presets.push(quality_preset(
+            game,
+            "balanced",
+            "Balanced (shadows/grass)",
+            "Mid-range shadow resolution/distance and grass fade distances in Fallout4Prefs.ini.",
+            "Fallout4Prefs.ini",
+            2048,
+            "12000.0000",
+            grass("5000.0000", "5000.0000"),
+        ));
+        presets.push(quality_preset(
+            game,
+            "quality",
+            "Quality (shadows/grass)",
+            "High shadow resolution/distance and grass fade distances in Fallout4Prefs.ini.",
+            "Fallout4Prefs.ini",
+            4096,
+            "20000.0000",
+            grass("7000.0000", "7000.0000"),
+        ));
+    }
+    if matches!(game, "skyrimse" | "skyrimle") {
+        let grass = |size: &str| vec![edit("Grass", "iMinGrassSize", size)];
+        presets.push(quality_preset(
+            game,
+            "performance",
+            "Performance (shadows/grass)",
+            "Lower shadow resolution/distance and sparser grass in SkyrimPrefs.ini.",
+            "SkyrimPrefs.ini",
+            1024,
+            "2500.0000",
+            grass("80"),
+        ));
+        presets.push(quality_preset(
+            game,
+            "balanced",
+            "Balanced (shadows/grass)",
+            "Mid-range shadow resolution/distance and grass density in SkyrimPrefs.ini.",
+            "SkyrimPrefs.ini",
+            2048,
+            "4000.0000",
+            grass("60"),
+        ));
+        presets.push(quality_preset(
+            game,
+            "quality",
+            "Quality (shadows/grass)",
+            "Higher shadow resolution/distance and denser grass in SkyrimPrefs.ini.",
+            "SkyrimPrefs.ini",
+            4096,
+            "8000.0000",
+            grass("40"),
+        ));
+    }
+    presets
+}
+
+pub fn find_preset(game_id: &str, reference: &str) -> Option<IniPreset> {
+    let needle = reference.trim();
+    presets_for_game(game_id)
+        .into_iter()
+        .find(|preset| {
+            preset.id.eq_ignore_ascii_case(needle) || preset.name.eq_ignore_ascii_case(needle)
+        })
+}
+
+/// Apply a preset to existing files inside an explicit INI directory. Each
+/// file is backed up once and written atomically once; missing files are
+/// skipped unless the preset marks `create_missing`.
+pub fn apply_preset_in_dir(
+    ini_dir: &Path,
+    preset: &IniPreset,
+    dry_run: bool,
+) -> Result<IniPresetApplyReport> {
+    if !ini_dir.is_dir() {
+        return Err(Error::NotFound(format!(
+            "INI folder not found: {}",
+            ini_dir.display()
+        )));
+    }
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    let mut any_changed = false;
+    for file_spec in &preset.files {
+        let trimmed = file_spec.file.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(['/', '\\'])
+            || trimmed.contains("..")
+            || !trimmed.to_ascii_lowercase().ends_with(".ini")
+        {
+            warnings.push(format!(
+                "skipped unsafe preset target filename '{}'",
+                file_spec.file
+            ));
+            continue;
+        }
+        let path = ini_dir.join(trimmed);
+        let exists = path.is_file();
+        if !exists && !file_spec.create_missing {
+            warnings.push(format!(
+                "{} not found in {}; skipped (preset does not create missing files)",
+                trimmed,
+                ini_dir.display()
+            ));
+            files.push(IniPresetFileReport {
+                file: trimmed.to_owned(),
+                path: path.display().to_string(),
+                changed: false,
+                created: false,
+                backup_path: None,
+                edits: Vec::new(),
+            });
+            continue;
+        }
+        let original_bytes = if exists { std::fs::read(&path)? } else { Vec::new() };
+        let decoded = if exists {
+            decode_text(&original_bytes)?
+        } else {
+            DecodedText {
+                encoding: TextEncoding::Utf8,
+                text: String::new(),
+                line_ending: "\r\n".to_owned(),
+                trailing_newline: true,
+            }
+        };
+        let mut lines = split_lines(&decoded.text);
+        let mut edit_reports = Vec::new();
+        let mut file_changed = false;
+        for edit in &file_spec.edits {
+            let section = validate_section(&edit.section)?;
+            let key = validate_key(&edit.key)?;
+            let value = validate_value(&edit.value)?;
+            let old = set_line_value(&mut lines, &section, &key, &value);
+            let changed = old.as_deref() != Some(value.as_str());
+            file_changed |= changed;
+            edit_reports.push(IniPresetEditReport {
+                section,
+                key,
+                old_value: old,
+                new_value: value,
+                changed,
+            });
+        }
+        let new_bytes = encode_text(
+            &lines,
+            decoded.encoding,
+            &decoded.line_ending,
+            decoded.trailing_newline,
+        );
+        let mut backup_path = None;
+        let mut created = false;
+        if file_changed {
+            any_changed = true;
+            if !dry_run {
+                if exists {
+                    let backup = backup_path_for(&path);
+                    std::fs::copy(&path, &backup)?;
+                    backup_path = Some(backup.display().to_string());
+                } else {
+                    created = true;
+                }
+                write_bytes_atomic(&path, &new_bytes)?;
+            } else if !exists {
+                created = true;
+            }
+        }
+        files.push(IniPresetFileReport {
+            file: trimmed.to_owned(),
+            path: path.display().to_string(),
+            changed: file_changed,
+            created,
+            backup_path,
+            edits: edit_reports,
+        });
+    }
+    Ok(IniPresetApplyReport {
+        game: preset.game.clone(),
+        preset: preset.id.clone(),
+        preset_name: preset.name.clone(),
+        dry_run,
+        changed: any_changed,
+        files,
+        warnings,
+    })
+}
+
+/// Apply a built-in preset to a game's detected/configured INI folder.
+pub fn apply_preset(
+    game_id: &str,
+    preset_reference: &str,
+    dry_run: bool,
+) -> Result<IniPresetApplyReport> {
+    let Some(game) = canonical_game_id(game_id) else {
+        return Err(Error::Invalid(format!(
+            "unknown Bethesda INI game '{game_id}'"
+        )));
+    };
+    let Some(preset) = find_preset(game, preset_reference) else {
+        return Err(Error::NotFound(format!(
+            "no preset '{preset_reference}' for game '{game}'"
+        )));
+    };
+    let location = locate_game(game)?;
+    let Some(dir) = location.ini_dir.as_deref() else {
+        return Err(Error::NotFound(format!(
+            "INI folder for '{}' not found; set one with `modsmith ini set-dir {} <dir>`",
+            location.name, game
+        )));
+    };
+    apply_preset_in_dir(Path::new(dir), &preset, dry_run)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1121,6 +1476,50 @@ mod tests {
         assert_eq!(canonical_game_id("fallout4"), Some("fo4"));
         assert_eq!(canonical_game_id("New Vegas"), Some("falloutnv"));
         assert_eq!(canonical_game_id("unknown"), None);
+    }
+
+    #[test]
+    fn presets_preview_apply_with_single_backup_and_create_modding_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("Fallout4Prefs.ini");
+        std::fs::write(
+            &prefs,
+            "[Display]\r\niShadowMapResolution=2048\r\nfShadowDistance=12000.0000\r\n[Grass]\r\nfGrassStartFadeDistance=5000.0000\r\n",
+        )
+        .unwrap();
+        let preset = find_preset("fo4", "performance").expect("fo4 performance preset");
+        let preview = apply_preset_in_dir(dir.path(), &preset, true).unwrap();
+        assert!(preview.dry_run && preview.changed);
+        assert_eq!(preview.files.len(), 1);
+        assert!(preview.files[0].edits.iter().any(|edit| edit.key == "fDirShadowDistance"));
+        assert!(!dir.path().join("Fallout4Prefs.ini.modsmith.bak").exists());
+        assert_eq!(
+            std::fs::read_to_string(&prefs).unwrap(),
+            "[Display]\r\niShadowMapResolution=2048\r\nfShadowDistance=12000.0000\r\n[Grass]\r\nfGrassStartFadeDistance=5000.0000\r\n"
+        );
+        let applied = apply_preset_in_dir(dir.path(), &preset, false).unwrap();
+        assert!(applied.changed);
+        assert!(applied.files[0].backup_path.is_some());
+        let text = std::fs::read_to_string(&prefs).unwrap();
+        assert!(text.contains("iShadowMapResolution=1024"));
+        assert!(text.contains("fShadowDistance=6000.0000"));
+        assert!(text.contains("fDirShadowDistance=6000.0000"));
+        assert!(text.contains("fGrassStartFadeDistance=3000.0000"));
+        assert!(dir.path().join("Fallout4Prefs.ini.modsmith.bak").is_file());
+        let modding = find_preset("fo4", "modding-ready").unwrap();
+        let created = apply_preset_in_dir(dir.path(), &modding, false).unwrap();
+        assert!(created.changed && created.files[0].created);
+        assert!(created.files[0].backup_path.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("Fallout4Custom.ini")).unwrap(),
+            "[Archive]\r\nbInvalidateOlderFiles=1\r\nsResourceDataDirsFinal=\r\n"
+        );
+        // Repeated apply is a no-op without a new backup.
+        let again = apply_preset_in_dir(dir.path(), &modding, false).unwrap();
+        assert!(!again.changed);
+        assert!(find_preset("fo4", "does-not-exist").is_none());
+        assert!(presets_for_game("skyrimse").iter().any(|p| p.id == "quality"));
+        assert!(presets_for_game("oblivion").is_empty());
     }
 
     #[test]

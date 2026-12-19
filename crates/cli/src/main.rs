@@ -1190,6 +1190,21 @@ enum IniCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// List built-in starter INI presets (optional --game filter)
+    Presets {
+        #[arg(long)]
+        game: Option<String>,
+    },
+    /// Preview/apply a built-in INI preset (backups + single atomic write per file)
+    ApplyPreset {
+        #[arg(long)]
+        game: String,
+        /// Preset id (modding-ready, performance, balanced, quality) or exact name
+        #[arg(long)]
+        preset: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Set (or clear with --clear) a manual INI folder for a game
     SetDir {
         game: String,
@@ -3243,6 +3258,104 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     data: serde_json::to_value(&report)
                         .map_err(|error| CoreError::Other(error.to_string()))?,
                     human,
+                })
+            }
+            IniCommand::Presets { game } => {
+                let game_ids: Vec<String> = if let Some(game) = game.as_deref() {
+                    let Some(canonical) = bethesda_ini::canonical_game_id(game) else {
+                        return Err(CoreError::Invalid(format!(
+                            "unknown Bethesda INI game '{game}'"
+                        ))
+                        .into());
+                    };
+                    vec![canonical.to_owned()]
+                } else {
+                    bethesda_ini::games().into_iter().map(|game| game.id).collect()
+                };
+                let mut presets = Vec::new();
+                let mut lines = Vec::new();
+                for game in game_ids {
+                    for preset in bethesda_ini::presets_for_game(&game) {
+                        lines.push(format!(
+                            "{} / {}  {} - {}{}",
+                            game,
+                            preset.id,
+                            preset.name,
+                            preset.description,
+                            if preset
+                                .files
+                                .iter()
+                                .any(|file| file.create_missing)
+                            {
+                                " (may create its target INI)"
+                            } else {
+                                ""
+                            }
+                        ));
+                        presets.push(preset);
+                    }
+                }
+                if lines.is_empty() {
+                    lines.push("no built-in presets for this game".to_owned());
+                }
+                Ok(Output {
+                    data: serde_json::json!({ "presets": presets }),
+                    human: lines.join("\n"),
+                })
+            }
+            IniCommand::ApplyPreset {
+                game,
+                preset,
+                dry_run,
+            } => {
+                let report = bethesda_ini::apply_preset(game, preset, *dry_run)?;
+                let mut lines = vec![format!(
+                    "{} preset '{}' ({}) for {}{}",
+                    if report.dry_run { "preview" } else { "applied" },
+                    report.preset,
+                    report.preset_name,
+                    report.game,
+                    if report.changed { "" } else { " (no changes)" }
+                )];
+                for file in &report.files {
+                    let status = if file.created {
+                        if report.dry_run {
+                            "would create"
+                        } else {
+                            "created"
+                        }
+                    } else if file.changed {
+                        if report.dry_run {
+                            "would edit"
+                        } else {
+                            "edited"
+                        }
+                    } else {
+                        "unchanged"
+                    };
+                    lines.push(format!("  {status} {} ({})", file.file, file.path));
+                    for edit in &file.edits {
+                        lines.push(format!(
+                            "    {}[{}] {}={} (was {}){}",
+                            if report.dry_run { "would set " } else if edit.changed { "set " } else { "" },
+                            edit.section,
+                            edit.key,
+                            edit.new_value,
+                            edit.old_value.as_deref().unwrap_or("(absent)"),
+                            if edit.changed { "" } else { " [unchanged]" }
+                        ));
+                    }
+                    if let Some(backup) = &file.backup_path {
+                        lines.push(format!("    backup: {backup}"));
+                    }
+                }
+                for warning in &report.warnings {
+                    lines.push(format!("  warning: {warning}"));
+                }
+                Ok(Output {
+                    data: serde_json::to_value(&report)
+                        .map_err(|error| CoreError::Other(error.to_string()))?,
+                    human: lines.join("\n"),
                 })
             }
             IniCommand::SetDir { game, dir, clear } => {

@@ -848,7 +848,7 @@ The dialog lists every game with `[-]` when an INI folder was found (or `[!]` wh
 - `Tab` / `Shift+Tab` cycles focus **file list → filter → entries**; click a game/file/filter/entry to focus it.
 - **File list:** `↑`/`↓`/`PageUp`/`PageDown`/`Home`/`End` select; `Enter`/`Space`/click loads a file (or opens the folder prompt on a game header); `D` sets a folder; `C` clears the manual folder; `F5` reloads folders/files (and the current file if it still exists). The left list marks the loaded file with `*`.
 - **Filter:** `Ctrl+F` or `/` focuses it; typing filters entries live on section, key and value (AND terms, case-insensitive); `Backspace`, `Space`, `Ctrl+V` paste; `Enter` moves to the entries; `Esc` clears the filter first, then closes the dialog.
-- **Entries:** `↑`/`↓`/`PageUp`/`PageDown`/`Home`/`End` select; `Enter` or `E` opens a value prompt pre-filled with the current value (empty values are allowed); `A` opens the add prompt (`Section:Key=Value`, e.g. `Archive:bInvalidateOlderFiles=1`); `Delete` removes the selected key after an `ENTER`/`Y` confirmation (`Esc`/`N` cancels); `R` restores the INI file from its `.modsmith.bak` after confirmation; `/` focuses the filter. Mouse wheel scrolls the file list or entries; the detail line shows the selected `section.key = value`.
+- **Entries:** `↑`/`↓`/`PageUp`/`PageDown`/`Home`/`End` select; `Enter` or `E` opens a value prompt pre-filled with the current value (empty values are allowed); `A` opens the add prompt (`Section:Key=Value`, e.g. `Archive:bInvalidateOlderFiles=1`); `Delete` removes the selected key after an `ENTER`/`Y` confirmation (`Esc`/`N` cancels); `R` restores the INI file from its `.modsmith.bak` after confirmation; `P` opens the built-in preset picker for the loaded game; `/` focuses the filter. Mouse wheel scrolls the file list or entries; the detail line shows the selected `section.key = value`.
 - The message line at the bottom reports file metadata (encoding, line ending, entry/section count, warnings), load errors, edits with backup path, or failed operations.
 
 **Safety**
@@ -881,7 +881,25 @@ modsmith --json ini set-dir skyrimse --clear
 ```
 `--path <file.ini>` works as an alternative to `--game/--file` for any plain INI file. `ini set --create` explicitly creates a missing file (parent folders are created as needed). `show` and edit reports include path, encoding, line ending, sections/entries, old/new value, changed/dry-run status, removed line count, backup path and parse warnings.
 
-**Limits:** this is the safe read/edit/backups layer. BethINI-style presets, recommended settings, validation and per-game descriptions are **not** included yet; only raw INI editing. ModSmith does not manage Skyrim/Fallout 3/NV/Oblivion/Morrowind as mod profiles (only their INI files can be edited). Tested live by reading the installed Fallout 4 INI folder; editing/add/remove/restore and custom folders were tested on isolated files; no real Skyrim installation was present for live detection testing.
+**Starter presets (`P` in the editor / `modsmith ini presets` / `ini apply-preset`)**
+These are conservative built-in starter tweaks — not the full BethINI database. Press `P` in the INI editor to open a preset picker for the loaded/selected game; `↑`/`↓` selects a preset, the pane previews every target file and `[Section] key=value`, `Enter`/`Space` opens an explicit confirmation (`ENTER`/`Y` applies, `Esc`/`N` cancels), and after applying the file list/document refresh with a summary message. Applying writes **once per file** (all keys of the preset together), creates one `.modsmith.bak` of the previous file first, and skips unavailable target files unless the preset explicitly marks `create_missing`.
+- `fo4`:
+  - `modding-ready` — writes/creates `Fallout4Custom.ini` with `[Archive] bInvalidateOlderFiles=1` and `sResourceDataDirsFinal=` (loose Data files; creates the file if missing).
+  - `performance` / `balanced` / `quality` — edits `Fallout4Prefs.ini`: `[Display] iShadowMapResolution` = `1024` / `2048` / `4096`, `fShadowDistance` and `fDirShadowDistance` = `6000.0000` / `12000.0000` / `20000.0000`, `[Grass] fGrassStartFadeDistance` and `fGrassMaxStartFadeDistance` = `3000.0000` / `5000.0000` / `7000.0000`, `fGrassMinStartFadeDistance=400.0000`.
+- `starfield`:
+  - `modding-ready` — writes/creates `StarfieldCustom.ini` with the same `[Archive]` loose-file keys.
+- `skyrimse` / `skyrimle`:
+  - `performance` / `balanced` / `quality` — edits `SkyrimPrefs.ini`: `[Display] iShadowMapResolution` = `1024` / `2048` / `4096`, `fShadowDistance` = `2500.0000` / `4000.0000` / `8000.0000`, `[Grass] iMinGrassSize` = `80` / `60` / `40`.
+- Other supported games have no built-in presets yet (raw editing still works).
+CLI:
+```sh
+modsmith --json ini presets [--game fo4]
+modsmith --json ini apply-preset --game fo4 --preset performance --dry-run
+modsmith --json ini apply-preset --game fo4 --preset performance
+```
+The report lists per file `changed/created/backup_path` and per edit `section/key/old_value/new_value/changed`; a repeated apply reports no changes and creates no new backup. These starter values are not verified in-game across all games yet; use `--dry-run` and edit raw values/preview first.
+
+**Limits:** this is the safe read/edit/backups layer plus the starter presets above. The full BethINI preset database, per-setting validation/descriptions and game-version-specific tuning are **not** included yet; values are edited raw and presets are simple key/value sets. ModSmith does not manage Skyrim/Fallout 3/NV/Oblivion/Morrowind as mod profiles (only their INI files can be edited). Tested live by reading the installed Fallout 4 INI folder and previewing/applying FO4 presets on an isolated copy; editing/add/remove/restore, starter presets and custom folders were tested on isolated files; no real Skyrim or Starfield installation was present for live detection testing.
 
 ## 8. Command overview
 
