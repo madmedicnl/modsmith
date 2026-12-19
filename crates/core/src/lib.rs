@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod bethesda_ini;
 pub mod collections;
 pub mod config;
 pub mod deploy;

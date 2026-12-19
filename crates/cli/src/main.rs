@@ -5,6 +5,7 @@ use modsmith_core::collections;
 use modsmith_core::deploy::{self, DeployOptions};
 use modsmith_core::error::Error as CoreError;
 use modsmith_core::games;
+use modsmith_core::bethesda_ini;
 use modsmith_core::launch;
 use modsmith_core::menus;
 use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
@@ -58,6 +59,12 @@ enum Command {
     MenuMaker {
         #[command(subcommand)]
         command: MenuMakerCommand,
+    },
+    /// Read/edit Bethesda game INI files (Fallout, Skyrim, Starfield, Oblivion, ...)
+    #[command(name = "ini")]
+    Ini {
+        #[command(subcommand)]
+        command: IniCommand,
     },
     /// Manage profiles
     Profiles {
@@ -1119,6 +1126,80 @@ enum MenuMakerCommand {
 }
 
 #[derive(Subcommand)]
+enum IniCommand {
+    /// Detect INI folders and list INI files for all supported Bethesda games
+    Games,
+    /// Print the sections/keys of an INI file
+    Show {
+        /// Game id (fo4, starfield, skyrimse, skyrimle, fallout3, falloutnv, oblivion, morrowind)
+        #[arg(long)]
+        game: Option<String>,
+        /// Plain INI filename inside the game's INI folder (e.g. Fallout4Custom.ini)
+        #[arg(long)]
+        file: Option<String>,
+        /// Explicit INI file path (alternative to --game/--file)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Filter entries on section, key and value (AND terms, case-insensitive)
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// Set/add one INI key (creates *.modsmith.bak before writing)
+    Set {
+        #[arg(long)]
+        game: Option<String>,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        section: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        value: String,
+        #[arg(long)]
+        dry_run: bool,
+        /// Create the INI file if it does not exist
+        #[arg(long)]
+        create: bool,
+    },
+    /// Remove one INI key (creates *.modsmith.bak before writing)
+    Remove {
+        #[arg(long)]
+        game: Option<String>,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        section: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Restore an INI file from its *.modsmith.bak backup
+    Restore {
+        #[arg(long)]
+        game: Option<String>,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Set (or clear with --clear) a manual INI folder for a game
+    SetDir {
+        game: String,
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        clear: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ProfilesCommand {
     /// Create a profile
     Create {
@@ -2005,6 +2086,33 @@ fn clean_cli_plugin_name(name: &str) -> Result<&str, CoreError> {
         )));
     }
     Ok(trimmed)
+}
+
+fn resolve_ini_cli_target(
+    game: &Option<String>,
+    file: &Option<String>,
+    path: &Option<PathBuf>,
+) -> Result<(PathBuf, Option<String>), CoreError> {
+    if let Some(path) = path {
+        if game.is_some() || file.is_some() {
+            return Err(CoreError::Invalid(
+                "use either --path or --game/--file, not both".to_owned(),
+            ));
+        }
+        return Ok((path.clone(), None));
+    }
+    let Some(game) = game.as_deref() else {
+        return Err(CoreError::Invalid(
+            "specify --game <game> --file <name>, or --path <file.ini>".to_owned(),
+        ));
+    };
+    let Some(file) = file.as_deref() else {
+        return Err(CoreError::Invalid(
+            "specify --file <name.ini> together with --game".to_owned(),
+        ));
+    };
+    let (_location, path) = bethesda_ini::resolve_game_ini_path(game, file)?;
+    Ok((path, Some(game.to_ascii_lowercase())))
 }
 
 fn run(cli: &Cli) -> Result<Output, AppError> {
@@ -2935,6 +3043,248 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 }
             }
         }
+        Command::Ini { command } => match command {
+            IniCommand::Games => {
+                let games = bethesda_ini::detect_games();
+                let lines: Vec<String> = games
+                    .iter()
+                    .map(|location| {
+                        let files = if location.files.is_empty() {
+                            "(no INI files found)".to_owned()
+                        } else {
+                            location
+                                .files
+                                .iter()
+                                .map(|file| format!("{} ({} B)", file.name, file.size))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        format!(
+                            "{}  {}  [{}]  {}\n  files: {}",
+                            location.game,
+                            location.name,
+                            location.source,
+                            location
+                                .ini_dir
+                                .as_deref()
+                                .unwrap_or("(folder not found; use `ini set-dir <game> <dir>`)"),
+                            files
+                        )
+                    })
+                    .collect();
+                Ok(Output {
+                    data: serde_json::json!({ "games": games }),
+                    human: lines.join("\n"),
+                })
+            }
+            IniCommand::Show {
+                game,
+                file,
+                path,
+                filter,
+            } => {
+                let (path, game_id) = resolve_ini_cli_target(game, file, path)?;
+                let mut document = bethesda_ini::read_document(&path, game_id.as_deref())?;
+                let terms: Vec<String> = filter
+                    .as_deref()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .map(str::to_ascii_lowercase)
+                    .collect();
+                let total_entries = document.entries.len();
+                if !terms.is_empty() {
+                    document.entries.retain(|entry| {
+                        let haystack = format!(
+                            "{} {} {}",
+                            entry.section, entry.key, entry.value
+                        )
+                        .to_ascii_lowercase();
+                        terms.iter().all(|term| haystack.contains(term))
+                    });
+                }
+                let mut lines = Vec::new();
+                lines.push(format!(
+                    "{} ({}; {}; {}/{} entries{}){}",
+                    document.path,
+                    document.encoding,
+                    document.line_ending,
+                    document.entries.len(),
+                    total_entries,
+                    if terms.is_empty() {
+                        String::new()
+                    } else {
+                        " shown".to_owned()
+                    },
+                    if document.warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {} warning(s)", document.warnings.len())
+                    }
+                ));
+                let mut current_section = String::new();
+                for entry in &document.entries {
+                    if entry.section != current_section {
+                        if !current_section.is_empty() {
+                            lines.push(String::new());
+                        }
+                        lines.push(format!("[{}]", entry.section));
+                        current_section = entry.section.clone();
+                    }
+                    lines.push(format!("{}={}", entry.key, entry.value));
+                }
+                for warning in &document.warnings {
+                    lines.push(format!("warning: {warning}"));
+                }
+                Ok(Output {
+                    data: serde_json::json!({
+                        "document": document,
+                        "filter": filter,
+                        "total_entries": total_entries,
+                    }),
+                    human: lines.join("\n"),
+                })
+            }
+            IniCommand::Set {
+                game,
+                file,
+                path,
+                section,
+                key,
+                value,
+                dry_run,
+                create,
+            } => {
+                let (path, _game_id) = resolve_ini_cli_target(game, file, path)?;
+                let report = bethesda_ini::edit_value(
+                    &path,
+                    section,
+                    key,
+                    Some(value.as_str()),
+                    *dry_run,
+                    *create,
+                )?;
+                let human = format!(
+                    "{} [{}] {} = {} ({} -> {}{}){}{}",
+                    if report.dry_run {
+                        "would "
+                    } else {
+                        ""
+                    },
+                    section,
+                    key,
+                    value,
+                    report.old_value.as_deref().unwrap_or("(absent)"),
+                    value,
+                    if report.action == "add" { " [added]" } else { "" },
+                    report
+                        .backup_path
+                        .as_ref()
+                        .map(|backup| format!("; backup: {backup}"))
+                        .unwrap_or_default(),
+                    if report.changed { "" } else { " (unchanged)" }
+                );
+                Ok(Output {
+                    data: serde_json::to_value(&report)
+                        .map_err(|error| CoreError::Other(error.to_string()))?,
+                    human,
+                })
+            }
+            IniCommand::Remove {
+                game,
+                file,
+                path,
+                section,
+                key,
+                dry_run,
+            } => {
+                let (path, _game_id) = resolve_ini_cli_target(game, file, path)?;
+                let report =
+                    bethesda_ini::edit_value(&path, section, key, None, *dry_run, false)?;
+                let human = if report.old_value.is_some() {
+                    format!(
+                        "{}remove [{}] {} (was '{}', {} line(s)){}{}",
+                        if report.dry_run { "would " } else { "" },
+                        section,
+                        key,
+                        report.old_value.as_deref().unwrap_or(""),
+                        report.removed_lines,
+                        report
+                            .backup_path
+                            .as_ref()
+                            .map(|backup| format!("; backup: {backup}"))
+                            .unwrap_or_default(),
+                        if report.changed { "" } else { " (unchanged)" }
+                    )
+                } else {
+                    format!("[{}] {} not present (unchanged)", section, key)
+                };
+                Ok(Output {
+                    data: serde_json::to_value(&report)
+                        .map_err(|error| CoreError::Other(error.to_string()))?,
+                    human,
+                })
+            }
+            IniCommand::Restore {
+                game,
+                file,
+                path,
+                dry_run,
+            } => {
+                let (path, _game_id) = resolve_ini_cli_target(game, file, path)?;
+                let report = bethesda_ini::restore_backup(&path, *dry_run)?;
+                let human = format!(
+                    "{} INI {} from {}{}",
+                    if report.dry_run { "would restore" } else { "restored" },
+                    report.path,
+                    report.backup_path.as_deref().unwrap_or("backup"),
+                    if report.dry_run { " (dry-run)" } else { "" }
+                );
+                Ok(Output {
+                    data: serde_json::to_value(&report)
+                        .map_err(|error| CoreError::Other(error.to_string()))?,
+                    human,
+                })
+            }
+            IniCommand::SetDir { game, dir, clear } => {
+                let Some(canonical) = bethesda_ini::canonical_game_id(game) else {
+                    return Err(CoreError::Invalid(format!(
+                        "unknown Bethesda INI game '{game}'"
+                    ))
+                    .into());
+                };
+                if *clear {
+                    if dir.is_some() {
+                        return Err(CoreError::Invalid(
+                            "--clear cannot be combined with a directory".to_owned(),
+                        )
+                        .into());
+                    }
+                    modsmith_core::config::set_game_ini_dir(canonical, None)?;
+                } else {
+                    let Some(dir) = dir else {
+                        return Err(CoreError::Invalid(
+                            "specify a directory, or --clear".to_owned(),
+                        )
+                        .into());
+                    };
+                    modsmith_core::config::set_game_ini_dir(canonical, Some(dir))?;
+                }
+                let location = bethesda_ini::locate_game(canonical)?;
+                let human = match (&location.ini_dir, location.source.as_str()) {
+                    (Some(dir), "config") => {
+                        format!("INI folder for {canonical}: {dir} (manual)")
+                    }
+                    (Some(dir), source) => {
+                        format!("INI folder for {canonical}: {dir} (source: {source})")
+                    }
+                    (None, _) => format!("cleared manual INI folder for {canonical}; not found automatically"),
+                };
+                Ok(Output {
+                    data: serde_json::json!({ "location": location }),
+                    human,
+                })
+            }
+        },
         Command::Profiles { command } => {
             let store = Store::open_default()?;
             match command {

@@ -829,6 +829,60 @@ modsmith --json menumaker preview --profile fallout4 --item "fallout4.esm:23843b
 - The generated plugin overwrites `WorkshopMenuMain`, preserving entries from the current winning record and appending custom menus at the end; other mods loading later may override the root menu list.
 - 3D previews require a model path on the created object and a readable NIF (loose files or game Data BA2); unsupported/missing models show a placeholder. MenuMaker has been validated with catalog, plugin-structure, CLI, GUI and orphan-cleanup tests, but **not yet launched inside Fallout 4** on this machine.
 
+## 7v. Bethesda INI Editor (Fallout, Skyrim, Starfield, ...)
+
+**File → Game INI Editor... (Bethesda)** opens a safe INI browser/editor for Bethesda games, independent of the selected profile (it also works for Cyberpunk/Starfield profiles, and for games that ModSmith does not manage as mod profiles). Supported game ids and default `Documents/My Games/<folder>` names:
+- `fo4` — Fallout 4 (`Fallout4.ini`, `Fallout4Prefs.ini`, `Fallout4Custom.ini`)
+- `starfield` — Starfield (`Starfield.ini`, `StarfieldPrefs.ini`, `StarfieldCustom.ini`)
+- `skyrimse` — Skyrim Special Edition / AE (`Skyrim.ini`, `SkyrimPrefs.ini`, `SkyrimCustom.ini`; alias `skyrim`)
+- `skyrimle` — Skyrim original (`Skyrim.ini`, `SkyrimPrefs.ini`)
+- `skyrimvr` — Skyrim VR
+- `fallout3` — Fallout 3
+- `falloutnv` — Fallout: New Vegas (`Fallout.ini`, `FalloutPrefs.ini`, `FalloutCustom.ini`)
+- `oblivion` — The Elder Scrolls IV: Oblivion (`Oblivion.ini`)
+- `morrowind` — The Elder Scrolls III: Morrowind (`Morrowind.ini`; usually needs a manual folder, see below)
+
+The dialog lists every game with `[-]` when an INI folder was found (or `[!]` when not) and all `.ini` files found in that folder; preferred game files are sorted first. Detection order is: manual INI folder from config (`modsmith ini set-dir <game> <dir>`), the game's configured/Steam Proton prefix (`compatdata/<appid>/pfx/drive_c/users/<user>/Documents/My Games/<folder>`), then `~/Documents/My Games/<folder>`. If no folder is found (or you use Wine/Proton outside Steam), select the game header and press `D` (or click it) to enter the folder containing the game's INI files; an empty value clears the manual folder. `C` clears the manual folder immediately. The custom folder is stored in `config/game_paths.json` under `games.<id>.ini_dir`.
+
+**Controls**
+- `Tab` / `Shift+Tab` cycles focus **file list → filter → entries**; click a game/file/filter/entry to focus it.
+- **File list:** `↑`/`↓`/`PageUp`/`PageDown`/`Home`/`End` select; `Enter`/`Space`/click loads a file (or opens the folder prompt on a game header); `D` sets a folder; `C` clears the manual folder; `F5` reloads folders/files (and the current file if it still exists). The left list marks the loaded file with `*`.
+- **Filter:** `Ctrl+F` or `/` focuses it; typing filters entries live on section, key and value (AND terms, case-insensitive); `Backspace`, `Space`, `Ctrl+V` paste; `Enter` moves to the entries; `Esc` clears the filter first, then closes the dialog.
+- **Entries:** `↑`/`↓`/`PageUp`/`PageDown`/`Home`/`End` select; `Enter` or `E` opens a value prompt pre-filled with the current value (empty values are allowed); `A` opens the add prompt (`Section:Key=Value`, e.g. `Archive:bInvalidateOlderFiles=1`); `Delete` removes the selected key after an `ENTER`/`Y` confirmation (`Esc`/`N` cancels); `R` restores the INI file from its `.modsmith.bak` after confirmation; `/` focuses the filter. Mouse wheel scrolls the file list or entries; the detail line shows the selected `section.key = value`.
+- The message line at the bottom reports file metadata (encoding, line ending, entry/section count, warnings), load errors, edits with backup path, or failed operations.
+
+**Safety**
+- Writes are atomic (temporary file in the same directory, then rename) and preserve the original text encoding (UTF-8, UTF-8 BOM, UTF-16 LE/BE) and line endings (CRLF/LF). Invalid UTF-8/UTF-16 or invalid section/key/value input is refused rather than converted lossily.
+- Before each write the previous file is copied to `<file>.modsmith.bak` (one-step backup; each save replaces that backup with the then-previous version). `R` restores that backup atomically. Restoring or saving never modifies other files.
+- Comment lines, blank lines, key order and untouched lines are preserved. Editing one existing key replaces that key's line (`key=value`), so an inline comment on that specific line is not preserved; add new keys go inside the first matching section (or a new section is appended). Removing a key deletes its line(s); an empty section header is left in place.
+- Missing files are not created by the GUI (load/edit only existing files; CLI `ini set --create` can create a file explicitly). No bets are made about game-specific meaning: values are edited raw, with no automatic validation or presets yet.
+
+**CLI**
+```sh
+# detect folders and list INI files for all games
+modsmith --json ini games
+
+# show an INI file (optionally filter section/key/value)
+modsmith --json ini show --game fo4 --file Fallout4Custom.ini [--filter archive]
+modsmith --json ini show --path "/path/to/My Games/Skyrim Special Edition/Skyrim.ini"
+
+# set/add and remove keys (dry-run first if desired)
+modsmith --json ini set --game fo4 --file Fallout4Custom.ini \
+    --section Archive --key bInvalidateOlderFiles --value 1 [--dry-run]
+modsmith --json ini remove --game fo4 --file Fallout4Custom.ini \
+    --section Archive --key bInvalidateOlderFiles [--dry-run]
+
+# restore the previous file from <file>.modsmith.bak
+modsmith --json ini restore --game fo4 --file Fallout4Custom.ini [--dry-run]
+
+# set/clear a manual INI folder for any supported game (Skyrim etc.)
+modsmith --json ini set-dir skyrimse "/path/to/My Games/Skyrim Special Edition"
+modsmith --json ini set-dir skyrimse --clear
+```
+`--path <file.ini>` works as an alternative to `--game/--file` for any plain INI file. `ini set --create` explicitly creates a missing file (parent folders are created as needed). `show` and edit reports include path, encoding, line ending, sections/entries, old/new value, changed/dry-run status, removed line count, backup path and parse warnings.
+
+**Limits:** this is the safe read/edit/backups layer. BethINI-style presets, recommended settings, validation and per-game descriptions are **not** included yet; only raw INI editing. ModSmith does not manage Skyrim/Fallout 3/NV/Oblivion/Morrowind as mod profiles (only their INI files can be edited). Tested live by reading the installed Fallout 4 INI folder; editing/add/remove/restore and custom folders were tested on isolated files; no real Skyrim installation was present for live detection testing.
+
 ## 8. Command overview
 
 ```sh

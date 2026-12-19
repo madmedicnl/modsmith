@@ -57,6 +57,9 @@ pub struct GameConfig {
     /// Optional Proton/Wine prefix containing `drive_c`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_dir: Option<String>,
+    /// Optional manual Bethesda INI folder (Documents/My Games/<game>).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ini_dir: Option<String>,
 }
 
 impl Default for GameConfig {
@@ -65,6 +68,7 @@ impl Default for GameConfig {
             managed: true,
             install_dir: None,
             prefix_dir: None,
+            ini_dir: None,
         }
     }
 }
@@ -120,6 +124,14 @@ impl GamePaths {
         } else {
             generic
         }
+    }
+
+    pub fn configured_ini_dir(&self, game: &str) -> Option<PathBuf> {
+        self.game(game)
+            .and_then(|config| config.ini_dir.as_deref())
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
     }
 
     pub fn configured_prefix_dir(&self, game: &str) -> Option<PathBuf> {
@@ -195,6 +207,18 @@ pub fn set_game_prefix_dir(game: &str, dir: Option<&Path>) -> Result<GamePaths> 
     } else {
         paths.games.entry(game.to_owned()).or_default().prefix_dir = canonical;
     }
+    save_game_paths(&paths)?;
+    Ok(paths)
+}
+
+/// Set or clear the manual Bethesda INI folder (Documents/My Games/<game>).
+pub fn set_game_ini_dir(game: &str, dir: Option<&Path>) -> Result<GamePaths> {
+    let mut paths = load_game_paths();
+    let canonical = match dir {
+        Some(path) => Some(store_canonical_path(path, &format!("{game} INI folder"))?),
+        None => None,
+    };
+    paths.game_mut(game).ini_dir = canonical;
     save_game_paths(&paths)?;
     Ok(paths)
 }

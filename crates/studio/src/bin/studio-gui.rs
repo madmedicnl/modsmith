@@ -11,6 +11,7 @@ use modsmith_core::collections;
 use modsmith_core::download;
 use modsmith_core::fomod::FomodStep;
 use modsmith_core::games;
+use modsmith_core::bethesda_ini;
 use modsmith_core::loadorder;
 use modsmith_core::menus;
 use modsmith_core::migration::{self, ManagerImportOptions};
@@ -1843,6 +1844,9 @@ struct Args {
     /// Start with the Games manager dialog open (agent testing)
     #[arg(long)]
     open_games: bool,
+    /// Start with the Bethesda INI Editor dialog open (agent testing)
+    #[arg(long)]
+    open_ini: bool,
     /// Start with the FOMOD Configure dialog open for this mod id (Mods workspace)
     #[arg(long)]
     open_fomod: Option<String>,
@@ -1903,13 +1907,14 @@ enum MenuAction {
     SavePreset,
     SavePresetAs,
     Conform,
+    GameIni,
     Controls,
     Settings,
     Quit,
 }
 
 impl MenuAction {
-    const ALL: [MenuAction; 17] = [
+    const ALL: [MenuAction; 18] = [
         MenuAction::New,
         MenuAction::Open,
         MenuAction::ImportClothing,
@@ -1924,6 +1929,7 @@ impl MenuAction {
         MenuAction::SavePreset,
         MenuAction::SavePresetAs,
         MenuAction::Conform,
+        MenuAction::GameIni,
         MenuAction::Controls,
         MenuAction::Settings,
         MenuAction::Quit,
@@ -1945,6 +1951,7 @@ impl MenuAction {
             MenuAction::SavePreset => "Save Preset",
             MenuAction::SavePresetAs => "Save Preset As...",
             MenuAction::Conform => "Conform to Mannequin Body",
+            MenuAction::GameIni => "Game INI Editor... (Bethesda)",
             MenuAction::Controls => "Controls / Help...  (F1)",
             MenuAction::Settings => "Settings...",
             MenuAction::Quit => "Quit",
@@ -1975,6 +1982,9 @@ enum PromptAction {
     NewCategory,
     RenameMod,
     NewMenuName,
+    IniEditValue,
+    IniAddKey,
+    SetIniFolder,
 }
 
 struct Prompt {
@@ -5207,6 +5217,185 @@ fn asset_merge_layout(width: f32, height: f32) -> AssetMergeLayout {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IniFocus {
+    Files,
+    Filter,
+    Entries,
+}
+
+#[derive(Clone)]
+enum IniConfirm {
+    DeleteEntry { section: String, key: String },
+    RestoreBackup { path: PathBuf, name: String },
+}
+
+#[derive(Clone)]
+struct IniListRow {
+    game: String,
+    game_name: String,
+    file_name: Option<String>,
+    path: Option<String>,
+    directory: Option<String>,
+    source: String,
+    configured_dir: Option<String>,
+    file_size: u64,
+}
+
+struct IniEditorDialog {
+    rows: Vec<IniListRow>,
+    selected_row: usize,
+    file_scroll: usize,
+    focus: IniFocus,
+    document: Option<bethesda_ini::IniDocument>,
+    document_game: Option<String>,
+    document_path: Option<String>,
+    filter: String,
+    filtered_entries: Vec<usize>,
+    selected_entry: usize,
+    entry_scroll: usize,
+    message: String,
+    confirm: Option<IniConfirm>,
+}
+
+impl IniEditorDialog {
+    fn refresh_filter(&mut self) {
+        let previous = self
+            .filtered_entries
+            .get(self.selected_entry)
+            .and_then(|index| self.document.as_ref().and_then(|doc| doc.entries.get(*index)))
+            .map(|entry| (entry.section.clone(), entry.key.clone()));
+        let terms: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        self.filtered_entries = match self.document.as_ref() {
+            Some(doc) => doc
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    if terms.is_empty() {
+                        return true;
+                    }
+                    let haystack =
+                        format!("{} {} {}", entry.section, entry.key, entry.value)
+                            .to_ascii_lowercase();
+                    terms.iter().all(|term| haystack.contains(term))
+                })
+                .map(|(index, _)| index)
+                .collect(),
+            None => Vec::new(),
+        };
+        self.selected_entry = previous
+            .and_then(|(section, key)| {
+                self.filtered_entries.iter().position(|index| {
+                    self.document
+                        .as_ref()
+                        .and_then(|doc| doc.entries.get(*index))
+                        .is_some_and(|entry| {
+                            entry.section.eq_ignore_ascii_case(&section)
+                                && entry.key.eq_ignore_ascii_case(&key)
+                        })
+                })
+            })
+            .unwrap_or(0);
+        self.entry_scroll = 0;
+    }
+}
+
+struct IniEditorLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    left_rect: (f32, f32, f32, f32),
+    file_rows: usize,
+    file_row_height: f32,
+    filter_rect: (f32, f32, f32, f32),
+    entries_rect: (f32, f32, f32, f32),
+    entry_rows: usize,
+    entry_row_height: f32,
+    detail_rect: (f32, f32, f32, f32),
+    message_y: f32,
+}
+
+fn ini_editor_layout(width: f32, height: f32) -> IniEditorLayout {
+    let w = (width - 70.0)
+        .clamp(520.0, 1120.0)
+        .min((width - 12.0).max(300.0));
+    let h = (height - 44.0)
+        .clamp(360.0, 760.0)
+        .min((height - 12.0).max(280.0));
+    let x = (width - w) * 0.5;
+    let y = (height - h) * 0.5;
+    let list_top = y + 62.0;
+    let bottom = y + h - 34.0;
+    let left_w = (w * 0.27).clamp(160.0, 280.0);
+    let left_rect = (x + 12.0, list_top, left_w, (bottom - list_top).max(40.0));
+    let right_x = x + 12.0 + left_w + 10.0;
+    let right_w = (x + w - 12.0 - right_x).max(140.0);
+    let filter_rect = (right_x, y + 58.0, right_w, 27.0);
+    let entries_top = y + 91.0;
+    let detail_y = y + h - 58.0;
+    let entries_rect = (
+        right_x,
+        entries_top,
+        right_w,
+        (detail_y - 8.0 - entries_top).max(30.0),
+    );
+    let detail_rect = (right_x, detail_y, right_w, 28.0);
+    let file_row_height = 24.0;
+    let entry_row_height = 26.0;
+    let file_rows = (left_rect.3 / file_row_height).floor().max(1.0) as usize;
+    let entry_rows = (entries_rect.3 / entry_row_height).floor().max(1.0) as usize;
+    IniEditorLayout {
+        x,
+        y,
+        width: w,
+        height: h,
+        left_rect,
+        file_rows,
+        file_row_height,
+        filter_rect,
+        entries_rect,
+        entry_rows,
+        entry_row_height,
+        detail_rect,
+        message_y: y + h - 25.0,
+    }
+}
+
+fn build_ini_rows() -> Vec<IniListRow> {
+    let mut rows = Vec::new();
+    for location in bethesda_ini::detect_games() {
+        rows.push(IniListRow {
+            game: location.game.clone(),
+            game_name: location.name.clone(),
+            file_name: None,
+            path: None,
+            directory: location.ini_dir.clone(),
+            source: location.source.clone(),
+            configured_dir: location.configured_dir.clone(),
+            file_size: 0,
+        });
+        for file in &location.files {
+            rows.push(IniListRow {
+                game: location.game.clone(),
+                game_name: location.name.clone(),
+                file_name: Some(file.name.clone()),
+                path: Some(file.path.clone()),
+                directory: location.ini_dir.clone(),
+                source: location.source.clone(),
+                configured_dir: location.configured_dir.clone(),
+                file_size: file.size,
+            });
+        }
+    }
+    rows
+}
+
 struct WindowState {
     surface: wgpu::Surface<'static>,
     window: Arc<Window>,
@@ -5363,6 +5552,9 @@ struct App {
     fomod_dialog: Option<FomodDialog>,
     asset_merge_dialog: Option<AssetMergeDialog>,
     asset_merge_result: std::sync::Arc<Mutex<Option<Result<AssetMergeReport, String>>>>,
+    ini_dialog: Option<IniEditorDialog>,
+    ini_edit_target: Option<(String, String)>,
+    ini_dir_game: Option<String>,
     import_dialog: Option<ImportDialog>,
     preset_dialog: Option<PresetDialog>,
     set_dialog: Option<SetDialog>,
@@ -5965,6 +6157,9 @@ impl App {
             "    right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
             "    right-click a mod > Merge assets...: Space toggles source mods in merge order (later wins), Tab cycles name/filter/list/toggle/buttons, Enter starts the background merge;".to_owned(),
             "    Settings row 'Plugins: sort with LOOT masterlist' toggles LOOT sorting during Sync Plugins (on by default).".to_owned(),
+            "  File > Game INI Editor... (Bethesda): read/edit Fallout 4, Starfield, Skyrim, Fallout 3/NV, Oblivion and Morrowind INIs;".to_owned(),
+            "    Tab switches file list/filter/entries; Enter/E edits, A adds Section:Key=Value, Delete removes, R restores backup,".to_owned(),
+            "    D sets a custom INI folder (C clears it), automatic .modsmith.bak backup + atomic write; no automatic presets yet.".to_owned(),
             "  Records tab (Fallout 4): read-only plugin load order + record conflict browser; F5 refreshes, wheel/click scrolls,".to_owned(),
             "    click a plugin to filter, B browses all records of that mod plugin (not only conflicts), Ctrl+F or / searches;".to_owned(),
             "    Up/Down/PageUp/PageDown selects; click a provider row or [ / ] selects the editable source provider;".to_owned(),
@@ -15129,6 +15324,1124 @@ impl App {
         }
     }
 
+    fn open_ini_editor_dialog(&mut self) {
+        self.menu_open = false;
+        self.mod_context = None;
+        self.mods_confirm = None;
+        self.prompt = None;
+        self.asset_merge_dialog = None;
+        self.settings_open = false;
+        self.controls_open = false;
+        let rows = build_ini_rows();
+        let preferred_game = self.mods_game().to_ascii_lowercase();
+        let selected_row = rows
+            .iter()
+            .position(|row| row.game == preferred_game && row.file_name.is_some())
+            .or_else(|| rows.iter().position(|row| row.file_name.is_some()))
+            .unwrap_or(0);
+        self.ini_dialog = Some(IniEditorDialog {
+            rows,
+            selected_row,
+            file_scroll: 0,
+            focus: IniFocus::Files,
+            document: None,
+            document_game: None,
+            document_path: None,
+            filter: String::new(),
+            filtered_entries: Vec::new(),
+            selected_entry: 0,
+            entry_scroll: 0,
+            message: "Choose an INI file; select a game and press Enter/D to set a custom INI folder."
+                .to_owned(),
+            confirm: None,
+        });
+        self.ini_load_row(selected_row);
+        self.mods_status =
+            "Bethesda INI editor: select a file, Enter/E edits a key, A adds, Delete removes, R restores backup"
+                .to_owned();
+    }
+
+    fn ini_load_row(&mut self, row_index: usize) {
+        let Some(row) = self
+            .ini_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.rows.get(row_index))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(path_text) = row.path.as_deref() else {
+            if let Some(dialog) = self.ini_dialog.as_mut() {
+                dialog.focus = IniFocus::Files;
+                let location = row
+                    .directory
+                    .as_deref()
+                    .map(|dir| format!("folder {dir} [{}]", row.source))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "INI folder not found [{}]; press D to set it manually",
+                            row.source
+                        )
+                    });
+                dialog.message = format!("{}: {}", row.game_name, location);
+            }
+            return;
+        };
+        let result = bethesda_ini::read_document(Path::new(path_text), Some(&row.game));
+        if let Some(dialog) = self.ini_dialog.as_mut() {
+            dialog.document = None;
+            dialog.document_path = None;
+            dialog.document_game = None;
+            dialog.filtered_entries.clear();
+            dialog.selected_entry = 0;
+            dialog.entry_scroll = 0;
+            dialog.confirm = None;
+            match result {
+                Ok(document) => {
+                    let game = row.game.clone();
+                    let filename = row
+                        .file_name
+                        .clone()
+                        .unwrap_or_else(|| document.name.clone());
+                    let message = format!(
+                        "{} - {} entries in {} section(s) ({}, {}){}",
+                        filename,
+                        document.entries.len(),
+                        document.sections.len(),
+                        document.encoding,
+                        document.line_ending,
+                        if document.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; {} warning(s)", document.warnings.len())
+                        }
+                    );
+                    dialog.document = Some(document);
+                    dialog.document_game = Some(game);
+                    dialog.document_path = Some(path_text.to_owned());
+                    dialog.filter.clear();
+                    dialog.refresh_filter();
+                    dialog.message = message;
+                }
+                Err(error) => {
+                    dialog.message = format!("read failed for {path_text}: {error}");
+                }
+            }
+        }
+    }
+
+    fn ini_reload_rows(&mut self, prefer_game: Option<&str>, prefer_path: Option<&str>) {
+        let rows = build_ini_rows();
+        let selected_row = prefer_path
+            .and_then(|path| {
+                rows.iter()
+                    .position(|row| row.path.as_deref() == Some(path))
+            })
+            .or_else(|| {
+                prefer_game.and_then(|game| {
+                    rows.iter()
+                        .position(|row| row.game == game && row.file_name.is_some())
+                })
+            })
+            .or_else(|| rows.iter().position(|row| row.file_name.is_some()))
+            .unwrap_or(0);
+        let Some(dialog) = self.ini_dialog.as_mut() else {
+            return;
+        };
+        dialog.rows = rows;
+        dialog.selected_row = selected_row;
+        dialog.file_scroll = 0;
+        dialog.confirm = None;
+        self.ini_load_row(selected_row);
+    }
+
+    fn ini_current_path(&self) -> Option<(PathBuf, Option<String>)> {
+        let dialog = self.ini_dialog.as_ref()?;
+        let path = dialog.document_path.as_deref()?;
+        Some((PathBuf::from(path), dialog.document_game.clone()))
+    }
+
+    fn ini_selected_entry(&self) -> Option<(String, String, String)> {
+        let dialog = self.ini_dialog.as_ref()?;
+        let document = dialog.document.as_ref()?;
+        let entry_index = *dialog.filtered_entries.get(dialog.selected_entry)?;
+        let entry = document.entries.get(entry_index)?;
+        Some((
+            entry.section.clone(),
+            entry.key.clone(),
+            entry.value.clone(),
+        ))
+    }
+
+    fn ini_reload_current_document(&mut self) {
+        let Some((path, game)) = self.ini_current_path() else {
+            return;
+        };
+        if let Ok(document) = bethesda_ini::read_document(&path, game.as_deref())
+            && let Some(dialog) = self.ini_dialog.as_mut()
+        {
+            dialog.document = Some(document);
+            dialog.refresh_filter();
+        }
+    }
+
+    fn ini_select_entry(&mut self, section: &str, key: &str) {
+        let Some(dialog) = self.ini_dialog.as_mut() else {
+            return;
+        };
+        if let Some(position) = dialog.filtered_entries.iter().position(|index| {
+            dialog
+                .document
+                .as_ref()
+                .and_then(|doc| doc.entries.get(*index))
+                .is_some_and(|entry| {
+                    entry.section.eq_ignore_ascii_case(section)
+                        && entry.key.eq_ignore_ascii_case(key)
+                })
+        }) {
+            dialog.selected_entry = position;
+            dialog.entry_scroll = 0;
+        }
+    }
+
+    fn ini_format_edit_result(&self, report: &bethesda_ini::IniEditReport, verb: &str) -> String {
+        let mut message = format!(
+            "{} [{}] {}",
+            match report.action.as_str() {
+                "add" => "added",
+                "set" => if report.changed { "set" } else { "unchanged" },
+                "remove" => "removed",
+                "restore" => "restored",
+                _ => verb,
+            },
+            report.section.as_deref().unwrap_or("?"),
+            report
+                .key
+                .as_deref()
+                .map(|key| {
+                    format!(
+                        "{key} = {}",
+                        report
+                            .new_value
+                            .as_deref()
+                            .or(report.old_value.as_deref())
+                            .unwrap_or("")
+                    )
+                })
+                .unwrap_or_default()
+        );
+        if let Some(backup) = &report.backup_path {
+            message.push_str(&format!("; backup: {backup}"));
+        }
+        if !report.changed {
+            message.push_str(" (no change)");
+        }
+        message
+    }
+
+    fn ini_finish_edit(
+        &mut self,
+        section: &str,
+        key: &str,
+        result: Result<bethesda_ini::IniEditReport, modsmith_core::error::Error>,
+    ) {
+        match result {
+            Ok(report) => {
+                let message = self.ini_format_edit_result(&report, "saved");
+                self.ini_reload_current_document();
+                self.ini_select_entry(section, key);
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.message = message.clone();
+                    dialog.confirm = None;
+                }
+                self.mods_status = message;
+            }
+            Err(error) => {
+                let message = format!("INI edit failed: {error}");
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.message = message.clone();
+                    dialog.confirm = None;
+                }
+                self.mods_status = message;
+            }
+        }
+    }
+
+    fn ini_apply_edit_value(&mut self, value: &str) {
+        let Some((section, key)) = self.ini_edit_target.take() else {
+            return;
+        };
+        let Some((path, _game)) = self.ini_current_path() else {
+            return;
+        };
+        let result = bethesda_ini::edit_value(&path, &section, &key, Some(value), false, false);
+        self.ini_finish_edit(&section, &key, result);
+    }
+
+    fn ini_apply_add_key(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        let Some((section, rest)) = trimmed.split_once(':') else {
+            self.ini_set_message(
+                "Add INI key: use Section:Key=Value (for example Archive:bInvalidateOlderFiles=1)"
+                    .to_owned(),
+            );
+            return;
+        };
+        let Some((key, value)) = rest.split_once('=') else {
+            self.ini_set_message(
+                "Add INI key: missing '=' (format Section:Key=Value)".to_owned(),
+            );
+            return;
+        };
+        let section = section.trim();
+        let key = key.trim();
+        let Some((path, _game)) = self.ini_current_path() else {
+            self.ini_set_message("No INI file loaded".to_owned());
+            return;
+        };
+        let result = bethesda_ini::edit_value(&path, section, key, Some(value), false, false);
+        self.ini_finish_edit(section, key, result);
+    }
+
+    fn ini_set_message(&mut self, message: String) {
+        if let Some(dialog) = self.ini_dialog.as_mut() {
+            dialog.message = message.clone();
+        }
+        self.mods_status = message;
+    }
+
+    fn ini_open_folder_prompt(&mut self, game: &str) {
+        let Some(record) = bethesda_ini::game(game) else {
+            return;
+        };
+        let current = self
+            .ini_dialog
+            .as_ref()
+            .and_then(|dialog| {
+                dialog
+                    .rows
+                    .iter()
+                    .find(|row| row.game == record.id)
+                    .and_then(|row| row.configured_dir.clone().or_else(|| row.directory.clone()))
+            })
+            .or_else(|| {
+                bethesda_ini::locate_game(&record.id)
+                    .ok()
+                    .and_then(|loc| loc.configured_dir.or(loc.ini_dir))
+            })
+            .unwrap_or_default();
+        self.ini_dir_game = Some(record.id.clone());
+        self.prompt = Some(Prompt {
+            title: format!("INI folder for {}", record.name),
+            hint: "Path to Documents/My Games/<game> (or the folder containing its .ini files); empty clears the manual folder".to_owned(),
+            value: current,
+            action: PromptAction::SetIniFolder,
+            secret: false,
+        });
+    }
+
+    fn ini_apply_folder_prompt(&mut self, raw: &str) {
+        let Some(game) = self.ini_dir_game.take() else {
+            return;
+        };
+        let dir = if raw.trim().is_empty() {
+            None
+        } else {
+            Some(expand_path(raw.trim()))
+        };
+        match modsmith_core::config::set_game_ini_dir(&game, dir.as_deref()) {
+            Ok(_) => {
+                let prefer_path = self
+                    .ini_dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.document_path.clone());
+                self.ini_reload_rows(Some(&game), prefer_path.as_deref());
+                let location = bethesda_ini::locate_game(&game).ok();
+                let message = match location {
+                    Some(loc) if loc.ini_dir.is_some() => format!(
+                        "INI folder for '{}': {} (source: {}){}",
+                        loc.name,
+                        loc.ini_dir.as_deref().unwrap_or("?"),
+                        loc.source,
+                        if loc.files.is_empty() {
+                            " - no .ini files found"
+                        } else {
+                            ""
+                        }
+                    ),
+                    _ => format!("cleared manual INI folder for '{game}'; set a folder to edit files"),
+                };
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.message = message.clone();
+                }
+                self.mods_status = message;
+            }
+            Err(error) => {
+                let message = format!("set INI folder failed: {error}");
+                self.ini_set_message(message);
+            }
+        }
+    }
+
+    fn ini_clear_manual_folder(&mut self, game: &str) {
+        match modsmith_core::config::set_game_ini_dir(game, None) {
+            Ok(_) => {
+                let prefer_path = self
+                    .ini_dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.document_path.clone());
+                self.ini_reload_rows(Some(game), prefer_path.as_deref());
+                self.ini_set_message(format!("cleared manual INI folder for '{game}'"));
+            }
+            Err(error) => self.ini_set_message(format!("clear INI folder failed: {error}")),
+        }
+    }
+
+    fn ini_move_file_selection(&mut self, delta: i32, visible_rows: usize) {
+        let Some(dialog) = self.ini_dialog.as_mut() else {
+            return;
+        };
+        let len = dialog.rows.len();
+        if len == 0 {
+            return;
+        }
+        let next = (dialog.selected_row as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        dialog.selected_row = next;
+        let visible = visible_rows.max(1);
+        if next < dialog.file_scroll {
+            dialog.file_scroll = next;
+        } else if next >= dialog.file_scroll + visible {
+            dialog.file_scroll = next + 1 - visible;
+        }
+        let max_scroll = len.saturating_sub(visible);
+        dialog.file_scroll = dialog.file_scroll.min(max_scroll);
+    }
+
+    fn ini_move_entry_selection(&mut self, delta: i32, visible_rows: usize) {
+        let Some(dialog) = self.ini_dialog.as_mut() else {
+            return;
+        };
+        let len = dialog.filtered_entries.len();
+        if len == 0 {
+            dialog.selected_entry = 0;
+            dialog.entry_scroll = 0;
+            return;
+        }
+        let next = (dialog.selected_entry as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        dialog.selected_entry = next;
+        let visible = visible_rows.max(1);
+        if next < dialog.entry_scroll {
+            dialog.entry_scroll = next;
+        } else if next >= dialog.entry_scroll + visible {
+            dialog.entry_scroll = next + 1 - visible;
+        }
+        let max_scroll = len.saturating_sub(visible);
+        dialog.entry_scroll = dialog.entry_scroll.min(max_scroll);
+    }
+
+    fn ini_open_edit_selected(&mut self) {
+        if let Some((section, key_name, value)) = self.ini_selected_entry() {
+            self.ini_edit_target = Some((section.clone(), key_name.clone()));
+            self.prompt = Some(Prompt {
+                title: format!("Edit [{section}] {key_name}"),
+                hint: "New value for this INI key (empty value allowed); saves atomically with .modsmith.bak backup".to_owned(),
+                value,
+                action: PromptAction::IniEditValue,
+                secret: false,
+            });
+        } else {
+            self.ini_set_message("No INI entry selected".to_owned());
+        }
+    }
+
+    fn handle_ini_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        state_width: f32,
+        state_height: f32,
+    ) {
+        let layout = ini_editor_layout(state_width, state_height);
+        let mut load_row = None;
+        if let Some(dialog) = self.ini_dialog.as_mut() {
+            if dialog.confirm.is_some() {
+                return;
+            }
+            if x < layout.x
+                || x > layout.x + layout.width
+                || y < layout.y
+                || y > layout.y + layout.height
+            {
+                return;
+            }
+            if hit_rect(x, y, layout.filter_rect) {
+                dialog.focus = IniFocus::Filter;
+                return;
+            }
+            if hit_rect(x, y, layout.left_rect) {
+                let row = ((y - layout.left_rect.1) / layout.file_row_height).floor() as usize;
+                let position = dialog.file_scroll + row;
+                if row < layout.file_rows && position < dialog.rows.len() {
+                    dialog.selected_row = position;
+                    dialog.focus = IniFocus::Files;
+                    if dialog.rows[position].file_name.is_some() {
+                        load_row = Some(position);
+                    } else {
+                        let row_ref = &dialog.rows[position];
+                        dialog.message = format!(
+                            "{}: press D to set INI folder for '{}'",
+                            row_ref.game_name, row_ref.game
+                        );
+                    }
+                }
+            } else if hit_rect(x, y, layout.entries_rect) {
+                dialog.focus = IniFocus::Entries;
+                let row = ((y - layout.entries_rect.1) / layout.entry_row_height).floor() as usize;
+                let position = dialog.entry_scroll + row;
+                if row < layout.entry_rows && position < dialog.filtered_entries.len() {
+                    dialog.selected_entry = position;
+                }
+            }
+        }
+        if let Some(row) = load_row {
+            self.ini_load_row(row);
+        }
+    }
+
+    fn handle_ini_wheel(&mut self, dy: f32, state_width: f32, state_height: f32) {
+        let layout = ini_editor_layout(state_width, state_height);
+        let x = self.cursor.x as f32;
+        let y = self.cursor.y as f32;
+        let Some(dialog) = self.ini_dialog.as_mut() else {
+            return;
+        };
+        if dialog.confirm.is_some() {
+            return;
+        }
+        if hit_rect(
+            x,
+            y,
+            (
+                layout.left_rect.0,
+                layout.left_rect.1,
+                layout.left_rect.2,
+                layout.left_rect.3,
+            ),
+        ) {
+            let max_scroll = dialog.rows.len().saturating_sub(layout.file_rows.max(1));
+            if dy < 0.0 {
+                dialog.file_scroll = (dialog.file_scroll + 2).min(max_scroll);
+            } else if dy > 0.0 {
+                dialog.file_scroll = dialog.file_scroll.saturating_sub(2);
+            }
+        } else if hit_rect(
+            x,
+            y,
+            (
+                layout.entries_rect.0,
+                layout.entries_rect.1,
+                layout.entries_rect.2,
+                layout.entries_rect.3,
+            ),
+        ) {
+            let max_scroll = dialog
+                .filtered_entries
+                .len()
+                .saturating_sub(layout.entry_rows.max(1));
+            if dy < 0.0 {
+                dialog.entry_scroll = (dialog.entry_scroll + 2).min(max_scroll);
+            } else if dy > 0.0 {
+                dialog.entry_scroll = dialog.entry_scroll.saturating_sub(2);
+            }
+        }
+    }
+
+    fn handle_ini_key(&mut self, key: &Key, state_height: f32) {
+        if let Some(dialog) = self.ini_dialog.as_ref()
+            && let Some(confirm) = dialog.confirm.clone()
+        {
+            if matches!(key, Key::Named(NamedKey::Escape)) || key_is(key, "n") {
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.confirm = None;
+                    dialog.message = "INI action cancelled".to_owned();
+                }
+                self.mods_status = "INI action cancelled".to_owned();
+            } else if matches!(key, Key::Named(NamedKey::Enter)) || key_is(key, "y") {
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.confirm = None;
+                }
+                match confirm {
+                    IniConfirm::DeleteEntry { section, key } => {
+                        if let Some((path, _)) = self.ini_current_path() {
+                            let result =
+                                bethesda_ini::edit_value(&path, &section, &key, None, false, false);
+                            self.ini_finish_edit(&section, &key, result);
+                        }
+                    }
+                    IniConfirm::RestoreBackup { path, name } => {
+                        let result = bethesda_ini::restore_backup(&path, false);
+                        match result {
+                            Ok(report) => {
+                                self.ini_reload_current_document();
+                                let message = format!(
+                                    "restored {name} from backup {}{}",
+                                    report.backup_path.as_deref().unwrap_or("?"),
+                                    ""
+                                );
+                                if let Some(dialog) = self.ini_dialog.as_mut() {
+                                    dialog.message = message.clone();
+                                }
+                                self.mods_status = message;
+                            }
+                            Err(error) => {
+                                self.ini_set_message(format!("restore backup failed: {error}"));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let state_width = self.state.as_ref().map(|state| state.width).unwrap_or(1024.0);
+        let layout = ini_editor_layout(state_width, state_height);
+        let Some(focus) = self.ini_dialog.as_ref().map(|dialog| dialog.focus) else {
+            return;
+        };
+        if matches!(key, Key::Named(NamedKey::Escape)) {
+            if focus == IniFocus::Filter
+                && self
+                    .ini_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| !dialog.filter.is_empty())
+            {
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.filter.clear();
+                    dialog.refresh_filter();
+                    dialog.message = "filter cleared".to_owned();
+                }
+            } else {
+                self.ini_dialog = None;
+                self.mods_status = "Bethesda INI editor closed".to_owned();
+            }
+            return;
+        }
+        if matches!(key, Key::Named(NamedKey::Tab)) {
+            if let Some(dialog) = self.ini_dialog.as_mut() {
+                let forward = !self.modifiers.shift_key();
+                dialog.focus = match (dialog.focus, forward) {
+                    (IniFocus::Files, true) => IniFocus::Filter,
+                    (IniFocus::Filter, true) => IniFocus::Entries,
+                    (IniFocus::Entries, true) => IniFocus::Files,
+                    (IniFocus::Files, false) => IniFocus::Entries,
+                    (IniFocus::Filter, false) => IniFocus::Files,
+                    (IniFocus::Entries, false) => IniFocus::Filter,
+                };
+            }
+            return;
+        }
+        if matches!(key, Key::Named(NamedKey::F5)) {
+            let prefer_path = self
+                .ini_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.document_path.clone());
+            let prefer_game = self
+                .ini_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.document_game.clone());
+            self.ini_reload_rows(prefer_game.as_deref(), prefer_path.as_deref());
+            self.ini_set_message("INI folders/files reloaded".to_owned());
+            return;
+        }
+        if self.modifiers.control_key() && key_is(key, "f") {
+            if let Some(dialog) = self.ini_dialog.as_mut() {
+                dialog.focus = IniFocus::Filter;
+            }
+            return;
+        }
+        if self.modifiers.control_key() && !key_is(key, "v") {
+            return;
+        }
+        match focus {
+            IniFocus::Files => match key {
+                Key::Named(NamedKey::ArrowUp) => self.ini_move_file_selection(-1, layout.file_rows),
+                Key::Named(NamedKey::ArrowDown) => self.ini_move_file_selection(1, layout.file_rows),
+                Key::Named(NamedKey::PageUp) => {
+                    self.ini_move_file_selection(-(layout.file_rows as i32), layout.file_rows)
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    self.ini_move_file_selection(layout.file_rows as i32, layout.file_rows)
+                }
+                Key::Named(NamedKey::Home) => {
+                    let current = self
+                        .ini_dialog
+                        .as_ref()
+                        .map(|dialog| dialog.selected_row as i32)
+                        .unwrap_or(0);
+                    self.ini_move_file_selection(-current, layout.file_rows);
+                }
+                Key::Named(NamedKey::End) => {
+                    let (current, len) = self
+                        .ini_dialog
+                        .as_ref()
+                        .map(|dialog| (dialog.selected_row as i32, dialog.rows.len() as i32))
+                        .unwrap_or((0, 0));
+                    self.ini_move_file_selection((len - 1 - current).max(0), layout.file_rows);
+                }
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                    let selected = self
+                        .ini_dialog
+                        .as_ref()
+                        .and_then(|dialog| dialog.rows.get(dialog.selected_row))
+                        .cloned();
+                    if let Some(row) = selected {
+                        if row.file_name.is_some() {
+                            let index = self
+                                .ini_dialog
+                                .as_ref()
+                                .map(|dialog| dialog.selected_row)
+                                .unwrap_or(0);
+                            self.ini_load_row(index);
+                        } else {
+                            self.ini_open_folder_prompt(&row.game);
+                        }
+                    }
+                }
+                Key::Character(text) if text == " " => {
+                    let selected = self
+                        .ini_dialog
+                        .as_ref()
+                        .and_then(|dialog| dialog.rows.get(dialog.selected_row))
+                        .cloned();
+                    if let Some(row) = selected {
+                        if row.file_name.is_some() {
+                            let index = self
+                                .ini_dialog
+                                .as_ref()
+                                .map(|dialog| dialog.selected_row)
+                                .unwrap_or(0);
+                            self.ini_load_row(index);
+                        } else {
+                            self.ini_open_folder_prompt(&row.game);
+                        }
+                    }
+                }
+                Key::Character(text) if text.eq_ignore_ascii_case("d") => {
+                    if let Some(game) = self
+                        .ini_dialog
+                        .as_ref()
+                        .and_then(|dialog| dialog.rows.get(dialog.selected_row))
+                        .map(|row| row.game.clone())
+                    {
+                        self.ini_open_folder_prompt(&game);
+                    }
+                }
+                Key::Character(text) if text.eq_ignore_ascii_case("c") => {
+                    if let Some(game) = self
+                        .ini_dialog
+                        .as_ref()
+                        .and_then(|dialog| dialog.rows.get(dialog.selected_row))
+                        .map(|row| row.game.clone())
+                    {
+                        self.ini_clear_manual_folder(&game);
+                    }
+                }
+                _ => {}
+            },
+            IniFocus::Filter => match key {
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(dialog) = self.ini_dialog.as_mut() {
+                        dialog.focus = IniFocus::Entries;
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(dialog) = self.ini_dialog.as_mut() {
+                        dialog.filter.pop();
+                        dialog.refresh_filter();
+                    }
+                }
+                Key::Named(NamedKey::Space) => {
+                    if let Some(dialog) = self.ini_dialog.as_mut() {
+                        dialog.filter.push(' ');
+                        dialog.refresh_filter();
+                    }
+                }
+                Key::Character(_) if self.modifiers.control_key() && key_is(key, "v") => {
+                    if let Ok(text) = read_clipboard_text()
+                        && let Some(dialog) = self.ini_dialog.as_mut()
+                    {
+                        dialog.filter.push_str(text.trim());
+                        dialog.refresh_filter();
+                    }
+                }
+                Key::Character(text) if !self.modifiers.alt_key() => {
+                    if let Some(dialog) = self.ini_dialog.as_mut() {
+                        dialog.filter.push_str(text);
+                        dialog.refresh_filter();
+                    }
+                }
+                _ => {}
+            },
+            IniFocus::Entries => match key {
+                Key::Named(NamedKey::ArrowUp) => self.ini_move_entry_selection(-1, layout.entry_rows),
+                Key::Named(NamedKey::ArrowDown) => self.ini_move_entry_selection(1, layout.entry_rows),
+                Key::Named(NamedKey::PageUp) => {
+                    self.ini_move_entry_selection(-(layout.entry_rows as i32), layout.entry_rows)
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    self.ini_move_entry_selection(layout.entry_rows as i32, layout.entry_rows)
+                }
+                Key::Named(NamedKey::Home) => {
+                    let current = self
+                        .ini_dialog
+                        .as_ref()
+                        .map(|dialog| dialog.selected_entry as i32)
+                        .unwrap_or(0);
+                    self.ini_move_entry_selection(-current, layout.entry_rows);
+                }
+                Key::Named(NamedKey::End) => {
+                    let (current, len) = self
+                        .ini_dialog
+                        .as_ref()
+                        .map(|dialog| {
+                            (
+                                dialog.selected_entry as i32,
+                                dialog.filtered_entries.len() as i32,
+                            )
+                        })
+                        .unwrap_or((0, 0));
+                    self.ini_move_entry_selection((len - 1 - current).max(0), layout.entry_rows);
+                }
+                Key::Named(NamedKey::Enter) => self.ini_open_edit_selected(),
+                Key::Character(text) if text.eq_ignore_ascii_case("e") => {
+                    self.ini_open_edit_selected()
+                }
+                Key::Character(text) if text.eq_ignore_ascii_case("a") => {
+                    if self.ini_dialog.as_ref().and_then(|dialog| dialog.document.as_ref()).is_some() {
+                        self.prompt = Some(Prompt {
+                            title: "Add INI key".to_owned(),
+                            hint: "Format: Section:Key=Value (for example Archive:bInvalidateOlderFiles=1)".to_owned(),
+                            value: String::new(),
+                            action: PromptAction::IniAddKey,
+                            secret: false,
+                        });
+                    } else {
+                        self.ini_set_message("Open an INI file before adding keys".to_owned());
+                    }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some((section, key_name, _)) = self.ini_selected_entry() {
+                        if let Some(dialog) = self.ini_dialog.as_mut() {
+                            dialog.message = format!(
+                                "Delete [{}] {}? ENTER / Y = delete   ESC / N = cancel",
+                                section, key_name
+                            );
+                            dialog.confirm = Some(IniConfirm::DeleteEntry {
+                                section,
+                                key: key_name,
+                            });
+                        }
+                    } else {
+                        self.ini_set_message("No INI entry selected".to_owned());
+                    }
+                }
+                Key::Character(text) if text.eq_ignore_ascii_case("r") => {
+                    if let Some((path, _)) = self.ini_current_path() {
+                        let name = self
+                            .ini_dialog
+                            .as_ref()
+                            .and_then(|dialog| dialog.document.as_ref())
+                            .map(|document| document.name.clone())
+                            .unwrap_or_else(|| "INI file".to_owned());
+                        if let Some(dialog) = self.ini_dialog.as_mut() {
+                            dialog.message =
+                                "Restore INI file from .modsmith.bak? ENTER / Y = restore   ESC / N = cancel"
+                                    .to_owned();
+                            dialog.confirm = Some(IniConfirm::RestoreBackup { path, name });
+                        }
+                    } else {
+                        self.ini_set_message("Open an INI file before restoring backup".to_owned());
+                    }
+                }
+                Key::Character(text) if text == "/" => {
+                    if let Some(dialog) = self.ini_dialog.as_mut() {
+                        dialog.focus = IniFocus::Filter;
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn draw_ini_editor_dialog(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        let Some(dialog) = self.ini_dialog.as_ref() else {
+            return;
+        };
+        let layout = ini_editor_layout(state.width, state.height);
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            state.height,
+            [0.025, 0.03, 0.045],
+            screen,
+        );
+        ui.rect(layout.x, layout.y, layout.width, layout.height, [0.10, 0.12, 0.16], screen);
+        ui.rect(layout.x, layout.y, layout.width, 2.0, [0.35, 0.42, 0.50], screen);
+        let title = ui.fit_text("Bethesda INI Editor", layout.width - 90.0, 1.35);
+        ui.text(&title, layout.x + 16.0, layout.y + 10.0, 1.35, [0.96, 0.96, 0.96], screen);
+        let hint = ui.fit_text(
+            "Tab focus · Up/Down select · Enter/E edit · A add · Delete remove · R restore backup · D set INI folder · C clear folder · F5 reload · Esc close",
+            layout.width - 32.0,
+            0.80,
+        );
+        ui.text(&hint, layout.x + 16.0, layout.y + 36.0, 0.80, [0.66, 0.74, 0.82], screen);
+
+        let (lx, ly, lw, lh) = layout.left_rect;
+        ui.rect(lx, ly, lw, lh, [0.055, 0.068, 0.088], screen);
+        if dialog.focus == IniFocus::Files {
+            ui.rect(lx, ly, lw, 1.5, [0.55, 0.80, 0.95], screen);
+            ui.rect(lx, ly + lh - 1.5, lw, 1.5, [0.55, 0.80, 0.95], screen);
+        }
+        let max_file_scroll = dialog.rows.len().saturating_sub(layout.file_rows.max(1));
+        let file_start = dialog.file_scroll.min(max_file_scroll);
+        if dialog.rows.is_empty() {
+            ui.text("No games configured", lx + 8.0, ly + 6.0, 0.92, [0.70, 0.78, 0.86], screen);
+        }
+        for row_index in 0..layout.file_rows {
+            let Some(record) = dialog.rows.get(file_start + row_index) else {
+                break;
+            };
+            let row_y = ly + row_index as f32 * layout.file_row_height;
+            let position = file_start + row_index;
+            let selected = position == dialog.selected_row;
+            let is_current = record
+                .path
+                .as_deref()
+                .is_some_and(|path| dialog.document_path.as_deref() == Some(path));
+            let hovered = (self.cursor.x as f32) >= lx
+                && (self.cursor.x as f32) <= lx + lw
+                && (self.cursor.y as f32) >= row_y
+                && (self.cursor.y as f32) < row_y + layout.file_row_height;
+            if selected || hovered || is_current {
+                ui.rect(
+                    lx + 2.0,
+                    row_y,
+                    lw - 4.0,
+                    layout.file_row_height - 1.0,
+                    if selected {
+                        [0.19, 0.26, 0.35]
+                    } else if is_current {
+                        [0.12, 0.20, 0.17]
+                    } else {
+                        [0.10, 0.125, 0.16]
+                    },
+                    screen,
+                );
+            }
+            if record.file_name.is_some() {
+                let marker = if is_current { "*" } else { " " };
+                let label = format!(
+                    "  {marker} {} ({} B)",
+                    record.file_name.as_deref().unwrap_or("?"),
+                    record.file_size
+                );
+                let label = ui.fit_text(&label, lw - 12.0, 0.86);
+                ui.text(
+                    &label,
+                    lx + 6.0,
+                    row_y + 4.0,
+                    0.86,
+                    if is_current {
+                        [0.72, 0.96, 0.78]
+                    } else if selected {
+                        [1.0, 0.94, 0.76]
+                    } else {
+                        [0.82, 0.88, 0.94]
+                    },
+                    screen,
+                );
+            } else {
+                let marker = if record.directory.is_some() { "-" } else { "!" };
+                let label = format!("[{marker}] {}", record.game_name);
+                let label = ui.fit_text(&label, lw - 12.0, 0.88);
+                let color = if record.directory.is_some() {
+                    [0.90, 0.86, 0.66]
+                } else {
+                    [0.76, 0.64, 0.58]
+                };
+                ui.text(
+                    &label,
+                    lx + 6.0,
+                    row_y + 4.0,
+                    0.88,
+                    if selected { [1.0, 0.94, 0.76] } else { color },
+                    screen,
+                );
+            }
+        }
+
+        let (fx, fy, fw, fh) = layout.filter_rect;
+        ui.rect(fx, fy, fw, fh, [0.05, 0.06, 0.08], screen);
+        if dialog.focus == IniFocus::Filter {
+            ui.rect(fx, fy, fw, 1.5, [0.55, 0.80, 0.95], screen);
+            ui.rect(fx, fy + fh - 1.5, fw, 1.5, [0.55, 0.80, 0.95], screen);
+        }
+        if dialog.filter.is_empty() {
+            let placeholder = ui.fit_text("Filter section / key / value...", fw - 16.0, 0.90);
+            if dialog.focus == IniFocus::Filter {
+                ui.text("_", fx + 7.0, fy + 5.0, 0.90, [1.0, 0.94, 0.78], screen);
+            } else {
+                ui.text(&placeholder, fx + 7.0, fy + 5.0, 0.90, [0.46, 0.53, 0.60], screen);
+            }
+        } else {
+            let mut shown = ui.fit_text(&dialog.filter, fw - 16.0, 0.90);
+            if dialog.focus == IniFocus::Filter {
+                shown.push('_');
+            }
+            ui.text(&shown, fx + 7.0, fy + 5.0, 0.90, [1.0, 0.94, 0.78], screen);
+        }
+
+        let (ex, ey, ew, eh) = layout.entries_rect;
+        ui.rect(ex, ey, ew, eh, [0.055, 0.068, 0.088], screen);
+        if dialog.focus == IniFocus::Entries {
+            ui.rect(ex, ey, ew, 1.5, [0.55, 0.80, 0.95], screen);
+            ui.rect(ex, ey + eh - 1.5, ew, 1.5, [0.55, 0.80, 0.95], screen);
+        }
+        if let Some(document) = dialog.document.as_ref() {
+            if dialog.filtered_entries.is_empty() {
+                let empty = ui.fit_text(
+                    if document.entries.is_empty() {
+                        "This INI file has no key=value entries."
+                    } else {
+                        "No entries match this filter (Esc clears the filter)."
+                    },
+                    ew - 20.0,
+                    0.92,
+                );
+                ui.text(&empty, ex + 8.0, ey + 8.0, 0.92, [0.66, 0.74, 0.82], screen);
+            } else {
+                let max_scroll = dialog
+                    .filtered_entries
+                    .len()
+                    .saturating_sub(layout.entry_rows.max(1));
+                let start = dialog.entry_scroll.min(max_scroll);
+                for row_index in 0..layout.entry_rows {
+                    let Some(&entry_index) = dialog.filtered_entries.get(start + row_index) else {
+                        break;
+                    };
+                    let Some(entry) = document.entries.get(entry_index) else {
+                        continue;
+                    };
+                    let row_y = ey + row_index as f32 * layout.entry_row_height;
+                    let position = start + row_index;
+                    let selected = position == dialog.selected_entry;
+                    let hovered = (self.cursor.x as f32) >= ex
+                        && (self.cursor.x as f32) <= ex + ew
+                        && (self.cursor.y as f32) >= row_y
+                        && (self.cursor.y as f32) < row_y + layout.entry_row_height;
+                    if selected || hovered {
+                        ui.rect(
+                            ex + 2.0,
+                            row_y,
+                            ew - 4.0,
+                            layout.entry_row_height - 1.0,
+                            if selected {
+                                [0.18, 0.25, 0.34]
+                            } else {
+                                [0.10, 0.125, 0.16]
+                            },
+                            screen,
+                        );
+                    }
+                    let line = format!(
+                        "[{}] {} = {}",
+                        entry.section, entry.key, entry.value
+                    );
+                    let line = ui.fit_text(&line, ew - 16.0, 0.88);
+                    ui.text(
+                        &line,
+                        ex + 8.0,
+                        row_y + 4.0,
+                        0.88,
+                        if selected {
+                            [1.0, 0.94, 0.76]
+                        } else {
+                            [0.86, 0.90, 0.94]
+                        },
+                        screen,
+                    );
+                }
+            }
+        } else {
+            let message = ui.fit_text(
+                "Select an INI file on the left (or set a game's INI folder with D).",
+                ew - 20.0,
+                0.92,
+            );
+            ui.text(&message, ex + 8.0, ey + 8.0, 0.92, [0.68, 0.76, 0.84], screen);
+        }
+
+        let (dx, dy, dw, dh) = layout.detail_rect;
+        ui.rect(dx, dy, dw, dh, [0.045, 0.055, 0.072], screen);
+        if let Some((section, key_name, value)) = self.ini_selected_entry() {
+            let detail = format!("{section}.{key_name} = {value}");
+            let shown = ui.fit_text(&detail, dw - 12.0, 0.84);
+            ui.text(&shown, dx + 6.0, dy + 6.0, 0.84, [0.80, 0.88, 0.94], screen);
+        } else {
+            ui.text("No entry selected", dx + 6.0, dy + 6.0, 0.84, [0.54, 0.60, 0.68], screen);
+        }
+
+        let message = ui.fit_text(&dialog.message, layout.width - 32.0, 0.82);
+        let message_color = if dialog.message.contains("failed") || dialog.message.starts_with("read ") {
+            [1.0, 0.68, 0.52]
+        } else if dialog.message.starts_with("set ") || dialog.message.starts_with("added") || dialog.message.starts_with("removed") || dialog.message.starts_with("restored") {
+            [0.66, 0.94, 0.72]
+        } else {
+            [0.78, 0.86, 0.92]
+        };
+        ui.text(&message, layout.x + 16.0, layout.message_y, 0.82, message_color, screen);
+
+        if let Some(confirm) = &dialog.confirm {
+            ui.rect(
+                0.0,
+                0.0,
+                state.width,
+                state.height,
+                [0.025, 0.03, 0.045],
+                screen,
+            );
+            let width = (state.width - 110.0)
+                .clamp(360.0, 540.0)
+                .min((state.width - 12.0).max(280.0));
+            let height = 144.0;
+            let x = (state.width - width) * 0.5;
+            let y = (state.height - height) * 0.5;
+            ui.rect(x, y, width, height, [0.12, 0.14, 0.18], screen);
+            ui.rect(x, y, width, 2.0, [0.50, 0.30, 0.30], screen);
+            let (title, detail) = match confirm {
+                IniConfirm::DeleteEntry { section, key } => (
+                    "Delete INI key?".to_owned(),
+                    format!("Removes [{section}] {key} from this INI file (backup is created)."),
+                ),
+                IniConfirm::RestoreBackup { name, .. } => (
+                    "Restore INI backup?".to_owned(),
+                    format!("Replaces {name} with its .modsmith.bak backup."),
+                ),
+            };
+            let title = ui.fit_text(&title, width - 32.0, 1.2);
+            ui.text(&title, x + 16.0, y + 14.0, 1.2, [1.0, 0.92, 0.86], screen);
+            let detail = ui.fit_text(&detail, width - 32.0, 0.92);
+            ui.text(&detail, x + 16.0, y + 48.0, 0.92, [1.0, 0.76, 0.58], screen);
+            let hint = ui.fit_text("ENTER / Y = CONFIRM        ESC / N = CANCEL", width - 32.0, 0.92);
+            ui.text(&hint, x + 16.0, y + 94.0, 0.92, [0.86, 0.92, 0.96], screen);
+        }
+    }
+
     fn open_asset_merge_dialog(&mut self, preselect: Option<&str>) {
         self.menu_open = false;
         self.mod_context = None;
@@ -18614,6 +19927,7 @@ impl App {
                     self.settings_selected = 0;
                     self.capturing_binding = None;
                 }
+                MenuAction::GameIni => self.open_ini_editor_dialog(),
                 MenuAction::Controls => {
                     self.controls_open = true;
                     self.controls_scroll = 0;
@@ -18657,6 +19971,7 @@ impl App {
                 self.workspace = Workspace::Studio;
                 self.conform_to_mannequin(state);
             }
+            MenuAction::GameIni => self.open_ini_editor_dialog(),
             MenuAction::Controls => {
                 self.workspace = Workspace::Studio;
                 self.controls_open = true;
@@ -18881,6 +20196,8 @@ impl App {
         match key {
             Key::Named(NamedKey::Escape) => {
                 self.prompt = None;
+                self.ini_edit_target = None;
+                self.ini_dir_game = None;
                 self.status = "cancelled".to_owned();
             }
             Key::Named(NamedKey::Enter) => self.execute_prompt(state),
@@ -18928,6 +20245,8 @@ impl App {
                     | PromptAction::SetCp2077GamePath
                     | PromptAction::SetStarfieldGamePath
                     | PromptAction::SetWorkbenchArmor
+                    | PromptAction::IniEditValue
+                    | PromptAction::SetIniFolder
             )
         {
             self.status = "empty input".to_owned();
@@ -19003,6 +20322,9 @@ impl App {
             PromptAction::NewCategory => self.create_custom_category_from_prompt(&value),
             PromptAction::RenameMod => self.rename_mod_from_prompt(&value),
             PromptAction::NewMenuName => self.menu_create_from_prompt(&value),
+            PromptAction::IniEditValue => self.ini_apply_edit_value(&value),
+            PromptAction::IniAddKey => self.ini_apply_add_key(&value),
+            PromptAction::SetIniFolder => self.ini_apply_folder_prompt(&value),
             PromptAction::SetFo4PrefixPath => {
                 if value.is_empty() {
                     self.game_paths.fo4_prefix_path = None;
@@ -23973,6 +25295,9 @@ impl App {
         if self.asset_merge_dialog.is_some() {
             self.draw_asset_merge_dialog(ui, state, screen);
         }
+        if self.ini_dialog.is_some() {
+            self.draw_ini_editor_dialog(ui, state, screen);
+        }
         if let Some(dialog) = &self.games_dialog {
             let layout = games_dialog_layout(state.width, state.height);
             let x = layout.x;
@@ -25734,6 +27059,10 @@ impl App {
             let y = (height * 0.30).max(MENU_HEIGHT + 40.0);
             return Some((x, y, w, 128.0));
         }
+        if self.ini_dialog.is_some() {
+            let l = ini_editor_layout(width, height);
+            return Some((l.x, l.y, l.width, l.height));
+        }
         if self.records_navmesh_confirm.is_some() {
             return Some(navmesh_confirm_layout(width, height));
         }
@@ -25903,6 +27232,23 @@ impl App {
         }
         if self.prompt.is_some() {
             self.prompt = None;
+            return;
+        }
+        if self.ini_dialog.is_some() {
+            let has_confirm = self
+                .ini_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.confirm.is_some());
+            if has_confirm {
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.confirm = None;
+                    dialog.message = "INI action cancelled".to_owned();
+                }
+                self.mods_status = "INI action cancelled".to_owned();
+            } else {
+                self.ini_dialog = None;
+                self.mods_status = "Bethesda INI editor closed".to_owned();
+            }
             return;
         }
         if self.records_navmesh_confirm.is_some() {
@@ -26402,6 +27748,8 @@ impl ApplicationHandler for App {
                 && self.mod_context.is_none()
                 && self.profile_context.is_none()
                 && self.mods_confirm.is_none()
+                && self.asset_merge_dialog.is_none()
+                && self.ini_dialog.is_none()
                 && self.prompt.is_none()
                 && !self.settings_open
                 && !self.confirm_quit_open
@@ -26658,6 +28006,12 @@ impl App {
                         return;
                     }
                     if self.prompt.is_some() {
+                        return;
+                    }
+                    if self.ini_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_ini_click(x, y, state.width, state.height);
+                        }
                         return;
                     }
                     if self.games_dialog.is_some() {
@@ -27226,6 +28580,12 @@ impl App {
                     self.handle_asset_merge_wheel(dy, state.width, state.height);
                     return;
                 }
+                if self.ini_dialog.is_some() {
+                    if self.prompt.is_none() {
+                        self.handle_ini_wheel(dy, state.width, state.height);
+                    }
+                    return;
+                }
                 if self.override_dialog.is_some() {
                     return;
                 }
@@ -27472,6 +28832,10 @@ impl App {
                 }
                 if self.prompt.is_some() {
                     self.handle_prompt_key(&key, state);
+                    return;
+                }
+                if self.ini_dialog.is_some() {
+                    self.handle_ini_key(&key, state.height);
                     return;
                 }
                 if self.prompt.is_none() && self.games_dialog.is_some() {
@@ -29496,6 +30860,9 @@ fn main() {
         fomod_dialog: None,
         asset_merge_dialog: None,
         asset_merge_result: std::sync::Arc::new(Mutex::new(None)),
+        ini_dialog: None,
+        ini_edit_target: None,
+        ini_dir_game: None,
         import_dialog: None,
         preset_dialog: None,
         set_dialog: None,
@@ -29584,6 +30951,10 @@ fn main() {
     if app.args.open_games {
         app.open_games_dialog();
     }
+    if app.args.open_ini {
+        app.args.open_ini = false;
+        app.open_ini_editor_dialog();
+    }
     if let Some(mod_id) = app.args.open_fomod.clone() {
         app.open_fomod_dialog(&mod_id);
     }
@@ -29596,6 +30967,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ini_editor_layout_stays_inside_window() {
+        for (width, height) in [(1180.0, 720.0), (1024.0, 600.0), (640.0, 480.0)] {
+            let layout = ini_editor_layout(width, height);
+            assert!(layout.x >= 0.0 && layout.y >= 0.0);
+            assert!(layout.x + layout.width <= width + 0.01);
+            assert!(layout.y + layout.height <= height + 0.01);
+            assert!(layout.file_rows >= 1);
+            assert!(layout.entry_rows >= 1);
+            for rect in [
+                layout.left_rect,
+                layout.filter_rect,
+                layout.entries_rect,
+                layout.detail_rect,
+            ] {
+                assert!(rect.0 >= layout.x && rect.0 + rect.2 <= layout.x + layout.width);
+                assert!(rect.1 >= layout.y && rect.1 + rect.3 <= layout.y + layout.height);
+            }
+        }
+    }
 
     #[test]
     fn asset_merge_layout_stays_inside_window() {
