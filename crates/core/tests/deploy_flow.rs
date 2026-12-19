@@ -368,6 +368,46 @@ fn starfield_plugins_sync_writes_localappdata_and_skips_user_downloaded_content(
         .join("drive_c/users/steamuser/AppData/Local/Fallout4/UserDownloadedContent.txt")
         .exists());
     assert!(!plugins_dir.join("UserDownloadedContent.txt").exists());
+
+    // Starfield collections store plugin order/enabled flags in `loadOrder`.
+    let state: modsmith_core::collections::CollectionState = serde_json::from_value(serde_json::json!({
+        "profile": "sf",
+        "game": "starfield",
+        "domain": "starfield",
+        "slug": "test",
+        "name": "Test Collection",
+        "revision": 1,
+        "revision_id": 1,
+        "collection_id": 1,
+        "installed_at": 0,
+        "manifest": {
+            "loadOrder": [
+                {"id": "Starfield.esm", "name": "Starfield.esm", "enabled": true},
+                {"id": "SFMod.esp", "name": "SFMod.esp", "enabled": true},
+                {"id": "SFMod.esl", "name": "SFMod.esl", "enabled": true}
+            ]
+        }
+    }))
+    .unwrap();
+    modsmith_core::collections::save_collection_state(&f.store, &state).unwrap();
+    let report = modsmith_core::plugins::sync_plugins(
+        &f.store,
+        "sf",
+        Some(&f.game),
+        Some(&prefix),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        report
+            .managed
+            .iter()
+            .map(|plugin| plugin.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["SFMod.esp", "SFMod.esl"]
+    );
+    let text = std::fs::read_to_string(&plugins_txt).unwrap();
+    assert!(text.contains("*SFMod.esp\n*SFMod.esl\n"));
 }
 
 #[test]

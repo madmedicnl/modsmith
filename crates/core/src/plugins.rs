@@ -287,7 +287,7 @@ pub fn sync_plugins_with_options(
     // category order, appended after the collection's listed plugins.
     let collection_plugins = collection_state
         .as_ref()
-        .map(|state| state.manifest.plugins.clone())
+        .map(|state| collections::collection_plugin_order(&state.manifest, game))
         .unwrap_or_default();
     let mut ordered: Vec<ManagedPlugin> = Vec::new();
     for listed in &collection_plugins {

@@ -566,10 +566,66 @@ pub fn parse_collection_tools(tools: &[serde_json::Value]) -> (Vec<CollectionToo
     (parsed, warnings)
 }
 
+fn looks_like_plugin_filename(name: &str) -> bool {
+    Path::new(name.trim())
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("esp")
+                || ext.eq_ignore_ascii_case("esm")
+                || ext.eq_ignore_ascii_case("esl")
+        })
+}
+
+/// Explicit plugin order from a collection manifest. `plugins` is used when
+/// present; Starfield collections additionally store their authored plugin
+/// load order in the top-level `loadOrder` list (entries whose id/name ends in
+/// `.esp`/`.esm`/`.esl`). Non-plugin entries and duplicates are ignored.
+pub fn collection_plugin_order(
+    manifest: &CollectionManifest,
+    game: &str,
+) -> Vec<CollectionPlugin> {
+    let mut out: Vec<CollectionPlugin> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for listed in &manifest.plugins {
+        let name = listed.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if seen.insert(lower) {
+            out.push(CollectionPlugin {
+                name: name.to_owned(),
+                enabled: listed.enabled,
+            });
+        }
+    }
+    if game.eq_ignore_ascii_case("starfield") {
+        for entry in parse_load_order_entries(Some(&manifest.load_order)) {
+            let candidate = if looks_like_plugin_filename(&entry.id) {
+                entry.id.trim()
+            } else if looks_like_plugin_filename(&entry.name) {
+                entry.name.trim()
+            } else {
+                continue;
+            };
+            let lower = candidate.to_ascii_lowercase();
+            if seen.insert(lower) {
+                out.push(CollectionPlugin {
+                    name: candidate.to_owned(),
+                    enabled: entry.enabled,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Resolve collection `loadOrder`/`fbLoadOrders` into file-based load orders
 /// that ModSmith can persist and apply. Currently `cyberpunk2077-archive`
-/// (written to `archive/pc/mod/modlist.txt` at deploy) is supported; other
-/// non-empty orders are stored but reported as warnings instead of aborting.
+/// (written to `archive/pc/mod/modlist.txt` at deploy) is supported; Starfield
+/// `loadOrder` is applied as plugin order in `plugins sync`; other non-empty
+/// orders are stored but reported as warnings instead of aborting.
 pub fn resolve_collection_load_orders(
     game: &str,
     manifest: &CollectionManifest,
@@ -590,6 +646,9 @@ pub fn resolve_collection_load_orders(
     if !load_entries.is_empty() {
         if game == "cp2077" {
             push_order("cyberpunk2077-archive".to_owned(), load_entries.clone());
+        } else if game == "starfield" {
+            // Starfield collection loadOrder entries are plugin names; plugins
+            // sync applies them via collection_plugin_order().
         } else {
             warnings.push(format!(
                 "collection loadOrder ({} entries) is stored but not applied for game '{}' (only cp2077 archive order is written automatically)",
@@ -691,7 +750,15 @@ fn is_windows_tool(exe: &str) -> bool {
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    matches!(extension.as_str(), "exe" | "bat" | "cmd" | "com")
+    matches!(extension.as_str(), "exe" | "bat" | "cmd" | "com" | "hta")
+}
+
+fn is_hta_tool(exe: &str) -> bool {
+    let trimmed = exe.trim().trim_matches('"');
+    Path::new(trimmed)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("hta"))
 }
 
 fn is_batch_tool(exe: &str) -> bool {
@@ -819,10 +886,11 @@ fn tail_output(text: &str, max_chars: usize) -> String {
 }
 
 /// Start one collection-defined tool. The executable is resolved relative to
-/// the game install root; Windows executables (`.exe`/`.bat`/`.cmd`) run via
-/// Proton/Wine, native executables run directly (or through `sh -c` when the
-/// tool sets `shell`). Real execution requires `yes` (CLI `--yes`) unless
-/// `dry_run` is set; install/deploy never call this implicitly.
+/// the game install root; Windows executables (`.exe`/`.bat`/`.cmd`/`.hta`) run
+/// via Proton/Wine (`.hta` through `mshta.exe`), native executables run directly
+/// (or through `sh -c` when the tool sets `shell`). Real execution requires
+/// `yes` (CLI `--yes`) unless `dry_run` is set; install/deploy never call this
+/// implicitly.
 pub fn run_collection_tool(
     store: &Store,
     profile_name: &str,
@@ -954,6 +1022,8 @@ pub fn run_collection_tool(
                 .arg("cmd.exe")
                 .arg("/c")
                 .arg(crate::deploy::wine_path(&exe_path));
+        } else if is_hta_tool(&tool.exe) {
+            command.arg("mshta.exe").arg(crate::deploy::wine_path(&exe_path));
         } else {
             command.arg(&exe_path);
         }
@@ -968,6 +1038,8 @@ pub fn run_collection_tool(
         if is_batch_tool(&tool.exe) {
             display_args.extend(["cmd.exe".to_owned(), "/c".to_owned()]);
             display_args.push(crate::deploy::wine_path(&exe_path));
+        } else if is_hta_tool(&tool.exe) {
+            display_args.extend(["mshta.exe".to_owned(), crate::deploy::wine_path(&exe_path)]);
         } else {
             display_args.push(exe_path.display().to_string());
         }
@@ -2204,6 +2276,42 @@ mod tests {
             load_order_warnings: Vec::new(),
             collection_tools: names,
         }
+    }
+
+    #[test]
+    fn hta_collection_tools_are_treated_as_windows_tools() {
+        assert!(is_windows_tool("Data\\StarUI Configurator.hta"));
+        assert!(is_hta_tool("Data\\StarUI Configurator.hta"));
+        assert!(!is_batch_tool("Data\\StarUI Configurator.hta"));
+        assert!(!is_windows_tool("tools/run.sh"));
+    }
+
+    #[test]
+    fn starfield_collection_load_order_becomes_plugin_order() {
+        let manifest: CollectionManifest = serde_json::from_value(serde_json::json!({
+            "loadOrder": [
+                {"id": "Starfield.esm", "name": "Starfield.esm", "enabled": true},
+                {"id": "first.esp", "name": "first.esp", "enabled": true},
+                {"id": "second.esl", "name": "second.esl", "enabled": false},
+                {"id": "not-a-plugin", "name": "not-a-plugin", "enabled": true}
+            ],
+            "plugins": []
+        }))
+        .unwrap();
+        let order = collection_plugin_order(&manifest, "starfield");
+        assert_eq!(
+            order.iter().map(|plugin| (plugin.name.as_str(), plugin.enabled)).collect::<Vec<_>>(),
+            vec![
+                ("Starfield.esm", true),
+                ("first.esp", true),
+                ("second.esl", false)
+            ]
+        );
+        let (orders, warnings, _) = resolve_collection_load_orders("starfield", &manifest);
+        assert!(orders.is_empty());
+        assert!(warnings.is_empty());
+        // Other games do not interpret loadOrder as plugin order.
+        assert!(collection_plugin_order(&manifest, "fo4").is_empty());
     }
 
     #[test]
