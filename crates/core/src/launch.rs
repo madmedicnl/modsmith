@@ -180,7 +180,7 @@ fn spawn_launch(plan: &LaunchPlan) -> Result<()> {
     }
 }
 
-/// Deploy a profile, synchronize Fallout 4 plugins, and launch the game.
+/// Deploy a profile, synchronize Fallout 4/Starfield plugins, and launch the game.
 /// With `dry_run` nothing is written, compiled or started; the planned deploy,
 /// plugin sync and launch command are returned.
 pub fn play(store: &Store, profile_name: &str, options: PlayOptions) -> Result<PlayReport> {
@@ -203,7 +203,7 @@ pub fn play(store: &Store, profile_name: &str, options: PlayOptions) -> Result<P
             redmod.warnings.join("; ")
         )));
     }
-    let plugins_sync = if profile.game == "fo4" {
+    let plugins_sync = if matches!(profile.game.as_str(), "fo4" | "starfield") {
         Some(plugins::sync_plugins(
             store,
             profile_name,

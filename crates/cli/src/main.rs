@@ -654,7 +654,7 @@ enum MaterialsCommand {
 
 #[derive(Subcommand)]
 enum PluginsCommand {
-    /// Rewrite plugins.txt for a deployed Fallout 4 profile in category load order
+    /// Rewrite Plugins.txt for a deployed Fallout 4 or Starfield profile in category load order
     Sync {
         #[arg(long)]
         profile: String,

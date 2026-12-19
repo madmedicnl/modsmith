@@ -300,6 +300,77 @@ fn starfield_mods_deploy_to_data_and_purge() {
 }
 
 #[test]
+fn starfield_plugins_sync_writes_localappdata_and_skips_user_downloaded_content() {
+    let f = fixture();
+    let prefix = f.game.join("pfx");
+    let plugins_dir = prefix.join("drive_c/users/steamuser/AppData/Local/Starfield");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let plugins_txt = plugins_dir.join("Plugins.txt");
+    std::fs::write(&plugins_txt, "# user comment\n*OldMod.esp\n").unwrap();
+
+    let archive = f.game.join("sf-plugins.zip");
+    make_zip(
+        &archive,
+        &[
+            ("Data/SFMod.esp", b"esp"),
+            ("Data/SFMod.esl", b"esl"),
+            ("Data/SFMod - Main.ba2", b"ba2"),
+        ],
+    );
+    let record = f.store.add_archive(&archive, Some("Starfield Plugins")).unwrap().record;
+    f.store.create_profile("sf", "starfield").unwrap();
+    f.store.enable_mod("sf", &record.id).unwrap();
+    deploy(&f.store, "sf", opts(&f.game)).unwrap();
+
+    let dry = modsmith_core::plugins::sync_plugins(
+        &f.store,
+        "sf",
+        Some(&f.game),
+        Some(&prefix),
+        true,
+    )
+    .unwrap();
+    assert_eq!(dry.game, "starfield");
+    assert_eq!(dry.plugins_txt, plugins_txt.display().to_string());
+    assert!(!dry.written);
+    assert_eq!(
+        std::fs::read_to_string(&plugins_txt).unwrap(),
+        "# user comment\n*OldMod.esp\n"
+    );
+
+    let report = modsmith_core::plugins::sync_plugins(
+        &f.store,
+        "sf",
+        Some(&f.game),
+        Some(&prefix),
+        false,
+    )
+    .unwrap();
+    assert!(report.written);
+    assert_eq!(
+        report
+            .managed
+            .iter()
+            .map(|plugin| plugin.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["SFMod.esl", "SFMod.esp"]
+    );
+    assert_eq!(report.preserved, vec!["OldMod.esp"]);
+    assert!(report.user_content_path.is_none());
+    assert!(report.cc_plugins.is_empty());
+    let text = std::fs::read_to_string(&plugins_txt).unwrap();
+    assert!(text.starts_with("# Managed by ModSmith; unmanaged entries preserved\n"));
+    assert!(text.contains("# user comment\n"));
+    assert!(text.contains("*OldMod.esp\n"));
+    assert!(text.contains("*SFMod.esl\n*SFMod.esp\n"));
+    assert!(report.backup_path.as_deref().is_some_and(|path| Path::new(path).is_file()));
+    assert!(!prefix
+        .join("drive_c/users/steamuser/AppData/Local/Fallout4/UserDownloadedContent.txt")
+        .exists());
+    assert!(!plugins_dir.join("UserDownloadedContent.txt").exists());
+}
+
+#[test]
 fn cp2077_mods_deploy_to_game_root_and_keep_archive_folder() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path().join("store")).unwrap();

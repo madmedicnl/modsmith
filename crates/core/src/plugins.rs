@@ -90,11 +90,16 @@ pub struct PluginsSyncOptions {
     pub loot_userlist: Option<PathBuf>,
 }
 
-/// Fallout 4 reads and rewrites `Plugins.txt` (capital P) in the prefix. Linux is
-/// case-sensitive, so always use that exact name; migrate a legacy lowercase
+/// Fallout 4 and Starfield read and rewrite `Plugins.txt` in their
+/// `AppData/Local/<Game>` directory inside the prefix. Linux is case-sensitive,
+/// so always use that exact name; migrate a legacy differently-cased
 /// `plugins.txt` if one exists.
-fn plugins_txt_path(prefix: &Path) -> Result<PathBuf> {
-    let dir = games::fo4_local_appdata_dir(prefix);
+fn plugins_txt_path(prefix: &Path, game: &str) -> Result<PathBuf> {
+    let dir = if game == "starfield" {
+        games::starfield_local_appdata_dir(prefix)
+    } else {
+        games::fo4_local_appdata_dir(prefix)
+    };
     std::fs::create_dir_all(&dir)?;
     let canonical = dir.join("Plugins.txt");
     let mut legacy: Option<PathBuf> = None;
@@ -130,13 +135,15 @@ fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Synchronise `plugins.txt` for a deployed Fallout 4 profile.
+/// Synchronise `Plugins.txt` for a deployed Fallout 4 or Starfield profile.
 ///
 /// Managed plugins (`.esp`/`.esm`/`.esl` deployed to the Data root by mods in
 /// the profile) are removed from the existing file and re-appended enabled in the
 /// default category load order (FOUNDATION .. OVERWRITE; uncategorised first;
 /// enable order within a category). Unmanaged lines and comments keep their
-/// existing order and enabled flag.
+/// existing order and enabled flag. Fallout 4 also updates
+/// `UserDownloadedContent.txt`; Starfield writes `AppData/Local/Starfield/Plugins.txt`
+/// and has no `UserDownloadedContent.txt` step.
 pub fn sync_plugins(
     store: &Store,
     profile_name: &str,
@@ -164,15 +171,29 @@ pub fn sync_plugins_with_options(
     options: &PluginsSyncOptions,
 ) -> Result<PluginsSyncReport> {
     let profile = store.load_profile(profile_name)?;
-    if profile.game != "fo4" {
+    let game = profile.game.as_str();
+    if !matches!(game, "fo4" | "starfield") {
         return Err(Error::Invalid(format!(
-            "plugins sync currently supports fo4 only (profile is for '{}')",
+            "plugins sync supports fo4 and starfield only (profile is for '{}')",
             profile.game
         )));
     }
-    let install = games::detect_fo4(game_path)?
-        .ok_or_else(|| Error::NotFound("Fallout 4 install not found".to_owned()))?;
+    let install = match game {
+        "fo4" => games::detect_fo4(game_path)?,
+        _ => games::detect_starfield(game_path)?,
+    }
+    .ok_or_else(|| {
+        Error::NotFound(format!(
+            "{} install not found",
+            games::display_name(game)
+        ))
+    })?;
     let data_dir = PathBuf::from(&install.data_dir);
+    let app_id = if game == "fo4" {
+        games::FO4_APP_ID
+    } else {
+        games::STARFIELD_APP_ID
+    };
     let prefix = match prefix_override {
         Some(path) => {
             if !path.is_dir() {
@@ -187,11 +208,12 @@ pub fn sync_plugins_with_options(
             .prefix_dir
             .map(PathBuf::from)
             .ok_or_else(|| Error::NotFound(format!(
-                "Proton prefix for Fallout 4 not found; pass --prefix-path (looked for compatdata/{})",
-                games::FO4_APP_ID
+                "Proton prefix for {} not found; pass --prefix-path (looked for compatdata/{})",
+                games::display_name(game),
+                app_id
             )))?,
     };
-    let plugins_txt = plugins_txt_path(&prefix)?;
+    let plugins_txt = plugins_txt_path(&prefix, game)?;
 
     let existing_text = if plugins_txt.is_file() {
         std::fs::read_to_string(&plugins_txt)?
@@ -211,7 +233,7 @@ pub fn sync_plugins_with_options(
             if entry.target.contains('/') || !is_plugin_name(&entry.target) {
                 continue;
             }
-            if is_cc_plugin_name(&entry.target) {
+            if game == "fo4" && is_cc_plugin_name(&entry.target) {
                 cc_present.insert(entry.target.to_ascii_lowercase(), entry.target.clone());
                 continue;
             }
@@ -311,7 +333,7 @@ pub fn sync_plugins_with_options(
         collections::save_collection_state(store, state)?;
     }
     let mut loot_report = None;
-    if options.loot || options.loot_masterlist.is_some() {
+    if game == "fo4" && (options.loot || options.loot_masterlist.is_some()) {
         let masterlist_path = crate::loot::find_masterlist(
             options.loot_masterlist.as_deref(),
             Some(&prefix),
@@ -461,14 +483,19 @@ pub fn sync_plugins_with_options(
         plugin_rule_warnings,
         loot: loot_report,
     };
-    let user_content_path = sync_user_downloaded_content(
-        &prefix,
-        &report.final_lines,
-        &cc_present,
-        dry_run,
-    )?;
-    report.cc_plugins = cc_present.values().cloned().collect();
-    report.user_content_path = Some(user_content_path.display().to_string());
+    let user_content_path = if game == "fo4" {
+        let path = sync_user_downloaded_content(
+            &prefix,
+            &report.final_lines,
+            &cc_present,
+            dry_run,
+        )?;
+        report.cc_plugins = cc_present.values().cloned().collect();
+        report.user_content_path = Some(path.display().to_string());
+        Some(path)
+    } else {
+        None
+    };
     if !dry_run {
         if plugins_txt.is_file() {
             let backup = plugins_txt.with_extension("txt.modsmith.bak");
@@ -485,7 +512,9 @@ pub fn sync_plugins_with_options(
             }),
         )?;
         report.written = true;
-        report.user_content_written = user_content_path.is_file();
+        report.user_content_written = user_content_path
+            .as_ref()
+            .is_some_and(|path| path.is_file());
     }
     Ok(report)
 }

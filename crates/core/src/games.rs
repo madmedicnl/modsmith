@@ -256,18 +256,30 @@ fn prefix_fallback_user(prefix: &Path) -> PathBuf {
         .unwrap_or_else(|| prefix.join("drive_c").join("users").join("steamuser"))
 }
 
-/// Resolve the Fallout 4 `AppData/Local/Fallout4` directory inside a Wine/Proton
-/// prefix, supporting both Steam's `steamuser` and custom Wine user names.
-pub fn fo4_local_appdata_dir(prefix: &Path) -> PathBuf {
+/// Resolve an `<AppData>/Local/<folder>` directory inside a Wine/Proton prefix,
+/// supporting both Steam's `steamuser` and custom Wine user names.
+fn local_appdata_dir(prefix: &Path, folder: &str) -> PathBuf {
     for user in prefix_users(prefix) {
-        if let Some(found) = resolve_existing_ci(&user, &["AppData", "Local", "Fallout4"]) {
+        if let Some(found) = resolve_existing_ci(&user, &["AppData", "Local", folder]) {
             return found;
         }
     }
     prefix_fallback_user(prefix)
         .join("AppData")
         .join("Local")
-        .join("Fallout4")
+        .join(folder)
+}
+
+/// Resolve the Fallout 4 `AppData/Local/Fallout4` directory inside a Wine/Proton
+/// prefix.
+pub fn fo4_local_appdata_dir(prefix: &Path) -> PathBuf {
+    local_appdata_dir(prefix, "Fallout4")
+}
+
+/// Resolve the Starfield `AppData/Local/Starfield` directory inside a
+/// Wine/Proton prefix (holds `Plugins.txt`).
+pub fn starfield_local_appdata_dir(prefix: &Path) -> PathBuf {
+    local_appdata_dir(prefix, "Starfield")
 }
 
 /// Resolve `Documents/My Games/Fallout4` inside a Wine/Proton prefix.
@@ -606,7 +618,12 @@ mod nexus_id_tests {
         std::fs::create_dir_all(user.join("Documents/My Games/Fallout4")).unwrap();
         assert_eq!(fo4_local_appdata_dir(&prefix), user.join("AppData/Local/Fallout4"));
         assert_eq!(fo4_documents_dir(&prefix), user.join("Documents/My Games/Fallout4"));
+        std::fs::create_dir_all(user.join("AppData/Local/Starfield")).unwrap();
         std::fs::create_dir_all(user.join("Documents/My Games/Starfield")).unwrap();
+        assert_eq!(
+            starfield_local_appdata_dir(&prefix),
+            user.join("AppData/Local/Starfield")
+        );
         assert_eq!(
             starfield_documents_dir(&prefix),
             user.join("Documents/My Games/Starfield")
@@ -616,6 +633,10 @@ mod nexus_id_tests {
         assert_eq!(
             fo4_local_appdata_dir(&empty),
             empty.join("drive_c/users/steamuser/AppData/Local/Fallout4")
+        );
+        assert_eq!(
+            starfield_local_appdata_dir(&empty),
+            empty.join("drive_c/users/steamuser/AppData/Local/Starfield")
         );
     }
 
