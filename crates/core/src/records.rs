@@ -127,6 +127,10 @@ pub struct RawPluginHeader {
     /// HEDR next object ID used to allocate new records.
     #[serde(default = "default_next_object_id")]
     pub next_object_id: u32,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 fn default_next_object_id() -> u32 {
@@ -152,6 +156,8 @@ struct HeaderInfo {
     data_end: usize,
     record_count: u32,
     next_object_id: u32,
+    author: Option<String>,
+    description: Option<String>,
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -184,6 +190,8 @@ fn parse_header(bytes: &[u8]) -> Result<HeaderInfo> {
     let mut masters = Vec::new();
     let mut record_count = 0u32;
     let mut next_object_id = 1u32;
+    let mut author = None;
+    let mut description = None;
     let mut offset = 24usize;
     while offset + 6 <= data_end {
         let kind = &bytes[offset..offset + 4];
@@ -197,6 +205,10 @@ fn parse_header(bytes: &[u8]) -> Result<HeaderInfo> {
         }
         if kind == b"MAST" {
             masters.push(cstr(&bytes[start..end]));
+        } else if kind == b"CNAM" {
+            author = Some(cstr(&bytes[start..end]));
+        } else if kind == b"SNAM" {
+            description = Some(cstr(&bytes[start..end]));
         } else if kind == b"HEDR" && size >= 12 {
             record_count = u32::from_le_bytes([
                 bytes[start + 4],
@@ -220,6 +232,8 @@ fn parse_header(bytes: &[u8]) -> Result<HeaderInfo> {
         data_end,
         record_count,
         next_object_id,
+        author,
+        description,
     })
 }
 
@@ -802,6 +816,8 @@ pub fn read_plugin_header(plugin_path: &Path) -> Result<RawPluginHeader> {
         is_light: header.flags & 0x200 != 0,
         record_count: header.record_count,
         next_object_id: header.next_object_id,
+        author: header.author,
+        description: header.description,
     })
 }
 

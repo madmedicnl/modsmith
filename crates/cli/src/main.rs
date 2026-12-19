@@ -5620,11 +5620,12 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     let result = (|| -> Result<(serde_json::Value, String), CoreError> {
                         std::fs::create_dir_all(&temp_dir)?;
                         let cleaned = temp_dir.join(&plugin.name);
-                        let report = modsmith_core::records::clean_plugin_masters(
+                        let report = plugin::clean_plugin_masters_full(
                             Path::new(&plugin.path),
                             &cleaned,
                             &master_paths,
-                        )?;
+                        )
+                        .map_err(|error| CoreError::Other(error.to_string()))?;
                         let mut installed = serde_json::Value::Null;
                         let mut wrote_out = None;
                         if !*dry_run {

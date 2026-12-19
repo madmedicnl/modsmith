@@ -5324,7 +5324,7 @@ impl App {
             "    batch errors go to state/batch_append_last.json; records/clean/override/new-record are also available via CLI plugins.".to_owned(),
             "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
             "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename; C also works in B browse mode).".to_owned(),
-            "    Shift+C cleans provably-unused trailing masters (new Clean Masters <plugin> PATCHES mod; non-trailing unused reported only).".to_owned(),
+            "    Shift+C cleans provably-unused masters (remaps known fields + verifies every byte; falls back to trailing-only/report).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
             "    right-click > Open Nexus page opens the mod page in the browser for instructions (no API key needed).".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
@@ -9118,7 +9118,7 @@ impl App {
         let result = (|| -> Result<(String, bool), String> {
             std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
             let cleaned = temp_dir.join(&plugin_name);
-            let report = records::clean_plugin_masters(&source_path, &cleaned, &master_paths)
+            let report = plugin::clean_plugin_masters_full(&source_path, &cleaned, &master_paths)
                 .map_err(|error| error.to_string())?;
             if report.removed_masters.is_empty() {
                 let skipped = if report.skipped_unused_masters.is_empty() {

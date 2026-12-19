@@ -1533,7 +1533,8 @@ pub fn write_empty_plugin(
 /// remapping inside subrecord payloads. Source-plugin-owned records require
 /// that plugin to occupy the raw FormID's master slot or be appended at the
 /// next slot.
-fn known_formid_offsets(record_signature: &str, field_signature: &str, len: usize) -> Vec<usize> {
+fn known_formid_offsets(record_signature: &str, field_signature: &str, data: &[u8]) -> Vec<usize> {
+    let len = data.len();
     let single_if = |condition: bool| {
         if condition && len == 4 {
             vec![0]
@@ -1568,11 +1569,14 @@ fn known_formid_offsets(record_signature: &str, field_signature: &str, len: usiz
                 _ => Vec::new(),
             },
             "REFR" | "ACHR" => match field_signature {
-                "NAME" | "XLCN" | "XLRL" | "XOWN" | "XEMI" | "XMBR" | "XLYR" | "XRFG" => {
-                    single_if(true)
-                }
+                "NAME" | "XLCN" | "XLRL" | "XOWN" | "XEMI" | "XMBR" | "XLYR" | "XRFG"
+                | "XLTW" | "XTNM" | "XASP" | "XMSP" | "XSPC" | "XLIB" | "XEZN" => single_if(true),
                 "XESP" if len >= 4 => vec![0],
                 "XLKR" if len >= 8 => vec![0, 4],
+                "XAPR" if len >= 4 => vec![0],
+                "XLOC" if len >= 8 => vec![4],
+                "XNDP" if len >= 4 => vec![0],
+                "XTEL" if len >= 36 => vec![0, 32],
                 "XLRT" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
                 _ => Vec::new(),
             },
@@ -1581,7 +1585,27 @@ fn known_formid_offsets(record_signature: &str, field_signature: &str, len: usiz
                 _ => Vec::new(),
             },
             "CELL" => match field_signature {
-                "LTMP" => single_if(true),
+                "LTMP" | "XLCN" | "XOWN" | "XCWT" | "XILL" | "XCCM" | "XCAS" | "XEZN"
+                | "XCMO" | "XCIM" | "XGDR" => single_if(true),
+                "XILW" if len >= 4 => vec![0],
+                "XCLR" | "XPRI" if len.is_multiple_of(4) => (0..len).step_by(4).collect(),
+                "XCRI" if len >= 8 => {
+                    let mesh_count =
+                        u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+                    let ref_count =
+                        u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+                    let offsets = 8usize.saturating_add(mesh_count.saturating_mul(4));
+                    if offsets
+                        .checked_add(ref_count.saturating_mul(8))
+                        .is_some_and(|end| end <= len)
+                    {
+                        (0..ref_count)
+                            .map(|index| offsets + index * 8)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
                 _ => Vec::new(),
             },
             "FURN" => match field_signature {
@@ -1589,7 +1613,7 @@ fn known_formid_offsets(record_signature: &str, field_signature: &str, len: usiz
                 _ => Vec::new(),
             },
             "CONT" => match field_signature {
-                "ONAM" => single_if(true),
+                "SNAM" | "QNAM" | "TNAM" | "ONAM" => single_if(true),
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -1614,7 +1638,7 @@ fn remap_fields_formid_references(
         .collect();
     let mut remapped = fields.to_vec();
     for field in &mut remapped {
-        let offsets = known_formid_offsets(record_signature, &field.signature, field.data.len());
+        let offsets = known_formid_offsets(record_signature, &field.signature, &field.data);
         for offset in offsets {
             if offset + 4 > field.data.len() {
                 continue;
@@ -2105,6 +2129,235 @@ pub fn write_new_record_to_plugin(
         field_count: record_fields.len(),
         replaced: false,
         total_records,
+    })
+}
+
+/// Remove any provably-unused masters (including non-trailing) when all
+/// higher-master references can be remapped safely through known FormID field
+/// layouts and a full byte-offset verification. If an unknown/nested layout
+/// still references a shifted master, falls back to the safe trailing-only
+/// cleanup. Never guesses byte positions.
+pub fn clean_plugin_masters_full(
+    source_path: &Path,
+    output_path: &Path,
+    master_paths: &BTreeMap<String, PathBuf>,
+) -> Result<modsmith_core::records::MasterCleanupReport, StudioError> {
+    use esl_writer::{Game, Group, Plugin};
+    let fallback = |error: StudioError| -> Result<modsmith_core::records::MasterCleanupReport, StudioError> {
+        let _ = error;
+        modsmith_core::records::clean_plugin_masters(source_path, output_path, master_paths)
+            .map_err(|error| StudioError::Invalid(error.to_string()))
+    };
+    let header = modsmith_core::records::read_plugin_header(source_path)
+        .map_err(|error| StudioError::Invalid(error.to_string()))?;
+    let records = modsmith_core::records::read_plugin_records(source_path)
+        .map_err(|error| StudioError::Invalid(error.to_string()))?;
+    let masters = header.masters.clone();
+    let source_bytes_len = std::fs::metadata(source_path)?.len() as usize;
+    let lowered_paths: BTreeMap<String, PathBuf> = master_paths
+        .iter()
+        .map(|(name, path)| (name.to_ascii_lowercase(), path.clone()))
+        .collect();
+    let mut master_ids: Vec<Vec<u32>> = Vec::with_capacity(masters.len());
+    let mut id_sets: Vec<Option<HashSet<u32>>> = Vec::with_capacity(masters.len());
+    for name in &masters {
+        let path = lowered_paths
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+            .or_else(|| {
+                source_path
+                    .parent()
+                    .map(|parent| parent.join(name))
+                    .filter(|candidate| candidate.is_file())
+            });
+        if let Some(path) = path.filter(|candidate| candidate.is_file()) {
+            let ids = modsmith_core::records::plugin_record_form_ids(&path)
+                .map_err(|error| StudioError::Invalid(error.to_string()))?;
+            let set: HashSet<u32> = ids.iter().copied().collect();
+            master_ids.push(ids);
+            id_sets.push(Some(set));
+        } else {
+            master_ids.push(Vec::new());
+            id_sets.push(None);
+        }
+    }
+    let mut used = vec![false; masters.len()];
+    for (_, record) in &records {
+        let high = (record.raw_form_id >> 24) as usize;
+        if high < used.len() {
+            used[high] = true;
+        }
+    }
+    for (_, record) in &records {
+        for field in &record.fields {
+            let data = &field.data;
+            if data.len() < 4 {
+                continue;
+            }
+            for window in data.windows(4) {
+                let high = window[3] as usize;
+                if high >= used.len() || used[high] {
+                    continue;
+                }
+                let Some(set) = &id_sets[high] else {
+                    continue;
+                };
+                let value = u32::from_le_bytes([window[0], window[1], window[2], window[3]]);
+                if set.contains(&(value & 0x00FF_FFFF)) {
+                    used[high] = true;
+                }
+            }
+        }
+    }
+    for (index, set) in id_sets.iter().enumerate() {
+        if set.is_none() {
+            // Unknown master file: keep it rather than guessing it is unused.
+            used[index] = true;
+        }
+    }
+    let removed_indices: Vec<usize> = (0..masters.len()).filter(|index| !used[*index]).collect();
+    if removed_indices.is_empty() {
+        let bytes = std::fs::read(source_path)?;
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(output_path, &bytes)?;
+        return Ok(modsmith_core::records::MasterCleanupReport {
+            source_plugin: source_path.display().to_string(),
+            output_plugin: output_path.display().to_string(),
+            bytes_before: source_bytes_len,
+            bytes_after: bytes.len(),
+            removed_masters: Vec::new(),
+            remaining_masters: masters,
+            skipped_unused_masters: Vec::new(),
+        });
+    }
+    let mut new_masters: Vec<String> = Vec::new();
+    let mut new_index_map: Vec<Option<usize>> = vec![None; masters.len() + 1];
+    for (index, name) in masters.iter().enumerate() {
+        if used[index] {
+            let new_index = new_masters.len();
+            new_masters.push(name.clone());
+            new_index_map[index] = Some(new_index);
+        }
+    }
+    let own_slot_old = masters.len();
+    let own_slot_new = new_masters.len();
+    let own_ids = modsmith_core::records::plugin_record_form_ids(source_path)
+        .map_err(|error| StudioError::Invalid(error.to_string()))?;
+    let mut changed_slots: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+    for old_index in 0..masters.len() {
+        if let Some(new_index) = new_index_map[old_index]
+            && new_index != old_index
+        {
+            changed_slots.push((old_index, new_index, master_ids[old_index].clone()));
+        }
+    }
+    if own_slot_new != own_slot_old {
+        changed_slots.push((own_slot_old, own_slot_new, own_ids));
+    }
+    let build = (|| -> Result<Vec<u8>, StudioError> {
+        let mut groups: BTreeMap<String, Vec<esl_writer::Record>> = BTreeMap::new();
+        for (_, record) in &records {
+            let old_high = (record.raw_form_id >> 24) as usize;
+            let new_high = if old_high == own_slot_old {
+                own_slot_new
+            } else {
+                new_index_map
+                    .get(old_high)
+                    .and_then(|value| *value)
+                    .ok_or_else(|| {
+                        StudioError::Invalid(format!(
+                            "record {} references removed master slot {}",
+                            record.signature, old_high
+                        ))
+                    })?
+            };
+            let new_form_id = ((new_high as u32) << 24) | (record.raw_form_id & 0x00FF_FFFF);
+            let converted: Vec<OverrideField> = record
+                .fields
+                .iter()
+                .map(|field| OverrideField {
+                    signature: field.signature.clone(),
+                    data: field.data.clone(),
+                })
+                .collect();
+            let remapped = if changed_slots.is_empty() {
+                converted
+            } else {
+                remap_fields_formid_references(&record.signature, &converted, &changed_slots)
+                    .map_err(StudioError::Invalid)?
+            };
+            let built = override_record_from_fields(
+                &record.signature,
+                new_form_id,
+                record.flags,
+                record.form_version,
+                &remapped,
+            )?;
+            groups.entry(record.signature.clone()).or_default().push(built);
+        }
+        let mut plugin = Plugin::new(Game::Fallout4)
+            .light(header.is_light)
+            .master_flag(header.is_master)
+            .next_object_id(header.next_object_id.max(1));
+        for master in &new_masters {
+            plugin = plugin.master(master.as_str());
+        }
+        if let Some(author) = header.author.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            plugin = plugin.author(author);
+        }
+        if let Some(description) = header
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            plugin = plugin.description(description);
+        }
+        for (signature, records) in groups {
+            let sig: [u8; 4] = signature
+                .as_bytes()
+                .try_into()
+                .map_err(|_| StudioError::Invalid("record signature is not 4 ASCII bytes".to_owned()))?;
+            let mut group = Group::top(&sig);
+            for record in records {
+                group = group.record(record);
+            }
+            plugin = plugin.group(group);
+        }
+        plugin
+            .to_bytes()
+            .map_err(|error| StudioError::Invalid(format!("clean-masters rebuild failed: {error}")))
+    })();
+    let output_bytes = match build {
+        Ok(bytes) => bytes,
+        Err(error) => return fallback(error),
+    };
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = output_path.with_extension(format!(
+        "{}.tmp-{}",
+        output_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("tmp"),
+        std::process::id()
+    ));
+    std::fs::write(&temp, &output_bytes)?;
+    std::fs::rename(&temp, output_path)?;
+    Ok(modsmith_core::records::MasterCleanupReport {
+        source_plugin: source_path.display().to_string(),
+        output_plugin: output_path.display().to_string(),
+        bytes_before: source_bytes_len,
+        bytes_after: output_bytes.len(),
+        removed_masters: removed_indices
+            .iter()
+            .map(|index| masters[*index].clone())
+            .collect(),
+        remaining_masters: new_masters,
+        skipped_unused_masters: Vec::new(),
     })
 }
 
@@ -2656,6 +2909,99 @@ mod tests {
             .find(|field| field.signature == "DATA")
             .unwrap();
         assert_eq!(data.data, big);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_formid_offsets_cover_extended_refr_cell_cont_layouts() {
+        assert_eq!(known_formid_offsets("REFR", "XLCN", &[0; 4]), vec![0]);
+        assert_eq!(
+            known_formid_offsets("REFR", "XTEL", &[0; 36]),
+            vec![0, 32]
+        );
+        assert_eq!(known_formid_offsets("REFR", "XLOC", &[0; 16]), vec![4]);
+        assert_eq!(known_formid_offsets("CONT", "SNAM", &[0; 4]), vec![0]);
+        assert_eq!(known_formid_offsets("CELL", "XPRI", &[0; 12]), vec![0, 4, 8]);
+        let mut xcri = vec![0u8; 28];
+        xcri[0..4].copy_from_slice(&1u32.to_le_bytes());
+        xcri[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(known_formid_offsets("CELL", "XCRI", &xcri), vec![12, 20]);
+    }
+
+    #[test]
+    fn full_master_cleanup_removes_unused_middle_master_and_remaps_fields() {
+        use esl_writer::{Game, Group, Plugin, Record};
+        let dir = std::env::temp_dir().join(format!(
+            "modsmith-middle-master-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let unused_middle = dir.join("UnusedMiddle.esm");
+        std::fs::write(
+            &unused_middle,
+            Plugin::new(Game::Fallout4)
+                .master("Fallout4.esm")
+                .to_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        let used_later = dir.join("UsedLater.esm");
+        std::fs::write(
+            &used_later,
+            Plugin::new(Game::Fallout4)
+                .master("Fallout4.esm")
+                .group(Group::top(b"KYWD").record(
+                    Record::new(b"KYWD", 0x0100_0800).field(b"EDID", b"LaterKeyword\0"),
+                ))
+                .to_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        let source = dir.join("MiddleSource.esp");
+        std::fs::write(
+            &source,
+            Plugin::new(Game::Fallout4)
+                .master("Fallout4.esm")
+                .master("UnusedMiddle.esm")
+                .master("UsedLater.esm")
+                .group(Group::top(b"ALCH").record(
+                    Record::new(b"ALCH", 0x0200_0801)
+                        .field(b"EDID", b"LaterPotion\0")
+                        .field(b"YNAM", 0x0200_0800u32.to_le_bytes()),
+                ))
+                .to_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut paths = BTreeMap::new();
+        paths.insert("UnusedMiddle.esm".to_owned(), unused_middle);
+        paths.insert("UsedLater.esm".to_owned(), used_later);
+        let out = dir.join("MiddleCleaned.esp");
+        let report = clean_plugin_masters_full(&source, &out, &paths).unwrap();
+        assert_eq!(report.removed_masters, vec!["UnusedMiddle.esm".to_owned()]);
+        assert_eq!(
+            report.remaining_masters,
+            vec!["Fallout4.esm".to_owned(), "UsedLater.esm".to_owned()]
+        );
+        let header = modsmith_core::records::read_plugin_header(&out).unwrap();
+        assert_eq!(
+            header.masters,
+            vec!["Fallout4.esm".to_owned(), "UsedLater.esm".to_owned()]
+        );
+        let records = modsmith_core::records::read_plugin_records(&out).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].1.raw_form_id, 0x0100_0801);
+        let ynam = records[0]
+            .1
+            .fields
+            .iter()
+            .find(|field| field.signature == "YNAM")
+            .unwrap();
+        assert_eq!(ynam.data, 0x0100_0800u32.to_le_bytes());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
