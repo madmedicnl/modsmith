@@ -20,7 +20,7 @@ use modsmith_core::portability::{self, ImportProfileOptions};
 use modsmith_core::records;
 use modsmith_core::store::{ModRecord, Profile, Store};
 use modsmith_core::{deploy, plugins as core_plugins};
-use modsmith_studio::assets::AssetResolver;
+use modsmith_studio::assets::{self, AssetMergeReport, AssetResolver};
 use modsmith_studio::dds;
 use modsmith_studio::font::{BASE_PX, FontAtlas};
 use modsmith_studio::materials;
@@ -5061,6 +5061,152 @@ fn copy_dir_recursive(source: &Path, dest: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct AssetMergeMod {
+    id: String,
+    name: String,
+    category: String,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssetMergeFocus {
+    Name,
+    Filter,
+    List,
+    Toggle,
+    Merge,
+    Cancel,
+}
+
+struct AssetMergeDialog {
+    mods: Vec<AssetMergeMod>,
+    filtered: Vec<usize>,
+    selected: Vec<String>,
+    cursor: usize,
+    scroll: usize,
+    name: String,
+    filter: String,
+    focus: AssetMergeFocus,
+    enable_in_profile: bool,
+    profile: Option<String>,
+    busy: bool,
+    message: String,
+}
+
+impl AssetMergeDialog {
+    fn refresh_filter(&mut self) {
+        let previous_id = self
+            .filtered
+            .get(self.cursor)
+            .and_then(|index| self.mods.get(*index))
+            .map(|record| record.id.clone());
+        let terms: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        self.filtered = self
+            .mods
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                if terms.is_empty() {
+                    return true;
+                }
+                let haystack = format!("{} {} {}", record.name, record.id, record.category)
+                    .to_ascii_lowercase();
+                terms.iter().all(|term| haystack.contains(term))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        self.cursor = previous_id
+            .and_then(|id| {
+                self.filtered
+                    .iter()
+                    .position(|index| self.mods.get(*index).is_some_and(|record| record.id == id))
+            })
+            .unwrap_or(0);
+        self.scroll = 0;
+    }
+
+    fn toggle_mod(&mut self, mod_index: usize) {
+        let Some(record) = self.mods.get(mod_index) else {
+            return;
+        };
+        let id = record.id.clone();
+        if let Some(position) = self.selected.iter().position(|selected| selected == &id) {
+            self.selected.remove(position);
+        } else {
+            self.selected.push(id);
+        }
+    }
+
+    fn selection_number(&self, mod_id: &str) -> Option<usize> {
+        self.selected
+            .iter()
+            .position(|selected| selected == mod_id)
+            .map(|position| position + 1)
+    }
+}
+
+struct AssetMergeLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    name_rect: (f32, f32, f32, f32),
+    filter_rect: (f32, f32, f32, f32),
+    list_rect: (f32, f32, f32, f32),
+    list_rows: usize,
+    row_height: f32,
+    toggle_rect: (f32, f32, f32, f32),
+    merge_rect: (f32, f32, f32, f32),
+    cancel_rect: (f32, f32, f32, f32),
+    message_y: f32,
+}
+
+fn asset_merge_layout(width: f32, height: f32) -> AssetMergeLayout {
+    let w = (width - 80.0)
+        .clamp(460.0, 880.0)
+        .min((width - 12.0).max(300.0));
+    let h = (height - 60.0)
+        .clamp(400.0, 620.0)
+        .min((height - 12.0).max(280.0));
+    let x = (width - w) * 0.5;
+    let y = (height - h) * 0.5;
+    let inner_x = x + 16.0;
+    let inner_w = (w - 32.0).max(200.0);
+    let name_rect = (inner_x, y + 66.0, inner_w, 27.0);
+    let filter_rect = (inner_x, y + 110.0, inner_w, 27.0);
+    let list_top = y + 164.0;
+    let list_bottom = (y + h - 120.0).max(list_top + 28.0);
+    let row_height = 28.0;
+    let list_rows = ((list_bottom - list_top) / row_height).floor().max(1.0) as usize;
+    let list_rect = (inner_x, list_top, inner_w, list_rows as f32 * row_height);
+    let toggle_rect = (inner_x, y + h - 102.0, inner_w, 22.0);
+    let button_y = y + h - 38.0;
+    let cancel_w = 86.0;
+    let merge_w = 142.0;
+    let cancel_rect = (x + w - 16.0 - cancel_w, button_y, cancel_w, 26.0);
+    let merge_rect = (cancel_rect.0 - 10.0 - merge_w, button_y, merge_w, 26.0);
+    AssetMergeLayout {
+        x,
+        y,
+        width: w,
+        height: h,
+        name_rect,
+        filter_rect,
+        list_rect,
+        list_rows,
+        row_height,
+        toggle_rect,
+        merge_rect,
+        cancel_rect,
+        message_y: y + h - 78.0,
+    }
+}
+
 struct WindowState {
     surface: wgpu::Surface<'static>,
     window: Arc<Window>,
@@ -5215,6 +5361,8 @@ struct App {
     collection_tool_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
     games_dialog: Option<GamesDialog>,
     fomod_dialog: Option<FomodDialog>,
+    asset_merge_dialog: Option<AssetMergeDialog>,
+    asset_merge_result: std::sync::Arc<Mutex<Option<Result<AssetMergeReport, String>>>>,
     import_dialog: Option<ImportDialog>,
     preset_dialog: Option<PresetDialog>,
     set_dialog: Option<SetDialog>,
@@ -5815,6 +5963,7 @@ impl App {
             "      Import selected / Delete selected (confirm), Refresh, Tools... (collection tools), wheel scrolls, Esc closes.".to_owned(),
             "    Nexus...: paste nxm:// link or Nexus mod URL; Enter/Fetch lists files, Download installs/enables in profile;".to_owned(),
             "    right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
+            "    right-click a mod > Merge assets...: Space toggles source mods in merge order (later wins), Tab cycles name/filter/list/toggle/buttons, Enter starts the background merge;".to_owned(),
             "    Settings row 'Plugins: sort with LOOT masterlist' toggles LOOT sorting during Sync Plugins (on by default).".to_owned(),
             "  Records tab (Fallout 4): read-only plugin load order + record conflict browser; F5 refreshes, wheel/click scrolls,".to_owned(),
             "    click a plugin to filter, B browses all records of that mod plugin (not only conflicts), Ctrl+F or / searches;".to_owned(),
@@ -7984,7 +8133,7 @@ impl App {
         let x = context
             .x
             .clamp(4.0, (state_width - MOD_CONTEXT_W - 4.0).max(4.0));
-        let height = 10.0 * MOD_CONTEXT_ITEM_H + 8.0;
+        let height = 11.0 * MOD_CONTEXT_ITEM_H + 8.0;
         let y = context.y.clamp(4.0, (state_height - height - 4.0).max(4.0));
         Some((x, y))
     }
@@ -8099,7 +8248,7 @@ impl App {
         let mod_id = context.mod_id.clone();
         let submenu = context.category_submenu;
         if let Some((mx, my)) = self.mod_context_main_origin(state_width, state_height) {
-            let height = 10.0 * MOD_CONTEXT_ITEM_H + 8.0;
+            let height = 11.0 * MOD_CONTEXT_ITEM_H + 8.0;
             if x >= mx && x <= mx + MOD_CONTEXT_W && y >= my && y <= my + height {
                 let row = ((y - my - 4.0) / MOD_CONTEXT_ITEM_H).floor() as isize;
                 match row {
@@ -8155,6 +8304,10 @@ impl App {
                     9 => {
                         self.mod_context = None;
                         self.mods_confirm = Some(ModsConfirm::RemoveMod(mod_id));
+                    }
+                    10 => {
+                        self.mod_context = None;
+                        self.open_asset_merge_dialog(Some(&mod_id));
                     }
                     _ => {}
                 }
@@ -14976,6 +15129,818 @@ impl App {
         }
     }
 
+    fn open_asset_merge_dialog(&mut self, preselect: Option<&str>) {
+        self.menu_open = false;
+        self.mod_context = None;
+        self.mods_confirm = None;
+        self.prompt = None;
+        self.settings_open = false;
+        let profile_name = self
+            .profiles
+            .get(self.selected_profile)
+            .filter(|profile| profile.game.eq_ignore_ascii_case("fo4"))
+            .map(|profile| profile.name.clone())
+            .or_else(|| {
+                self.profiles
+                    .iter()
+                    .find(|profile| profile.game.eq_ignore_ascii_case("fo4"))
+                    .map(|profile| profile.name.clone())
+            });
+        let Some(profile_name) = profile_name else {
+            self.mods_status =
+                "merge mod assets needs a Fallout 4 profile (create/select one in Mods)".to_owned();
+            return;
+        };
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                self.mods_status = format!("merge mod assets failed: {error}");
+                return;
+            }
+        };
+        let profile = store.load_profile(&profile_name).ok();
+        let mods = match store.list_mods() {
+            Ok(mods) => mods,
+            Err(error) => {
+                self.mods_status = format!("merge mod assets failed: {error}");
+                return;
+            }
+        };
+        let mut entries: Vec<AssetMergeMod> = mods
+            .into_iter()
+            .filter(|record| {
+                record
+                    .game
+                    .as_deref()
+                    .is_none_or(|game| game.eq_ignore_ascii_case("fo4"))
+            })
+            .map(|record| {
+                let enabled = profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.mods.iter().any(|id| id == &record.id));
+                AssetMergeMod {
+                    id: record.id,
+                    name: record.name,
+                    category: loadorder::category_label_for_game(record.category.as_deref(), "fo4")
+                        .to_owned(),
+                    enabled,
+                }
+            })
+            .collect();
+        entries.sort_by(|left, right| {
+            left.name
+                .to_ascii_lowercase()
+                .cmp(&right.name.to_ascii_lowercase())
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let mut selected = Vec::new();
+        if let Some(id) = preselect
+            && entries.iter().any(|record| record.id == id)
+        {
+            selected.push(id.to_owned());
+        }
+        let mut dialog = AssetMergeDialog {
+            mods: entries,
+            filtered: Vec::new(),
+            selected,
+            cursor: 0,
+            scroll: 0,
+            name: "Merged Assets".to_owned(),
+            filter: String::new(),
+            focus: AssetMergeFocus::Name,
+            enable_in_profile: true,
+            profile: Some(profile_name.clone()),
+            busy: false,
+            message: "Select source mods with Space; selection order wins (later overrides earlier paths).".to_owned(),
+        };
+        dialog.refresh_filter();
+        self.asset_merge_dialog = Some(dialog);
+        self.mods_status =
+            "merge mod assets: pick source mods and a new PATCHES mod name; merging runs in the background"
+                .to_owned();
+    }
+
+    fn start_asset_merge(&mut self) {
+        let Some(dialog) = self.asset_merge_dialog.as_mut() else {
+            return;
+        };
+        if dialog.busy {
+            dialog.message = "Merge is already running; wait for it to finish.".to_owned();
+            return;
+        }
+        let name = dialog.name.trim().to_owned();
+        if name.is_empty() {
+            dialog.message = "New mod name is empty.".to_owned();
+            dialog.focus = AssetMergeFocus::Name;
+            return;
+        }
+        if name.chars().count() > 120 {
+            dialog.message = "New mod name is too long (max 120 characters).".to_owned();
+            dialog.focus = AssetMergeFocus::Name;
+            return;
+        }
+        if dialog.selected.is_empty() {
+            dialog.message =
+                "Select at least one source mod first (Space toggles the highlighted mod)."
+                    .to_owned();
+            dialog.focus = AssetMergeFocus::List;
+            return;
+        }
+        let sources = dialog.selected.clone();
+        let enable_profile = if dialog.enable_in_profile {
+            dialog.profile.clone()
+        } else {
+            None
+        };
+        dialog.busy = true;
+        dialog.message = "Merging selected mods in the background...".to_owned();
+        self.mods_status = "Merging selected mod assets in the background...".to_owned();
+        let slot = self.asset_merge_result.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<AssetMergeReport, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                assets::merge_mod_assets(&store, &name, &sources, enable_profile.as_deref(), false)
+                    .map_err(|error| error.to_string())
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+    }
+
+    fn poll_asset_merge_result(&mut self) {
+        let result = self
+            .asset_merge_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(result) = result else {
+            return;
+        };
+        let mut refresh = false;
+        let message = match result {
+            Ok(report) => {
+                refresh = true;
+                let mut text = format!(
+                    "installed mod {} '{}' in PATCHES: {} file(s) from {} source(s) ({} copied, {} BA2 archive(s)/{} entry(ies) extracted, {} overridden, {} plugin(s) skipped){}",
+                    report.mod_id.as_deref().unwrap_or("?"),
+                    report.mod_name.as_deref().unwrap_or(report.name.as_str()),
+                    report.output_files,
+                    report.sources.len(),
+                    report.copied_loose_files,
+                    report.extracted_ba2_archives,
+                    report.extracted_ba2_files,
+                    report.overridden_files,
+                    report.skipped_plugin_files,
+                    report
+                        .enabled_in
+                        .as_ref()
+                        .map(|profile| format!(", enabled last in '{profile}'"))
+                        .unwrap_or_default()
+                );
+                if !report.warnings.is_empty() {
+                    text.push_str(&format!(
+                        "; {} warning(s): {}",
+                        report.warnings.len(),
+                        report.warnings.join(" | ")
+                    ));
+                }
+                text
+            }
+            Err(error) => format!("merge failed: {error}"),
+        };
+        let success = message.starts_with("installed ");
+        if let Some(dialog) = self.asset_merge_dialog.as_mut() {
+            dialog.busy = false;
+            dialog.message = message.clone();
+            dialog.focus = if success {
+                AssetMergeFocus::Cancel
+            } else {
+                AssetMergeFocus::Merge
+            };
+        }
+        if refresh {
+            self.refresh_mods();
+        }
+        self.mods_status = message;
+    }
+
+    fn handle_asset_merge_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) {
+        let layout = asset_merge_layout(state_width, state_height);
+        let mut start = false;
+        let mut close = false;
+        {
+            let Some(dialog) = self.asset_merge_dialog.as_mut() else {
+                return;
+            };
+            if dialog.busy {
+                return;
+            }
+            if hit_rect(x, y, layout.name_rect) {
+                dialog.focus = AssetMergeFocus::Name;
+                return;
+            }
+            if hit_rect(x, y, layout.filter_rect) {
+                dialog.focus = AssetMergeFocus::Filter;
+                return;
+            }
+            if hit_rect(x, y, layout.toggle_rect) {
+                dialog.focus = AssetMergeFocus::Toggle;
+                dialog.enable_in_profile = !dialog.enable_in_profile;
+                return;
+            }
+            if hit_rect(x, y, layout.merge_rect) {
+                dialog.focus = AssetMergeFocus::Merge;
+                start = true;
+            } else if hit_rect(x, y, layout.cancel_rect) {
+                dialog.focus = AssetMergeFocus::Cancel;
+                close = true;
+            } else if hit_rect(
+                x,
+                y,
+                (
+                    layout.list_rect.0,
+                    layout.list_rect.1,
+                    layout.list_rect.2,
+                    layout.list_rect.3,
+                ),
+            ) {
+                let row = ((y - layout.list_rect.1) / layout.row_height).floor() as usize;
+                if row < layout.list_rows {
+                    let position = dialog.scroll + row;
+                    if let Some(&mod_index) = dialog.filtered.get(position) {
+                        dialog.cursor = position;
+                        dialog.focus = AssetMergeFocus::List;
+                        if x <= layout.list_rect.0 + 48.0 {
+                            dialog.toggle_mod(mod_index);
+                        }
+                    }
+                }
+            }
+        }
+        if start {
+            self.start_asset_merge();
+        } else if close {
+            self.asset_merge_dialog = None;
+            self.mods_status = "asset merge dialog closed".to_owned();
+        }
+    }
+
+    fn handle_asset_merge_wheel(&mut self, dy: f32, state_width: f32, state_height: f32) {
+        let layout = asset_merge_layout(state_width, state_height);
+        let Some(dialog) = self.asset_merge_dialog.as_mut() else {
+            return;
+        };
+        if dialog.busy {
+            return;
+        }
+        let max_scroll = dialog
+            .filtered
+            .len()
+            .saturating_sub(layout.list_rows.max(1));
+        if dy < 0.0 {
+            dialog.scroll = (dialog.scroll + 2).min(max_scroll);
+        } else if dy > 0.0 {
+            dialog.scroll = dialog.scroll.saturating_sub(2);
+        }
+    }
+
+    fn handle_asset_merge_key(&mut self, key: &Key, state_height: f32) {
+        let state_width = self
+            .state
+            .as_ref()
+            .map(|state| state.width)
+            .unwrap_or(1024.0);
+        let layout = asset_merge_layout(state_width, state_height);
+        let mut start = false;
+        let mut close = false;
+        {
+            let Some(dialog) = self.asset_merge_dialog.as_mut() else {
+                return;
+            };
+            if dialog.busy {
+                if matches!(key, Key::Named(NamedKey::Escape))
+                    || matches!(key, Key::Named(NamedKey::Enter))
+                {
+                    dialog.message = "Merge is still running; wait for it to finish.".to_owned();
+                }
+                return;
+            }
+            if matches!(key, Key::Named(NamedKey::Escape)) {
+                close = true;
+            } else if matches!(key, Key::Named(NamedKey::Tab)) {
+                let forward = !self.modifiers.shift_key();
+                let order = [
+                    AssetMergeFocus::Name,
+                    AssetMergeFocus::Filter,
+                    AssetMergeFocus::List,
+                    AssetMergeFocus::Toggle,
+                    AssetMergeFocus::Merge,
+                    AssetMergeFocus::Cancel,
+                ];
+                let index = order
+                    .iter()
+                    .position(|focus| *focus == dialog.focus)
+                    .unwrap_or(0);
+                let next = if forward {
+                    (index + 1) % order.len()
+                } else {
+                    (index + order.len() - 1) % order.len()
+                };
+                dialog.focus = order[next];
+            } else {
+                match dialog.focus {
+                    AssetMergeFocus::Name => match key {
+                        Key::Named(NamedKey::Enter) => dialog.focus = AssetMergeFocus::Filter,
+                        Key::Named(NamedKey::Backspace) => {
+                            dialog.name.pop();
+                        }
+                        Key::Named(NamedKey::Space) => dialog.name.push(' '),
+                        Key::Character(_) if self.modifiers.control_key() && key_is(key, "v") => {
+                            if let Ok(text) = read_clipboard_text() {
+                                dialog.name.push_str(text.trim());
+                            }
+                        }
+                        Key::Character(text)
+                            if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                        {
+                            dialog.name.push_str(text);
+                        }
+                        _ => {}
+                    },
+                    AssetMergeFocus::Filter => match key {
+                        Key::Named(NamedKey::Enter) => dialog.focus = AssetMergeFocus::List,
+                        Key::Named(NamedKey::Backspace) => {
+                            dialog.filter.pop();
+                            dialog.refresh_filter();
+                        }
+                        Key::Named(NamedKey::Space) => {
+                            dialog.filter.push(' ');
+                            dialog.refresh_filter();
+                        }
+                        Key::Named(NamedKey::ArrowUp) | Key::Named(NamedKey::ArrowDown) => {
+                            if !dialog.filtered.is_empty() {
+                                let delta: i32 = if matches!(key, Key::Named(NamedKey::ArrowUp)) {
+                                    -1
+                                } else {
+                                    1
+                                };
+                                dialog.cursor = (dialog.cursor as i32 + delta)
+                                    .clamp(0, dialog.filtered.len() as i32 - 1)
+                                    as usize;
+                            }
+                        }
+                        Key::Character(_) if self.modifiers.control_key() && key_is(key, "v") => {
+                            if let Ok(text) = read_clipboard_text() {
+                                dialog.filter.push_str(text.trim());
+                                dialog.refresh_filter();
+                            }
+                        }
+                        Key::Character(text)
+                            if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                        {
+                            dialog.filter.push_str(text);
+                            dialog.refresh_filter();
+                        }
+                        _ => {}
+                    },
+                    AssetMergeFocus::List => match key {
+                        Key::Named(NamedKey::ArrowUp) => {
+                            dialog.cursor = dialog.cursor.saturating_sub(1);
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            if dialog.cursor + 1 < dialog.filtered.len() {
+                                dialog.cursor += 1;
+                            }
+                        }
+                        Key::Named(NamedKey::PageUp) => {
+                            dialog.cursor = dialog.cursor.saturating_sub(layout.list_rows.max(1));
+                        }
+                        Key::Named(NamedKey::PageDown) => {
+                            if !dialog.filtered.is_empty() {
+                                dialog.cursor = (dialog.cursor + layout.list_rows.max(1))
+                                    .min(dialog.filtered.len() - 1);
+                            }
+                        }
+                        Key::Named(NamedKey::Home) => dialog.cursor = 0,
+                        Key::Named(NamedKey::End) => {
+                            dialog.cursor = dialog.filtered.len().saturating_sub(1);
+                        }
+                        Key::Named(NamedKey::Space) => {
+                            if let Some(index) = dialog.filtered.get(dialog.cursor).copied() {
+                                dialog.toggle_mod(index);
+                            }
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            dialog.focus = AssetMergeFocus::Merge;
+                        }
+                        Key::Character(text) if text == " " => {
+                            if let Some(index) = dialog.filtered.get(dialog.cursor).copied() {
+                                dialog.toggle_mod(index);
+                            }
+                        }
+                        _ => {}
+                    },
+                    AssetMergeFocus::Toggle => {
+                        if matches!(
+                            key,
+                            Key::Named(NamedKey::Enter)
+                                | Key::Named(NamedKey::Space)
+                                | Key::Named(NamedKey::ArrowLeft)
+                                | Key::Named(NamedKey::ArrowRight)
+                        ) || matches!(key, Key::Character(text) if text == " ")
+                        {
+                            dialog.enable_in_profile = !dialog.enable_in_profile;
+                        }
+                    }
+                    AssetMergeFocus::Merge => {
+                        if matches!(key, Key::Named(NamedKey::Enter))
+                            || matches!(key, Key::Named(NamedKey::Space))
+                            || matches!(key, Key::Character(text) if text == " ")
+                        {
+                            start = true;
+                        }
+                    }
+                    AssetMergeFocus::Cancel => {
+                        if matches!(key, Key::Named(NamedKey::Enter))
+                            || matches!(key, Key::Named(NamedKey::Space))
+                            || matches!(key, Key::Character(text) if text == " ")
+                        {
+                            close = true;
+                        }
+                    }
+                }
+            }
+            if matches!(
+                dialog.focus,
+                AssetMergeFocus::List | AssetMergeFocus::Filter
+            ) && !matches!(key, Key::Named(NamedKey::Tab))
+                && !matches!(key, Key::Named(NamedKey::Escape))
+            {
+                let visible = layout.list_rows.max(1);
+                if dialog.cursor < dialog.scroll {
+                    dialog.scroll = dialog.cursor;
+                } else if dialog.cursor >= dialog.scroll + visible {
+                    dialog.scroll = dialog.cursor + 1 - visible;
+                }
+                let max_scroll = dialog.filtered.len().saturating_sub(visible);
+                dialog.scroll = dialog.scroll.min(max_scroll);
+            }
+        }
+        if start {
+            self.start_asset_merge();
+        } else if close {
+            self.asset_merge_dialog = None;
+            self.mods_status = "asset merge dialog closed".to_owned();
+        }
+    }
+
+    fn draw_asset_merge_dialog(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
+        let Some(dialog) = &self.asset_merge_dialog else {
+            return;
+        };
+        let l = asset_merge_layout(state.width, state.height);
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            state.height,
+            [0.025, 0.03, 0.045],
+            screen,
+        );
+        ui.rect(l.x, l.y, l.width, l.height, [0.10, 0.12, 0.16], screen);
+        ui.rect(l.x, l.y, l.width, 2.0, [0.35, 0.42, 0.50], screen);
+        let title = ui.fit_text("Merge mod assets", l.width - 60.0, 1.35);
+        ui.text(
+            &title,
+            l.x + 16.0,
+            l.y + 10.0,
+            1.35,
+            [0.96, 0.96, 0.96],
+            screen,
+        );
+        let hint = ui.fit_text(
+            "Loose scripts/facegen/meshes/textures + FO4 BA2 entries -> new PATCHES mod; plugins skipped.",
+            l.width - 32.0,
+            0.86,
+        );
+        ui.text(
+            &hint,
+            l.x + 16.0,
+            l.y + 36.0,
+            0.86,
+            [0.66, 0.74, 0.82],
+            screen,
+        );
+
+        let name_label = ui.fit_text("New mod name (PATCHES):", l.width - 32.0, 0.84);
+        ui.text(
+            &name_label,
+            l.x + 16.0,
+            l.y + 49.0,
+            0.84,
+            [0.78, 0.86, 0.94],
+            screen,
+        );
+        let (nx, ny, nw, nh) = l.name_rect;
+        ui.rect(nx, ny, nw, nh, [0.05, 0.06, 0.08], screen);
+        if dialog.focus == AssetMergeFocus::Name {
+            ui.rect(nx, ny, nw, 1.5, [0.55, 0.80, 0.95], screen);
+            ui.rect(nx, ny + nh - 1.5, nw, 1.5, [0.55, 0.80, 0.95], screen);
+        }
+        let mut name_text = ui.fit_text(&dialog.name, nw - 14.0, 0.96);
+        if dialog.focus == AssetMergeFocus::Name {
+            name_text.push('_');
+        }
+        ui.text(
+            &name_text,
+            nx + 7.0,
+            ny + 5.0,
+            0.96,
+            if dialog.name.trim().is_empty() {
+                [0.48, 0.55, 0.62]
+            } else {
+                [1.0, 0.94, 0.78]
+            },
+            screen,
+        );
+
+        let (fx, fy, fw, fh) = l.filter_rect;
+        ui.rect(fx, fy, fw, fh, [0.05, 0.06, 0.08], screen);
+        if dialog.focus == AssetMergeFocus::Filter {
+            ui.rect(fx, fy, fw, 1.5, [0.55, 0.80, 0.95], screen);
+            ui.rect(fx, fy + fh - 1.5, fw, 1.5, [0.55, 0.80, 0.95], screen);
+        }
+        if dialog.filter.is_empty() {
+            let placeholder =
+                ui.fit_text("Filter mods by name / id / category...", fw - 14.0, 0.90);
+            if dialog.focus == AssetMergeFocus::Filter {
+                ui.text("_", fx + 7.0, fy + 5.0, 0.90, [1.0, 0.94, 0.78], screen);
+            } else {
+                ui.text(
+                    &placeholder,
+                    fx + 7.0,
+                    fy + 5.0,
+                    0.90,
+                    [0.46, 0.53, 0.60],
+                    screen,
+                );
+            }
+        } else {
+            let mut shown = ui.fit_text(&dialog.filter, fw - 16.0, 0.90);
+            if dialog.focus == AssetMergeFocus::Filter {
+                shown.push('_');
+            }
+            ui.text(&shown, fx + 7.0, fy + 5.0, 0.90, [1.0, 0.94, 0.78], screen);
+        }
+
+        let header = ui.fit_text(
+            &format!(
+                "SOURCE MODS ({} shown, {} selected; selection order wins)",
+                dialog.filtered.len(),
+                dialog.selected.len()
+            ),
+            l.width - 32.0,
+            0.84,
+        );
+        ui.text(
+            &header,
+            l.x + 16.0,
+            l.list_rect.1 - 20.0,
+            0.84,
+            if dialog.focus == AssetMergeFocus::List {
+                [1.0, 0.92, 0.66]
+            } else {
+                [0.78, 0.86, 0.94]
+            },
+            screen,
+        );
+        ui.rect(
+            l.list_rect.0,
+            l.list_rect.1,
+            l.list_rect.2,
+            l.list_rect.3,
+            [0.055, 0.07, 0.09],
+            screen,
+        );
+        if dialog.filtered.is_empty() {
+            let empty = ui.fit_text(
+                if dialog.mods.is_empty() {
+                    "No Fallout 4 mods in the store."
+                } else {
+                    "No mods match this filter."
+                },
+                l.list_rect.2 - 20.0,
+                0.92,
+            );
+            ui.text(
+                &empty,
+                l.list_rect.0 + 8.0,
+                l.list_rect.1 + 8.0,
+                0.92,
+                [0.66, 0.74, 0.82],
+                screen,
+            );
+        } else {
+            let max_scroll = dialog.filtered.len().saturating_sub(l.list_rows.max(1));
+            let start = dialog.scroll.min(max_scroll);
+            for row in 0..l.list_rows {
+                let Some(&mod_index) = dialog.filtered.get(start + row) else {
+                    break;
+                };
+                let Some(record) = dialog.mods.get(mod_index) else {
+                    continue;
+                };
+                let row_y = l.list_rect.1 + row as f32 * l.row_height;
+                let position = start + row;
+                let cursor_here = position == dialog.cursor;
+                let hovered = (self.cursor.x as f32) >= l.list_rect.0
+                    && (self.cursor.x as f32) <= l.list_rect.0 + l.list_rect.2
+                    && (self.cursor.y as f32) >= row_y
+                    && (self.cursor.y as f32) < row_y + l.row_height;
+                if cursor_here || hovered {
+                    ui.rect(
+                        l.list_rect.0 + 2.0,
+                        row_y,
+                        l.list_rect.2 - 4.0,
+                        l.row_height - 1.0,
+                        if cursor_here {
+                            [0.18, 0.25, 0.34]
+                        } else {
+                            [0.10, 0.125, 0.16]
+                        },
+                        screen,
+                    );
+                }
+                let selection = dialog
+                    .selection_number(&record.id)
+                    .map(|number| format!("[{number}]"))
+                    .unwrap_or_else(|| "[ ]".to_owned());
+                ui.text(
+                    &selection,
+                    l.list_rect.0 + 6.0,
+                    row_y + 5.0,
+                    0.86,
+                    if dialog.selection_number(&record.id).is_some() {
+                        [0.66, 0.94, 0.72]
+                    } else {
+                        [0.52, 0.60, 0.68]
+                    },
+                    screen,
+                );
+                let category_width = if l.list_rect.2 > 520.0 { 190.0 } else { 0.0 };
+                let name_width = (l.list_rect.2 - 54.0 - category_width).max(80.0);
+                let name = ui.fit_text(&record.name, name_width, 0.92);
+                ui.text(
+                    &name,
+                    l.list_rect.0 + 42.0,
+                    row_y + 4.0,
+                    0.92,
+                    if cursor_here {
+                        [1.0, 0.94, 0.76]
+                    } else {
+                        [0.90, 0.94, 0.97]
+                    },
+                    screen,
+                );
+                if category_width > 0.0 {
+                    let suffix = format!(
+                        "{}{}",
+                        record.category,
+                        if record.enabled { " · enabled" } else { "" }
+                    );
+                    let suffix = ui.fit_text(&suffix, category_width - 8.0, 0.76);
+                    ui.text(
+                        &suffix,
+                        l.list_rect.0 + l.list_rect.2 - category_width,
+                        row_y + 6.0,
+                        0.76,
+                        [0.58, 0.67, 0.76],
+                        screen,
+                    );
+                }
+            }
+        }
+
+        let (tx, ty, tw, _th) = l.toggle_rect;
+        let profile_note = dialog
+            .profile
+            .as_deref()
+            .map(|profile| format!("profile '{profile}'"))
+            .unwrap_or_else(|| "(no Fallout 4 profile)".to_owned());
+        let toggle_line = format!(
+            "[{}] Enable merged mod last in {}",
+            if dialog.enable_in_profile && dialog.profile.is_some() {
+                "x"
+            } else {
+                " "
+            },
+            profile_note
+        );
+        let toggle_line = ui.fit_text(&toggle_line, tw, 0.86);
+        ui.text(
+            &toggle_line,
+            tx,
+            ty + 1.0,
+            0.86,
+            if dialog.focus == AssetMergeFocus::Toggle {
+                [1.0, 0.94, 0.72]
+            } else {
+                [0.82, 0.88, 0.94]
+            },
+            screen,
+        );
+
+        let mut message_lines = ui.wrap_text(&dialog.message, l.width - 32.0, 0.82);
+        if message_lines.len() > 2 {
+            message_lines.truncate(2);
+            if let Some(last) = message_lines.last_mut() {
+                let candidate = format!("{last}...");
+                *last = ui.fit_text(&candidate, l.width - 32.0, 0.82);
+            }
+        }
+        let message_color = if dialog.message.starts_with("merge failed")
+            || dialog.message.starts_with("Merge is")
+            || dialog.message.starts_with("New mod")
+            || dialog.message.starts_with("Select at least")
+        {
+            [1.0, 0.68, 0.52]
+        } else if dialog.message.starts_with("installed ") {
+            [0.66, 0.94, 0.72]
+        } else {
+            [0.78, 0.86, 0.92]
+        };
+        for (line_index, line) in message_lines.iter().take(2).enumerate() {
+            ui.text(
+                line,
+                l.x + 16.0,
+                l.message_y + line_index as f32 * 15.0,
+                0.82,
+                message_color,
+                screen,
+            );
+        }
+
+        let (mx, my, mw, mh) = l.merge_rect;
+        let merge_hover = (self.cursor.x as f32) >= mx
+            && (self.cursor.x as f32) <= mx + mw
+            && (self.cursor.y as f32) >= my
+            && (self.cursor.y as f32) <= my + mh;
+        ui.rect(
+            mx,
+            my,
+            mw,
+            mh,
+            if dialog.busy {
+                [0.14, 0.17, 0.20]
+            } else if merge_hover || dialog.focus == AssetMergeFocus::Merge {
+                [0.18, 0.40, 0.30]
+            } else {
+                [0.13, 0.30, 0.23]
+            },
+            screen,
+        );
+        let merge_label = ui.fit_text(
+            if dialog.busy { "MERGING..." } else { "MERGE" },
+            mw - 12.0,
+            0.96,
+        );
+        ui.text(
+            &merge_label,
+            mx + 10.0,
+            my + 5.0,
+            0.96,
+            [0.82, 0.98, 0.88],
+            screen,
+        );
+        let (cx, cy, cw, ch) = l.cancel_rect;
+        let cancel_hover = (self.cursor.x as f32) >= cx
+            && (self.cursor.x as f32) <= cx + cw
+            && (self.cursor.y as f32) >= cy
+            && (self.cursor.y as f32) <= cy + ch;
+        ui.rect(
+            cx,
+            cy,
+            cw,
+            ch,
+            if cancel_hover || dialog.focus == AssetMergeFocus::Cancel {
+                [0.24, 0.29, 0.36]
+            } else {
+                [0.15, 0.18, 0.23]
+            },
+            screen,
+        );
+        let cancel_label = ui.fit_text("CLOSE", cw - 12.0, 0.96);
+        ui.text(
+            &cancel_label,
+            cx + 10.0,
+            cy + 5.0,
+            0.96,
+            [0.90, 0.94, 0.97],
+            screen,
+        );
+    }
+
     fn open_fomod_dialog(&mut self, mod_id: &str) {
         self.workspace = Workspace::Mods;
         let record = match Store::open_default().and_then(|store| store.load_mod(mod_id)) {
@@ -20166,7 +21131,7 @@ impl App {
                     .get(self.selected_profile)
                     .is_some_and(|profile| profile.mods.iter().any(|id| id == &mod_id));
                 if let Some((mx, my)) = self.mod_context_main_origin(state.width, state.height) {
-                    let menu_height = 10.0 * MOD_CONTEXT_ITEM_H + 8.0;
+                    let menu_height = 11.0 * MOD_CONTEXT_ITEM_H + 8.0;
                     ui.rect(
                         mx,
                         my,
@@ -20202,6 +21167,7 @@ impl App {
                             "Open Nexus page (no Nexus ID)"
                         },
                         "Remove mod from store...",
+                        "Merge assets...",
                     ];
                     for (offset, label) in actions.iter().enumerate() {
                         let row_y = my + 4.0 + (offset + 1) as f32 * MOD_CONTEXT_ITEM_H;
@@ -20225,6 +21191,8 @@ impl App {
                             [0.45, 0.50, 0.55]
                         } else if offset == 8 {
                             [0.96, 0.80, 0.76]
+                        } else if offset == 9 {
+                            [0.78, 0.94, 0.86]
                         } else if offset == 0 {
                             [0.78, 0.92, 0.98]
                         } else {
@@ -23002,6 +23970,9 @@ impl App {
 
     fn build_common_dialogs(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
         ui.font_scale = DIALOG_FONT_SCALE;
+        if self.asset_merge_dialog.is_some() {
+            self.draw_asset_merge_dialog(ui, state, screen);
+        }
         if let Some(dialog) = &self.games_dialog {
             let layout = games_dialog_layout(state.width, state.height);
             let x = layout.x;
@@ -24751,6 +25722,10 @@ impl App {
             ((width - w) * 0.5, (height - h) * 0.5, w, h)
         };
         // Common overlays are rendered after workspace-specific modals.
+        if self.asset_merge_dialog.is_some() {
+            let l = asset_merge_layout(width, height);
+            return Some((l.x, l.y, l.width, l.height));
+        }
         if self.prompt.is_some() {
             let w = (width - 80.0)
                 .clamp(360.0, 720.0)
@@ -24911,6 +25886,21 @@ impl App {
     }
 
     fn close_active_dialog(&mut self) {
+        if self.asset_merge_dialog.is_some() {
+            if self
+                .asset_merge_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.busy)
+            {
+                if let Some(dialog) = self.asset_merge_dialog.as_mut() {
+                    dialog.message = "Merge is still running; wait for it to finish.".to_owned();
+                }
+            } else {
+                self.asset_merge_dialog = None;
+                self.mods_status = "asset merge dialog closed".to_owned();
+            }
+            return;
+        }
         if self.prompt.is_some() {
             self.prompt = None;
             return;
@@ -25396,6 +26386,7 @@ impl ApplicationHandler for App {
         self.poll_mod_update_result();
         self.poll_records_result();
         self.poll_menu_background();
+        self.poll_asset_merge_result();
         self.poll_batch_result();
         let now = Instant::now();
         let over_mod_list = if let Some(state) = &self.state {
@@ -25615,6 +26606,12 @@ impl App {
                     if self.layout_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_layout_dialog_click(x, y, state.width, state.height);
+                        }
+                        return;
+                    }
+                    if self.asset_merge_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_asset_merge_click(x, y, state.width, state.height);
                         }
                         return;
                     }
@@ -26225,6 +27222,10 @@ impl App {
                 if self.layout_dialog.is_some() || self.games_dialog.is_some() {
                     return;
                 }
+                if self.asset_merge_dialog.is_some() {
+                    self.handle_asset_merge_wheel(dy, state.width, state.height);
+                    return;
+                }
                 if self.override_dialog.is_some() {
                     return;
                 }
@@ -26463,6 +27464,10 @@ impl App {
                         Key::Named(NamedKey::ArrowDown) => self.move_layout_selection(true),
                         _ => {}
                     }
+                    return;
+                }
+                if self.asset_merge_dialog.is_some() {
+                    self.handle_asset_merge_key(&key, state.height);
                     return;
                 }
                 if self.prompt.is_some() {
@@ -28489,6 +29494,8 @@ fn main() {
         collection_tool_result: std::sync::Arc::new(Mutex::new(None)),
         games_dialog: None,
         fomod_dialog: None,
+        asset_merge_dialog: None,
+        asset_merge_result: std::sync::Arc::new(Mutex::new(None)),
         import_dialog: None,
         preset_dialog: None,
         set_dialog: None,
@@ -28589,6 +29596,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asset_merge_layout_stays_inside_window() {
+        for (width, height) in [(1180.0, 720.0), (1024.0, 600.0), (640.0, 480.0)] {
+            let layout = asset_merge_layout(width, height);
+            assert!(layout.x >= 0.0 && layout.y >= 0.0);
+            assert!(layout.x + layout.width <= width + 0.01);
+            assert!(layout.y + layout.height <= height + 0.01);
+            assert!(layout.list_rows >= 1);
+            for rect in [
+                layout.name_rect,
+                layout.filter_rect,
+                layout.list_rect,
+                layout.toggle_rect,
+                layout.merge_rect,
+                layout.cancel_rect,
+            ] {
+                assert!(rect.0 >= layout.x && rect.0 + rect.2 <= layout.x + layout.width);
+                assert!(rect.1 >= layout.y && rect.1 + rect.3 <= layout.y + layout.height);
+            }
+        }
+    }
 
     #[test]
     fn menu_workspace_layout_stays_inside_window() {
