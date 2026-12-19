@@ -64,6 +64,14 @@ const RECORDS_LIST_HEADER_Y: f32 = 84.0;
 const RECORDS_LIST_TOP: f32 = 106.0;
 const RECORDS_ROW_H: f32 = 22.0;
 
+fn navmesh_confirm_layout(width: f32, height: f32) -> (f32, f32, f32, f32) {
+    let w = (width - 80.0)
+        .clamp(420.0, 720.0)
+        .min((width - 12.0).max(320.0));
+    let h = 250.0_f32.min((height - 12.0).max(200.0));
+    ((width - w) * 0.5, (height - h) * 0.5, w, h)
+}
+
 fn override_dialog_layout(width: f32, height: f32) -> (f32, f32, f32, f32) {
     let w = (width - 70.0)
         .clamp(520.0, 920.0)
@@ -4828,6 +4836,7 @@ struct App {
     records_base: Option<RecordsBaseTarget>,
     records_base_targets: Vec<RecordsBaseTarget>,
     records_batch_confirm: Option<(usize, usize)>,
+    records_navmesh_confirm: Option<usize>,
     records_marked: BTreeSet<String>,
     override_dialog: Option<OverrideDialog>,
 }
@@ -5322,7 +5331,8 @@ impl App {
             "    P twice batch-appends the selected provider's plugin records for marked (Space) or filtered conflicts into the active base;".to_owned(),
             "    Space marks/unmarks a conflict, M clears marks; F6 cycles saved Ctrl+N base targets; N creates a new record in the active base;".to_owned(),
             "    batch errors go to state/batch_append_last.json; records/clean/override/new-record are also available via CLI plugins.".to_owned(),
-            "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled".to_owned(),
+            "    C writes a cleaned copy of a mod plugin: ITM records removed, empty groups pruned, UDR refs undeleted+disabled;".to_owned(),
+            "    if deleted NAVM records exist, a warning confirmation appears: Y/Enter deletes them + cleans, S cleans without NAVM, Esc/N cancels.".to_owned(),
             "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename; C also works in B browse mode).".to_owned(),
             "    Shift+C cleans provably-unused masters (remaps known fields + verifies every byte; falls back to trailing-only/report).".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
@@ -7859,6 +7869,7 @@ impl App {
         self.records_browse = None;
         self.records_browse_filtered.clear();
         self.records_batch_confirm = None;
+        self.records_navmesh_confirm = None;
         self.records_marked.clear();
         if let Ok(mut progress) = self.records_progress.lock() {
             *progress = "Indexing plugins...".to_owned();
@@ -8257,6 +8268,9 @@ impl App {
     }
 
     fn handle_records_click(&mut self, x: f32, y: f32, state: &WindowState) {
+        if self.records_navmesh_confirm.is_some() {
+            return;
+        }
         let width = state.width;
         let height = state.height;
         let (sx, sy, sw, sh) = records_search_rect(width);
@@ -8322,6 +8336,9 @@ impl App {
     }
 
     fn handle_records_wheel(&mut self, dy: f32, width: f32, height: f32, x: f32, y: f32) {
+        if self.records_navmesh_confirm.is_some() {
+            return;
+        }
         if self.records_busy {
             return;
         }
@@ -8361,6 +8378,20 @@ impl App {
     }
 
     fn handle_records_key(&mut self, key: &Key, state_height: f32) {
+        if let Some(plugin_order) = self.records_navmesh_confirm {
+            if matches!(key, Key::Named(NamedKey::Escape)) || key_is(key, "n") {
+                self.records_navmesh_confirm = None;
+                self.records_status =
+                    "clean cancelled; deleted NAVM records left untouched".to_owned();
+            } else if matches!(key, Key::Named(NamedKey::Enter)) || key_is(key, "y") {
+                self.records_navmesh_confirm = None;
+                self.perform_clean_plugin_by_order(plugin_order, true);
+            } else if key_is(key, "s") {
+                self.records_navmesh_confirm = None;
+                self.perform_clean_plugin_by_order(plugin_order, false);
+            }
+            return;
+        }
         if self.menu_open {
             if matches!(key, Key::Named(NamedKey::Escape)) {
                 self.menu_open = false;
@@ -9280,7 +9311,55 @@ impl App {
             );
             return;
         }
-        let itm_offsets: std::collections::HashSet<u64> = index
+        let has_itm_or_udr = index
+            .conflicts
+            .iter()
+            .flat_map(|conflict| conflict.providers.iter())
+            .any(|provider| provider.plugin_order == plugin.order && provider.itm)
+            || index
+                .udr_offsets
+                .get(&plugin.order)
+                .is_some_and(|offsets| !offsets.is_empty());
+        if !has_itm_or_udr && plugin.deleted_navmesh_count == 0 {
+            self.records_status = format!(
+                "no ITM, UDR or deleted NAVM records found for '{}'; nothing to clean",
+                plugin.name
+            );
+            return;
+        }
+        if plugin.deleted_navmesh_count > 0 {
+            self.records_navmesh_confirm = Some(plugin.order);
+            self.records_status = format!(
+                "plugin '{}' contains {} deleted NAVM record(s): press Enter/Y to confirm deleting them + cleaning, S to clean without touching NAVM, Esc/N cancel",
+                plugin.name, plugin.deleted_navmesh_count
+            );
+            return;
+        }
+        self.perform_clean_plugin_by_order(plugin.order, false);
+    }
+
+    fn perform_clean_plugin_by_order(&mut self, plugin_order: usize, delete_deleted_navmeshes: bool) {
+        let Some(index) = &self.records_index else {
+            self.records_status = "no Records index loaded".to_owned();
+            return;
+        };
+        let Some(plugin) = index
+            .plugins
+            .iter()
+            .find(|plugin| plugin.order == plugin_order)
+            .cloned()
+        else {
+            self.records_status = "selected provider plugin not found in index".to_owned();
+            return;
+        };
+        if plugin.base_game {
+            self.records_status = format!(
+                "refusing to clean official base plugin '{}' (select a mod plugin)",
+                plugin.name
+            );
+            return;
+        }
+        let remove_offsets: std::collections::HashSet<u64> = index
             .conflicts
             .iter()
             .flat_map(|conflict| conflict.providers.iter())
@@ -9294,9 +9373,23 @@ impl App {
             .flatten()
             .copied()
             .collect();
-        if itm_offsets.is_empty() && udr_offsets.is_empty() {
+        let deleted_navmesh_offsets: std::collections::HashSet<u64> = if delete_deleted_navmeshes {
+            index
+                .deleted_navmesh_offsets
+                .get(&plugin.order)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let navm_removed = deleted_navmesh_offsets.len();
+        let mut all_remove_offsets = remove_offsets;
+        all_remove_offsets.extend(deleted_navmesh_offsets.iter().copied());
+        if all_remove_offsets.is_empty() && udr_offsets.is_empty() {
             self.records_status = format!(
-                "no ITM or UDR records found for '{}'; nothing to clean",
+                "no ITM, UDR or selected deleted NAVM records found for '{}'; nothing to clean",
                 plugin.name
             );
             return;
@@ -9319,7 +9412,7 @@ impl App {
             let report = records::clean_plugin_records(
                 &source_path,
                 &cleaned_plugin,
-                &itm_offsets,
+                &all_remove_offsets,
                 &udr_offsets,
             )
             .map_err(|error| error.to_string())?;
@@ -9349,9 +9442,15 @@ impl App {
                     .map_err(|error| error.to_string())?;
                 enabled_note = format!(", enabled last in '{profile_name}'");
             }
-            let navm_note = if plugin.deleted_navmesh_count > 0 {
+            let itm_removed = report.removed_records.saturating_sub(navm_removed);
+            let navm_note = if navm_removed > 0 {
                 format!(
-                    "; warning: {} deleted NAVM record(s) left untouched (manual CK/NAVI repair required)",
+                    "; deleted {} deleted NAVM record(s) (navmesh-affecting: manual undo/CK/NAVI repair may be required; source untouched)",
+                    navm_removed
+                )
+            } else if plugin.deleted_navmesh_count > 0 {
+                format!(
+                    "; kept {} deleted NAVM record(s) untouched (manual CK/NAVI repair required)",
                     plugin.deleted_navmesh_count
                 )
             } else {
@@ -9361,7 +9460,7 @@ impl App {
                 "created cleaned mod {} '{}': removed {} ITM record(s), fixed {} UDR reference(s) ({} byte(s) saved, {} group(s) pruned) from '{}'{}{}; run Deploy + Sync Plugins, then F5",
                 record.id,
                 record.name,
-                report.removed_records,
+                itm_removed,
                 report.udr_fixed,
                 report.bytes_before.saturating_sub(report.bytes_after),
                 report.removed_groups,
@@ -11149,6 +11248,53 @@ impl App {
                 0.82,
             );
             ui.text(&note, x + 16.0, y + height - 38.0, 0.82, [0.60, 0.68, 0.76], screen);
+        }
+        ui.font_scale = 1.0;
+    }
+
+    fn draw_records_navmesh_confirm_ui(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        let Some(order) = self.records_navmesh_confirm else {
+            return;
+        };
+        let plugin = self
+            .records_index
+            .as_ref()
+            .and_then(|index| index.plugins.iter().find(|plugin| plugin.order == order));
+        let plugin_name = plugin
+            .map(|plugin| plugin.name.clone())
+            .unwrap_or_else(|| "(unknown plugin)".to_owned());
+        let count = plugin.map(|plugin| plugin.deleted_navmesh_count).unwrap_or(0);
+        ui.font_scale = 1.40;
+        let (x, y, width, height) = navmesh_confirm_layout(state.width, state.height);
+        ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+        ui.rect(x, y, width, height, [0.12, 0.11, 0.13], screen);
+        ui.rect(x, y, width, 2.0, [0.85, 0.35, 0.25], screen);
+        let title = ui.fit_text("Delete deleted NAVM records?", width - 76.0, 1.15);
+        ui.text(&title, x + 16.0, y + 14.0, 1.15, [1.0, 0.78, 0.62], screen);
+        let mut line_y = y + 46.0;
+        let detail = format!(
+            "Plugin '{}' contains {} deleted NAVM record(s). Cleaning will DELETE these navmesh records from the cleaned copy.",
+            plugin_name, count
+        );
+        for line in ui.wrap_text(&detail, width - 32.0, 0.88) {
+            ui.text(&line, x + 16.0, line_y, 0.88, [0.95, 0.92, 0.88], screen);
+            line_y += 20.0;
+        }
+        let warning = "WARNING: this affects navmesh and NAVI links. It requires manual undo or Creation Kit/NAVI repair and can affect navigation.";
+        for line in ui.wrap_text(warning, width - 32.0, 0.88) {
+            ui.text(&line, x + 16.0, line_y, 0.88, [1.0, 0.58, 0.40], screen);
+            line_y += 20.0;
+        }
+        let hint = "Source plugin untouched. ENTER/Y = delete NAVM + clean   S = clean without NAVM   ESC/N = cancel";
+        let mut hint_y = (y + height - 58.0).max(line_y + 4.0);
+        for line in ui.wrap_text(hint, width - 32.0, 0.86) {
+            ui.text(&line, x + 16.0, hint_y, 0.86, [0.82, 0.90, 0.96], screen);
+            hint_y += 19.0;
         }
         ui.font_scale = 1.0;
     }
@@ -18654,6 +18800,7 @@ impl App {
             self.build_records_workspace_ui(&mut ui, state, screen);
             self.build_common_dialogs(&mut ui, state, screen);
             self.draw_override_dialog_ui(&mut ui, state, screen);
+            self.draw_records_navmesh_confirm_ui(&mut ui, state, screen);
             self.draw_dialog_close_button(&mut ui, state, screen);
             return ui.vertices;
         }
@@ -20736,6 +20883,9 @@ impl App {
             let y = (height * 0.30).max(MENU_HEIGHT + 40.0);
             return Some((x, y, w, 128.0));
         }
+        if self.records_navmesh_confirm.is_some() {
+            return Some(navmesh_confirm_layout(width, height));
+        }
         if self.games_dialog.is_some() {
             let l = games_dialog_layout(width, height);
             return Some((l.x, l.y, l.width, l.height));
@@ -20881,6 +21031,12 @@ impl App {
     fn close_active_dialog(&mut self) {
         if self.prompt.is_some() {
             self.prompt = None;
+            return;
+        }
+        if self.records_navmesh_confirm.is_some() {
+            self.records_navmesh_confirm = None;
+            self.records_status =
+                "clean cancelled; deleted NAVM records left untouched".to_owned();
             return;
         }
         if self.games_dialog.is_some() {
@@ -24297,6 +24453,7 @@ fn main() {
         records_base: records_base_init,
         records_base_targets: records_base_targets_init,
         records_batch_confirm: None,
+        records_navmesh_confirm: None,
         records_marked: BTreeSet::new(),
         override_dialog: None,
     };

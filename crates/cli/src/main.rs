@@ -707,6 +707,12 @@ enum PluginsCommand {
         /// Only report counts; write/install nothing
         #[arg(long)]
         dry_run: bool,
+        /// Delete deleted NAVM records too (dangerous: affects navmesh/NAVI; requires --yes)
+        #[arg(long)]
+        delete_deleted_navmeshes: bool,
+        /// Confirm deleting deleted NAVM records
+        #[arg(long)]
+        yes: bool,
     },
     /// Remove provably-unused trailing masters from one active mod plugin
     CleanMasters {
@@ -5394,7 +5400,15 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     out,
                     install_mod,
                     dry_run,
+                    delete_deleted_navmeshes,
+                    yes,
                 } => {
+                    if *delete_deleted_navmeshes && !*yes {
+                        return Err(CoreError::Invalid(
+                            "--delete-deleted-navmeshes requires --yes: deleting NAVM records affects navmesh/NAVI links and requires manual undo/Creation Kit repair".to_owned(),
+                        )
+                        .into());
+                    }
                     let loot_enabled =
                         *loot || loot_masterlist.is_some() || loot_userlist.is_some();
                     let index = modsmith_core::records::index_profile_plugins(
@@ -5426,7 +5440,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         ))
                         .into());
                     }
-                    let itm_offsets: std::collections::HashSet<u64> = index
+                    let mut itm_offsets: std::collections::HashSet<u64> = index
                         .conflicts
                         .iter()
                         .flat_map(|conflict| conflict.providers.iter())
@@ -5442,9 +5456,23 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         .flatten()
                         .copied()
                         .collect();
+                    let deleted_navmesh_offsets: std::collections::HashSet<u64> =
+                        if *delete_deleted_navmeshes {
+                            index
+                                .deleted_navmesh_offsets
+                                .get(&plugin.order)
+                                .into_iter()
+                                .flatten()
+                                .copied()
+                                .collect()
+                        } else {
+                            std::collections::HashSet::new()
+                        };
+                    let navm_removed = deleted_navmesh_offsets.len();
+                    itm_offsets.extend(deleted_navmesh_offsets.iter().copied());
                     if itm_offsets.is_empty() && udr_offsets.is_empty() {
                         return Err(CoreError::Invalid(format!(
-                            "no ITM or UDR records found for '{}'; nothing to clean",
+                            "no ITM, UDR or selected deleted NAVM records found for '{}'; nothing to clean",
                             plugin.name
                         ))
                         .into());
@@ -5515,18 +5543,24 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 });
                             }
                         }
-                        let navm_warning = if plugin.deleted_navmesh_count > 0 {
+                        let navm_warning = if navm_removed > 0 {
                             format!(
-                                "; warning: {} deleted NAVM record(s) left untouched (manual CK/NAVI repair required)",
+                                "; deleted {} deleted NAVM record(s) (navmesh-affecting: manual undo/CK/NAVI repair may be required; source untouched)",
+                                navm_removed
+                            )
+                        } else if plugin.deleted_navmesh_count > 0 {
+                            format!(
+                                "; warning: {} deleted NAVM record(s) left untouched (manual CK/NAVI repair required; use --delete-deleted-navmeshes --yes to remove them)",
                                 plugin.deleted_navmesh_count
                             )
                         } else {
                             String::new()
                         };
+                        let itm_removed = report.removed_records.saturating_sub(navm_removed);
                         let human = format!(
                             "{}: {} ITM removed, {} UDR fixed, {} group(s) pruned, {} -> {} byte(s){}{}{}",
                             plugin.name,
-                            report.removed_records,
+                            itm_removed,
                             report.udr_fixed,
                             report.removed_groups,
                             report.bytes_before,
@@ -5543,6 +5577,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 "profile": profile,
                                 "report": report,
                                 "deleted_navmesh_count": plugin.deleted_navmesh_count,
+                                "removed_deleted_navmeshes": navm_removed,
                                 "out": wrote_out,
                                 "installed": installed,
                                 "dry_run": dry_run,

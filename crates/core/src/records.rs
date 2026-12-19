@@ -151,6 +151,9 @@ pub struct RecordsIndex {
     /// File offsets of deleted reference records (UDR) per plugin order.
     #[serde(default)]
     pub udr_offsets: BTreeMap<usize, Vec<u64>>,
+    /// File offsets of deleted NAVM records per plugin order.
+    #[serde(default)]
+    pub deleted_navmesh_offsets: BTreeMap<usize, Vec<u64>>,
 }
 
 struct HeaderInfo {
@@ -649,7 +652,7 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
         let records_before = accum.len();
         let mut record_count = 0usize;
         let mut udr_offsets_plugin: Vec<u64> = Vec::new();
-        let mut deleted_navmesh_count = 0usize;
+        let mut deleted_navmesh_offsets_plugin: Vec<u64> = Vec::new();
         let mut on_record = |sig: &[u8; 4],
                              raw_form_id: u32,
                              flags: u32,
@@ -661,7 +664,7 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
                     udr_offsets_plugin.push(offset as u64);
                 }
                 if sig == b"NAVM" && flags & RECORD_FLAG_DELETED != 0 {
-                    deleted_navmesh_count += 1;
+                    deleted_navmesh_offsets_plugin.push(offset as u64);
                 }
                 let key = normalized_record_key(
                     &mut owners,
@@ -720,9 +723,15 @@ pub fn index_profile_plugins<F: FnMut(&str)>(
         }
         plugin_infos[info_index].record_count = record_count;
         plugin_infos[info_index].udr_count = udr_offsets_plugin.len();
-        plugin_infos[info_index].deleted_navmesh_count = deleted_navmesh_count;
+        plugin_infos[info_index].deleted_navmesh_count =
+            deleted_navmesh_offsets_plugin.len();
         if !udr_offsets_plugin.is_empty() {
             index.udr_offsets.insert(*order, udr_offsets_plugin);
+        }
+        if !deleted_navmesh_offsets_plugin.is_empty() {
+            index
+                .deleted_navmesh_offsets
+                .insert(*order, deleted_navmesh_offsets_plugin);
         }
         index.scanned_records += record_count;
         let _ = records_before;
