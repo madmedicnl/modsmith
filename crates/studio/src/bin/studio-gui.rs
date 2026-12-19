@@ -1773,6 +1773,16 @@ fn studio_available_for_profile_game(game: Option<&str>) -> bool {
     game.is_none_or(|game| game.eq_ignore_ascii_case("fo4"))
 }
 
+/// Starfield is intentionally a mod-management/collections-only game in the
+/// GUI; its File menu exposes only the generic app actions.
+fn visible_menu_actions_for_game(game: Option<&str>) -> Vec<MenuAction> {
+    if game.is_some_and(|game| game.eq_ignore_ascii_case("starfield")) {
+        vec![MenuAction::Controls, MenuAction::Settings, MenuAction::Quit]
+    } else {
+        MenuAction::ALL.to_vec()
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "studio-gui",
@@ -1891,7 +1901,7 @@ struct Args {
     open_profile_import: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
     New,
     Open,
@@ -8347,7 +8357,12 @@ impl App {
         let x = context
             .x
             .clamp(4.0, (state_width - MOD_CONTEXT_W - 4.0).max(4.0));
-        let height = 11.0 * MOD_CONTEXT_ITEM_H + 8.0;
+        let action_count = if self.mods_game().eq_ignore_ascii_case("fo4") {
+            10.0
+        } else {
+            9.0
+        };
+        let height = (action_count + 1.0) * MOD_CONTEXT_ITEM_H + 8.0;
         let y = context.y.clamp(4.0, (state_height - height - 4.0).max(4.0));
         Some((x, y))
     }
@@ -8462,7 +8477,12 @@ impl App {
         let mod_id = context.mod_id.clone();
         let submenu = context.category_submenu;
         if let Some((mx, my)) = self.mod_context_main_origin(state_width, state_height) {
-            let height = 11.0 * MOD_CONTEXT_ITEM_H + 8.0;
+            let action_count = if self.mods_game().eq_ignore_ascii_case("fo4") {
+                10.0
+            } else {
+                9.0
+            };
+            let height = (action_count + 1.0) * MOD_CONTEXT_ITEM_H + 8.0;
             if x >= mx && x <= mx + MOD_CONTEXT_W && y >= my && y <= my + height {
                 let row = ((y - my - 4.0) / MOD_CONTEXT_ITEM_H).floor() as isize;
                 match row {
@@ -15369,6 +15389,14 @@ impl App {
     }
 
     fn open_ini_editor_dialog(&mut self) {
+        if self.starfield_mods_only() {
+            self.menu_open = false;
+            self.ini_dialog = None;
+            self.mods_status =
+                "Starfield profiles support mod management and collections only in ModSmith (Game INI Editor is hidden)"
+                    .to_owned();
+            return;
+        }
         self.menu_open = false;
         self.mod_context = None;
         self.mods_confirm = None;
@@ -18254,6 +18282,20 @@ impl App {
         studio_available_for_profile_game(game)
     }
 
+    fn starfield_mods_only(&self) -> bool {
+        self.profiles
+            .get(self.selected_profile)
+            .is_some_and(|profile| profile.game.eq_ignore_ascii_case("starfield"))
+    }
+
+    fn visible_menu_actions(&self) -> Vec<MenuAction> {
+        let game = self
+            .profiles
+            .get(self.selected_profile)
+            .map(|profile| profile.game.as_str());
+        visible_menu_actions_for_game(game)
+    }
+
     /// Hide Studio and Materials for profiles whose engine is not Fallout 4
     /// (Cyberpunk 2077, Starfield). Returns true when the workspace changed.
     fn enforce_workspace_for_profile(&mut self) -> bool {
@@ -18268,9 +18310,17 @@ impl App {
             .get(self.selected_profile)
             .map(|profile| profile.game.as_str())
             .unwrap_or("?");
-        self.mods_status = format!(
-            "Studio, Materials, Records and MenuMaker are only available for Fallout 4 profiles (selected profile is '{game}')"
-        );
+        if self.starfield_mods_only() {
+            self.ini_dialog = None;
+            self.asset_merge_dialog = None;
+            self.mods_status =
+                "Starfield profiles support mod management and collections only in ModSmith"
+                    .to_owned();
+        } else {
+            self.mods_status = format!(
+                "Studio, Materials, Records and MenuMaker are only available for Fallout 4 profiles (selected profile is '{game}')"
+            );
+        }
         true
     }
 
@@ -20258,6 +20308,27 @@ impl App {
     }
 
     fn trigger_menu_action(&mut self, action: MenuAction, state: &mut WindowState) {
+        if self.starfield_mods_only() {
+            self.menu_open = false;
+            match action {
+                MenuAction::Settings => {
+                    self.settings_open = true;
+                    self.settings_selected = 0;
+                    self.capturing_binding = None;
+                }
+                MenuAction::Controls => {
+                    self.controls_open = true;
+                    self.controls_scroll = 0;
+                }
+                MenuAction::Quit => self.request_quit(),
+                _ => {
+                    self.mods_status =
+                        "Starfield profiles support mod management and collections only in ModSmith"
+                            .to_owned();
+                }
+            }
+            return;
+        }
         if !self.studio_tools_available() {
             self.menu_open = false;
             match action {
@@ -22039,7 +22110,8 @@ impl App {
         if !self.menu_open {
             return;
         }
-        let popup_height = MenuAction::ALL.len() as f32 * MENU_ITEM_HEIGHT;
+        let actions = self.visible_menu_actions();
+        let popup_height = actions.len() as f32 * MENU_ITEM_HEIGHT;
         ui.rect(
             0.0,
             MENU_HEIGHT,
@@ -22065,7 +22137,7 @@ impl App {
             screen,
         );
         let _ = state;
-        for (index, action) in MenuAction::ALL.iter().enumerate() {
+        for (index, action) in actions.iter().enumerate() {
             let y = MENU_HEIGHT + index as f32 * MENU_ITEM_HEIGHT;
             let hovered = (self.cursor.x as f32) <= MENU_WIDTH
                 && (self.cursor.y as f32) >= y
@@ -22102,6 +22174,8 @@ impl App {
         );
         let mods_hint = if self.studio_tools_available() {
             "F5: refresh   Tab: Studio"
+        } else if self.starfield_mods_only() {
+            "F5: refresh   Mods & Collections only"
         } else {
             "F5: refresh"
         };
@@ -22792,7 +22866,9 @@ impl App {
                     .get(self.selected_profile)
                     .is_some_and(|profile| profile.mods.iter().any(|id| id == &mod_id));
                 if let Some((mx, my)) = self.mod_context_main_origin(state.width, state.height) {
-                    let menu_height = 11.0 * MOD_CONTEXT_ITEM_H + 8.0;
+                    let merge_assets_available = self.mods_game().eq_ignore_ascii_case("fo4");
+                    let action_count = if merge_assets_available { 10.0 } else { 9.0 };
+                    let menu_height = (action_count + 1.0) * MOD_CONTEXT_ITEM_H + 8.0;
                     ui.rect(
                         mx,
                         my,
@@ -22830,7 +22906,8 @@ impl App {
                         "Remove mod from store...",
                         "Merge assets...",
                     ];
-                    for (offset, label) in actions.iter().enumerate() {
+                    let action_limit = if merge_assets_available { 10 } else { 9 };
+                    for (offset, label) in actions.iter().take(action_limit).enumerate() {
                         let row_y = my + 4.0 + (offset + 1) as f32 * MOD_CONTEXT_ITEM_H;
                         let hovered = (self.cursor.x as f32) >= mx
                             && (self.cursor.x as f32) <= mx + MOD_CONTEXT_W
@@ -25574,7 +25651,8 @@ impl App {
             );
         }
         if self.menu_open {
-            let popup_height = MenuAction::ALL.len() as f32 * MENU_ITEM_HEIGHT;
+            let actions = self.visible_menu_actions();
+            let popup_height = actions.len() as f32 * MENU_ITEM_HEIGHT;
             ui.rect(
                 0.0,
                 MENU_HEIGHT,
@@ -25599,7 +25677,7 @@ impl App {
                 [0.30, 0.35, 0.42],
                 screen,
             );
-            for (index, action) in MenuAction::ALL.iter().enumerate() {
+            for (index, action) in actions.iter().enumerate() {
                 let y = MENU_HEIGHT + index as f32 * MENU_ITEM_HEIGHT;
                 let hovered = (self.cursor.x as f32) <= MENU_WIDTH
                     && (self.cursor.y as f32) >= y
@@ -28429,8 +28507,9 @@ impl App {
                         }
                         if self.menu_open {
                             let item = ((y - MENU_HEIGHT) / MENU_ITEM_HEIGHT).floor() as usize;
-                            if x <= MENU_WIDTH && item < MenuAction::ALL.len() {
-                                let action = MenuAction::ALL[item];
+                            let actions = self.visible_menu_actions();
+                            if x <= MENU_WIDTH && item < actions.len() {
+                                let action = actions[item];
                                 self.menu_open = false;
                                 self.trigger_menu_action(action, state);
                             } else {
@@ -31394,6 +31473,12 @@ mod tests {
         assert!(studio_available_for_profile_game(Some("FO4")));
         assert!(!studio_available_for_profile_game(Some("cp2077")));
         assert!(!studio_available_for_profile_game(Some("starfield")));
+        assert_eq!(
+            visible_menu_actions_for_game(Some("starfield")),
+            vec![MenuAction::Controls, MenuAction::Settings, MenuAction::Quit]
+        );
+        assert_eq!(visible_menu_actions_for_game(Some("fo4")).len(), 18);
+        assert_eq!(visible_menu_actions_for_game(None).len(), 18);
     }
 
     #[test]
