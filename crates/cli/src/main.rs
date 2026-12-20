@@ -983,6 +983,20 @@ enum GamesCommand {
     Enable { game: String },
     /// Stop managing a game (skip automatic detection until re-enabled)
     Disable { game: String },
+    /// Show or apply recommended Linux Steam launch options (FO4/F4SE, CP2077, Starfield/SFSE)
+    LaunchOptions {
+        /// Game id: fo4, cp2077 or starfield; omit to list all presets and current values
+        game: Option<String>,
+        /// Apply the recommended options (or clear with --reset) to localconfig.vdf; requires Steam closed
+        #[arg(long)]
+        apply: bool,
+        /// Clear the game's LaunchOptions instead of applying the recommended value
+        #[arg(long)]
+        reset: bool,
+        /// Explicit Steam root containing userdata/ (default auto-detect)
+        #[arg(long)]
+        steam_root: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2260,6 +2274,106 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     games::display_name(id),
                     id
                 );
+                Ok(out)
+            }
+            GamesCommand::LaunchOptions {
+                game,
+                apply,
+                reset,
+                steam_root,
+            } => {
+                if game.is_none() {
+                    if *apply || *reset {
+                        return Err(CoreError::Invalid(
+                            "games launch-options --apply/--reset requires a game (fo4, cp2077 or starfield)"
+                                .to_owned(),
+                        )
+                        .into());
+                    }
+                    let presets = modsmith_core::steam_launch::all_presets();
+                    let files =
+                        modsmith_core::steam_launch::find_localconfig_files(steam_root.as_deref());
+                    let running = modsmith_core::steam_launch::steam_running();
+                    let mut human = String::new();
+                    for preset in &presets {
+                        if !human.is_empty() {
+                            human.push('\n');
+                        }
+                        human.push_str(&format!(
+                            "{} ({}):\n  {}\n  {}",
+                            preset.name, preset.app_id, preset.launch_options, preset.notes
+                        ));
+                    }
+                    if files.is_empty() {
+                        human.push_str("\nSteam localconfig.vdf: not found");
+                    } else {
+                        human.push_str("\nlocalconfig.vdf:");
+                        for file in &files {
+                            human.push_str(&format!("\n  {}", file.display()));
+                        }
+                    }
+                    if running {
+                        human.push_str(
+                            "\nSteam is running; close Steam completely before using --apply.",
+                        );
+                    }
+                    let mut out = json_output(&serde_json::json!({
+                        "presets": presets,
+                        "localconfigs": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                        "steam_running": running,
+                    }))?;
+                    out.human = human;
+                    return Ok(out);
+                }
+                let report = modsmith_core::steam_launch::steam_launch_options(
+                    game.as_deref(),
+                    steam_root.as_deref(),
+                    *apply,
+                    *reset,
+                )?;
+                let mut human = format!(
+                    "{} Steam launch options for {} ({}): {}",
+                    if report.applied {
+                        "applied"
+                    } else if report.apply_requested {
+                        "unchanged"
+                    } else {
+                        "preview:"
+                    },
+                    report.name,
+                    report.app_id,
+                    if report.options_to_write.is_empty() {
+                        "(empty / reset)"
+                    } else {
+                        report.options_to_write.as_str()
+                    }
+                );
+                human.push_str(&format!("\n  {}", report.notes));
+                for file in &report.localconfigs {
+                    human.push_str(&format!(
+                        "\n  {}: {}{}",
+                        file.path,
+                        if file.applied {
+                            "updated"
+                        } else if file.changed {
+                            "would change"
+                        } else {
+                            "unchanged"
+                        },
+                        file.backup_path
+                            .as_deref()
+                            .map(|path| format!(" (backup: {path})"))
+                            .unwrap_or_default()
+                    ));
+                    if let Some(current) = &file.current {
+                        human.push_str(&format!("\n    previous: {current:?}"));
+                    }
+                }
+                if report.apply_requested && !report.applied && report.steam_running {
+                    human.push_str("\n  Steam is running; close Steam completely and retry.");
+                }
+                let mut out = json_output(&report)?;
+                out.human = human;
                 Ok(out)
             }
         },

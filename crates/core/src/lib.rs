@@ -17,6 +17,7 @@ pub mod migration;
 pub mod nexus;
 pub mod nxm;
 pub mod plugins;
+pub mod steam_launch;
 pub mod portability;
 pub mod records;
 pub mod store;

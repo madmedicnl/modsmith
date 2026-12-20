@@ -1648,7 +1648,7 @@ impl Settings {
     }
 
     fn row_count() -> usize {
-        ACTION_COUNT + 13
+        ACTION_COUNT + 14
     }
 
     fn row_label(index: usize) -> String {
@@ -1668,7 +1668,8 @@ impl Settings {
                 9 => "Fallout 4 Proton/Wine prefix path".to_owned(),
                 10 => "Fallout 4 launch command (optional)".to_owned(),
                 11 => "Games: add/manage installed games (Enter)".to_owned(),
-                _ => "Plugins: sort with LOOT masterlist (Sync Plugins)".to_owned(),
+                12 => "Plugins: sort with LOOT masterlist (Sync Plugins)".to_owned(),
+                _ => "Steam launch options: apply for selected profile game (Enter)".to_owned(),
             }
         }
     }
@@ -19392,6 +19393,57 @@ impl App {
         }
     }
 
+    fn apply_steam_launch_options_from_settings(&mut self) {
+        self.settings_open = false;
+        self.save_settings();
+        let Some(game) = self
+            .profiles
+            .get(self.selected_profile)
+            .map(|profile| profile.game.clone())
+        else {
+            let message = "Steam launch options: select a FO4, CP2077 or Starfield profile first"
+                .to_owned();
+            self.status = message.clone();
+            self.mods_status = message;
+            return;
+        };
+        let message = match modsmith_core::steam_launch::steam_launch_options(
+            Some(&game),
+            None,
+            true,
+            false,
+        ) {
+            Ok(report) => {
+                if report.applied {
+                    let backups: Vec<&str> = report
+                        .localconfigs
+                        .iter()
+                        .filter_map(|file| file.backup_path.as_deref())
+                        .collect();
+                    format!(
+                        "Steam launch options applied for {} ({}); backup: {}{}",
+                        report.name,
+                        report.app_id,
+                        backups.join(", "),
+                        if backups.is_empty() {
+                            "already current"
+                        } else {
+                            ""
+                        }
+                    )
+                } else {
+                    format!(
+                        "Steam launch options already up to date for {} ({})",
+                        report.name, report.app_id
+                    )
+                }
+            }
+            Err(error) => format!("Steam launch options failed: {error}"),
+        };
+        self.status = message.clone();
+        self.mods_status = message;
+    }
+
     fn save_settings(&self) {
         if let Err(error) = self.settings.save(&self.settings_path) {
             eprintln!("settings save failed: {error}");
@@ -30567,6 +30619,8 @@ impl App {
                             } else if self.settings_selected == ACTION_COUNT + 12 {
                                 self.settings.loot_sort = !self.settings.loot_sort;
                                 self.save_settings();
+                            } else if self.settings_selected == ACTION_COUNT + 13 {
+                                self.apply_steam_launch_options_from_settings();
                             }
                         }
                         Key::Named(NamedKey::ArrowLeft) => {
@@ -31985,6 +32039,13 @@ mod tests {
         );
         assert_eq!(visible_menu_actions_for_game(Some("fo4")).len(), 18);
         assert_eq!(visible_menu_actions_for_game(None).len(), 18);
+    }
+
+    #[test]
+    fn settings_has_steam_launch_options_helper_row() {
+        assert_eq!(Settings::row_count(), ACTION_COUNT + 14);
+        assert!(Settings::row_label(ACTION_COUNT + 13).contains("Steam launch options"));
+        assert!(Settings::row_label(ACTION_COUNT + 12).contains("LOOT"));
     }
 
     #[test]

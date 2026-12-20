@@ -2,16 +2,42 @@
 
 This manual describes what you do after the initial installation: adding mods, making choices, deploying, syncing plugins and starting the game. Everything can be done with the CLI; `--json` gives machine-readable output for agents.
 
-## 1. One-time: Steam launch option for Fallout 4
+## 1. One-time: Steam launch options for Linux (Fallout 4, CP2077, Starfield)
 
-Fallout 4 must start via F4SE (and uses the xSE PluginPreloader via `WinHTTP.dll`). In Steam → Fallout 4 → Properties → Launch Options, set:
+Steam → game → Properties → Launch Options is where Linux/Proton launch wrappers live. Set the options for each game you mod; **ModSmith does not silently change Steam's launch options when you deploy or press Play** — use the exact commands below or the built-in helper in **File → Settings...**.
 
+**Fallout 4 — F4SE + xSE PluginPreloader**
 ```
 WINEDLLOVERRIDES="winhttp=n,b" bash -c 'args=("$@"); for i in "${!args[@]}"; do case "${args[$i]}" in *Fallout4Launcher.exe|*Fallout4.exe) args[$i]="${args[$i]%/*}/f4se_loader.exe";; esac; done; exec "${args[@]}"' -- %command%
 ```
+- Starts `f4se_loader.exe` instead of `Fallout4Launcher.exe`/`Fallout4.exe`; `WINEDLLOVERRIDES="winhttp=n,b"` lets the `WinHTTP.dll` xSE PluginPreloader load. Install F4SE in the game root first.
+- The start window (`Fallout4Launcher.exe`) should disappear; F4SE starts directly. Check: `~/.local/share/Steam/steamapps/compatdata/377160/pfx/drive_c/users/steamuser/Documents/My Games/Fallout4/F4SE/f4se.log` must exist and be populated.
+- Alternatively leave Steam's launch options empty and configure ModSmith's own **Fallout 4 launch command** (Settings or `config set --fo4-launch-command`) to start F4SE/Proton when using ModSmith's Play button.
 
-- The start window (`Fallout4Launcher.exe`) should disappear; F4SE starts directly.
-- Check: `~/.local/share/Steam/steamapps/compatdata/377160/pfx/drive_c/users/steamuser/Documents/My Games/Fallout4/F4SE/f4se.log` must exist and be populated.
+**Cyberpunk 2077 — CET/redscript/REDmod**
+```
+WINEDLLOVERRIDES="winmm,version=n,b" TZ=UTC %command%
+```
+- `WINEDLLOVERRIDES` loads mod DLLs through Proton. `TZ=UTC` avoids the redscript "game won't launch" issue on some Proton versions; without redscript you can use `WINEDLLOVERRIDES="winmm,version=n,b" %command%` instead.
+- If you launch directly from Steam with REDmods and need REDmod to recompile on startup, append `-modded` after `%command%`; ModSmith's Play already passes `-modded` automatically when REDmod tooling/REDmods are active.
+
+**Starfield — SFSE**
+```
+bash -c 'exec "${@/Starfield.exe/sfse_loader.exe}"' -- %command%
+```
+- Replaces `Starfield.exe` with `sfse_loader.exe` in Steam's command so SFSE plugins load. Install/deploy SFSE (`sfse_loader.exe` + its DLL) into the Starfield game root first. For loose-file mods also apply the `modding-ready` Starfield preset (`modsmith ini apply-preset --game starfield --preset modding-ready`) or use a collection that ships INI tweaks.
+
+**Built-in helper (Settings + CLI)**
+- **GUI:** select the FO4/CP2077/Starfield profile in Mods, close Steam completely (Steam → Exit; in Steam Deck Desktop Mode exit the Steam client), then open `File → Settings...`, scroll to **"Steam launch options: apply for selected profile game (Enter)"** and press Enter. ModSmith writes the recommended options above to every `userdata/<account>/config/localconfig.vdf`, creates `localconfig.vdf.modsmith.bak` first and writes atomically. It refuses while a `steam`/`steamwebhelper` process is running (restart Steam afterwards). The result and backup path appear in the status line.
+- **CLI:** `modsmith --json games launch-options` lists all presets and current localconfig files; add a game for a read-only preview/current value. Applying requires `--apply`; `--reset --apply` clears the option; `--steam-root <dir>` overrides auto-detection. Examples:
+```sh
+modsmith --json games launch-options
+modsmith --json games launch-options cp2077
+modsmith --json games launch-options fo4 --apply
+modsmith --json games launch-options starfield --apply
+modsmith --json games launch-options cp2077 --reset --apply
+```
+The helper never edits Steam's files while Steam is running and never changes game files.
 
 ## 2. What is where
 
@@ -910,6 +936,7 @@ The report lists per file `changed/created/backup_path` and per edit `section/ke
 modsmith --json games detect
 modsmith --json games add <fo4|cp2077|starfield> --path <path> [--prefix-path <path>]
 modsmith --json games enable|disable <fo4|cp2077|starfield>
+modsmith --json games launch-options [<game>] [--apply|--reset] [--steam-root <path>]
 modsmith config show
 modsmith --json config set --fo4-game-path <path> --fo4-prefix-path <prefix> [--fo4-launch-command <cmd>]
 modsmith --json config set --clear-fo4-game-path --clear-fo4-prefix-path --clear-fo4-launch-command
