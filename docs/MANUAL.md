@@ -2,6 +2,18 @@
 
 This manual describes what you do after the initial installation: adding mods, making choices, deploying, syncing plugins and starting the game. Everything can be done with the CLI; `--json` gives machine-readable output for agents.
 
+## 0. First run: install F4SE, REDmod and SFSE
+
+ModSmith does not install external script extenders or DLC; they are separate downloads. The first time the GUI starts it opens **Before you mod: game prerequisites** and reports the status for every detected game (one-time modal; close with **Continue**, `Enter`, `Esc` or `X`). You can reopen the same check at any time via **File → Settings... → Game prerequisites: F4SE / REDmod / SFSE (Enter)** or run `modsmith games prerequisites` (add `--json` for automation). A game that is not detected shows `[NOT DETECTED]`; set its path in the Settings Games dialog first.
+
+| Game | What ModSmith checks | How to install it |
+|---|---|---|
+| **Fallout 4** | `f4se_loader.exe` in the Fallout 4 game root (next to `Fallout4.exe`) | Download **F4SE** from its official site <https://f4se.silverlock.org/> and extract `f4se_loader.exe` plus its DLLs into the game root. For xSE PluginPreloader mods also place `WinHTTP.dll` and `xSE PluginPreloader.xml` there, and use the launch option in section 1. |
+| **Cyberpunk 2077** | `tools/redmod/bin/redMod.exe` and `tools/redmod/metadata.json` | Install the free **REDmod** DLC in Steam: Cyberpunk 2077 → Manage → DLC → enable **REDmod**. REDmod mods need this tooling; ModSmith's Deploy runs `redMod.exe deploy` through Proton when it is present. |
+| **Starfield** | `sfse_loader.exe` in the Starfield game root (next to `Starfield.exe`) | Install **SFSE** (Nexus Mods Starfield mod 106) into the game root (`sfse_loader.exe` + its DLL), and use the start option in section 1. |
+
+The check is informational and never blocks installing mods or deploying files; after installing a missing tool, restart Steam/the game and open the check again. The same dialog also points to **File → Settings... → Steam launch options** (section 1). The modal is remembered in `studio-gui.json` (`prerequisites_seen`) so it appears once per configuration; the Settings row and CLI stay available permanently.
+
 ## 1. One-time: Steam launch options for Linux (Fallout 4, CP2077, Starfield)
 
 Steam → game → Properties → Launch Options is where Linux/Proton launch wrappers live. Set the options for each game you mod; **ModSmith does not silently change Steam's launch options when you deploy or press Play** — use the exact commands below or the built-in helper in **File → Settings...**.
@@ -29,9 +41,10 @@ bash -c 'exec "${@/Starfield.exe/sfse_loader.exe}"' -- %command%
 
 **Built-in helper (Settings + CLI)**
 - **GUI:** select the FO4/CP2077/Starfield profile in Mods, close Steam completely (Steam → Exit; in Steam Deck Desktop Mode exit the Steam client), then open `File → Settings...`, scroll to **"Steam launch options: apply for selected profile game (Enter)"** and press Enter. ModSmith writes the recommended options above to every `userdata/<account>/config/localconfig.vdf`, creates `localconfig.vdf.modsmith.bak` first and writes atomically. It refuses while a `steam`/`steamwebhelper` process is running (restart Steam afterwards). The result and backup path appear in the status line.
-- **CLI:** `modsmith --json games launch-options` lists all presets and current localconfig files; add a game for a read-only preview/current value. Applying requires `--apply`; `--reset --apply` clears the option; `--steam-root <dir>` overrides auto-detection. Examples:
+- **CLI:** `modsmith --json games launch-options` lists all presets and current localconfig files; add a game for a read-only preview/current value. Applying requires `--apply`; `--reset --apply` clears the option; `--steam-root <dir>` overrides auto-detection. Run `modsmith games prerequisites` (or `--json`) to print the external prerequisite status from section 0. Examples:
 ```sh
 modsmith --json games launch-options
+modsmith --json games prerequisites
 modsmith --json games launch-options cp2077
 modsmith --json games launch-options fo4 --apply
 modsmith --json games launch-options starfield --apply

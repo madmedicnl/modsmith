@@ -997,6 +997,8 @@ enum GamesCommand {
         #[arg(long)]
         steam_root: Option<PathBuf>,
     },
+    /// Check external prerequisites (Fallout 4 F4SE, CP2077 REDmod DLC, Starfield SFSE)
+    Prerequisites,
 }
 
 #[derive(Subcommand)]
@@ -2373,6 +2375,37 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     human.push_str("\n  Steam is running; close Steam completely and retry.");
                 }
                 let mut out = json_output(&report)?;
+                out.human = human;
+                Ok(out)
+            }
+            GamesCommand::Prerequisites => {
+                let statuses = modsmith_core::prerequisites::check_prerequisites()?;
+                let mut human = String::new();
+                for (index, status) in statuses.iter().enumerate() {
+                    if index > 0 {
+                        human.push('\n');
+                    }
+                    let state = if !status.game_detected {
+                        "NOT DETECTED"
+                    } else if status.installed {
+                        "OK"
+                    } else {
+                        "MISSING"
+                    };
+                    human.push_str(&format!(
+                        "[{state}] {} - {} (required for {})",
+                        status.game_name, status.tool, status.required_for
+                    ));
+                    if let Some(path) = &status.checked_path {
+                        human.push_str(&format!("\n  checked: {path}"));
+                    }
+                    human.push_str(&format!("\n  {}", status.hint));
+                }
+                let ok = statuses.iter().all(|status| status.installed);
+                let mut out = json_output(&serde_json::json!({
+                    "all_installed": ok,
+                    "prerequisites": statuses,
+                }))?;
                 out.human = human;
                 Ok(out)
             }

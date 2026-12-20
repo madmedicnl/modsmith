@@ -1527,6 +1527,9 @@ struct Settings {
     last_profile: Option<String>,
     #[serde(default)]
     collapsed_categories: Vec<String>,
+    /// First-run external prerequisite notice has been shown/dismissed.
+    #[serde(default)]
+    prerequisites_seen: bool,
     settings_version: Option<u32>,
 }
 
@@ -1560,6 +1563,7 @@ impl Default for Settings {
             loot_sort: true,
             last_profile: None,
             collapsed_categories: Vec::new(),
+            prerequisites_seen: false,
             settings_version: Some(3),
         }
     }
@@ -1648,7 +1652,7 @@ impl Settings {
     }
 
     fn row_count() -> usize {
-        ACTION_COUNT + 14
+        ACTION_COUNT + 15
     }
 
     fn row_label(index: usize) -> String {
@@ -1669,7 +1673,8 @@ impl Settings {
                 10 => "Fallout 4 launch command (optional)".to_owned(),
                 11 => "Games: add/manage installed games (Enter)".to_owned(),
                 12 => "Plugins: sort with LOOT masterlist (Sync Plugins)".to_owned(),
-                _ => "Steam launch options: apply for selected profile game (Enter)".to_owned(),
+                13 => "Steam launch options: apply for selected profile game (Enter)".to_owned(),
+                _ => "Game prerequisites: F4SE / REDmod / SFSE (Enter)".to_owned(),
             }
         }
     }
@@ -1858,6 +1863,9 @@ struct Args {
     /// Start with the Bethesda INI Editor dialog open (agent testing)
     #[arg(long)]
     open_ini: bool,
+    /// Start with the game prerequisites (F4SE/REDmod/SFSE) dialog open (agent testing)
+    #[arg(long)]
+    open_prerequisites: bool,
     /// Start with the FOMOD Configure dialog open for this mod id (Mods workspace)
     #[arg(long)]
     open_fomod: Option<String>,
@@ -2432,6 +2440,26 @@ fn material_picker_layout(state_width: f32, state_height: f32) -> MaterialPicker
         rows,
         footer_y,
     }
+}
+
+fn prerequisites_layout(state_width: f32, state_height: f32) -> (f32, f32, f32, f32) {
+    let width = (state_width - 80.0)
+        .clamp(560.0, 980.0)
+        .min((state_width - 12.0).max(320.0));
+    let height = if width < 720.0 {
+        (state_height - 70.0).clamp(470.0, 520.0)
+    } else {
+        (state_height - 70.0).clamp(410.0, 420.0)
+    }
+    .min((state_height - 12.0).max(320.0));
+    let x = ((state_width - width) * 0.5).max(0.0);
+    let y = ((state_height - height) * 0.5).max(0.0);
+    (x, y, width, height)
+}
+
+fn prerequisites_continue_rect(layout: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let (x, y, width, height) = layout;
+    (x + width - 182.0, y + height - 38.0, 164.0, 26.0)
 }
 
 fn mod_main_nif_for_picker(
@@ -5631,6 +5659,8 @@ struct App {
     settings: Settings,
     settings_path: PathBuf,
     settings_open: bool,
+    prerequisites_open: bool,
+    prerequisite_statuses: Vec<modsmith_core::prerequisites::PrerequisiteStatus>,
     settings_selected: usize,
     capturing_binding: Option<usize>,
     hidden_shapes: BTreeSet<String>,
@@ -19393,6 +19423,23 @@ impl App {
         }
     }
 
+    fn open_prerequisites_dialog(&mut self) {
+        self.prerequisites_open = true;
+        self.prerequisite_statuses =
+            modsmith_core::prerequisites::check_prerequisites().unwrap_or_default();
+        self.status = "Game prerequisites: checked F4SE, REDmod and SFSE".to_owned();
+    }
+
+    fn close_prerequisites_dialog(&mut self) {
+        self.prerequisites_open = false;
+        if !self.settings.prerequisites_seen {
+            self.settings.prerequisites_seen = true;
+            self.save_settings();
+        }
+        self.status = "Game prerequisites check closed".to_owned();
+        self.mods_status = self.status.clone();
+    }
+
     fn apply_steam_launch_options_from_settings(&mut self) {
         self.settings_open = false;
         self.save_settings();
@@ -27992,7 +28039,142 @@ impl App {
                 .collect();
             ui.text(&note, x + 16.0, y + 118.0, 0.95, [0.55, 0.62, 0.68], screen);
         }
+        if self.prerequisites_open {
+            self.draw_prerequisites_dialog(ui, state, screen);
+        }
         ui.font_scale = 1.0;
+    }
+
+    fn draw_prerequisites_dialog(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            state.height,
+            [0.025, 0.03, 0.045],
+            screen,
+        );
+        ui.font_scale = DIALOG_FONT_SCALE;
+        let (x, y, width, height) = prerequisites_layout(state.width, state.height);
+        ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+        ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+        let title = ui.fit_text("Before you mod: game prerequisites", width - 60.0, 1.35);
+        ui.text(&title, x + 18.0, y + 13.0, 1.35, [1.0, 0.94, 0.78], screen);
+        let subtitle = ui.fit_text(
+            "F4SE, REDmod and SFSE are separate downloads/tools; ModSmith cannot install them. Install missing ones before launching.",
+            width - 36.0,
+            0.95,
+        );
+        ui.text(
+            &subtitle,
+            x + 18.0,
+            y + 40.0,
+            0.95,
+            [0.66, 0.74, 0.82],
+            screen,
+        );
+        ui.rect(x + 18.0, y + 62.0, width - 36.0, 1.0, [0.24, 0.29, 0.36], screen);
+
+        let footer_top = y + height - 86.0;
+        let mut cy = y + 74.0;
+        if self.prerequisite_statuses.is_empty() {
+            ui.text(
+                &ui.fit_text(
+                    "No prerequisite status available (game detection failed).",
+                    width - 40.0,
+                    1.0,
+                ),
+                x + 20.0,
+                cy,
+                1.0,
+                [1.0, 0.72, 0.50],
+                screen,
+            );
+        }
+        for status in &self.prerequisite_statuses {
+            if cy + 34.0 > footer_top {
+                break;
+            }
+            let state_label = if !status.game_detected {
+                "NOT DETECTED"
+            } else if status.installed {
+                "OK"
+            } else {
+                "MISSING"
+            };
+            let color = if !status.game_detected {
+                [0.72, 0.76, 0.80]
+            } else if status.installed {
+                [0.58, 0.94, 0.68]
+            } else {
+                [1.0, 0.72, 0.46]
+            };
+            let header = format!(
+                "[{state_label}] {} - {}",
+                status.game_name, status.tool
+            );
+            ui.text(
+                &ui.fit_text(&header, width - 40.0, 1.08),
+                x + 20.0,
+                cy,
+                1.08,
+                color,
+                screen,
+            );
+            cy += 19.0;
+            let required = format!("Required for: {}", status.required_for);
+            ui.text(
+                &ui.fit_text(&required, width - 48.0, 0.88),
+                x + 24.0,
+                cy,
+                0.88,
+                [0.60, 0.67, 0.74],
+                screen,
+            );
+            cy += 16.0;
+            for line in ui.wrap_text(&status.hint, width - 48.0, 0.96) {
+                if cy + 15.0 > footer_top {
+                    break;
+                }
+                ui.text(&line, x + 24.0, cy, 0.96, [0.88, 0.92, 0.96], screen);
+                cy += 16.0;
+            }
+            cy += 7.0;
+        }
+        let footer_lines: Vec<String> = ui
+            .wrap_text(
+                "Install missing tools, restart Steam/the game, then set launch options in File -> Settings -> Steam launch options. Reopen this check any time from File -> Settings -> Game prerequisites.",
+                width - 36.0,
+                0.89,
+            )
+            .into_iter()
+            .take(2)
+            .collect();
+        for (index, line) in footer_lines.iter().enumerate() {
+            ui.text(
+                line,
+                x + 18.0,
+                footer_top + index as f32 * 16.0,
+                0.89,
+                [0.66, 0.74, 0.82],
+                screen,
+            );
+        }
+        let (bx, by, bw, bh) = prerequisites_continue_rect((x, y, width, height));
+        ui.rect(bx, by, bw, bh, [0.15, 0.33, 0.24], screen);
+        ui.text(
+            &ui.fit_text("CONTINUE (Enter)", bw - 16.0, 1.0),
+            bx + 10.0,
+            by + 6.0,
+            1.0,
+            [0.80, 0.97, 0.84],
+            screen,
+        );
     }
 
     fn active_dialog_panel(&self, width: f32, height: f32) -> Option<(f32, f32, f32, f32)> {
@@ -28000,6 +28182,9 @@ impl App {
             ((width - w) * 0.5, (height - h) * 0.5, w, h)
         };
         // Common overlays are rendered after workspace-specific modals.
+        if self.prerequisites_open {
+            return Some(prerequisites_layout(width, height));
+        }
         if self.asset_merge_dialog.is_some() {
             let l = asset_merge_layout(width, height);
             return Some((l.x, l.y, l.width, l.height));
@@ -28168,6 +28353,10 @@ impl App {
     }
 
     fn close_active_dialog(&mut self) {
+        if self.prerequisites_open {
+            self.close_prerequisites_dialog();
+            return;
+        }
         if self.asset_merge_dialog.is_some() {
             if self
                 .asset_merge_dialog
@@ -28707,6 +28896,7 @@ impl ApplicationHandler for App {
                 && !self.settings_open
                 && !self.confirm_quit_open
                 && !self.controls_open
+                && !self.prerequisites_open
                 && self.build_dialog.is_none()
                 && self.convert_dialog.is_none()
                 && self.cursor.x as f32 > self.mods_sidebar_width()
@@ -28902,6 +29092,16 @@ impl App {
                     if button == MouseButton::Left
                         && self.handle_dialog_close_click(x, y, state.width, state.height)
                     {
+                        return;
+                    }
+                    if self.prerequisites_open {
+                        if button == MouseButton::Left {
+                            let layout = prerequisites_layout(state.width, state.height);
+                            let (bx, by, bw, bh) = prerequisites_continue_rect(layout);
+                            if x >= bx && x <= bx + bw && y >= by && y <= by + bh {
+                                self.close_prerequisites_dialog();
+                            }
+                        }
                         return;
                     }
                     if self.layout_dialog.is_some() {
@@ -29527,7 +29727,10 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
-                if self.layout_dialog.is_some() || self.games_dialog.is_some() {
+                if self.prerequisites_open
+                    || self.layout_dialog.is_some()
+                    || self.games_dialog.is_some()
+                {
                     return;
                 }
                 if self.asset_merge_dialog.is_some() {
@@ -29773,6 +29976,17 @@ impl App {
                     return;
                 }
                 let key = event.logical_key.clone();
+                if self.prerequisites_open {
+                    if matches!(
+                        &key,
+                        Key::Named(NamedKey::Escape)
+                            | Key::Named(NamedKey::Enter)
+                            | Key::Named(NamedKey::Space)
+                    ) {
+                        self.close_prerequisites_dialog();
+                    }
+                    return;
+                }
                 if self.override_dialog.is_some() {
                     self.handle_override_key(&key);
                     return;
@@ -30621,6 +30835,10 @@ impl App {
                                 self.save_settings();
                             } else if self.settings_selected == ACTION_COUNT + 13 {
                                 self.apply_steam_launch_options_from_settings();
+                            } else if self.settings_selected == ACTION_COUNT + 14 {
+                                self.settings_open = false;
+                                self.save_settings();
+                                self.open_prerequisites_dialog();
                             }
                         }
                         Key::Named(NamedKey::ArrowLeft) => {
@@ -31698,6 +31916,7 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("studio_painted.nif"));
     let settings_path = args.settings.clone().unwrap_or_else(default_settings_path);
     let settings = Settings::load(&settings_path);
+    let first_run_prerequisites = !settings.prerequisites_seen;
     let nexus_key_set = nexus::read_api_key().is_ok();
     let nexus_usage = nexus::cached_nexus_usage();
     let dir_for_app = dir.clone();
@@ -31768,6 +31987,8 @@ fn main() {
         settings,
         settings_path,
         settings_open: false,
+        prerequisites_open: first_run_prerequisites,
+        prerequisite_statuses: Vec::new(),
         settings_selected: 0,
         capturing_binding: None,
         hidden_shapes: BTreeSet::new(),
@@ -31897,6 +32118,13 @@ fn main() {
         menu_preview_cache: HashMap::new(),
         menu_preview_resolver: None,
     };
+    if app.prerequisites_open {
+        app.open_prerequisites_dialog();
+    }
+    if app.args.open_prerequisites {
+        app.args.open_prerequisites = false;
+        app.open_prerequisites_dialog();
+    }
     if app.workspace == Workspace::Mods {
         app.refresh_mods();
     } else if app.workspace == Workspace::Materials {
@@ -32043,9 +32271,23 @@ mod tests {
 
     #[test]
     fn settings_has_steam_launch_options_helper_row() {
-        assert_eq!(Settings::row_count(), ACTION_COUNT + 14);
+        assert_eq!(Settings::row_count(), ACTION_COUNT + 15);
         assert!(Settings::row_label(ACTION_COUNT + 13).contains("Steam launch options"));
+        assert!(Settings::row_label(ACTION_COUNT + 14).contains("Game prerequisites"));
         assert!(Settings::row_label(ACTION_COUNT + 12).contains("LOOT"));
+    }
+
+    #[test]
+    fn prerequisites_layout_fits_common_windows() {
+        for (window_w, window_h) in [(640.0, 480.0), (1200.0, 800.0), (1920.0, 1080.0)] {
+            let layout = prerequisites_layout(window_w, window_h);
+            let (x, y, width, height) = layout;
+            assert!(x >= 0.0 && y >= 0.0);
+            assert!(x + width <= window_w && y + height <= window_h);
+            let (bx, by, bw, bh) = prerequisites_continue_rect(layout);
+            assert!(bx >= x && bx + bw <= x + width);
+            assert!(by >= y && by + bh <= y + height);
+        }
     }
 
     #[test]
