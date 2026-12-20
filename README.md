@@ -20,7 +20,7 @@
 *Studio — BodySlide-compatible sliders with live textured 3D preview.*
 
 ![ModSmith Material Swap workspace with material library and live preview](docs/screenshots/03-materials.png)
-*Material Swap — assign materials to outfit slots and preview them live.*
+*Material Swap — readable target workspace with 62 px material rows, enlarged swatches and live preview.*
 
 ![ModSmith Studio Edit mode with shape list and mesh tools](docs/screenshots/04-studio-edit.png)
 *Studio Edit mode — shape list, vertex tools and mesh editing.*
@@ -42,6 +42,9 @@
 
 ![ModSmith Collections dialog with the Starfield Mashup collection installed](docs/screenshots/10-starfield-collections.png)
 *Nexus Collections — installed Starfield collection metadata, warnings, downloads and collection tools.*
+
+![ModSmith Material Swap target chooser asking which Studio outfit or Fallout 4 mod to work on](docs/screenshots/11-materials-chooser.png)
+*Materials target chooser — no preloaded model; pick the Studio outfit or Fallout 4 mod you want to work on.*
 
 ## Download (beta AppImage)
 

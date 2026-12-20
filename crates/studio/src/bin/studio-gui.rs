@@ -2349,7 +2349,121 @@ struct MaterialSwapDialog {
     shape_original_textures: HashMap<String, usize>,
 }
 
-const MATERIAL_ROW_H: f32 = 48.0;
+const MATERIALS_FONT_SCALE: f32 = 1.42;
+const MATERIAL_ROW_H: f32 = 62.0;
+
+#[derive(Clone)]
+enum MaterialTargetSource {
+    Studio,
+    Mod(String),
+}
+
+#[derive(Clone)]
+struct MaterialTargetOption {
+    source: MaterialTargetSource,
+    label: String,
+    detail: String,
+}
+
+struct MaterialTargetPicker {
+    options: Vec<MaterialTargetOption>,
+    filtered: Vec<usize>,
+    selected: usize,
+    scroll: usize,
+    filter: String,
+    origin: Workspace,
+    message: String,
+}
+
+impl MaterialTargetPicker {
+    fn refresh_filter(&mut self) {
+        let terms: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        self.filtered = self
+            .options
+            .iter()
+            .enumerate()
+            .filter(|(_, option)| {
+                if terms.is_empty() {
+                    return true;
+                }
+                let haystack = format!("{} {}", option.label, option.detail).to_ascii_lowercase();
+                terms.iter().all(|term| haystack.contains(term))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if self.filtered.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.filtered.len() - 1);
+        }
+        self.scroll = 0;
+    }
+}
+
+struct MaterialPickerLayout {
+    x: f32,
+    width: f32,
+    filter_rect: (f32, f32, f32, f32),
+    list_rect: (f32, f32, f32, f32),
+    rows: usize,
+    footer_y: f32,
+}
+
+fn material_picker_layout(state_width: f32, state_height: f32) -> MaterialPickerLayout {
+    let x = 24.0;
+    let width = (state_width - 48.0).max(300.0);
+    let content_top = MENU_HEIGHT + 66.0;
+    let filter_rect = (x, content_top, width, 32.0);
+    let list_top = content_top + 44.0;
+    let footer_y = state_height - 30.0;
+    let list_bottom = (footer_y - 12.0).max(list_top + MATERIAL_ROW_H);
+    let rows = ((list_bottom - list_top) / MATERIAL_ROW_H).floor().max(1.0) as usize;
+    let list_rect = (x, list_top, width, rows as f32 * MATERIAL_ROW_H);
+    MaterialPickerLayout {
+        x,
+        width,
+        filter_rect,
+        list_rect,
+        rows,
+        footer_y,
+    }
+}
+
+fn mod_main_nif_for_picker(
+    store: &Store,
+    record: &modsmith_core::store::ModRecord,
+) -> Option<(PathBuf, String)> {
+    let root = store.mod_root(&record.id);
+    let mut nifs: Vec<&modsmith_core::store::ModFile> = record
+        .files
+        .iter()
+        .filter(|file| {
+            file.root.as_deref() != Some("game")
+                && file.path.to_ascii_lowercase().ends_with(".nif")
+        })
+        .collect();
+    nifs.sort_by_key(|file| file.path.to_ascii_lowercase());
+    let chosen = nifs
+        .iter()
+        .find(|file| {
+            !Path::new(&file.path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.to_ascii_lowercase().contains("_1st"))
+        })
+        .or_else(|| nifs.first())?;
+    let physical = chosen.source_path.as_deref().unwrap_or(&chosen.path).replace('\\', "/");
+    let full = root.join(physical);
+    if !full.is_file() {
+        return find_mod_main_nif(&root);
+    }
+    let mesh_path = materials::normalize_mesh_path(&chosen.path).ok()?;
+    Some((full, mesh_path))
+}
 
 struct MaterialDialogLayout {
     x: f32,
@@ -2375,7 +2489,7 @@ fn material_dialog_layout(state_width: f32, state_height: f32) -> MaterialDialog
     let left_x = x;
     let right_x = left_x + left_w + gap;
     let content_top = MENU_HEIGHT + 66.0;
-    let content_bottom = (state_height - 58.0).max(content_top + 100.0);
+    let content_bottom = (state_height - 70.0).max(content_top + 100.0);
     let available = (content_bottom - content_top).max(100.0);
     let preview_h = (available * 0.52)
         .clamp(110.0, 340.0)
@@ -2389,12 +2503,12 @@ fn material_dialog_layout(state_width: f32, state_height: f32) -> MaterialDialog
         left_w,
         (content_bottom - slots_top).max(48.0),
     );
-    let filter_rect = (right_x, content_top, right_w, 24.0);
+    let filter_rect = (right_x, content_top, right_w, 30.0);
     let library_rect = (
         right_x,
-        content_top + 30.0,
+        content_top + 36.0,
         right_w,
-        (content_bottom - (content_top + 30.0)).max(48.0),
+        (content_bottom - (content_top + 36.0)).max(48.0),
     );
     let slots_rows = ((slots_rect.3 / MATERIAL_ROW_H).floor().max(1.0)) as usize;
     let library_rows = ((library_rect.3 / MATERIAL_ROW_H).floor().max(1.0)) as usize;
@@ -5534,6 +5648,7 @@ struct App {
     batch_result: std::sync::Arc<Mutex<Option<Result<BatchUiOutcome, String>>>>,
     convert_dialog: Option<ConvertDialog>,
     material_dialog: Option<MaterialSwapDialog>,
+    material_picker: Option<MaterialTargetPicker>,
     material_preview_revision: u64,
     layout_dialog: Option<ArchiveLayoutDialog>,
     workspace: Workspace,
@@ -7020,6 +7135,65 @@ impl App {
         }
     }
 
+    fn material_target_options(&self) -> Vec<MaterialTargetOption> {
+        let mut options = Vec::new();
+        if !self.session.set().shapes.is_empty() && self.session.source_nif().is_file() {
+            let set = self.session.set();
+            options.push(MaterialTargetOption {
+                source: MaterialTargetSource::Studio,
+                label: format!("Studio: {}", set.name),
+                detail: format!(
+                    "Current Studio outfit/project - {} shape(s) - {}",
+                    set.shapes.len(),
+                    self.session.source_nif().display()
+                ),
+            });
+        }
+        if let Ok(store) = Store::open_default() {
+            let mut mods: Vec<_> = store
+                .list_mods()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|record| {
+                    record
+                        .game
+                        .as_deref()
+                        .is_none_or(|game| game.eq_ignore_ascii_case("fo4"))
+                })
+                .collect();
+            mods.sort_by(|left, right| {
+                left.name
+                    .to_ascii_lowercase()
+                    .cmp(&right.name.to_ascii_lowercase())
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            for record in mods {
+                if let Some((_nif, mesh_path)) = mod_main_nif_for_picker(&store, &record) {
+                    let category = record.category.clone().unwrap_or_else(|| {
+                        if mesh_path.to_ascii_lowercase().contains("weapon") {
+                            "WEAPONS & ARMOR".to_owned()
+                        } else {
+                            "OUTFITS & APPEARANCE".to_owned()
+                        }
+                    });
+                    options.push(MaterialTargetOption {
+                        source: MaterialTargetSource::Mod(record.id.clone()),
+                        label: record.name.clone(),
+                        detail: format!(
+                            "Fallout 4 mod - {}  |  {} file(s)  |  {}",
+                            mesh_path,
+                            record.files.len(),
+                            category
+                        ),
+                    });
+                }
+            }
+        }
+        options
+    }
+
+    /// Open the Materials workspace without preloading a model: first ask the
+    /// user which Studio outfit or Fallout 4 mod they want to work on.
     fn open_material_swap_dialog(&mut self) -> bool {
         self.menu_open = false;
         self.settings_open = false;
@@ -7039,31 +7213,71 @@ impl App {
             self.status = message;
             return false;
         }
-        let opened_from_mods = self.workspace == Workspace::Mods;
-        let target: Option<(PathBuf, String, String, String, String, bool)> = (|| {
-            if opened_from_mods && let Some(mod_id) = self.selected_mod.clone() {
-                let store = Store::open_default().ok()?;
-                let record = store.load_mod(&mod_id).ok()?;
-                let root = store.mod_root(&mod_id);
-                if let Some((nif, mesh_path)) = find_mod_main_nif(&root) {
-                    let category = record.category.clone().unwrap_or_else(|| {
-                        if mesh_path.to_ascii_lowercase().contains("weapon") {
-                            "WEAPONS & ARMOR".to_owned()
-                        } else {
-                            "OUTFITS & APPEARANCE".to_owned()
-                        }
-                    });
-                    return Some((
-                        nif,
-                        mesh_path.clone(),
-                        format!("Mod: {} ({})", record.name, mesh_path),
-                        record.name,
-                        category,
-                        false,
-                    ));
+        let origin = self.workspace;
+        let preferred_mod = if origin == Workspace::Mods {
+            self.selected_mod.clone()
+        } else {
+            None
+        };
+        let options = self.material_target_options();
+        let mut picker = MaterialTargetPicker {
+            filtered: (0..options.len()).collect(),
+            options,
+            selected: 0,
+            scroll: 0,
+            filter: String::new(),
+            origin,
+            message: String::new(),
+        };
+        if let Some(preferred) = preferred_mod
+            && let Some(position) = picker.options.iter().position(|option| {
+                matches!(&option.source, MaterialTargetSource::Mod(id) if id == &preferred)
+            })
+        {
+            picker.selected = position;
+        } else if origin == Workspace::Studio
+            && picker
+                .options
+                .first()
+                .is_some_and(|option| matches!(option.source, MaterialTargetSource::Studio))
+        {
+            picker.selected = 0;
+        }
+        picker.message = if picker.options.is_empty() {
+            "No Fallout 4 mods with a NIF and no Studio outfit are available. Add/deliver a mod or open an outfit in Studio first."
+                .to_owned()
+        } else {
+            format!(
+                "{} target(s) available - choose a Studio outfit or Fallout 4 mod to work on",
+                picker.options.len()
+            )
+        };
+        self.material_dialog = None;
+        self.material_picker = Some(picker);
+        self.material_preview_revision = self.material_preview_revision.wrapping_add(1).max(1);
+        self.workspace = Workspace::Materials;
+        let message = "Materials: choose a Studio outfit or Fallout 4 mod to work on".to_owned();
+        if origin == Workspace::Mods {
+            self.mods_status = message.clone();
+        }
+        self.status = message;
+        true
+    }
+
+    fn choose_material_target(&mut self, source: MaterialTargetSource) {
+        if self.open_material_swap_target(source) {
+            self.material_picker = None;
+        } else if let Some(picker) = self.material_picker.as_mut() {
+            picker.message = self.status.clone();
+        }
+    }
+
+    fn open_material_swap_target(&mut self, source: MaterialTargetSource) -> bool {
+        let target: Option<(PathBuf, String, String, String, String, bool)> = match &source {
+            MaterialTargetSource::Studio => (|| {
+                if self.session.set().shapes.is_empty() || !self.session.source_nif().is_file() {
+                    return None;
                 }
-            }
-            if !self.session.set().shapes.is_empty() && self.session.source_nif().is_file() {
                 let set = self.session.set();
                 let out_dir = set.output_path.trim().replace('\\', "/");
                 let out_dir = out_dir.trim_matches('/');
@@ -7094,25 +7308,51 @@ impl App {
                     }
                     format!("Meshes/Armor/ModSmith/{safe}.nif")
                 });
-                return Some((
+                Some((
                     self.session.source_nif().to_path_buf(),
                     mesh_path,
                     format!("Studio: {} ({} shape(s))", set.name, set.shapes.len()),
                     set.name.clone(),
                     "OUTFITS & APPEARANCE".to_owned(),
                     true,
-                ));
-            }
-            None
-        })();
+                ))
+            })(),
+            MaterialTargetSource::Mod(mod_id) => (|| {
+                let store = Store::open_default().ok()?;
+                let record = store.load_mod(mod_id).ok()?;
+                let (nif, mesh_path) = mod_main_nif_for_picker(&store, &record)?;
+                let category = record.category.clone().unwrap_or_else(|| {
+                    if mesh_path.to_ascii_lowercase().contains("weapon") {
+                        "WEAPONS & ARMOR".to_owned()
+                    } else {
+                        "OUTFITS & APPEARANCE".to_owned()
+                    }
+                });
+                Some((
+                    nif,
+                    mesh_path.clone(),
+                    format!("Mod: {} ({})", record.name, mesh_path),
+                    record.name.clone(),
+                    category,
+                    false,
+                ))
+            })(),
+        };
         let Some((target_nif, mesh_path, mut target_label, mod_base_name, category, studio_target)) =
             target
         else {
             self.workspace = Workspace::Materials;
             self.material_dialog = None;
-            let message = "select an outfit/weapon mod in Mods and click Materials..., or open a Studio outfit and choose File > Material Swap...";
-            self.mods_status = message.to_owned();
-            self.status = message.to_owned();
+            let message = match source {
+                MaterialTargetSource::Studio => {
+                    "Material Swap: current Studio project has no outfit NIF".to_owned()
+                }
+                MaterialTargetSource::Mod(_) => {
+                    "Material Swap: that mod has no readable main NIF".to_owned()
+                }
+            };
+            self.status = message.clone();
+            self.mods_status = message;
             return false;
         };
         let raw_slots = match materials::inspect_nif_materials(&target_nif) {
@@ -8055,8 +8295,123 @@ impl App {
         }
     }
 
+    fn handle_material_picker_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
+        let layout = material_picker_layout(state.width, state.height);
+        let (lx, ly, lw, lh) = layout.list_rect;
+        if x < lx || x > lx + lw || y < ly || y > ly + lh {
+            return;
+        }
+        let row = ((y - ly) / MATERIAL_ROW_H).floor();
+        if row < 0.0 {
+            return;
+        }
+        let source = self.material_picker.as_ref().and_then(|picker| {
+            let position = picker.scroll + row as usize;
+            let &option_index = picker.filtered.get(position)?;
+            picker.options.get(option_index).map(|option| option.source.clone())
+        });
+        if let Some(source) = source {
+            self.choose_material_target(source);
+        }
+    }
+
+    fn handle_material_picker_key(&mut self, key: &Key, state: &WindowState) {
+        let rows = material_picker_layout(state.width, state.height).rows;
+        let mut choose: Option<MaterialTargetSource> = None;
+        let mut close = false;
+        if let Some(picker) = self.material_picker.as_mut() {
+            match key {
+                Key::Named(NamedKey::Escape) => close = true,
+                Key::Named(NamedKey::ArrowUp) => {
+                    picker.selected = picker.selected.saturating_sub(1);
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if !picker.filtered.is_empty() {
+                        picker.selected = (picker.selected + 1).min(picker.filtered.len() - 1);
+                    }
+                }
+                Key::Named(NamedKey::PageUp) => {
+                    picker.selected = picker.selected.saturating_sub(rows.max(1));
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    if !picker.filtered.is_empty() {
+                        picker.selected =
+                            (picker.selected + rows.max(1)).min(picker.filtered.len() - 1);
+                    }
+                }
+                Key::Named(NamedKey::Home) => picker.selected = 0,
+                Key::Named(NamedKey::End) => {
+                    picker.selected = picker.filtered.len().saturating_sub(1);
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(&option_index) = picker.filtered.get(picker.selected) {
+                        choose = picker
+                            .options
+                            .get(option_index)
+                            .map(|option| option.source.clone());
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    picker.filter.pop();
+                    picker.refresh_filter();
+                }
+                Key::Character(text)
+                    if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                {
+                    let filtered: String = text
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .collect();
+                    if !filtered.is_empty() {
+                        picker.filter.push_str(&filtered);
+                        picker.refresh_filter();
+                    }
+                }
+                _ => {}
+            }
+            if !close && !picker.filtered.is_empty() {
+                let max_scroll = picker.filtered.len().saturating_sub(rows.max(1));
+                if picker.selected < picker.scroll {
+                    picker.scroll = picker.selected;
+                }
+                if picker.selected >= picker.scroll + rows.max(1) {
+                    picker.scroll = picker.selected + 1 - rows.max(1);
+                }
+                picker.scroll = picker.scroll.min(max_scroll);
+            } else {
+                picker.scroll = 0;
+            }
+        }
+        if close {
+            let origin = self
+                .material_picker
+                .take()
+                .map(|picker| picker.origin)
+                .unwrap_or(Workspace::Studio);
+            self.workspace = if origin == Workspace::Materials {
+                Workspace::Studio
+            } else {
+                origin
+            };
+            self.status = "Materials target selection cancelled".to_owned();
+            if self.workspace == Workspace::Mods {
+                self.mods_status = self.status.clone();
+            }
+            return;
+        }
+        if let Some(source) = choose {
+            self.choose_material_target(source);
+        }
+    }
+
     fn handle_material_dialog_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
         let layout = material_dialog_layout(state.width, state.height);
+        if self.material_dialog.is_none() {
+            if self.material_picker.is_some() {
+                self.handle_material_picker_click(x, y, state);
+            }
+            return;
+        }
         let in_rect = |rect: (f32, f32, f32, f32)| {
             x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
         };
@@ -18309,6 +18664,7 @@ impl App {
         }
         self.workspace = Workspace::Mods;
         self.material_dialog = None;
+        self.material_picker = None;
         self.menu_open = false;
         let game = self
             .profiles
@@ -24344,11 +24700,137 @@ impl App {
             [0.85, 0.90, 0.94],
             screen,
         );
+        // Match Studio Records/MenuMaker readability; the old 0.74-0.94
+        // scales at font_scale 1.0 rendered ~9 px text on normal displays.
+        ui.font_scale = MATERIALS_FONT_SCALE;
         let fit = |text: &str, width: f32, scale: f32| -> String {
-            let max_chars = ((width / (scale * 7.5)).floor() as usize).max(4);
+            let max_chars =
+                ((width / (scale * MATERIALS_FONT_SCALE * 6.3)).floor() as usize).max(4);
             text.chars().take(max_chars).collect()
         };
         let Some(dialog) = &self.material_dialog else {
+            if let Some(picker) = &self.material_picker {
+                let layout = material_picker_layout(state.width, state.height);
+                let header = "Material Swap - choose what to work on";
+                ui.text(
+                    &fit(header, layout.width, 1.15),
+                    layout.x,
+                    MENU_HEIGHT + 6.0,
+                    1.15,
+                    [1.0, 0.95, 0.80],
+                    screen,
+                );
+                ui.text(
+                    &fit(&picker.message, layout.width, 0.86),
+                    layout.x,
+                    MENU_HEIGHT + 27.0,
+                    0.86,
+                    if picker.options.is_empty() {
+                        [1.0, 0.72, 0.50]
+                    } else {
+                        [0.62, 0.72, 0.82]
+                    },
+                    screen,
+                );
+                let (fx, fy, fw, fh) = layout.filter_rect;
+                ui.rect(fx, fy, fw, fh, [0.055, 0.07, 0.09], screen);
+                ui.rect(fx, fy, fw, 1.5, [0.42, 0.68, 0.92], screen);
+                let filter_text = if picker.filter.is_empty() {
+                    "Filter targets... (type to filter; Enter/click opens the selected target)"
+                        .to_owned()
+                } else {
+                    format!("Filter: {}_", picker.filter)
+                };
+                ui.text(
+                    &fit(&filter_text, fw - 20.0, 0.90),
+                    fx + 10.0,
+                    fy + 8.0,
+                    0.90,
+                    if picker.filter.is_empty() {
+                        [0.56, 0.64, 0.72]
+                    } else {
+                        [1.0, 0.94, 0.78]
+                    },
+                    screen,
+                );
+                let (lx, ly, lw, lh) = layout.list_rect;
+                ui.rect(lx, ly, lw, lh, [0.065, 0.08, 0.105], screen);
+                ui.rect(lx, ly, lw, 1.0, [0.36, 0.46, 0.58], screen);
+                if picker.filtered.is_empty() {
+                    let empty = if picker.options.is_empty() {
+                        "No selectable targets yet. Add a Fallout 4 mod with a NIF or open an outfit in Studio."
+                    } else {
+                        "No targets match the filter. Backspace removes characters."
+                    };
+                    ui.text(
+                        &fit(empty, lw - 32.0, 0.94),
+                        lx + 16.0,
+                        ly + 18.0,
+                        0.94,
+                        [1.0, 0.78, 0.56],
+                        screen,
+                    );
+                }
+                for row in 0..layout.rows {
+                    let position = picker.scroll + row;
+                    let Some(&option_index) = picker.filtered.get(position) else {
+                        break;
+                    };
+                    let Some(option) = picker.options.get(option_index) else {
+                        continue;
+                    };
+                    let row_y = ly + row as f32 * MATERIAL_ROW_H;
+                    let selected = position == picker.selected;
+                    if selected {
+                        ui.rect(
+                            lx + 2.0,
+                            row_y + 1.0,
+                            lw - 4.0,
+                            MATERIAL_ROW_H - 2.0,
+                            [0.18, 0.24, 0.33],
+                            screen,
+                        );
+                        ui.rect(
+                            lx + 2.0,
+                            row_y + 1.0,
+                            3.0,
+                            MATERIAL_ROW_H - 2.0,
+                            [0.62, 0.86, 1.0],
+                            screen,
+                        );
+                    }
+                    ui.text(
+                        &fit(&option.label, lw - 32.0, 0.94),
+                        lx + 16.0,
+                        row_y + 7.0,
+                        0.94,
+                        if selected {
+                            [1.0, 0.96, 0.84]
+                        } else {
+                            [0.94, 0.96, 0.98]
+                        },
+                        screen,
+                    );
+                    ui.text(
+                        &fit(&option.detail, lw - 32.0, 0.82),
+                        lx + 16.0,
+                        row_y + 30.0,
+                        0.82,
+                        [0.62, 0.72, 0.82],
+                        screen,
+                    );
+                }
+                let footer = "Up/Down select   Enter/click open   type to filter   Backspace deletes   Esc close";
+                ui.text(
+                    &fit(footer, layout.width, 0.82),
+                    layout.x,
+                    layout.footer_y,
+                    0.82,
+                    [0.56, 0.64, 0.72],
+                    screen,
+                );
+                return;
+            }
             ui.rect(
                 14.0,
                 MENU_HEIGHT + 10.0,
@@ -24360,10 +24842,7 @@ impl App {
             let lines = [
                 "No target selected yet.",
                 "",
-                "1. Go to Mods, select an outfit or weapon mod and click the toolbar button Materials...",
-                "2. Or open an outfit in Studio and choose File > Material Swap... (Ctrl+M).",
-                "",
-                "The swap runs in this separate Materials tab and never changes the Studio preview.",
+                "Open Materials (tab, Materials... button or Ctrl+M) and choose a Studio outfit or Fallout 4 mod.",
                 "Pick a slot, click a material to preview + assign it, then press APPLY & INSTALL.",
             ];
             let mut y = MENU_HEIGHT + 28.0;
@@ -24371,13 +24850,13 @@ impl App {
                 let text = fit(
                     line,
                     state.width - 60.0,
-                    if index == 0 { 1.15 } else { 1.0 },
+                    if index == 0 { 1.15 } else { 0.94 },
                 );
                 ui.text(
                     &text,
                     28.0,
                     y,
-                    if index == 0 { 1.15 } else { 1.0 },
+                    if index == 0 { 1.15 } else { 0.94 },
                     if index == 0 {
                         [1.0, 0.92, 0.66]
                     } else {
@@ -24385,7 +24864,7 @@ impl App {
                     },
                     screen,
                 );
-                y += if index == 0 { 28.0 } else { 22.0 };
+                y += if index == 0 { 30.0 } else { 24.0 };
             }
             return;
         };
@@ -24477,11 +24956,11 @@ impl App {
                     screen,
                 );
             }
-            draw_material_swatch(ui, sx + 8.0, row_y + 11.0, 26.0, &slot.swatch, screen);
+            draw_material_swatch(ui, sx + 8.0, row_y + 16.0, 30.0, &slot.swatch, screen);
             ui.text(
                 ">",
-                sx + 37.0,
-                row_y + 15.0,
+                sx + 43.0,
+                row_y + 21.0,
                 0.90,
                 [0.65, 0.72, 0.80],
                 screen,
@@ -24492,29 +24971,29 @@ impl App {
                 dialog.library_swatches.get(&key)
             });
             if let Some(grid) = replacement_grid {
-                draw_material_swatch(ui, sx + 50.0, row_y + 11.0, 26.0, grid, screen);
+                draw_material_swatch(ui, sx + 57.0, row_y + 16.0, 30.0, grid, screen);
             } else {
                 ui.rect(
-                    sx + 49.0,
-                    row_y + 10.0,
-                    28.0,
-                    28.0,
+                    sx + 56.0,
+                    row_y + 15.0,
+                    32.0,
+                    32.0,
                     [0.25, 0.30, 0.36],
                     screen,
                 );
                 ui.rect(
-                    sx + 50.0,
-                    row_y + 11.0,
-                    26.0,
-                    26.0,
+                    sx + 57.0,
+                    row_y + 16.0,
+                    30.0,
+                    30.0,
                     [0.09, 0.11, 0.14],
                     screen,
                 );
             }
-            let shape_label = fit(&slot.shapes.join(", "), sw - 88.0, 0.94);
+            let shape_label = fit(&slot.shapes.join(", "), sw - 104.0, 0.94);
             ui.text(
                 &shape_label,
-                sx + 82.0,
+                sx + 96.0,
                 row_y + 3.0,
                 0.94,
                 [1.0, 0.96, 0.84],
@@ -24529,9 +25008,9 @@ impl App {
                 "(no material; NIF textures only)".to_owned()
             };
             ui.text(
-                &fit(&material_label, sw - 88.0, 0.78),
-                sx + 82.0,
-                row_y + 17.0,
+                &fit(&material_label, sw - 104.0, 0.78),
+                sx + 96.0,
+                row_y + 23.0,
                 0.78,
                 [0.62, 0.72, 0.82],
                 screen,
@@ -24541,9 +25020,9 @@ impl App {
                 None => "-> click a material on the right".to_owned(),
             };
             ui.text(
-                &fit(&replacement_label, sw - 88.0, 0.80),
-                sx + 82.0,
-                row_y + 30.0,
+                &fit(&replacement_label, sw - 104.0, 0.80),
+                sx + 96.0,
+                row_y + 42.0,
                 0.80,
                 if slot.replacement.is_some() {
                     [0.62, 0.94, 0.70]
@@ -24597,7 +25076,7 @@ impl App {
         ui.text(
             &fit(&filter_text, fw - 14.0, 0.90),
             fx + 7.0,
-            fy + 5.0,
+            fy + 6.0,
             0.90,
             if dialog.focus == MaterialFocus::Filter || !dialog.filter.is_empty() {
                 [1.0, 0.94, 0.78]
@@ -24665,16 +25144,16 @@ impl App {
             let key = format!("{}|{}", entry.data_path, entry.source_label);
             let fallback = materials::fallback_swatch(&entry.data_path);
             let swatch = dialog.library_swatches.get(&key).unwrap_or(&fallback);
-            draw_material_swatch(ui, lx + 8.0, row_y + 7.0, 34.0, swatch, screen);
+            draw_material_swatch(ui, lx + 8.0, row_y + 11.0, 40.0, swatch, screen);
             let name = if assigned {
                 format!("{}  [selected]", entry.name)
             } else {
                 entry.name.clone()
             };
             ui.text(
-                &fit(&name, lw - 56.0, 0.94),
-                lx + 48.0,
-                row_y + 4.0,
+                &fit(&name, lw - 64.0, 0.94),
+                lx + 56.0,
+                row_y + 5.0,
                 0.94,
                 if assigned {
                     [0.66, 0.96, 0.72]
@@ -24690,9 +25169,9 @@ impl App {
                 .unwrap_or("(no diffuse texture)");
             let detail = format!("{}  |  {}", entry.source_label, diffuse_name);
             ui.text(
-                &fit(&detail, lw - 56.0, 0.76),
-                lx + 48.0,
-                row_y + 18.0,
+                &fit(&detail, lw - 64.0, 0.76),
+                lx + 56.0,
+                row_y + 24.0,
                 0.76,
                 [0.62, 0.70, 0.78],
                 screen,
@@ -24709,9 +25188,9 @@ impl App {
                 entry.textures.len()
             );
             ui.text(
-                &fit(&format_line, lw - 56.0, 0.74),
-                lx + 48.0,
-                row_y + 31.0,
+                &fit(&format_line, lw - 64.0, 0.74),
+                lx + 56.0,
+                row_y + 43.0,
                 0.74,
                 [0.48, 0.55, 0.62],
                 screen,
@@ -24755,7 +25234,7 @@ impl App {
         ui.text(
             &fit(&summary, layout.width, 0.82),
             layout.x,
-            state.height - 55.0,
+            state.height - 65.0,
             0.82,
             [0.62, 0.72, 0.82],
             screen,
@@ -29026,6 +29505,25 @@ impl App {
                     let layout = material_dialog_layout(state.width, state.height);
                     let x = self.cursor.x as f32;
                     let y = self.cursor.y as f32;
+                    if let Some(picker) = self.material_picker.as_mut() {
+                        let picker_layout = material_picker_layout(state.width, state.height);
+                        let (lx, ly, lw, lh) = picker_layout.list_rect;
+                        if x >= lx && x <= lx + lw && y >= ly && y <= ly + lh {
+                            let max_scroll = picker
+                                .filtered
+                                .len()
+                                .saturating_sub(picker_layout.rows.max(1));
+                            if dy < 0.0 {
+                                picker.scroll = (picker.scroll + 3).min(max_scroll);
+                            } else if dy > 0.0 {
+                                picker.scroll = picker.scroll.saturating_sub(3);
+                            }
+                            picker.selected = picker
+                                .selected
+                                .clamp(picker.scroll, (picker.scroll + picker_layout.rows.saturating_sub(1)).min(picker.filtered.len().saturating_sub(1)));
+                        }
+                        return;
+                    }
                     if let Some(dialog) = self.material_dialog.as_mut() {
                         let in_rect = |rect: (f32, f32, f32, f32)| {
                             x >= rect.0
@@ -29343,6 +29841,8 @@ impl App {
                     }
                     if self.material_dialog.is_some() {
                         self.handle_material_dialog_key(&key, state);
+                    } else if self.material_picker.is_some() {
+                        self.handle_material_picker_key(&key, state);
                     } else if matches!(&key, Key::Named(NamedKey::Escape)) {
                         self.workspace = Workspace::Studio;
                     }
@@ -31232,6 +31732,7 @@ fn main() {
         batch_result: std::sync::Arc::new(Mutex::new(None)),
         convert_dialog: None,
         material_dialog: None,
+        material_picker: None,
         material_preview_revision: 0,
         layout_dialog: None,
         workspace: start_workspace,
@@ -31902,6 +32403,52 @@ mod tests {
         assert!(BatchDialog::field_label(5).contains("raw"));
         assert_eq!(BatchDialog::field_label(8), "BUILD BATCH");
         assert_eq!(BatchDialog::field_label(9), "CANCEL");
+    }
+
+    #[test]
+    fn materials_workspace_font_and_rows_are_readable() {
+        // The smallest detail text (0.74 * 1.42 * 12px) must stay above 12px.
+        const { assert!(0.82 * MATERIALS_FONT_SCALE * 12.0 >= 13.5) };
+        const { assert!(MATERIAL_ROW_H >= 60.0) };
+    }
+
+    #[test]
+    fn material_target_picker_filters_and_layout_fits() {
+        let mut picker = MaterialTargetPicker {
+            options: vec![
+                MaterialTargetOption {
+                    source: MaterialTargetSource::Studio,
+                    label: "Studio: CBBE Body".to_owned(),
+                    detail: "Current Studio outfit/project - 1 shape(s)".to_owned(),
+                },
+                MaterialTargetOption {
+                    source: MaterialTargetSource::Mod("abc".to_owned()),
+                    label: "Armor Coat".to_owned(),
+                    detail: "Fallout 4 mod - meshes/Armor/Coat.nif".to_owned(),
+                },
+            ],
+            filtered: vec![0, 1],
+            selected: 1,
+            scroll: 0,
+            filter: String::new(),
+            origin: Workspace::Studio,
+            message: String::new(),
+        };
+        picker.filter = "coat".to_owned();
+        picker.refresh_filter();
+        assert_eq!(picker.filtered, vec![1]);
+        assert_eq!(picker.selected, 0);
+        picker.filter = "missing".to_owned();
+        picker.refresh_filter();
+        assert!(picker.filtered.is_empty());
+        for (width, height) in [(640.0, 480.0), (1200.0, 800.0), (1920.0, 1080.0)] {
+            let layout = material_picker_layout(width, height);
+            assert!(layout.rows >= 1);
+            assert!(layout.list_rect.0 >= 0.0);
+            assert!(layout.list_rect.0 + layout.list_rect.2 <= width + 0.01);
+            assert!(layout.list_rect.1 + layout.list_rect.3 < layout.footer_y);
+            assert!(layout.footer_y < height);
+        }
     }
 
     #[test]
