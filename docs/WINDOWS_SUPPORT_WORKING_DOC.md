@@ -287,7 +287,39 @@ Append new questions here with date and keep answers in sync with §5. **Planned
 6. Package a signed/zip beta and perform clean-VM/real-game smoke tests; update docs, §5 FAQ and Nexus page.
 
 
-## 13. Change log
+## 13. Four-subagent implementation split (working agreement)
+
+Status: working agreement for execution; not started. Each subagent gets its own git worktree/branch. Only the coordinator merges, runs Windows CI/VM verification and decides when to push. Subagents do not commit/push to the shared branch.
+
+| Subagent | Scope | Owned files/areas | Assigned model | Rationale |
+|---|---|---|---|---|
+| **W1 — Platform, build & packaging** | MSVC build spike; platform module; config/data dirs; Known Folders; `atomic_replace`; `same_volume`; `open_url`; process check; Windows CI; ZIP/installer/signing | `crates/core/src/platform/**`, `config.rs`, shared fs helper in `store.rs`, Nexus key storage, `packaging/**`, CI, `Cargo.toml`/lock | Online, strongest coding model | Highest architectural risk: Windows APIs, MSVC/`nifly`, atomic writes, packaging/signing. |
+| **W2 — Games, launch & tools** | Steam registry/VDF detection; Windows user data; prerequisites; Play/Steam/F4SE/SFSE; native collection tools; INI/Plugins/LOOT; profile-settings mapping | `games.rs`, `prerequisites.rs`, `launch.rs`, `bethesda_ini.rs`, `plugins.rs`, `profile_settings.rs`, `loot.rs`, collection tool-runner part of `collections.rs`, game/launch CLI slices | Online, strong model | Platform-/game-specific behaviour needing validation in real installs. |
+| **W3 — Deploy & cross-platform transfer** | Hardlink/copy/locks/backups/purge/DLL parking; path normalization; case-collision validation; Windows ↔ Steam Deck export/import; `.part` archives; RAR decision | `deploy.rs`, `portability.rs`, `archive.rs`, path handling in `wabbajack.rs`, `deploy_flow.rs`, `portability_flow.rs` | Online, strong model | Highest data-integrity and portability risk, especially export/import validation. |
+| **W4 — GUI polish, docs & QA artefacts** | GUI path/browser calls; hide Linux-only UI/hints; Windows labels; README/MANUAL/FAQ/working doc; test fixtures; static Unix-assumption audit; manual smoke checklists | `studio-gui.rs`, `nifview.rs`, `README.md`, `docs/MANUAL.md`, this working document, fixture/checklist files | Local model, with online review for GUI code/runtime | High-volume lower-risk work: docs, question log, search, fixtures and mechanical UI updates. |
+
+### Shared rules
+
+1. **Platform contract first.** W1 defines exact signatures: `config_dir()`, `data_dir()`, `documents_dir()`, `local_appdata_dir()`, `atomic_replace(temp, target)`, `same_volume(a, b)`, `normalize_display_path(path)`, `open_url(url)`, `is_process_running(name)`, `steam_roots()`. W2–W4 build against this contract; no new ad-hoc `$HOME`, `/proc`, `sh -c` or `rename` workarounds.
+2. **MSVC/CI spike gates parallel work.** W1 starts the Windows build/CI spike first because `nifly` C++/MSVC and `winit`/`wgpu` startup are the largest unknowns.
+3. **Single ownership for hot files.**
+   - `config.rs` and shared `store.rs` helpers: W1 only.
+   - `crates/cli/src/main.rs`: W2 owns game/launch slices; other agents send patches to the coordinator.
+   - `studio-gui.rs`: W4 is owner, limited to mechanical changes after the platform contract; an online reviewer checks the diff.
+4. **No direct commits/pushes.** Coordinator merges in order: W1 → W2 → W3 → W4 (or W1/W3 parallel after W1), with Windows CI and Linux regression checks after each merge.
+5. **W4 status discipline.** User-facing FAQ answers stay marked **Planned** in §5/§11 until W3/W2 tests prove the behaviour; then W4 updates them with evidence.
+
+### Sequence and local-model boundary
+
+1. **Start wave:** W1 build/CI spike + platform contract; W2/W3 inspect modules and write failing tests; W4 audits Unix assumptions and prepares FAQ/working-doc structure.
+2. **Parallel build wave:** W2/W3 implement against the platform API; W4 migrates mechanical GUI callsites/texts; W1 finishes CI/packaging.
+3. **Integration wave:** coordinator merges W1 → W2 → W3 → W4, runs Windows CI and Linux regression tests.
+4. **Cross-platform QA wave:** W3 delivers Windows ↔ Steam Deck round-trip fixtures; W4 updates FAQ/question log from verified behavior; online reviewer/coordinator performs Windows-VM smoke checks.
+
+The local model is primarily assigned to W4: question/decision log, working-doc/FAQ/README/MANUAL updates, static searches for `$HOME`/XDG/`/proc`/`sh`/`xdg-open`/AppImage assumptions, fixture and PowerShell/hand-smoke checklist creation, and mechanical GUI text/path changes. It may do small mechanical Rust refactors/tests if capable, but should not independently implement Windows APIs, MSVC build fixes, launch logic or export/import validation. A local model runs on the Linux machine and provides no Windows runtime; verification always happens through Windows CI or a Windows VM.
+
+## 14. Change log
 
 - 2026-12-21 — Initial Windows support scope created.
 - 2026-12-21 — Converted to a living working document; added Windows ↔ Steam Deck export/import requirements, FAQ, test cases, question log, extra phase estimate and open decisions.
+- 2026-12-21 — Recorded the four-subagent workstream split, file ownership, model assignment, merge sequence and local-model boundary.
