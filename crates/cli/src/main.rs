@@ -4023,20 +4023,31 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     dry_run: *dry_run,
                 },
             )?;
-            let mut human = format!(
-                "{} profile '{}' ({}): {} hardlink(s), {} copy(ies), {} unchanged, {} removed",
-                if report.dry_run {
-                    "dry-run"
-                } else {
-                    "deployed and launched"
-                },
-                report.profile,
-                report.game,
-                report.deploy.linked,
-                report.deploy.copied,
-                report.deploy.unchanged,
-                report.deploy.removed,
-            );
+            let mut human = if report.deploy.up_to_date {
+                format!(
+                    "{} profile '{}' ({}): deployment up to date ({} file(s)){}",
+                    if report.dry_run { "dry-run" } else { "launched" },
+                    report.profile,
+                    report.game,
+                    report.deploy.unchanged,
+                    if report.dry_run { "" } else { "" },
+                )
+            } else {
+                format!(
+                    "{} profile '{}' ({}): {} hardlink(s), {} copy(ies), {} unchanged, {} removed",
+                    if report.dry_run {
+                        "dry-run"
+                    } else {
+                        "deployed and launched"
+                    },
+                    report.profile,
+                    report.game,
+                    report.deploy.linked,
+                    report.deploy.copied,
+                    report.deploy.unchanged,
+                    report.deploy.removed,
+                )
+            };
             if let Some(sync) = &report.plugins_sync {
                 human.push_str(&format!(
                     "\nplugins.txt {}: {} managed plugin(s), {} preserved line(s)",

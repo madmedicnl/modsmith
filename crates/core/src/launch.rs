@@ -185,16 +185,24 @@ fn spawn_launch(plan: &LaunchPlan) -> Result<()> {
 /// plugin sync and launch command are returned.
 pub fn play(store: &Store, profile_name: &str, options: PlayOptions) -> Result<PlayReport> {
     let profile = store.load_profile(profile_name)?;
-    let deploy_report = deploy::deploy(
+    let deploy_report = if deploy::deployment_is_current(
         store,
-        profile_name,
-        DeployOptions {
-            game_path: options.game_path.as_deref(),
-            dry_run: options.dry_run,
-            force: false,
-            yes: false,
-        },
-    )?;
+        &profile.name,
+        options.game_path.as_deref(),
+    )? {
+        deploy::up_to_date_report(store, &profile, options.dry_run)?
+    } else {
+        deploy::deploy(
+            store,
+            profile_name,
+            DeployOptions {
+                game_path: options.game_path.as_deref(),
+                dry_run: options.dry_run,
+                force: false,
+                yes: false,
+            },
+        )?
+    };
     if let Some(redmod) = &deploy_report.redmod_deploy
         && !redmod.success
     {

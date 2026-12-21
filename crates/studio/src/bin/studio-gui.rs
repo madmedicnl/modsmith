@@ -18356,7 +18356,12 @@ impl App {
                 )
                 .map_err(|e| e.to_string())?;
                 let mut message = format!(
-                    "deployed{} and launched {} profile '{}' via {}",
+                    "{}{} and launched {} profile '{}' via {}",
+                    if report.deploy.up_to_date {
+                        "deployment up to date"
+                    } else {
+                        "deployed"
+                    },
                     if let Some(sync) = &report.plugins_sync {
                         format!(", synced {} plugin(s)", sync.managed.len())
                     } else {

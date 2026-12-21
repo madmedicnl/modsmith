@@ -198,6 +198,10 @@ pub struct DeployManifest {
     #[serde(default)]
     pub generated_files: Vec<GeneratedFile>,
     pub updated_at: u64,
+    /// Hash of the profile state (mod order, mod metadata and profile settings)
+    /// used to skip a full deploy when nothing changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -237,6 +241,10 @@ pub struct OperationReport {
     /// Profile-local game settings applied during deploy (e.g. CP2077 UserSettings.json).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_settings: Option<profile_settings::ProfileSettingsReport>,
+    /// True when launching found the existing deployment already up to date
+    /// and skipped a full deploy.
+    #[serde(default)]
+    pub up_to_date: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -1559,6 +1567,7 @@ fn deploy_impl(
         entries: all_entries,
         generated_files: generated_entries,
         updated_at: config::now_unix(),
+        profile_fingerprint: Some(profile_fingerprint(store, &profile)?),
     };
     report_progress(&mut progress, "writing deploy manifest", 0, 1);
     write_json_atomic(&manifest_path(store, profile_name), &manifest)?;
@@ -1607,6 +1616,258 @@ fn deploy_impl(
         report.redmod_deploy = Some(redmod_report);
     }
     Ok(report)
+}
+
+/// Compute a cheap fingerprint of the profile state that determines a deploy:
+/// mod order, mod metadata files (mtime + size) and profile-local settings.
+fn profile_fingerprint(store: &Store, profile: &crate::store::Profile) -> Result<String> {
+    let mut data = String::new();
+    data.push_str(&profile.name);
+    data.push('\n');
+    data.push_str(&profile.game);
+    data.push('\n');
+    for mod_id in &profile.mods {
+        let meta_path = store.mods_dir().join(mod_id).join("meta.json");
+        let meta = std::fs::metadata(&meta_path).ok();
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        data.push_str(mod_id);
+        data.push(':');
+        data.push_str(&len.to_string());
+        data.push(':');
+        data.push_str(&mtime.to_string());
+        data.push('\n');
+    }
+    if let Ok(edges) = collections::load_mod_order_edges(store, &profile.name) {
+        for (before, after) in edges {
+            data.push_str("edge:");
+            data.push_str(&before);
+            data.push('>');
+            data.push_str(&after);
+            data.push('\n');
+        }
+    }
+    if let Some(settings) = profile.settings.as_ref() {
+        for (name, contents) in &settings.files {
+            data.push_str("setting:");
+            data.push_str(name);
+            data.push(':');
+            data.push_str(&contents.len().to_string());
+            data.push(':');
+            data.push_str(contents);
+            data.push('\n');
+        }
+    }
+    Ok(crate::hash::sha256_bytes(data.as_bytes()))
+}
+
+/// Check whether the profile's existing deploy manifest matches the current
+/// mod set, effective load order, target files and profile-local game settings.
+/// Used by Play to skip an expensive full deploy when nothing changed.
+pub fn deployment_is_current(
+    store: &Store,
+    profile_name: &str,
+    game_path: Option<&Path>,
+) -> Result<bool> {
+    let profile = store.load_profile(profile_name)?;
+    if !matches!(profile.game.as_str(), "fo4" | "cp2077" | "starfield") {
+        return Ok(false);
+    }
+    if game_path.is_none() && !games::is_managed(&profile.game) {
+        return Ok(false);
+    }
+    let Some(install) = games::detect_game(&profile.game, game_path)? else {
+        return Ok(false);
+    };
+    let Ok(data_dir) = std::fs::canonicalize(&install.data_dir) else {
+        return Ok(false);
+    };
+    if !data_dir.is_dir() {
+        return Ok(false);
+    }
+    let Some(manifest) = load_manifest(store, profile_name)? else {
+        return Ok(false);
+    };
+    if manifest.profile != profile.name || manifest.game != profile.game {
+        return Ok(false);
+    }
+    let Ok(manifest_dir) = std::fs::canonicalize(&manifest.data_dir) else {
+        return Ok(false);
+    };
+    if manifest_dir != data_dir {
+        return Ok(false);
+    }
+    if !manifest.generated_files.is_empty() {
+        return Ok(false);
+    }
+    for other in list_manifests(store)? {
+        if other.profile == profile_name
+            || (other.entries.is_empty() && other.generated_files.is_empty())
+        {
+            continue;
+        }
+        if let Ok(other_dir) = std::fs::canonicalize(&other.data_dir)
+            && other_dir == data_dir
+        {
+            return Ok(false);
+        }
+    }
+
+    if let Some(stored_fingerprint) = manifest.profile_fingerprint.as_deref() {
+        let current = profile_fingerprint(store, &profile)?;
+        if stored_fingerprint != current {
+            return Ok(false);
+        }
+        for entry in &manifest.entries {
+            let direct = base_dir(&data_dir, &entry.root).join(&entry.target);
+            let (path, meta) = match std::fs::symlink_metadata(&direct) {
+                Ok(meta) if meta.file_type().is_file() => (direct, meta),
+                _ => {
+                    let resolved = entry_path(&data_dir, &entry.root, &entry.target);
+                    match std::fs::symlink_metadata(&resolved) {
+                        Ok(meta) if meta.file_type().is_file() => (resolved, meta),
+                        _ => return Ok(false),
+                    }
+                }
+            };
+            let _ = path;
+            if meta.len() != entry.size {
+                return Ok(false);
+            }
+        }
+        if profile.game.eq_ignore_ascii_case("cp2077")
+            && let Some(settings) = profile.settings.as_ref()
+            && let Some(contents) = settings.files.get("UserSettings.json")
+        {
+            let Some(prefix) = install.prefix_dir.as_deref().map(Path::new) else {
+                return Ok(false);
+            };
+            let target = games::cp2077_user_settings_path(prefix);
+            if std::fs::read(&target).ok().as_deref() != Some(contents.as_bytes()) {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+
+    let mut records: BTreeMap<String, crate::store::ModRecord> = BTreeMap::new();
+    for mod_id in &profile.mods {
+        let record = store.load_mod(mod_id)?;
+        records.insert(mod_id.clone(), record);
+    }
+    let edges = collections::load_mod_order_edges(store, profile_name)?;
+    let cp2077 = profile.game.eq_ignore_ascii_case("cp2077");
+    let ordered_ids = loadorder::sort_mod_ids_with_edges(
+        &profile.mods,
+        |id| {
+            if cp2077 {
+                None
+            } else {
+                records.get(id).and_then(|record| record.category.clone())
+            }
+        },
+        &edges,
+    );
+    let mut desired: BTreeMap<String, (String, String, String, u64, String)> = BTreeMap::new();
+    for mod_id in &ordered_ids {
+        let record = &records[mod_id];
+        let root = root_name(record.deploy_root.as_deref()).to_owned();
+        for file in &record.files {
+            if safe_target_path(&file.path).is_err() {
+                return Ok(false);
+            }
+            let file_root = file
+                .root
+                .as_deref()
+                .map(|r| root_name(Some(r)))
+                .unwrap_or(root.as_str())
+                .to_owned();
+            let target = if profile.game == "cp2077" && file_root == "data" {
+                canonical_cp2077_target(&file.path)
+            } else {
+                file.path.clone()
+            };
+            let key = normalize_key(&key_for(&file_root, &target));
+            desired.insert(
+                key,
+                (
+                    mod_id.clone(),
+                    record.id.clone(),
+                    file.sha256.clone(),
+                    file.size,
+                    format!("{file_root}\0{target}"),
+                ),
+            );
+        }
+    }
+    if manifest.entries.len() != desired.len() {
+        return Ok(false);
+    }
+    for entry in &manifest.entries {
+        let key = normalize_key(&entry.key());
+        let Some((planned_mod, record_id, sha, size, root_target)) = desired.get(&key) else {
+            return Ok(false);
+        };
+        if planned_mod != &entry.mod_id
+            || record_id != &entry.mod_id
+            || sha != &entry.sha256
+            || *size != entry.size
+            || root_target != &format!("{}\0{}", entry.root, entry.target)
+        {
+            return Ok(false);
+        }
+        let direct = base_dir(&data_dir, &entry.root).join(&entry.target);
+        let ok = match std::fs::symlink_metadata(&direct) {
+            Ok(meta) if meta.file_type().is_file() => meta.len() == entry.size,
+            _ => {
+                let path = entry_path(&data_dir, &entry.root, &entry.target);
+                std::fs::symlink_metadata(&path)
+                    .map(|meta| meta.file_type().is_file() && meta.len() == entry.size)
+                    .unwrap_or(false)
+            }
+        };
+        if !ok {
+            return Ok(false);
+        }
+    }
+    if profile.game.eq_ignore_ascii_case("cp2077")
+        && let Some(settings) = profile.settings.as_ref()
+        && let Some(contents) = settings.files.get("UserSettings.json")
+    {
+        let Some(prefix) = install.prefix_dir.as_deref().map(Path::new) else {
+            return Ok(false);
+        };
+        let target = games::cp2077_user_settings_path(prefix);
+        if std::fs::read(&target).ok().as_deref() != Some(contents.as_bytes()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Lightweight OperationReport for a skipped up-to-date deploy.
+pub fn up_to_date_report(
+    store: &Store,
+    profile: &crate::store::Profile,
+    dry_run: bool,
+) -> Result<OperationReport> {
+    let manifest = load_manifest(store, &profile.name)?
+        .ok_or_else(|| Error::NotFound(format!("no deploy manifest for '{}'", profile.name)))?;
+    Ok(OperationReport {
+        profile: profile.name.clone(),
+        game: profile.game.clone(),
+        data_dir: manifest.data_dir.clone(),
+        dry_run,
+        unchanged: manifest.entries.len(),
+        files: manifest.entries.len(),
+        up_to_date: true,
+        ..Default::default()
+    })
 }
 
 pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Result<OperationReport> {
