@@ -260,6 +260,16 @@ pub struct DeployOptions<'a> {
     pub yes: bool,
 }
 
+/// Coarse-grained progress event for long-running deploy/purge operations.
+/// `total == 0` means the phase is indeterminate (e.g. waiting on an external
+/// tool such as REDmod).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationProgress {
+    pub phase: &'static str,
+    pub done: usize,
+    pub total: usize,
+}
+
 fn manifest_path(store: &Store, profile: &str) -> PathBuf {
     store.deploy_dir().join(format!("{profile}.json"))
 }
@@ -932,6 +942,33 @@ fn build_cp2077_generated_files(
 }
 
 pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Result<OperationReport> {
+    deploy_impl(store, profile_name, opts, None)
+}
+
+pub fn deploy_with_progress(
+    store: &Store,
+    profile_name: &str,
+    opts: DeployOptions<'_>,
+    progress: &mut dyn FnMut(OperationProgress),
+) -> Result<OperationReport> {
+    deploy_impl(store, profile_name, opts, Some(progress))
+}
+
+fn deploy_impl(
+    store: &Store,
+    profile_name: &str,
+    opts: DeployOptions<'_>,
+    mut progress: Option<&mut dyn FnMut(OperationProgress)>,
+) -> Result<OperationReport> {
+    let report_progress = |progress: &mut Option<&mut dyn FnMut(OperationProgress)>,
+                           phase: &'static str,
+                           done: usize,
+                           total: usize| {
+        if let Some(callback) = progress.as_mut() {
+            callback(OperationProgress { phase, done, total });
+        }
+    };
+    report_progress(&mut progress, "preparing profile", 0, 0);
     let profile = store.load_profile(profile_name)?;
     if !matches!(profile.game.as_str(), "fo4" | "cp2077" | "starfield") {
         return Err(Error::Invalid(format!(
@@ -1086,7 +1123,8 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     let mut conflicts = Vec::new();
     let mut actions: BTreeMap<String, Action> = BTreeMap::new();
     let mut new_backups: BTreeMap<String, String> = BTreeMap::new();
-    for (key, planned) in &desired {
+    let desired_total = desired.len();
+    for (index, (key, planned)) in desired.iter().enumerate() {
         let target_path = entry_path(&data_dir, &planned.root, &planned.target);
         let old = existing.get(key);
         let meta = std::fs::symlink_metadata(&target_path).ok();
@@ -1133,6 +1171,12 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
             }
         };
         actions.insert(key.clone(), action);
+        report_progress(
+            &mut progress,
+            "checking existing files",
+            index + 1,
+            desired_total,
+        );
     }
     if !conflicts.is_empty() {
         return Err(Error::Conflict(format!(
@@ -1338,7 +1382,8 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     }
 
     // Execute the preflighted plan.
-    for (key, backup_rel) in &new_backups {
+    let backup_total = new_backups.len();
+    for (index, (key, backup_rel)) in new_backups.iter().enumerate() {
         let planned = &desired[key];
         let source_path = entry_path(&data_dir, &planned.root, &planned.target);
         let backup_path = store.root().join(backup_rel);
@@ -1346,6 +1391,12 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
             std::fs::create_dir_all(parent)?;
         }
         std::fs::copy(source_path, &backup_path)?;
+        report_progress(
+            &mut progress,
+            "backing up replaced files",
+            index + 1,
+            backup_total,
+        );
     }
 
     let mut new_entries: Vec<DeployEntry> = Vec::new();
@@ -1353,7 +1404,8 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
     // first-created directory casing remains deterministic on Linux.
     let mut ordered_desired: Vec<(&String, &PlannedFile)> = desired.iter().collect();
     ordered_desired.sort_by_key(|(_, planned)| key_for(&planned.root, &planned.target));
-    for (key, planned) in ordered_desired {
+    let apply_total = ordered_desired.len();
+    for (index, (key, planned)) in ordered_desired.into_iter().enumerate() {
         let action = actions.get(key).cloned().unwrap_or(Action::Create);
         let target_path = entry_path(&data_dir, &planned.root, &planned.target);
         let old_backup = existing.get(key).and_then(|e| e.backup.clone());
@@ -1396,8 +1448,10 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
                 });
             }
         }
+        report_progress(&mut progress, "applying files", index + 1, apply_total);
     }
-    for entry in &stale_remove {
+    let stale_total = stale_remove.len();
+    for (index, entry) in stale_remove.iter().enumerate() {
         let key = entry.key();
         let target_path = entry_path(&data_dir, &entry.root, &entry.target);
         if file_hash_if_regular(&target_path).as_deref() == Some(entry.sha256.as_str()) {
@@ -1410,12 +1464,23 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
                 report.removed += 1;
             }
         }
+        report_progress(&mut progress, "removing stale files", index + 1, stale_total);
     }
+    let generated_total =
+        generated_backups_to_copy.len() + stale_generated.len() + generated_writes.len();
+    let mut generated_done = 0usize;
     for (source_path, backup_path) in &generated_backups_to_copy {
         if let Some(parent) = backup_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::copy(source_path, backup_path)?;
+        generated_done += 1;
+        report_progress(
+            &mut progress,
+            "updating generated files",
+            generated_done,
+            generated_total,
+        );
     }
     for (target_path, old, action) in &stale_generated {
         match action.as_str() {
@@ -1443,12 +1508,26 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
             }
             _ => {}
         }
+        generated_done += 1;
+        report_progress(
+            &mut progress,
+            "updating generated files",
+            generated_done,
+            generated_total,
+        );
     }
     for (target_path, content) in &generated_writes {
         if let Some(parent) = target_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(target_path, content)?;
+        generated_done += 1;
+        report_progress(
+            &mut progress,
+            "updating generated files",
+            generated_done,
+            generated_total,
+        );
     }
     let mut all_entries = new_entries;
     for kept in stale_keep {
@@ -1469,10 +1548,12 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
         generated_files: generated_entries,
         updated_at: config::now_unix(),
     };
+    report_progress(&mut progress, "writing deploy manifest", 0, 1);
     write_json_atomic(&manifest_path(store, profile_name), &manifest)?;
     if profile.game.eq_ignore_ascii_case("cp2077")
         && !cp2077_redmod_folders(&desired).is_empty()
     {
+        report_progress(&mut progress, "deploying REDmod", 0, 0);
         let mut cache_warning = None;
         if redmod_reorder_reset {
             let cache_dir = data_dir.join("r6/cache/modded");
@@ -1509,6 +1590,35 @@ pub fn deploy(store: &Store, profile_name: &str, opts: DeployOptions<'_>) -> Res
 }
 
 pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Result<OperationReport> {
+    purge_impl(store, profile_name, dry_run, yes, None)
+}
+
+pub fn purge_with_progress(
+    store: &Store,
+    profile_name: &str,
+    dry_run: bool,
+    yes: bool,
+    progress: &mut dyn FnMut(OperationProgress),
+) -> Result<OperationReport> {
+    purge_impl(store, profile_name, dry_run, yes, Some(progress))
+}
+
+fn purge_impl(
+    store: &Store,
+    profile_name: &str,
+    dry_run: bool,
+    yes: bool,
+    mut progress: Option<&mut dyn FnMut(OperationProgress)>,
+) -> Result<OperationReport> {
+    let report_progress = |progress: &mut Option<&mut dyn FnMut(OperationProgress)>,
+                           phase: &'static str,
+                           done: usize,
+                           total: usize| {
+        if let Some(callback) = progress.as_mut() {
+            callback(OperationProgress { phase, done, total });
+        }
+    };
+    report_progress(&mut progress, "preparing purge", 0, 0);
     let profile = store.load_profile(profile_name)?;
     if !yes && !dry_run {
         return Err(Error::Invalid(
@@ -1537,7 +1647,8 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
         ..Default::default()
     };
     let mut remaining: Vec<DeployEntry> = Vec::new();
-    for entry in &manifest.entries {
+    let entry_total = manifest.entries.len();
+    for (index, entry) in manifest.entries.iter().enumerate() {
         let key = entry.key();
         let target_path = entry_path(&data_dir, &entry.root, &entry.target);
         let mut still_exists = false;
@@ -1586,8 +1697,15 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
         if keep {
             remaining.push(entry.clone());
         }
+        report_progress(
+            &mut progress,
+            "purging deployed files",
+            index + 1,
+            entry_total,
+        );
     }
-    for generated in &manifest.generated_files {
+    let generated_total = manifest.generated_files.len();
+    for (index, generated) in manifest.generated_files.iter().enumerate() {
         let target_path = entry_path(&data_dir, "data", &generated.target);
         let current = file_hash_if_regular(&target_path);
         let backup_path = generated.backup.as_ref().map(|rel| store.root().join(rel));
@@ -1642,6 +1760,12 @@ pub fn purge(store: &Store, profile_name: &str, dry_run: bool, yes: bool) -> Res
             action: action.to_owned(),
             backup: generated.backup.clone(),
         });
+        report_progress(
+            &mut progress,
+            "cleaning generated files",
+            index + 1,
+            generated_total,
+        );
     }
     if profile.game.eq_ignore_ascii_case("cp2077")
         && manifest

@@ -3,7 +3,10 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use modsmith_core::deploy::{DeployOptions, deploy, load_manifest, purge};
+use modsmith_core::deploy::{
+    DeployOptions, OperationProgress, deploy, deploy_with_progress, load_manifest, purge,
+    purge_with_progress,
+};
 use modsmith_core::error::Error;
 use modsmith_core::games::detect_fo4;
 use modsmith_core::store::Store;
@@ -200,6 +203,50 @@ fn deploy_purge_roundtrip_with_hardlinks_and_backups() {
     // Purge again is a no-op.
     let report = purge(&f.store, "main", false, true).unwrap();
     assert_eq!(report.removed, 0);
+}
+
+#[test]
+fn deploy_and_purge_emit_progress() {
+    let f = fixture();
+    let archive = f.game.join("mod1.zip");
+    make_zip(
+        &archive,
+        &[
+            ("Data/meshes/test.nif", b"mesh-v1"),
+            ("Data/textures/t.dds", b"tex"),
+        ],
+    );
+    let mod1 = f.store.add_archive(&archive, Some("Mod One")).unwrap().record;
+    f.store.create_profile("main", "fo4").unwrap();
+    f.store.enable_mod("main", &mod1.id).unwrap();
+
+    let mut events: Vec<OperationProgress> = Vec::new();
+    deploy_with_progress(&f.store, "main", opts(&f.game), &mut |progress| {
+        events.push(progress)
+    })
+    .unwrap();
+    assert!(events.iter().any(|p| p.phase == "preparing profile"));
+    assert!(
+        events
+            .iter()
+            .any(|p| p.phase == "checking existing files" && p.done == 2 && p.total == 2)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|p| p.phase == "applying files" && p.done == 2 && p.total == 2)
+    );
+
+    let mut events: Vec<OperationProgress> = Vec::new();
+    purge_with_progress(&f.store, "main", false, true, &mut |progress| {
+        events.push(progress)
+    })
+    .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|p| p.phase == "purging deployed files" && p.done == 2 && p.total == 2)
+    );
 }
 
 #[test]

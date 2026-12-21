@@ -190,6 +190,15 @@ pub struct MenuMakerField {
     pub data: Vec<u8>,
 }
 
+/// One placed mesh inside a Static Collection (SCOL) preview.
+#[derive(Debug, Clone, Default)]
+pub struct MenuPreviewPart {
+    pub model_path: String,
+    pub position: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MenuItemCatalogEntry {
     pub key: String,
@@ -217,6 +226,10 @@ pub struct MenuItemCatalogEntry {
     pub source_masters: Vec<String>,
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
+    /// SCOL member meshes/transforms used as a preview fallback when the
+    /// collection's own generated MODL NIF is not shipped in any archive.
+    #[serde(skip)]
+    pub preview_parts: Vec<MenuPreviewPart>,
 }
 
 impl MenuItemCatalogEntry {
@@ -569,6 +582,12 @@ struct MetaEntry {
     model_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct ScolDef {
+    /// (member canonical key, position, rotation radians, scale)
+    entries: Vec<(String, [f32; 3], [f32; 3], f32)>,
+}
+
 #[derive(Clone)]
 struct PendingCobj {
     key: String,
@@ -788,6 +807,7 @@ pub fn catalog_from_plugins(
     let mut warnings = Vec::new();
     let mut pending_cobjs: BTreeMap<String, PendingCobj> = BTreeMap::new();
     let mut flsts: HashMap<String, FlstDef> = HashMap::new();
+    let mut scols: HashMap<String, ScolDef> = HashMap::new();
     let mut workshop_main: Option<WorkshopMainRecord> = None;
     let mut plugin_order: Vec<String> = Vec::new();
     let mut plugin_masters: HashMap<String, Vec<String>> = HashMap::new();
@@ -820,7 +840,7 @@ pub fn catalog_from_plugins(
         plugin_masters.insert(plugin.name.to_ascii_lowercase(), masters.clone());
         let mut on_record =
             |sig: &[u8; 4], flags: u32, raw_fid: u32, offset: u64, stored: &[u8]| {
-                if sig != b"COBJ" && sig != b"FLST" {
+                if sig != b"COBJ" && sig != b"FLST" && sig != b"SCOL" {
                     return;
                 }
                 let Some(key) = canonical_key(raw_fid, &masters, &plugin.name) else {
@@ -869,6 +889,47 @@ pub fn catalog_from_plugins(
                         });
                     }
                     flsts.insert(key, def);
+                    return;
+                }
+                if sig == b"SCOL" {
+                    let mut def = ScolDef::default();
+                    let mut pending_member: Option<String> = None;
+                    for (fsig, data) in &fields {
+                        match fsig.as_str() {
+                            "ONAM" => {
+                                pending_member = first_u32(data).and_then(|raw| {
+                                    resolve_form_key(raw, &masters, &plugin.name)
+                                });
+                            }
+                            "DATA" => {
+                                let Some(member) = pending_member.as_ref() else {
+                                    continue;
+                                };
+                                for chunk in data.chunks_exact(28) {
+                                    let mut values = [0.0f32; 7];
+                                    for (slot, bytes) in values.iter_mut().zip(chunk.chunks_exact(4)) {
+                                        *slot = f32::from_le_bytes([
+                                            bytes[0], bytes[1], bytes[2], bytes[3],
+                                        ]);
+                                    }
+                                    let scale = if values[6].is_finite() && values[6] > 0.0 {
+                                        values[6]
+                                    } else {
+                                        1.0
+                                    };
+                                    def.entries.push((
+                                        member.clone(),
+                                        [values[0], values[1], values[2]],
+                                        [values[3], values[4], values[5]],
+                                        scale,
+                                    ));
+                                }
+                                pending_member = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    scols.insert(key, def);
                     return;
                 }
                 let mut cobj = PendingCobj {
@@ -929,6 +990,11 @@ pub fn catalog_from_plugins(
     }
     for flst in flsts.values() {
         for entry in &flst.entries {
+            needed.insert(entry.clone());
+        }
+    }
+    for scol in scols.values() {
+        for (entry, _, _, _) in &scol.entries {
             needed.insert(entry.clone());
         }
     }
@@ -1044,6 +1110,14 @@ pub fn catalog_from_plugins(
             continue;
         }
         let mut created_meta = cnam_key.as_ref().and_then(|key| metadata.get(key));
+        // Entries whose created object is missing, or an FLST (a workshop
+        // submenu/variant list rather than a placeable item), are not useful
+        // selectable menu items.
+        if created_meta.is_none()
+            || created_meta.is_some_and(|meta| meta.signature == "FLST")
+        {
+            continue;
+        }
         let mut model_path = created_meta.and_then(|meta| meta.model_path.clone());
         if model_path.is_none()
             && let Some(key) = &cnam_key
@@ -1098,6 +1172,24 @@ pub fn catalog_from_plugins(
             .and_then(|key| keyword_paths.get(key))
             .cloned()
             .unwrap_or_default();
+        let mut preview_parts = Vec::new();
+        if created_meta.is_some_and(|meta| meta.signature == "SCOL")
+            && let Some(def) = cnam_key.as_ref().and_then(|key| scols.get(key))
+        {
+            for (member, position, rotation, scale) in &def.entries {
+                if let Some(path) = metadata
+                    .get(member)
+                    .and_then(|meta| meta.model_path.as_deref())
+                {
+                    preview_parts.push(MenuPreviewPart {
+                        model_path: path.to_owned(),
+                        position: *position,
+                        rotation: *rotation,
+                        scale: *scale,
+                    });
+                }
+            }
+        }
         items.push(MenuItemCatalogEntry {
             key: cobj.key,
             source_plugin: cobj.source_plugin,
@@ -1129,6 +1221,7 @@ pub fn catalog_from_plugins(
             raw_fields: cobj.fields,
             source_masters: cobj.source_masters,
             source_path: Some(cobj.source_path),
+            preview_parts,
         });
     }
     items.sort_by(|left, right| {

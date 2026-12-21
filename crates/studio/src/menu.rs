@@ -1046,19 +1046,42 @@ pub fn load_item_preview_model_with_resolver(
     resolver: &crate::assets::LazyAssetResolver,
     model_path: &str,
 ) -> Result<Option<MenuPreviewModel>, StudioError> {
+    let rel = normalize_preview_model_rel(model_path);
+    let mut texture_cache = HashMap::new();
+    let Some(meshes) =
+        load_textured_meshes_from_path(store, resolver, &rel, &mut texture_cache)?
+    else {
+        return Ok(None);
+    };
+    if meshes.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(MenuPreviewModel { rel, meshes }))
+    }
+}
+
+fn normalize_preview_model_rel(model_path: &str) -> String {
     let normalized = model_path
         .replace('\\', "/")
         .trim_start_matches('/')
         .to_owned();
-    let rel = if normalized
+    if normalized
         .get(..7)
         .is_some_and(|head| head.eq_ignore_ascii_case("meshes/"))
     {
-        normalized.clone()
+        normalized
     } else {
         format!("meshes/{normalized}")
-    };
-    let Some(bytes) = read_preview_asset(resolver, &rel)? else {
+    }
+}
+
+fn load_textured_meshes_from_path(
+    store: &Store,
+    resolver: &crate::assets::LazyAssetResolver,
+    rel: &str,
+    texture_cache: &mut HashMap<String, Option<std::sync::Arc<crate::render::TextureImage>>>,
+) -> Result<Option<Vec<crate::render::TexturedMesh>>, StudioError> {
+    let Some(bytes) = read_preview_asset(resolver, rel)? else {
         return Ok(None);
     };
     let stamp = std::time::SystemTime::now()
@@ -1074,8 +1097,6 @@ pub fn load_item_preview_model_with_resolver(
         std::fs::write(&tmp, &bytes)?;
         let nif = crate::nif::NifFile::open(&tmp)?;
         let mut meshes = Vec::new();
-        let mut texture_cache: HashMap<String, Option<std::sync::Arc<crate::render::TextureImage>>> =
-            HashMap::new();
         for index in 0..nif.shape_count() {
             let Ok(mesh) = nif.shape_mesh(index) else {
                 continue;
@@ -1113,12 +1134,108 @@ pub fn load_item_preview_model_with_resolver(
         Ok(meshes)
     })();
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    let meshes = result?;
-    if meshes.is_empty() {
+    Ok(Some(result?))
+}
+
+fn rotate_euler(point: [f32; 3], rotation: [f32; 3]) -> [f32; 3] {
+    let [rx, ry, rz] = rotation;
+    let (sx, cx) = rx.sin_cos();
+    let (sy, cy) = ry.sin_cos();
+    let (sz, cz) = rz.sin_cos();
+    let [x, y, z] = point;
+    // Rotate around X, then Y, then Z (Creation Kit Z-up Euler angles).
+    let y1 = y * cx - z * sx;
+    let z1 = y * sx + z * cx;
+    let x2 = x * cy + z1 * sy;
+    let z2 = -x * sy + z1 * cy;
+    let x3 = x2 * cz - y1 * sz;
+    let y3 = x2 * sz + y1 * cz;
+    [x3, y3, z2]
+}
+
+fn apply_scol_transform(mesh: &mut crate::nif::Mesh, part: &menus::MenuPreviewPart) {
+    let scale = if part.scale.is_finite() && part.scale > 0.0 {
+        part.scale
+    } else {
+        1.0
+    };
+    for position in &mut mesh.positions {
+        let scaled = [position[0] * scale, position[1] * scale, position[2] * scale];
+        let rotated = rotate_euler(scaled, part.rotation);
+        *position = [
+            rotated[0] + part.position[0],
+            rotated[1] + part.position[1],
+            rotated[2] + part.position[2],
+        ];
+    }
+    for normal in &mut mesh.normals {
+        let rotated = rotate_euler(*normal, part.rotation);
+        let length = (rotated[0] * rotated[0]
+            + rotated[1] * rotated[1]
+            + rotated[2] * rotated[2])
+            .sqrt();
+        *normal = if length > 1e-6 {
+            [rotated[0] / length, rotated[1] / length, rotated[2] / length]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+    }
+}
+
+/// Load a catalog entry preview: the created object's own model when its NIF
+/// exists, otherwise (for Static Collections whose generated NIF was not
+/// packed) render the SCOL member meshes at their recorded transforms.
+pub fn load_item_catalog_preview_with_resolver(
+    store: &Store,
+    resolver: &crate::assets::LazyAssetResolver,
+    entry: &MenuItemCatalogEntry,
+) -> Result<Option<MenuPreviewModel>, StudioError> {
+    let mut texture_cache = HashMap::new();
+    if let Some(model_path) = entry.model_path.as_deref() {
+        let rel = normalize_preview_model_rel(model_path);
+        if let Some(meshes) =
+            load_textured_meshes_from_path(store, resolver, &rel, &mut texture_cache)?
+            && !meshes.is_empty()
+        {
+            return Ok(Some(MenuPreviewModel { rel, meshes }));
+        }
+    }
+    if entry.preview_parts.is_empty() {
+        return Ok(None);
+    }
+    let mut combined = Vec::new();
+    let mut loaded_parts = 0usize;
+    for part in &entry.preview_parts {
+        let rel = normalize_preview_model_rel(&part.model_path);
+        if let Ok(Some(mut meshes)) =
+            load_textured_meshes_from_path(store, resolver, &rel, &mut texture_cache)
+        {
+            for textured in &mut meshes {
+                apply_scol_transform(&mut textured.mesh, part);
+            }
+            if !meshes.is_empty() {
+                loaded_parts += 1;
+                combined.extend(meshes);
+            }
+        }
+    }
+    if combined.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(MenuPreviewModel { rel, meshes }))
+        Ok(Some(MenuPreviewModel {
+            rel: format!("{} SCOL part(s)", loaded_parts),
+            meshes: combined,
+        }))
     }
+}
+
+pub fn load_item_catalog_preview(
+    store: &Store,
+    profile_name: &str,
+    entry: &MenuItemCatalogEntry,
+) -> Result<Option<MenuPreviewModel>, StudioError> {
+    let resolver = preview_asset_resolver(store, profile_name)?;
+    load_item_catalog_preview_with_resolver(store, &resolver, entry)
 }
 
 #[cfg(test)]

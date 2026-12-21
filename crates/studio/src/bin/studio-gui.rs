@@ -5572,6 +5572,46 @@ fn build_ini_rows() -> Vec<IniListRow> {
     rows
 }
 
+struct ModsJobProgress {
+    phase: String,
+    done: usize,
+    total: usize,
+}
+
+struct ModsJob {
+    label: String,
+    started: Instant,
+    progress: Arc<Mutex<ModsJobProgress>>,
+    result: Arc<Mutex<Option<Result<String, String>>>>,
+}
+
+impl ModsJob {
+    fn status_line(&self) -> String {
+        let elapsed_ms = self.started.elapsed().as_millis();
+        let spinner = ['|', '/', '-', '\\'][(elapsed_ms / 125 % 4) as usize];
+        let elapsed = elapsed_ms / 1000;
+        let progress = self
+            .progress
+            .lock()
+            .ok()
+            .map(|guard| (guard.phase.clone(), guard.done, guard.total));
+        match progress {
+            Some((phase, done, total)) if total > 0 => format!(
+                "{spinner} Busy: {} - {} {}/{} ({}s)",
+                self.label,
+                phase,
+                done.min(total),
+                total,
+                elapsed
+            ),
+            Some((phase, _, _)) if !phase.is_empty() => {
+                format!("{spinner} Busy: {} - {} ({}s)", self.label, phase, elapsed)
+            }
+            _ => format!("{spinner} Busy: {}... ({}s)", self.label, elapsed),
+        }
+    }
+}
+
 struct WindowState {
     surface: wgpu::Surface<'static>,
     window: Arc<Window>,
@@ -5656,6 +5696,9 @@ struct App {
     prompt: Option<Prompt>,
     modifiers: winit::keyboard::ModifiersState,
     quit_requested: bool,
+    focused: bool,
+    occluded: bool,
+    redraw_needed: bool,
     settings: Settings,
     settings_path: PathBuf,
     settings_open: bool,
@@ -5711,6 +5754,7 @@ struct App {
     mod_drag: Option<ModDragState>,
     profile_context: Option<ProfileContextMenu>,
     play_in_progress: Option<String>,
+    mods_job: Option<ModsJob>,
     play_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
     collections_open: bool,
     collections_slug: String,
@@ -10092,11 +10136,11 @@ impl App {
             return;
         }
         self.menu_preview_rgba = None;
-        let Some(model_path) = entry.model_path.clone() else {
+        if entry.model_path.is_none() && entry.preview_parts.is_empty() {
             self.menu_preview_cache.insert(key, None);
             self.menu_preview_revision = self.menu_preview_revision.wrapping_add(1).max(1);
             return;
-        };
+        }
         let Some(profile) = self.menu_profile_name() else {
             self.menu_preview_revision = self.menu_preview_revision.wrapping_add(1).max(1);
             return;
@@ -10122,10 +10166,10 @@ impl App {
         std::thread::spawn(move || {
             let result = (|| -> Result<Option<(u32, u32, Vec<u8>)>, String> {
                 let store = Store::open_default().map_err(|error| error.to_string())?;
-                let Some(model) = studio_menu::load_item_preview_model_with_resolver(
+                let Some(model) = studio_menu::load_item_catalog_preview_with_resolver(
                     &store,
                     &resolver,
-                    &model_path,
+                    &entry,
                 )
                 .map_err(|error| error.to_string())?
                 else {
@@ -10474,7 +10518,7 @@ impl App {
         });
     }
 
-    fn move_menu_selection(&mut self, delta: i32) {
+    fn move_menu_selection(&mut self, delta: i32, state_height: f32) {
         let Some(catalog) = self.menu_catalog.as_ref() else {
             return;
         };
@@ -10485,15 +10529,16 @@ impl App {
         let next = (self.menu_selected as i32 + delta).clamp(0, len as i32 - 1) as usize;
         if next != self.menu_selected {
             self.menu_selected = next;
-            if let Some(state) = self.state.as_ref() {
-                let layout = menu_workspace_layout(state.width, state.height);
-                let visible = layout.catalog.4.max(1);
-                if self.menu_selected < self.menu_scroll {
-                    self.menu_scroll = self.menu_selected;
-                } else if self.menu_selected >= self.menu_scroll + visible {
-                    self.menu_scroll = self.menu_selected + 1 - visible;
-                }
+            let width = self.state.as_ref().map(|state| state.width).unwrap_or(1024.0);
+            let layout = menu_workspace_layout(width, state_height);
+            let visible = layout.catalog.4.max(1);
+            if self.menu_selected < self.menu_scroll {
+                self.menu_scroll = self.menu_selected;
+            } else if self.menu_selected >= self.menu_scroll + visible {
+                self.menu_scroll = self.menu_selected + 1 - visible;
             }
+            let max_scroll = len.saturating_sub(visible);
+            self.menu_scroll = self.menu_scroll.min(max_scroll);
             let message = catalog
                 .items
                 .get(*self.menu_filtered.get(next).unwrap_or(&0))
@@ -10608,15 +10653,16 @@ impl App {
                 })
             {
                 self.menu_selected = filtered_pos;
-                if let Some(state_ref) = self.state.as_ref() {
-                    let catalog_layout = menu_workspace_layout(state_ref.width, state_ref.height);
-                    let visible_rows = catalog_layout.catalog.4.max(1);
-                    if self.menu_selected < self.menu_scroll {
-                        self.menu_scroll = self.menu_selected;
-                    } else if self.menu_selected >= self.menu_scroll + visible_rows {
-                        self.menu_scroll = self.menu_selected + 1 - visible_rows;
-                    }
+                let catalog_layout = menu_workspace_layout(state.width, state.height);
+                let visible_rows = catalog_layout.catalog.4.max(1);
+                if self.menu_selected < self.menu_scroll {
+                    self.menu_scroll = self.menu_selected;
+                } else if self.menu_selected >= self.menu_scroll + visible_rows {
+                    self.menu_scroll = self.menu_selected + 1 - visible_rows;
                 }
+                self.menu_scroll = self
+                    .menu_scroll
+                    .min(self.menu_filtered.len().saturating_sub(visible_rows));
                 self.ensure_menu_preview();
             } else {
                 self.menu_status = format!(
@@ -10682,12 +10728,38 @@ impl App {
             }
             return;
         }
-        let visible = layout.catalog.4;
-        let max_scroll = self.menu_filtered.len().saturating_sub(visible);
+        let visible = layout.catalog.4.max(1);
+        let len = self.menu_filtered.len();
+        let max_scroll = len.saturating_sub(visible);
+        if dy == 0.0 || len == 0 {
+            return;
+        }
+        let old_scroll = self.menu_scroll;
         if dy < 0.0 {
             self.menu_scroll = (self.menu_scroll + 2).min(max_scroll);
-        } else if dy > 0.0 {
+        } else {
             self.menu_scroll = self.menu_scroll.saturating_sub(2);
+        }
+        if self.menu_scroll != old_scroll {
+            // Keep the preview item inside the visible page while wheeling.
+            let last = (self.menu_scroll + visible - 1).min(len - 1);
+            let clamped = self.menu_selected.clamp(self.menu_scroll, last);
+            if clamped != self.menu_selected {
+                self.menu_selected = clamped;
+                self.ensure_menu_preview();
+                if let Some(catalog) = self.menu_catalog.as_ref()
+                    && let Some(item) = self
+                        .menu_filtered
+                        .get(clamped)
+                        .and_then(|index| catalog.items.get(*index))
+                    && !self.menu_status.starts_with("preview failed")
+                {
+                    self.menu_status = format!(
+                        "{}  [{}]  source: {} ({})",
+                        item.name, item.key, item.source_mod_name, item.source_plugin
+                    );
+                }
+            }
         }
     }
 
@@ -10714,10 +10786,10 @@ impl App {
                     self.menu_filter.pop();
                     self.refresh_menu_filter();
                 }
-                Key::Named(NamedKey::ArrowUp) => self.move_menu_selection(-1),
-                Key::Named(NamedKey::ArrowDown) => self.move_menu_selection(1),
-                Key::Named(NamedKey::PageUp) => self.move_menu_selection(-8),
-                Key::Named(NamedKey::PageDown) => self.move_menu_selection(8),
+                Key::Named(NamedKey::ArrowUp) => self.move_menu_selection(-1, state_height),
+                Key::Named(NamedKey::ArrowDown) => self.move_menu_selection(1, state_height),
+                Key::Named(NamedKey::PageUp) => self.move_menu_selection(-8, state_height),
+                Key::Named(NamedKey::PageDown) => self.move_menu_selection(8, state_height),
                 Key::Character(_) if self.modifiers.control_key() && key_is(key, "v") => {
                     if let Ok(text) = read_clipboard_text() {
                         self.menu_filter.push_str(text.trim());
@@ -10799,17 +10871,17 @@ impl App {
                 self.reload_menu_state();
                 self.refresh_menu_catalog();
             }
-            Key::Named(NamedKey::ArrowUp) => self.move_menu_selection(-1),
-            Key::Named(NamedKey::ArrowDown) => self.move_menu_selection(1),
-            Key::Named(NamedKey::PageUp) => self.move_menu_selection(-(visible as i32)),
-            Key::Named(NamedKey::PageDown) => self.move_menu_selection(visible as i32),
+            Key::Named(NamedKey::ArrowUp) => self.move_menu_selection(-1, state_height),
+            Key::Named(NamedKey::ArrowDown) => self.move_menu_selection(1, state_height),
+            Key::Named(NamedKey::PageUp) => self.move_menu_selection(-(visible as i32), state_height),
+            Key::Named(NamedKey::PageDown) => self.move_menu_selection(visible as i32, state_height),
             Key::Named(NamedKey::Home) => {
                 self.menu_scroll = 0;
-                self.move_menu_selection(-(self.menu_selected as i32));
+                self.move_menu_selection(-(self.menu_selected as i32), state_height);
             }
             Key::Named(NamedKey::End) => {
                 let target = self.menu_filtered.len().saturating_sub(1) as i32;
-                self.move_menu_selection(target - self.menu_selected as i32);
+                self.move_menu_selection(target - self.menu_selected as i32, state_height);
             }
             Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
                 self.menu_toggle_selected_item();
@@ -18239,6 +18311,11 @@ impl App {
     }
 
     fn play_profile(&mut self, profile_name: &str) {
+        if self.mods_job.is_some() {
+            self.mods_status =
+                "a mods operation is running in the background; wait before launching".to_owned();
+            return;
+        }
         if self.collections_busy {
             self.mods_status =
                 "collection install is running in the background; wait before launching".to_owned();
@@ -19289,48 +19366,108 @@ impl App {
         }
     }
 
+    fn poll_mods_job(&mut self) {
+        let result = self.mods_job.as_ref().and_then(|job| {
+            job.result
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+        });
+        if let Some(result) = result {
+            self.mods_job = None;
+            self.refresh_mods();
+            self.mods_status = match result {
+                Ok(message) => message,
+                Err(message) => message,
+            };
+        }
+    }
+
+    fn start_mods_job<F>(&mut self, label: String, work: F)
+    where
+        F: FnOnce(&dyn Fn(&'static str, usize, usize)) -> Result<String, String> + Send + 'static,
+    {
+        if self.mods_job.is_some() {
+            self.mods_status =
+                "a mods operation is already running in the background; wait for it to finish"
+                    .to_owned();
+            return;
+        }
+        let progress = Arc::new(Mutex::new(ModsJobProgress {
+            phase: "starting".to_owned(),
+            done: 0,
+            total: 0,
+        }));
+        let result = Arc::new(Mutex::new(None));
+        let thread_progress = Arc::clone(&progress);
+        let thread_result = Arc::clone(&result);
+        self.mods_status = format!("Busy: {label}...");
+        self.mods_job = Some(ModsJob {
+            label,
+            started: Instant::now(),
+            progress,
+            result,
+        });
+        std::thread::spawn(move || {
+            let report = |phase: &'static str, done: usize, total: usize| {
+                if let Ok(mut guard) = thread_progress.lock() {
+                    guard.phase = phase.to_owned();
+                    guard.done = done;
+                    guard.total = total;
+                }
+            };
+            let outcome = work(&report);
+            if let Ok(mut slot) = thread_result.lock() {
+                *slot = Some(outcome);
+            }
+        });
+    }
+
     fn deploy_profile(&mut self) {
         let Some(profile_name) = self.mods_profile_name() else {
             self.mods_status = "no profile selected".to_owned();
             return;
         };
-        let result = (|| -> Result<String, String> {
-            let store = Store::open_default().map_err(|e| e.to_string())?;
-            let report = deploy::deploy(
-                &store,
-                &profile_name,
-                deploy::DeployOptions {
-                    game_path: None,
-                    dry_run: false,
-                    force: false,
-                    yes: false,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-            let redmod_note = report
-                .redmod_deploy
-                .as_ref()
-                .map(|redmod| {
-                    if redmod.success && redmod.attempted {
-                        "; REDmod deploy done".to_owned()
-                    } else if redmod.success {
-                        redmod
-                            .warnings
-                            .first()
-                            .map(|warning| format!("; {warning}"))
-                            .unwrap_or_default()
-                    } else {
-                        format!("; REDmod deploy FAILED: {}", redmod.warnings.join("; "))
-                    }
-                })
-                .unwrap_or_default();
-            Ok(format!("deploy finished for '{profile_name}'{redmod_note}"))
-        })();
-        self.refresh_mods();
-        self.mods_status = match result {
-            Ok(message) => message,
-            Err(error) => format!("deploy failed: {error}"),
-        };
+        let label = format!("Deploying profile '{profile_name}'");
+        self.start_mods_job(label, move |progress| {
+            let result = (|| -> Result<String, String> {
+                let store = Store::open_default().map_err(|e| e.to_string())?;
+                let mut callback = |p: deploy::OperationProgress| {
+                    progress(p.phase, p.done, p.total);
+                };
+                let report = deploy::deploy_with_progress(
+                    &store,
+                    &profile_name,
+                    deploy::DeployOptions {
+                        game_path: None,
+                        dry_run: false,
+                        force: false,
+                        yes: false,
+                    },
+                    &mut callback,
+                )
+                .map_err(|e| e.to_string())?;
+                let redmod_note = report
+                    .redmod_deploy
+                    .as_ref()
+                    .map(|redmod| {
+                        if redmod.success && redmod.attempted {
+                            "; REDmod deploy done".to_owned()
+                        } else if redmod.success {
+                            redmod
+                                .warnings
+                                .first()
+                                .map(|warning| format!("; {warning}"))
+                                .unwrap_or_default()
+                        } else {
+                            format!("; REDmod deploy FAILED: {}", redmod.warnings.join("; "))
+                        }
+                    })
+                    .unwrap_or_default();
+                Ok(format!("deploy finished for '{profile_name}'{redmod_note}"))
+            })();
+            result.map_err(|error| format!("deploy failed: {error}"))
+        });
     }
 
     fn purge_profile(&mut self) {
@@ -19338,16 +19475,25 @@ impl App {
             self.mods_status = "no profile selected".to_owned();
             return;
         };
-        let result = (|| -> Result<String, String> {
-            let store = Store::open_default().map_err(|e| e.to_string())?;
-            deploy::purge(&store, &profile_name, false, true).map_err(|e| e.to_string())?;
-            Ok(format!("purged deployed files for '{profile_name}'"))
-        })();
-        self.refresh_mods();
-        self.mods_status = match result {
-            Ok(message) => message,
-            Err(error) => format!("purge failed: {error}"),
-        };
+        let label = format!("Purging profile '{profile_name}'");
+        self.start_mods_job(label, move |progress| {
+            let result = (|| -> Result<String, String> {
+                let store = Store::open_default().map_err(|e| e.to_string())?;
+                let mut callback = |p: deploy::OperationProgress| {
+                    progress(p.phase, p.done, p.total);
+                };
+                deploy::purge_with_progress(
+                    &store,
+                    &profile_name,
+                    false,
+                    true,
+                    &mut callback,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(format!("purged deployed files for '{profile_name}'"))
+            })();
+            result.map_err(|error| format!("purge failed: {error}"))
+        });
     }
 
     fn sync_plugins_profile(&mut self) {
@@ -19356,52 +19502,52 @@ impl App {
             return;
         };
         let loot_enabled = self.settings.loot_sort;
-        let result = (|| -> Result<String, String> {
-            let store = Store::open_default().map_err(|e| e.to_string())?;
-            let report = core_plugins::sync_plugins_with_options(
-                &store,
-                &profile_name,
-                None,
-                None,
-                false,
-                &core_plugins::PluginsSyncOptions {
-                    loot: loot_enabled,
-                    loot_masterlist: None,
-                    loot_userlist: None,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-            let mut message = format!(
-                "plugins synced for '{profile_name}': {} managed plugin(s) -> {}",
-                report.managed.len(),
-                report.plugins_txt
-            );
-            if report.plugin_rules_applied > 0 || !report.plugin_rule_warnings.is_empty() {
-                message.push_str(&format!(
-                    "; {} plugin rule(s) applied, {} warning(s)",
-                    report.plugin_rules_applied,
-                    report.plugin_rule_warnings.len()
-                ));
-            }
-            if let Some(loot) = &report.loot {
-                if loot.applied {
+        let label = format!("Syncing plugins for '{profile_name}'");
+        self.start_mods_job(label, move |progress| {
+            progress("syncing plugins and writing Plugins.txt", 0, 0);
+            let result = (|| -> Result<String, String> {
+                let store = Store::open_default().map_err(|e| e.to_string())?;
+                let report = core_plugins::sync_plugins_with_options(
+                    &store,
+                    &profile_name,
+                    None,
+                    None,
+                    false,
+                    &core_plugins::PluginsSyncOptions {
+                        loot: loot_enabled,
+                        loot_masterlist: None,
+                        loot_userlist: None,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                let mut message = format!(
+                    "plugins synced for '{profile_name}': {} managed plugin(s) -> {}",
+                    report.managed.len(),
+                    report.plugins_txt
+                );
+                if report.plugin_rules_applied > 0 || !report.plugin_rule_warnings.is_empty() {
                     message.push_str(&format!(
-                        "; LOOT ordered plugins ({} moved, {} constraints, {} warning(s))",
-                        loot.plugins_moved,
-                        loot.constraints_applied,
-                        loot.warnings.len()
+                        "; {} plugin rule(s) applied, {} warning(s)",
+                        report.plugin_rules_applied,
+                        report.plugin_rule_warnings.len()
                     ));
-                } else if let Some(warning) = loot.warnings.first() {
-                    message.push_str(&format!("; {warning}"));
                 }
-            }
-            Ok(message)
-        })();
-        self.refresh_mods();
-        self.mods_status = match result {
-            Ok(message) => message,
-            Err(error) => format!("plugins sync failed: {error}"),
-        };
+                if let Some(loot) = &report.loot {
+                    if loot.applied {
+                        message.push_str(&format!(
+                            "; LOOT ordered plugins ({} moved, {} constraints, {} warning(s))",
+                            loot.plugins_moved,
+                            loot.constraints_applied,
+                            loot.warnings.len()
+                        ));
+                    } else if let Some(warning) = loot.warnings.first() {
+                        message.push_str(&format!("; {warning}"));
+                    }
+                }
+                Ok(message)
+            })();
+            result.map_err(|error| format!("plugins sync failed: {error}"))
+        });
     }
 
     fn texture_resolver(&self, project_dir: &Path) -> Option<AssetResolver> {
@@ -23199,7 +23345,10 @@ impl App {
                 screen,
             );
         }
-        let status = if self.mods_status.is_empty() {
+        let job_status = self.mods_job.as_ref().map(ModsJob::status_line);
+        let status = if let Some(job_status) = job_status.as_deref() {
+            job_status
+        } else if self.mods_status.is_empty() {
             "F5: refresh   Tab: Studio   Ctrl+B: Build Mod   F1: controls"
         } else {
             self.mods_status.as_str()
@@ -28685,6 +28834,49 @@ impl App {
     }
 }
 
+/// Whether the event loop should schedule another frame now. Hidden/unfocused
+/// windows only get their initial frame (XWayland needs a buffer before the
+/// compositor maps/focuses the window) and never start a redraw loop while
+/// they stay hidden; `--max-frames` smoke tests are exempt so they always
+/// reach their frame budget.
+fn should_request_redraw(
+    visible: bool,
+    first_frame: bool,
+    forced_frames: bool,
+    busy: bool,
+    redraw_needed: bool,
+) -> bool {
+    (visible || first_frame || forced_frames) && (busy || redraw_needed)
+}
+
+impl App {
+    /// True while a background worker, drag autoscroll or an animation needs
+    /// the event loop to keep ticking and the window to keep redrawing.
+    fn background_busy(&self) -> bool {
+        self.play_in_progress.is_some()
+            || self.mods_job.is_some()
+            || self.collections_busy
+            || self.collection_tool_hidden
+            || self
+                .collection_tools_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.busy)
+            || self.nexus_busy
+            || self.mod_update_busy
+            || self.records_busy
+            || self.menu_catalog_busy
+            || self.menu_preview_pending.is_some()
+            || self
+                .asset_merge_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.busy)
+            || self
+                .batch_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.busy)
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_some() {
@@ -28862,11 +29054,16 @@ impl ApplicationHandler for App {
         let Some(mut state) = self.state.take() else {
             return;
         };
+        let redraw_event = matches!(event, WindowEvent::RedrawRequested);
         self.handle_window_event(event_loop, &mut state, event);
+        if !redraw_event {
+            self.redraw_needed = true;
+        }
         self.state = Some(state);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let was_busy = self.background_busy();
         self.poll_play_result();
         self.poll_collections_result();
         self.poll_collection_tool_result();
@@ -28876,6 +29073,7 @@ impl ApplicationHandler for App {
         self.poll_menu_background();
         self.poll_asset_merge_result();
         self.poll_batch_result();
+        self.poll_mods_job();
         let now = Instant::now();
         let over_mod_list = if let Some(state) = &self.state {
             self.workspace == Workspace::Mods
@@ -28917,33 +29115,45 @@ impl ApplicationHandler for App {
         }
         if self.mods_tooltip_until.is_some_and(|until| now >= until) {
             self.mods_tooltip_until = None;
+            self.redraw_needed = true;
         }
         if self.quit_requested {
             event_loop.exit();
             return;
         }
         let mod_drag_autoscroll = self.update_mod_drag_autoscroll(now);
-        let collection_tool_active = self.collection_tool_hidden
-            || self
-                .collection_tools_dialog
-                .as_ref()
-                .is_some_and(|dialog| dialog.busy);
-        let batch_active = self.batch_dialog.as_ref().is_some_and(|dialog| dialog.busy);
-        event_loop.set_control_flow(
-            if collection_tool_active
-                || mod_drag_autoscroll
-                || batch_active
-                || self.mod_update_busy
-                || self.records_busy
-            {
+        let forced_frames = self.args.max_frames > 0;
+        // The window is only drawn when focused and not occluded. On X11 an
+        // inactive niri workspace (or another hidden window) keeps the X
+        // window mapped, so a continuous redraw loop blocks inside
+        // vkAcquireNextImageKHR until the workspace becomes visible again and
+        // the UI stops reacting. Polling workers while hidden stays cheap
+        // because redraws are skipped until the window is shown/focused.
+        let busy = was_busy || self.background_busy() || mod_drag_autoscroll || forced_frames;
+        let visible = self.focused && !self.occluded;
+        // Always present a first frame: on XWayland the compositor only
+        // maps/focuses the X11 window after the surface has a buffer.
+        let first_frame = self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.rendered_frames == 0);
+        if should_request_redraw(visible, first_frame, forced_frames, busy, self.redraw_needed) {
+            self.redraw_needed = false;
+            if let Some(state) = &self.state {
+                state.window.request_redraw();
+            }
+        }
+        event_loop.set_control_flow(if busy {
+            if visible {
                 winit::event_loop::ControlFlow::Poll
             } else {
-                winit::event_loop::ControlFlow::Wait
-            },
-        );
-        if let Some(state) = &self.state {
-            state.window.request_redraw();
-        }
+                winit::event_loop::ControlFlow::WaitUntil(now + Duration::from_millis(16))
+            }
+        } else if let Some(until) = self.mods_tooltip_until {
+            winit::event_loop::ControlFlow::WaitUntil(until)
+        } else {
+            winit::event_loop::ControlFlow::Wait
+        });
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -28960,6 +29170,12 @@ impl App {
     ) {
         match event {
             WindowEvent::CloseRequested => self.request_quit(),
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+            }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 let state = &mut *state;
                 state.config.width = size.width;
@@ -29316,6 +29532,12 @@ impl App {
                         if self.collections_busy {
                             self.mods_status =
                                 "collection install is running in the background; wait before changing mods"
+                                    .to_owned();
+                            return;
+                        }
+                        if self.mods_job.is_some() {
+                            self.mods_status =
+                                "a mods operation is running in the background; wait for it to finish"
                                     .to_owned();
                             return;
                         }
@@ -31454,6 +31676,13 @@ impl App {
                 self.apply_values_from_session(st);
             }
             WindowEvent::RedrawRequested => {
+                if state.rendered_frames > 0
+                    && self.args.max_frames == 0
+                    && (!self.focused || self.occluded)
+                {
+                    self.redraw_needed = true;
+                    return;
+                }
                 let state = &mut *state;
                 self.update_scroll(state);
                 self.render(state);
@@ -31984,6 +32213,9 @@ fn main() {
         prompt: None,
         modifiers: winit::keyboard::ModifiersState::empty(),
         quit_requested: false,
+        focused: true,
+        occluded: false,
+        redraw_needed: true,
         settings,
         settings_path,
         settings_open: false,
@@ -32039,6 +32271,7 @@ fn main() {
         mod_drag: None,
         profile_context: None,
         play_in_progress: None,
+        mods_job: None,
         play_result: std::sync::Arc::new(Mutex::new(None)),
         collections_open: false,
         collections_slug: String::new(),
@@ -32174,6 +32407,38 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redraw_gating_stops_hidden_windows_without_blocking_first_frame() {
+        // Visible + changed (or busy) draws; visible + idle waits for input.
+        assert!(should_request_redraw(true, false, false, false, true));
+        assert!(should_request_redraw(true, false, false, true, false));
+        assert!(!should_request_redraw(true, false, false, false, false));
+        // Hidden window: one initial frame so XWayland can map/focus it, then
+        // nothing while hidden, even if background workers are still busy.
+        assert!(should_request_redraw(false, true, false, false, true));
+        assert!(!should_request_redraw(false, false, false, true, true));
+        assert!(!should_request_redraw(false, false, false, false, true));
+        // Smoke tests with --max-frames keep rendering regardless of focus.
+        assert!(should_request_redraw(false, false, true, true, false));
+    }
+
+    #[test]
+    fn mods_job_status_shows_busy_label_phase_and_counts() {
+        let job = ModsJob {
+            label: "Deploying profile 'fallout4'".to_owned(),
+            started: Instant::now(),
+            progress: Arc::new(Mutex::new(ModsJobProgress {
+                phase: "applying files".to_owned(),
+                done: 3,
+                total: 10,
+            })),
+            result: Arc::new(Mutex::new(None)),
+        };
+        let line = job.status_line();
+        assert!(line.contains("Busy: Deploying profile 'fallout4'"));
+        assert!(line.contains("applying files 3/10"));
+    }
 
     #[test]
     fn ini_preset_picker_layout_stays_inside_window() {

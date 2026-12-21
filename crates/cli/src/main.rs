@@ -3158,20 +3158,14 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         ))
                         .into());
                     };
-                    let Some(model_path) = entry.model_path.as_deref() else {
-                        return Err(CoreError::NotFound(format!(
-                            "item '{}' has no model path in its created object",
-                            entry.name
-                        ))
-                        .into());
-                    };
-                    let Some(model) =
-                        menu::load_item_preview_model(&store, &profile_name, model_path)
-                            .map_err(|error| CoreError::Other(error.to_string()))?
+                    let model_path = entry.model_path.clone();
+                    let Some(model) = menu::load_item_catalog_preview(&store, &profile_name, entry)
+                        .map_err(|error| CoreError::Other(error.to_string()))?
                     else {
                         return Err(CoreError::NotFound(format!(
                             "model '{}' for item '{}' was not found in game Data or BA2 archives",
-                            model_path, entry.name
+                            model_path.as_deref().unwrap_or("(none)"),
+                            entry.name
                         ))
                         .into());
                     };
