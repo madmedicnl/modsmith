@@ -815,3 +815,226 @@ fn cli_games_add_disable_enable_and_detect() {
     assert_eq!(code, 2, "{v}");
     assert_eq!(v["error"]["code"], "invalid_input");
 }
+
+fn run_with_fo4(store: &Path, game: &Path, args: &[&str]) -> (i32, Value) {
+    let output = Command::new(bin())
+        .arg("--json")
+        .args(args)
+        .env("MODSMITH_DATA_DIR", store)
+        .env("MODSMITH_FO4_PATH", game)
+        .env_remove("MODSMITH_NEXUS_KEY")
+        .output()
+        .unwrap();
+    let code = output.status.code().unwrap_or(-1);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON from {args:?}: {e}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (code, value)
+}
+
+fn push_zstring(bytes: &mut Vec<u8>, text: &str) {
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.push(0);
+}
+
+fn push_sub(build: &mut Vec<u8>, sig: &[u8; 4], data: &[u8]) {
+    build.extend_from_slice(sig);
+    build.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    build.extend_from_slice(data);
+}
+
+fn push_test_record(
+    build: &mut Vec<u8>,
+    sig: &[u8; 4],
+    fid: u32,
+    fields: &[(&[u8; 4], Vec<u8>)],
+) {
+    let mut data = Vec::new();
+    for (fsig, value) in fields {
+        push_sub(&mut data, fsig, value);
+    }
+    build.extend_from_slice(sig);
+    build.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    build.extend_from_slice(&0u32.to_le_bytes());
+    build.extend_from_slice(&fid.to_le_bytes());
+    build.extend_from_slice(&[0u8; 8]);
+    build.extend_from_slice(&data);
+}
+
+type CliTestField<'a> = (&'a [u8; 4], Vec<u8>);
+type CliTestRecord<'a> = (&'a [u8; 4], u32, Vec<CliTestField<'a>>);
+
+fn build_test_plugin(masters: &[&str], records: &[CliTestRecord<'_>]) -> Vec<u8> {
+    let mut header = Vec::new();
+    push_sub(&mut header, b"HEDR", &[0u8; 12]);
+    for master in masters {
+        let mut value = Vec::new();
+        push_zstring(&mut value, master);
+        push_sub(&mut header, b"MAST", &value);
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"TES4");
+    bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(&header);
+    if records.is_empty() {
+        return bytes;
+    }
+    let mut group = Vec::new();
+    for (sig, fid, fields) in records {
+        push_test_record(&mut group, sig, *fid, fields);
+    }
+    let mut wrapper = Vec::new();
+    wrapper.extend_from_slice(b"GRUP");
+    wrapper.extend_from_slice(&((24 + group.len()) as u32).to_le_bytes());
+    wrapper.extend_from_slice(&[0u8; 16]);
+    wrapper.extend_from_slice(&group);
+    bytes.extend_from_slice(&wrapper);
+    bytes
+}
+
+#[test]
+fn cli_menurepair_check_and_apply() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let game = tmp.path().join("game");
+    let data = game.join("Data");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut z = Vec::new();
+    push_zstring(&mut z, "WorkshopMenu01Raider");
+    let raider = z;
+    let mut z = Vec::new();
+    push_zstring(&mut z, "WorkshopMenu01CreationClub");
+    let creation_club = z;
+    let base = build_test_plugin(
+        &[],
+        &[
+            (
+                b"FLST",
+                0x0000_2002,
+                vec![(b"EDID", raider)],
+            ),
+            (
+                b"FLST",
+                0x0000_2003,
+                vec![(b"EDID", creation_club)],
+            ),
+            (
+                b"FLST",
+                0x0010_6DA2,
+                vec![
+                    (b"EDID", {
+                        let mut v = Vec::new();
+                        push_zstring(&mut v, "WorkshopMenuMain");
+                        v
+                    }),
+                    (b"FULL", {
+                        let mut v = Vec::new();
+                        push_zstring(&mut v, "Workshop");
+                        v
+                    }),
+                    (b"LNAM", 0x0000_2002u32.to_le_bytes().to_vec()),
+                    (b"LNAM", 0x0000_2003u32.to_le_bytes().to_vec()),
+                ],
+            ),
+        ],
+    );
+    std::fs::write(data.join("Fallout4.esm"), base).unwrap();
+    let old = build_test_plugin(
+        &["Fallout4.esm"],
+        &[
+            (
+                b"KYWD",
+                0x0100_0800,
+                vec![(b"EDID", {
+                    let mut v = Vec::new();
+                    push_zstring(&mut v, "OldMenu");
+                    v
+                })],
+            ),
+            (
+                b"FLST",
+                0x0010_6DA2,
+                vec![
+                    (b"EDID", {
+                        let mut v = Vec::new();
+                        push_zstring(&mut v, "WorkshopMenuMain");
+                        v
+                    }),
+                    (b"FULL", {
+                        let mut v = Vec::new();
+                        push_zstring(&mut v, "Workshop");
+                        v
+                    }),
+                    (b"LNAM", 0x0000_2002u32.to_le_bytes().to_vec()),
+                    (b"LNAM", 0x0100_0800u32.to_le_bytes().to_vec()),
+                ],
+            ),
+        ],
+    );
+    let archive = tmp.path().join("old.zip");
+    make_zip(&archive, &[("Data/Old.esp", &old)]);
+    let (code, v) = run_with_fo4(&store, &game, &["mods", "add", archive.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
+    let mod_id = v["data"]["record"]["id"].as_str().unwrap().to_owned();
+    let (code, v) = run_with_fo4(&store, &game, &["profiles", "create", "fo4test", "--game", "fo4"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = run_with_fo4(&store, &game, &["profiles", "enable", "fo4test", &mod_id]);
+    assert_eq!(code, 0, "{v}");
+
+    let (code, v) = run_with_fo4(&store, &game, &["menurepair", "check", "--profile", "fo4test"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["menus_checked"], 3);
+    assert_eq!(v["data"]["menus_with_issues"], 1);
+    let main = v["data"]["menus"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|menu| menu["key"] == "fallout4.esm:106da2")
+        .unwrap();
+    assert_eq!(main["needs_repair"], true);
+    assert_eq!(main["missing_vanilla"][0]["key"], "fallout4.esm:002003");
+
+    let (code, v) = run_with_fo4(
+        &store,
+        &game,
+        &["menurepair", "apply", "--profile", "fo4test", "--dry-run"],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["dry_run"], true);
+    assert_eq!(v["data"]["menus_patched"], 1);
+    assert_eq!(v["data"]["entries_total"], 3);
+    assert!(!store.join("state/menu_repair.json").exists());
+
+    let (code, v) = run_with_fo4(
+        &store,
+        &game,
+        &["menurepair", "apply", "--profile", "fo4test"],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["created"], true);
+    assert_eq!(v["data"]["enabled"], true);
+    let plugin_path = v["data"]["plugin_path"].as_str().unwrap().to_owned();
+    let records = modsmith_core::records::read_plugin_records(Path::new(&plugin_path)).unwrap();
+    let flst = records
+        .iter()
+        .find(|(_, record)| record.signature == "FLST")
+        .map(|(_, record)| record)
+        .unwrap();
+    assert_eq!(flst.raw_form_id, 0x0010_6DA2);
+    let lnam: Vec<u32> = flst
+        .fields
+        .iter()
+        .filter(|field| field.signature == "LNAM")
+        .map(|field| u32::from_le_bytes(field.data[..4].try_into().unwrap()))
+        .collect();
+    assert_eq!(lnam, vec![0x0000_2002, 0x0000_2003, 0x0100_0800]);
+
+    let (code, v) = run_with_fo4(&store, &game, &["menurepair", "check", "--profile", "fo4test"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["menus_with_issues"], 0);
+}

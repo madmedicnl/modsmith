@@ -7,6 +7,7 @@ pub mod import;
 pub mod mashup;
 pub mod materials;
 pub mod menu;
+pub mod menu_repair;
 pub mod morph;
 pub mod nif;
 pub mod osd;

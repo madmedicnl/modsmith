@@ -301,7 +301,7 @@ fn is_plugin_file(name: &str) -> bool {
     lower.ends_with(".esp") || lower.ends_with(".esm") || lower.ends_with(".esl")
 }
 
-fn decode_zstring(data: &[u8]) -> Option<String> {
+pub(crate) fn decode_zstring(data: &[u8]) -> Option<String> {
     let end = data
         .iter()
         .position(|byte| *byte == 0)
@@ -378,7 +378,7 @@ pub fn pretty_editor_id(editor_id: &str) -> String {
     }
 }
 
-fn parse_subrecords(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+pub(crate) fn parse_subrecords(data: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut fields = Vec::new();
     let mut offset = 0usize;
     while offset + 6 <= data.len() {
@@ -416,7 +416,7 @@ fn parse_subrecords(data: &[u8]) -> Vec<(String, Vec<u8>)> {
     fields
 }
 
-fn parse_header(bytes: &[u8]) -> Option<(u32, bool, Vec<String>, usize)> {
+pub(crate) fn parse_header(bytes: &[u8]) -> Option<(u32, bool, Vec<String>, usize)> {
     if bytes.len() < 24 || &bytes[0..4] != b"TES4" {
         return None;
     }
@@ -449,7 +449,7 @@ fn parse_header(bytes: &[u8]) -> Option<(u32, bool, Vec<String>, usize)> {
     Some((flags, localized, masters, data_end))
 }
 
-fn record_payload<'a>(
+pub(crate) fn record_payload<'a>(
     stored: &'a [u8],
     flags: u32,
     owned: &'a mut Option<Vec<u8>>,
@@ -467,9 +467,9 @@ fn record_payload<'a>(
     owned.as_deref()
 }
 
-type RecordVisitor<'a> = &'a mut dyn FnMut(&[u8; 4], u32, u32, u64, &[u8]);
+pub(crate) type RecordVisitor<'a> = &'a mut dyn FnMut(&[u8; 4], u32, u32, u64, &[u8]);
 
-fn walk_records(
+pub(crate) fn walk_records(
     bytes: &[u8],
     start: usize,
     end: usize,
@@ -538,7 +538,7 @@ fn walk_records(
     Ok(())
 }
 
-fn canonical_key(raw_form_id: u32, masters: &[String], plugin_name: &str) -> Option<String> {
+pub(crate) fn canonical_key(raw_form_id: u32, masters: &[String], plugin_name: &str) -> Option<String> {
     let high = (raw_form_id >> 24) as usize;
     let owner = if high < masters.len() {
         masters[high].as_str()
@@ -554,7 +554,7 @@ fn canonical_key(raw_form_id: u32, masters: &[String], plugin_name: &str) -> Opt
     ))
 }
 
-fn resolve_form_key(raw_form_id: u32, masters: &[String], plugin_name: &str) -> Option<String> {
+pub(crate) fn resolve_form_key(raw_form_id: u32, masters: &[String], plugin_name: &str) -> Option<String> {
     if raw_form_id == 0 || raw_form_id == 0xFFFF_FFFF {
         return None;
     }
@@ -566,7 +566,7 @@ fn first_u32(data: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn decode_string_field(data: &[u8], localized: bool) -> Option<String> {
+pub(crate) fn decode_string_field(data: &[u8], localized: bool) -> Option<String> {
     if localized && data.len() == 4 {
         return None;
     }
@@ -685,17 +685,16 @@ pub fn catalog_for_profile(store: &Store, profile_name: &str) -> Result<MenuCata
         )));
     }
     let state = load_state(store)?;
-    let skip_plugin = state.plugin_name.clone();
-    let plugins = active_plugin_files(store, &profile, &state)?;
-    let mut report = catalog_from_plugins(&plugins, Some(&skip_plugin))?;
+    let plugins = active_plugin_files(store, &profile, Some(&state.plugin_name))?;
+    let mut report = catalog_from_plugins(&plugins, Some(&state.plugin_name))?;
     report.profile = profile_name.to_owned();
     Ok(report)
 }
 
-fn active_plugin_files(
+pub(crate) fn active_plugin_files(
     store: &Store,
     profile: &crate::store::Profile,
-    state: &MenuMakerState,
+    skip_plugin_name: Option<&str>,
 ) -> Result<Vec<CatalogPlugin>> {
     let mut plugins = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -775,7 +774,7 @@ fn active_plugin_files(
             if !is_plugin_file(plugin_name) {
                 continue;
             }
-            if plugin_name.eq_ignore_ascii_case(&state.plugin_name) {
+            if skip_plugin_name.is_some_and(|skip| plugin_name.eq_ignore_ascii_case(skip)) {
                 continue;
             }
             let key = plugin_name.to_ascii_lowercase();
@@ -905,12 +904,12 @@ pub fn catalog_from_plugins(
                                 let Some(member) = pending_member.as_ref() else {
                                     continue;
                                 };
-                                for chunk in data.chunks_exact(28) {
+                                for chunk in data.as_chunks::<28>().0 {
                                     let mut values = [0.0f32; 7];
-                                    for (slot, bytes) in values.iter_mut().zip(chunk.chunks_exact(4)) {
-                                        *slot = f32::from_le_bytes([
-                                            bytes[0], bytes[1], bytes[2], bytes[3],
-                                        ]);
+                                    for (slot, bytes) in
+                                        values.iter_mut().zip(chunk.as_chunks::<4>().0)
+                                    {
+                                        *slot = f32::from_le_bytes(*bytes);
                                     }
                                     let scale = if values[6].is_finite() && values[6] > 0.0 {
                                         values[6]

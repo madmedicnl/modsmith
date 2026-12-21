@@ -7,13 +7,14 @@ use modsmith_core::error::Error as CoreError;
 use modsmith_core::games;
 use modsmith_core::bethesda_ini;
 use modsmith_core::launch;
+use modsmith_core::menu_repair as menu_repair_core;
 use modsmith_core::menus;
 use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
 use modsmith_core::nxm;
 use modsmith_core::plugins;
 use modsmith_core::store::Store;
 use modsmith_studio::weights::{self, VertexSelection};
-use modsmith_studio::{assets, materials, menu, morph, plugin, render, slider};
+use modsmith_studio::{assets, materials, menu, menu_repair, morph, plugin, render, slider};
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -59,6 +60,12 @@ enum Command {
     MenuMaker {
         #[command(subcommand)]
         command: MenuMakerCommand,
+    },
+    /// MenuRepair: compare Fallout 4 workshop menu lists and build repair patches
+    #[command(name = "menurepair")]
+    MenuRepair {
+        #[command(subcommand)]
+        command: MenuRepairCommand,
     },
     /// Read/edit Bethesda game INI files (Fallout, Skyrim, Starfield, Oblivion, ...)
     #[command(name = "ini")]
@@ -1138,6 +1145,37 @@ enum MenuMakerCommand {
         width: u32,
         #[arg(long, default_value_t = 384)]
         height: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum MenuRepairCommand {
+    /// Compare all vanilla WorkshopMenu* FLST lists against the active load order
+    Check {
+        /// Fallout 4 profile (defaults to the first FO4 profile)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Also show vanilla menus that need no repair in human output
+        #[arg(long)]
+        all: bool,
+    },
+    /// Generate/update the MenuRepair patch plugin and enable it last
+    Apply {
+        /// Fallout 4 profile (defaults to the first FO4 profile)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Display name for the generated patch mod when first created
+        #[arg(long)]
+        name: Option<String>,
+        /// Repair only the given menu (key, editor ID or name; repeatable)
+        #[arg(long = "menu")]
+        menus: Vec<String>,
+        /// Show what would be patched without writing a mod or changing the profile
+        #[arg(long)]
+        dry_run: bool,
+        /// Create/update the patch plugin but do not enable it in the profile
+        #[arg(long)]
+        no_enable: bool,
     },
 }
 
@@ -3319,6 +3357,291 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 }
             }
         }
+        Command::MenuRepair { command } => {
+            let store = Store::open_default()?;
+            match command {
+                MenuRepairCommand::Check { profile, all } => {
+                    let profile_name =
+                        menu_repair_core::resolve_profile(&store, profile.as_deref())?;
+                    let report = menu_repair_core::scan_profile(&store, &profile_name)?;
+                    let mut lines = vec![format!(
+                        "MenuRepair '{}': {} vanilla WorkshopMenu* list(s) checked across {} plugin(s); {} need repair ({} issue(s)){}",
+                        report.profile,
+                        report.menus_checked,
+                        report.plugins_scanned,
+                        report.menus_with_issues,
+                        report.issues_total,
+                        if report.full_replacements == 0 {
+                            String::new()
+                        } else {
+                            format!(
+                                "; {} deliberate full replacement(s) left intact",
+                                report.full_replacements
+                            )
+                        }
+                    )];
+                    for menu in &report.menus {
+                        if !*all && !menu.needs_repair {
+                            continue;
+                        }
+                        lines.push(format!(
+                            "{}{}  winner={}{}  {}/{} vanilla entries  merged={} entries{}",
+                            menu.editor_id.as_deref().unwrap_or(&menu.key),
+                            menu.full_name
+                                .as_deref()
+                                .map(|name| format!(" ({name})"))
+                                .unwrap_or_default(),
+                            menu.winner_plugin,
+                            if menu.winner_mod_name.trim().is_empty()
+                                || menu.winner_mod_name == "Fallout 4"
+                            {
+                                String::new()
+                            } else {
+                                format!(" [{}]", menu.winner_mod_name)
+                            },
+                            menu.providers
+                                .last()
+                                .map(|provider| provider.entry_count)
+                                .unwrap_or(0),
+                            menu.base_entry_count,
+                            menu.merged_entries.len(),
+                            if menu.needs_repair {
+                                "  [needs repair]"
+                            } else if menu.full_replacement {
+                                "  [full replacement]"
+                            } else {
+                                ""
+                            }
+                        ));
+                        for provider in &menu.providers {
+                            if provider.missing_vanilla.is_empty()
+                                && provider.added.is_empty()
+                                && provider.duplicates.is_empty()
+                            {
+                                continue;
+                            }
+                            let mut details = Vec::new();
+                            if !provider.missing_vanilla.is_empty() {
+                                details.push(format!(
+                                    "missing vanilla: {}",
+                                    provider
+                                        .missing_vanilla
+                                        .iter()
+                                        .map(|entry| entry.label.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                            if !provider.added.is_empty() {
+                                details.push(format!(
+                                    "adds: {}",
+                                    provider
+                                        .added
+                                        .iter()
+                                        .map(|entry| entry.label.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                            if !provider.duplicates.is_empty() {
+                                details.push(format!(
+                                    "duplicates: {}",
+                                    provider
+                                        .duplicates
+                                        .iter()
+                                        .map(|duplicate| format!(
+                                            "{} x{}",
+                                            duplicate.entry.label, duplicate.count
+                                        ))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                            lines.push(format!(
+                                "  {} [{}] ({} entries): {}",
+                                provider.plugin,
+                                provider.mod_name,
+                                provider.entry_count,
+                                details.join("; ")
+                            ));
+                        }
+                        if !menu.missing_vanilla.is_empty() {
+                            lines.push(format!(
+                                "  -> winner misses vanilla: {}",
+                                menu.missing_vanilla
+                                    .iter()
+                                    .map(|entry| entry.label.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ));
+                        }
+                        if !menu.dropped_additions.is_empty() {
+                            lines.push(format!(
+                                "  -> dropped additions: {}",
+                                menu.dropped_additions
+                                    .iter()
+                                    .map(|entry| entry.label.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ));
+                        }
+                        if !menu.duplicates.is_empty() {
+                            lines.push(format!(
+                                "  -> duplicates in winner: {}",
+                                menu.duplicates
+                                    .iter()
+                                    .map(|duplicate| format!(
+                                        "{} x{}",
+                                        duplicate.entry.label, duplicate.count
+                                    ))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ));
+                        }
+                    }
+                    for warning in &report.warnings {
+                        lines.push(format!("warning: {warning}"));
+                    }
+                    let mut out = json_output(&report)?;
+                    out.human = lines.join("\n");
+                    Ok(out)
+                }
+                MenuRepairCommand::Apply {
+                    profile,
+                    name,
+                    menus: menu_selectors,
+                    dry_run,
+                    no_enable,
+                } => {
+                    let options = menu_repair::MenuRepairApplyOptions {
+                        profile: profile.clone(),
+                        mod_name: name.clone(),
+                        menus: menu_selectors.clone(),
+                        dry_run: *dry_run,
+                        enable: !*no_enable,
+                    };
+                    let report = menu_repair::apply_menu_repair(&store, &options)
+                        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                    let human = if report.menus_patched == 0 {
+                        format!(
+                            "MenuRepair '{}': no workshop menu repairs needed{}",
+                            report.profile,
+                            if report.warnings.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\nwarnings:\n{}", report.warnings.join("\n"))
+                            }
+                        )
+                    } else {
+                        let mut lines = vec![if report.dry_run {
+                            format!(
+                                "MenuRepair dry-run for '{}': would patch {} menu(s), {} entries, fixing {} issue(s) with {} plugin ({} bytes, masters: {})",
+                                report.profile,
+                                report.menus_patched,
+                                report.entries_total,
+                                report.issues_fixed,
+                                report.plugin_name,
+                                report.bytes,
+                                report.masters.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "{} {} '{}' ({}): patched {} menu(s), {} entries, fixed {} issue(s){}{}",
+                                if report.created { "created" } else { "updated" },
+                                report.mod_name,
+                                report.plugin_name,
+                                report
+                                    .mod_id
+                                    .as_deref()
+                                    .unwrap_or("?"),
+                                report.menus_patched,
+                                report.entries_total,
+                                report.issues_fixed,
+                                if report.enabled {
+                                    format!(", enabled last in '{}'", report.profile)
+                                } else {
+                                    String::new()
+                                },
+                                report
+                                    .plugin_path
+                                    .as_deref()
+                                    .map(|path| format!("\nplugin: {path}"))
+                                    .unwrap_or_default()
+                            )
+                        }];
+                        for change in &report.changes {
+                            let mut parts = Vec::new();
+                            if !change.missing_vanilla_restored.is_empty() {
+                                parts.push(format!(
+                                    "restore vanilla: {}",
+                                    change
+                                        .missing_vanilla_restored
+                                        .iter()
+                                        .map(|entry| entry.label.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                            if !change.dropped_additions_restored.is_empty() {
+                                parts.push(format!(
+                                    "restore additions: {}",
+                                    change
+                                        .dropped_additions_restored
+                                        .iter()
+                                        .map(|entry| entry.label.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                            if !change.duplicates_removed.is_empty() {
+                                parts.push(format!(
+                                    "remove duplicates: {}",
+                                    change
+                                        .duplicates_removed
+                                        .iter()
+                                        .map(|duplicate| format!(
+                                            "{} x{}",
+                                            duplicate.entry.label, duplicate.count
+                                        ))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                            lines.push(format!(
+                                "  {} ({}): {} -> {} merged entries",
+                                change.editor_id.as_deref().unwrap_or(&change.key),
+                                change.key,
+                                if parts.is_empty() {
+                                    "rebuild".to_owned()
+                                } else {
+                                    parts.join("; ")
+                                },
+                                change.merged_entry_count
+                            ));
+                        }
+                        if !report.dry_run && !report.enabled {
+                            lines.push(
+                                "patch mod was not enabled; enable it last in the profile before deploy/play"
+                                    .to_owned(),
+                            );
+                        }
+                        if report.enabled && !report.dry_run {
+                            lines.push(
+                                "run `modsmith deploy --profile <profile>` followed by `modsmith plugins sync --profile <profile>` (or `modsmith play`) to apply the patch"
+                                    .to_owned(),
+                            );
+                        }
+                        for warning in &report.warnings {
+                            lines.push(format!("warning: {warning}"));
+                        }
+                        lines.join("\n")
+                    };
+                    let mut out = json_output(&report)?;
+                    out.human = human;
+                    Ok(out)
+                }
+            }
+        }
         Command::Ini { command } => match command {
             IniCommand::Games => {
                 let games = bethesda_ini::detect_games();
@@ -3934,6 +4257,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             dry_run: *dry_run,
                             overwrite: *yes,
                             settings_only: *settings_only,
+                            progress: None,
                         },
                     )?;
                     let mut human = wabbajack_import_human(&report);
@@ -4025,12 +4349,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
             )?;
             let mut human = if report.deploy.up_to_date {
                 format!(
-                    "{} profile '{}' ({}): deployment up to date ({} file(s)){}",
+                    "{} profile '{}' ({}): deployment up to date ({} file(s))",
                     if report.dry_run { "dry-run" } else { "launched" },
                     report.profile,
                     report.game,
                     report.deploy.unchanged,
-                    if report.dry_run { "" } else { "" },
                 )
             } else {
                 format!(

@@ -13,7 +13,7 @@ use crate::hash::sha256_bytes;
 use crate::nexus::NexusClient;
 use crate::store::{NexusRef, ProfileSettings, Store, validate_profile_name, validate_mod_id};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct WabbajackImportOptions<'a> {
     /// Target ModSmith profile name (default: sanitized Wabbajack list name).
     pub name: Option<&'a str>,
@@ -28,6 +28,23 @@ pub struct WabbajackImportOptions<'a> {
     /// Only update the existing target profile's stored settings/mod order;
     /// do not download or extract mods.
     pub settings_only: bool,
+    /// Optional progress callback: phase label, completed steps and total steps.
+    pub progress: Option<&'a dyn Fn(&'static str, usize, usize)>,
+}
+
+impl std::fmt::Debug for WabbajackImportOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WabbajackImportOptions")
+            .field("name", &self.name)
+            .field("source_profile", &self.source_profile)
+            .field("game", &self.game)
+            .field("include_disabled", &self.include_disabled)
+            .field("dry_run", &self.dry_run)
+            .field("overwrite", &self.overwrite)
+            .field("settings_only", &self.settings_only)
+            .field("progress", &self.progress.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -845,6 +862,9 @@ pub fn import_wabbajack_profile(
     path: &Path,
     options: &WabbajackImportOptions<'_>,
 ) -> Result<WabbajackImportReport> {
+    if let Some(progress) = options.progress {
+        progress("reading Wabbajack list", 0, 0);
+    }
     let parsed = parse_wabbajack(path)?;
     if let Some(requested_game) = options.game {
         let Some(canonical) = games::canonical_game(requested_game) else {
@@ -1111,6 +1131,13 @@ pub fn import_wabbajack_profile(
             .get(hash)
             .ok_or_else(|| Error::Invalid(format!("missing archive metadata for {hash}")))?;
         let client = client.as_ref().expect("Nexus client initialized for archives");
+        if let Some(progress) = options.progress {
+            progress(
+                "downloading/caching archives",
+                index + 1,
+                active_archives.len(),
+            );
+        }
         let (path, reused) = ensure_wabbajack_archive(store, client, domain, archive)?;
         if !reused {
             downloaded_archives += 1;
@@ -1170,6 +1197,13 @@ pub fn import_wabbajack_profile(
                 "archive {archive_hash} was not downloaded"
             )));
         };
+        if let Some(progress) = options.progress {
+            progress(
+                "extracting archives",
+                index + 1,
+                archive_extract_order.len(),
+            );
+        }
         let extract_dir = store.tmp_dir().join(format!(
             "wabbajack-extract-{}-{index}",
             std::process::id()
@@ -1223,6 +1257,9 @@ pub fn import_wabbajack_profile(
     }
 
     // Inline files (including the one embedded archive in CyberVision's Nova LUT).
+    if let Some(progress) = options.progress {
+        progress("writing inline files", 0, 0);
+    }
     for plan in &selected {
         let Some(work) = works.get(&plan.name) else {
             continue;
@@ -1241,6 +1278,9 @@ pub fn import_wabbajack_profile(
     }
 
     // Finalize mod metadata after all files are present.
+    if let Some(progress) = options.progress {
+        progress("saving profile", 0, 0);
+    }
     let mut created_mods = 0usize;
     let mut reused_mods = 0usize;
     for plan in &selected {

@@ -13,6 +13,7 @@ use modsmith_core::fomod::FomodStep;
 use modsmith_core::games;
 use modsmith_core::bethesda_ini;
 use modsmith_core::loadorder;
+use modsmith_core::menu_repair as core_menu_repair;
 use modsmith_core::menus;
 use modsmith_core::migration::{self, ManagerImportOptions};
 use modsmith_core::nexus::{self, NexusClient, NexusUsage};
@@ -20,12 +21,14 @@ use modsmith_core::nxm;
 use modsmith_core::portability::{self, ImportProfileOptions};
 use modsmith_core::records;
 use modsmith_core::store::{ModRecord, Profile, Store};
+use modsmith_core::wabbajack;
 use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::{self, AssetMergeReport, AssetResolver, LazyAssetResolver};
 use modsmith_studio::dds;
 use modsmith_studio::font::{BASE_PX, FontAtlas};
 use modsmith_studio::materials;
 use modsmith_studio::menu as studio_menu;
+use modsmith_studio::menu_repair as studio_menu_repair;
 use modsmith_studio::morph::MorphSession;
 use modsmith_studio::nif::Mesh;
 use modsmith_studio::nif::NifFile;
@@ -80,6 +83,89 @@ fn navmesh_confirm_layout(width: f32, height: f32) -> (f32, f32, f32, f32) {
         .min((width - 12.0).max(320.0));
     let h = 250.0_f32.min((height - 12.0).max(200.0));
     ((width - w) * 0.5, (height - h) * 0.5, w, h)
+}
+
+fn play_button_visual(blocked: bool, launching: bool) -> (&'static str, [f32; 3], [f32; 3]) {
+    if launching {
+        ("...", [0.26, 0.22, 0.13], [0.95, 0.85, 0.55])
+    } else if blocked {
+        ("Play", [0.10, 0.12, 0.15], [0.40, 0.44, 0.49])
+    } else {
+        ("Play", [0.14, 0.30, 0.22], [0.75, 0.95, 0.80])
+    }
+}
+
+type DialogRect = (f32, f32, f32, f32);
+
+fn menu_repair_dialog_layout(width: f32, height: f32) -> DialogRect {
+    let w = (width - 80.0)
+        .clamp(540.0, 760.0)
+        .min((width - 12.0).max(300.0));
+    let h = (height - 80.0)
+        .clamp(450.0, 540.0)
+        .min((height - 12.0).max(320.0));
+    ((width - w) * 0.5, (height - h) * 0.5, w, h)
+}
+
+fn menu_repair_dialog_rects(width: f32, height: f32) -> (DialogRect, DialogRect, DialogRect, DialogRect) {
+    let (x, y, w, h) = menu_repair_dialog_layout(width, height);
+    let option_gap = 14.0;
+    let option_w = ((w - 36.0 - option_gap) / 2.0).max(100.0);
+    let option_y = y + h - 180.0;
+    let option_h = 72.0;
+    let main = (x + 18.0, option_y, option_w, option_h);
+    let full = (
+        x + 18.0 + option_w + option_gap,
+        option_y,
+        option_w,
+        option_h,
+    );
+    let button_area = (w - 36.0).max(120.0);
+    let apply_w = (button_area * 0.45).clamp(100.0, 160.0);
+    let cancel_w = (button_area * 0.30).clamp(80.0, 120.0);
+    let button_y = y + h - 58.0;
+    let apply = (x + w - 18.0 - apply_w, button_y, apply_w, 34.0);
+    let cancel = (apply.0 - 12.0 - cancel_w, button_y, cancel_w, 34.0);
+    (main, full, apply, cancel)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MenuRepairHit {
+    Main,
+    Full,
+    Apply,
+    Cancel,
+    None,
+}
+
+fn menu_repair_dialog_hit(x: f32, y: f32, width: f32, height: f32) -> MenuRepairHit {
+    let (main, full, apply, cancel) = menu_repair_dialog_rects(width, height);
+    if hit_rect(x, y, main) {
+        MenuRepairHit::Main
+    } else if hit_rect(x, y, full) {
+        MenuRepairHit::Full
+    } else if hit_rect(x, y, apply) {
+        MenuRepairHit::Apply
+    } else if hit_rect(x, y, cancel) {
+        MenuRepairHit::Cancel
+    } else {
+        MenuRepairHit::None
+    }
+}
+
+#[cfg(test)]
+fn menu_repair_option_fits(width: f32, height: f32) -> bool {
+    let (x, y, w, h) = menu_repair_dialog_layout(width, height);
+    let (main, full, apply, cancel) = menu_repair_dialog_rects(width, height);
+    x >= 0.0
+        && y >= 0.0
+        && x + w <= width
+        && y + h <= height
+        && main.0 + main.2 <= full.0
+        && cancel.0 >= x
+        && apply.0 + apply.2 <= x + w
+        && apply.1 + apply.3 <= y + h
+        && main.1 > y + 60.0
 }
 
 fn override_dialog_layout(width: f32, height: f32) -> (f32, f32, f32, f32) {
@@ -2990,6 +3076,45 @@ enum ModsConfirm {
         state: PathBuf,
         profile: Option<String>,
     },
+    ImportWabbajackOverwrite {
+        path: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuRepairScope {
+    Main,
+    Full,
+}
+
+impl MenuRepairScope {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Main => "Main only",
+            Self::Full => "Full",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Main => "WorkshopMenuMain only (restores Raider + Creation Club)",
+            Self::Full => "all broken WorkshopMenu* lists (including dropped additions)",
+        }
+    }
+
+    fn selectors(self) -> Vec<String> {
+        match self {
+            Self::Main => vec!["WorkshopMenuMain".to_owned()],
+            Self::Full => Vec::new(),
+        }
+    }
+}
+
+struct MenuRepairDialog {
+    profile_name: String,
+    scope: Option<MenuRepairScope>,
+    report: Option<core_menu_repair::MenuRepairReport>,
+    message: String,
 }
 
 enum ModsRow {
@@ -5209,6 +5334,47 @@ fn expand_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+fn wabbajack_import_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("wabbajack:") {
+        let rest = rest.trim();
+        return (!rest.is_empty()).then(|| expand_path(rest));
+    }
+    let path = expand_path(trimmed);
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("wabbajack"))
+        .then_some(path)
+}
+
+fn wabbajack_import_message(report: &wabbajack::WabbajackImportReport) -> String {
+    let mut message = format!(
+        "imported Wabbajack '{}' {} as profile '{}' ({}): {} mod(s) imported ({} new, {} reused), {} enabled; {} archive(s), {} cached, {} downloaded ({:.2} GB)",
+        report.name,
+        report.version,
+        report.target_profile,
+        report.game,
+        report.imported_mods,
+        report.created_mods,
+        report.reused_mods,
+        report.enabled_mods,
+        report.archives_required,
+        report.cached_archives,
+        report.downloaded_archives,
+        report.downloaded_bytes as f64 / 1_000_000_000.0,
+    );
+    if !report.profile_files.is_empty() {
+        message.push_str(&format!(
+            "; profile settings: {}",
+            report.profile_files.join(", ")
+        ));
+    }
+    if !report.warnings.is_empty() {
+        message.push_str(&format!("; warning: {}", report.warnings.join(" | ")));
+    }
+    message.push_str(" -- run Deploy (and Sync Plugins for Fallout 4)");
+    message
+}
+
 fn copy_dir_recursive(source: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(source)? {
@@ -5578,11 +5744,23 @@ struct ModsJobProgress {
     total: usize,
 }
 
+enum ModsJobOutcome {
+    Done {
+        message: String,
+        profile: Option<String>,
+    },
+    Failed(String),
+    WabbajackConflict {
+        path: PathBuf,
+        message: String,
+    },
+}
+
 struct ModsJob {
     label: String,
     started: Instant,
     progress: Arc<Mutex<ModsJobProgress>>,
-    result: Arc<Mutex<Option<Result<String, String>>>>,
+    result: Arc<Mutex<Option<ModsJobOutcome>>>,
 }
 
 impl ModsJob {
@@ -5742,6 +5920,7 @@ struct App {
     mods_loaded: bool,
     mod_order_edges: Vec<(String, String)>,
     mods_confirm: Option<ModsConfirm>,
+    menu_repair_dialog: Option<MenuRepairDialog>,
     mods_sidebar_pinned: bool,
     mods_sidebar_peek: bool,
     studio_sidebar_pinned: bool,
@@ -6380,6 +6559,8 @@ impl App {
             "    Nexus...: paste nxm:// link or Nexus mod URL; Enter/Fetch lists files, Download installs/enables in profile;".to_owned(),
             "    right-click a mod > Configure FOMOD...: Up/Down option, Space/click toggles, Enter applies, Esc cancels;".to_owned(),
             "    right-click a mod > Merge assets...: Space toggles source mods in merge order (later wins), Tab cycles name/filter/list/toggle/buttons, Enter starts the background merge;".to_owned(),
+            "    Fallout 4 profile > Mods toolbar MenuRepair...: choose Main (WorkshopMenuMain only) or Full (all broken WorkshopMenu* lists), then click APPLY;".to_owned(),
+            "    Apply creates/updates the MenuRepair override mod (OVERWRITE, enabled last); nothing changes until Apply is clicked, then click Deploy to activate;".to_owned(),
             "    Settings row 'Plugins: sort with LOOT masterlist' toggles LOOT sorting during Sync Plugins (on by default).".to_owned(),
             "  File > Game INI Editor... (Bethesda): read/edit Fallout 4, Starfield, Skyrim, Fallout 3/NV, Oblivion and Morrowind INIs;".to_owned(),
             "    Tab switches file list/filter/entries; Enter/E edits, A adds Section:Key=Value, Delete removes, R restores backup,".to_owned(),
@@ -18389,6 +18570,465 @@ impl App {
         });
     }
 
+    fn open_menu_repair_dialog(&mut self) {
+        self.menu_open = false;
+        self.profile_context = None;
+        self.mod_context = None;
+        self.mods_confirm = None;
+        self.ensure_profiles_loaded();
+        if !self.mods_game().eq_ignore_ascii_case("fo4") {
+            let game = self.mods_game().to_owned();
+            self.mods_status = format!(
+                "MenuRepair is only available for Fallout 4 profiles (selected profile is '{game}')"
+            );
+            return;
+        }
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.mods_status = "MenuRepair needs a Fallout 4 profile".to_owned();
+            return;
+        };
+        let scan = Store::open_default()
+            .map_err(|error| error.to_string())
+            .and_then(|store| {
+                core_menu_repair::scan_profile(&store, &profile_name)
+                    .map_err(|error| error.to_string())
+            });
+        let (report, message) = match scan {
+            Ok(report) => (
+                Some(report),
+                "Choose Main or Full first, then click Apply.".to_owned(),
+            ),
+            Err(error) => (None, format!("MenuRepair scan failed: {error}")),
+        };
+        self.menu_repair_dialog = Some(MenuRepairDialog {
+            profile_name,
+            scope: None,
+            report,
+            message,
+        });
+    }
+
+    fn select_menu_repair_scope(&mut self, scope: MenuRepairScope) {
+        if let Some(dialog) = self.menu_repair_dialog.as_mut() {
+            if dialog.report.is_none() {
+                dialog.message = "Scan failed; MenuRepair cannot apply.".to_owned();
+                return;
+            }
+            dialog.scope = Some(scope);
+            dialog.message = format!(
+                "Scope selected: {} ({}). Click Apply to continue.",
+                scope.label(),
+                scope.description()
+            );
+        }
+    }
+
+    fn apply_menu_repair_from_dialog(&mut self) {
+        let (profile_name, scope, has_report) = match self.menu_repair_dialog.as_ref() {
+            Some(dialog) => (dialog.profile_name.clone(), dialog.scope, dialog.report.is_some()),
+            None => return,
+        };
+        if !has_report {
+            return;
+        }
+        let Some(scope) = scope else {
+            if let Some(dialog) = self.menu_repair_dialog.as_mut() {
+                dialog.message = "Choose Main or Full first, then click Apply.".to_owned();
+            }
+            return;
+        };
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                if let Some(dialog) = self.menu_repair_dialog.as_mut() {
+                    dialog.message = format!("MenuRepair failed: {error}");
+                }
+                return;
+            }
+        };
+        let options = studio_menu_repair::MenuRepairApplyOptions {
+            profile: Some(profile_name),
+            mod_name: None,
+            menus: scope.selectors(),
+            dry_run: false,
+            enable: true,
+        };
+        match studio_menu_repair::apply_menu_repair(&store, &options) {
+            Ok(report) if report.menus_patched == 0 => {
+                let mut message = format!(
+                    "No MenuRepair changes needed for {} scope.",
+                    scope.label()
+                );
+                if !report.warnings.is_empty() {
+                    message.push_str(&format!(" ({})", report.warnings.join("; ")));
+                }
+                if let Some(dialog) = self.menu_repair_dialog.as_mut() {
+                    dialog.message = message;
+                }
+            }
+            Ok(report) => {
+                let mod_id = report.mod_id.clone();
+                let status = format!(
+                    "MenuRepair [{}]: {} '{}' ({}): {} menu(s), {} entries, {} issue(s) fixed{}; click Deploy, then Sync Plugins (or Play) to activate",
+                    scope.label(),
+                    if report.created { "created" } else { "updated" },
+                    report.mod_name,
+                    report.mod_id.as_deref().unwrap_or("?"),
+                    report.menus_patched,
+                    report.entries_total,
+                    report.issues_fixed,
+                    if report.enabled {
+                        format!(", enabled last in '{}'", report.profile)
+                    } else {
+                        String::new()
+                    }
+                );
+                self.menu_repair_dialog = None;
+                self.refresh_mods();
+                if let Some(mod_id) = mod_id {
+                    self.selected_mod = Some(mod_id);
+                }
+                self.mods_status = status;
+            }
+            Err(error) => {
+                if let Some(dialog) = self.menu_repair_dialog.as_mut() {
+                    dialog.message = format!("MenuRepair failed: {error}");
+                }
+            }
+        }
+    }
+
+    fn handle_menu_repair_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        state_width: f32,
+        state_height: f32,
+    ) {
+        match menu_repair_dialog_hit(x, y, state_width, state_height) {
+            MenuRepairHit::Main => self.select_menu_repair_scope(MenuRepairScope::Main),
+            MenuRepairHit::Full => self.select_menu_repair_scope(MenuRepairScope::Full),
+            MenuRepairHit::Apply => self.apply_menu_repair_from_dialog(),
+            MenuRepairHit::Cancel => {
+                self.menu_repair_dialog = None;
+                self.mods_status = "MenuRepair cancelled".to_owned();
+            }
+            MenuRepairHit::None => {}
+        }
+    }
+
+    fn handle_menu_repair_key(&mut self, key: &Key) {
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                self.menu_repair_dialog = None;
+                self.mods_status = "MenuRepair cancelled".to_owned();
+            }
+            Key::Named(NamedKey::Enter) => self.apply_menu_repair_from_dialog(),
+            Key::Character(ch) if ch.eq_ignore_ascii_case("m") || ch == "1" => {
+                self.select_menu_repair_scope(MenuRepairScope::Main);
+            }
+            Key::Character(ch) if ch.eq_ignore_ascii_case("f") || ch == "2" => {
+                self.select_menu_repair_scope(MenuRepairScope::Full);
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_menu_repair_dialog(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        let Some(dialog) = &self.menu_repair_dialog else {
+            return;
+        };
+        let (x, y, w, h) = menu_repair_dialog_layout(state.width, state.height);
+        let (main_rect, full_rect, apply_rect, cancel_rect) =
+            menu_repair_dialog_rects(state.width, state.height);
+        let fit = |text: &str, max_chars: usize| -> String {
+            let count = text.chars().count();
+            if count <= max_chars {
+                text.to_owned()
+            } else if max_chars > 3 {
+                let mut short: String = text.chars().take(max_chars - 3).collect();
+                short.push_str("...");
+                short
+            } else {
+                text.chars().take(max_chars).collect()
+            }
+        };
+        let chars_for = |scale: f32, pad: f32| -> usize {
+            (((w - pad) / (scale * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(8)
+        };
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            state.height,
+            [0.025, 0.03, 0.045],
+            screen,
+        );
+        ui.rect(x, y, w, h, [0.10, 0.12, 0.16], screen);
+        ui.rect(x, y, w, 2.0, [0.35, 0.42, 0.50], screen);
+        let title = format!("MenuRepair - profile '{}'", dialog.profile_name);
+        ui.text(
+            &fit(&title, chars_for(1.35, 52.0)),
+            x + 16.0,
+            y + 10.0,
+            1.35,
+            [0.96, 0.98, 0.96],
+            screen,
+        );
+        ui.text(
+            &fit(
+                "Choose Main or Full, then click Apply. Nothing changes before Apply is pressed.",
+                chars_for(0.90, 36.0),
+            ),
+            x + 16.0,
+            y + 36.0,
+            0.90,
+            [0.78, 0.86, 0.90],
+            screen,
+        );
+        ui.text(
+            &fit(
+                "Apply creates/updates 'MenuRepair' (OVERWRITE, enabled last); click Deploy, then Sync Plugins (or Play) to activate.",
+                chars_for(0.84, 36.0),
+            ),
+            x + 16.0,
+            y + 56.0,
+            0.84,
+            [0.64, 0.73, 0.79],
+            screen,
+        );
+
+        let mut summary_lines: Vec<(String, [f32; 3])> = Vec::new();
+        if let Some(report) = &dialog.report {
+            summary_lines.push((
+                format!(
+                    "{} vanilla WorkshopMenu* lists checked; {} need repair ({} issue(s)); {} full replacement(s) left intact",
+                    report.menus_checked,
+                    report.menus_with_issues,
+                    report.issues_total,
+                    report.full_replacements
+                ),
+                [0.86, 0.92, 0.96],
+            ));
+            for menu in report.menus.iter().filter(|menu| menu.needs_repair) {
+                let name = menu.editor_id.as_deref().unwrap_or(&menu.key);
+                let mut parts = Vec::new();
+                if !menu.missing_vanilla.is_empty() {
+                    parts.push(format!(
+                        "missing: {}",
+                        menu.missing_vanilla
+                            .iter()
+                            .map(|entry| entry.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                if !menu.dropped_additions.is_empty() {
+                    parts.push(format!(
+                        "dropped: {}",
+                        menu.dropped_additions
+                            .iter()
+                            .map(|entry| entry.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                if !menu.duplicates.is_empty() {
+                    parts.push(format!(
+                        "duplicates: {}",
+                        menu.duplicates
+                            .iter()
+                            .map(|duplicate| format!("{} x{}", duplicate.entry.label, duplicate.count))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                summary_lines.push((
+                    format!("- {name}: {}", parts.join("; ")),
+                    [1.0, 0.90, 0.66],
+                ));
+            }
+            if report.menus_with_issues == 0 {
+                summary_lines.push((
+                    "No repairable workshop menu issues found.".to_owned(),
+                    [0.76, 0.95, 0.82],
+                ));
+            }
+        } else {
+            summary_lines.push((dialog.message.clone(), [1.0, 0.68, 0.58]));
+        }
+        let summary_y = y + 82.0;
+        let line_h = 20.0;
+        let max_lines = (((main_rect.1 - summary_y - 6.0) / line_h).floor() as usize).max(2);
+        let summary_chars = chars_for(0.95, 36.0);
+        for (index, (line, color)) in summary_lines.iter().take(max_lines).enumerate() {
+            ui.text(
+                &fit(line, summary_chars),
+                x + 18.0,
+                summary_y + index as f32 * line_h,
+                0.95,
+                *color,
+                screen,
+            );
+        }
+        if summary_lines.len() > max_lines {
+            ui.text(
+                "...",
+                x + 18.0,
+                summary_y + max_lines as f32 * line_h,
+                0.95,
+                [0.80, 0.84, 0.88],
+                screen,
+            );
+        }
+
+        for (rect, scope, title, line1, line2) in [
+            (
+                main_rect,
+                MenuRepairScope::Main,
+                "MAIN",
+                "WorkshopMenuMain only",
+                "Restores Raider + Creation Club",
+            ),
+            (
+                full_rect,
+                MenuRepairScope::Full,
+                "FULL",
+                "All broken WorkshopMenu* lists",
+                "Also restores dropped additions",
+            ),
+        ] {
+            let selected = dialog.scope == Some(scope);
+            ui.rect(
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
+                if selected {
+                    [0.16, 0.33, 0.25]
+                } else {
+                    [0.13, 0.17, 0.22]
+                },
+                screen,
+            );
+            ui.rect(
+                rect.0,
+                rect.1,
+                rect.2,
+                1.5,
+                if selected {
+                    [0.55, 0.85, 0.65]
+                } else {
+                    [0.32, 0.38, 0.46]
+                },
+                screen,
+            );
+            ui.text(
+                &fit(title, chars_for(1.08, 40.0)),
+                rect.0 + 10.0,
+                rect.1 + 8.0,
+                1.08,
+                if selected {
+                    [0.88, 0.98, 0.90]
+                } else {
+                    [0.94, 0.96, 0.98]
+                },
+                screen,
+            );
+            ui.text(
+                &fit(line1, ((rect.2 - 20.0) / (0.85 * DIALOG_FONT_SCALE * 6.3)).floor() as usize),
+                rect.0 + 10.0,
+                rect.1 + 30.0,
+                0.85,
+                [0.82, 0.88, 0.92],
+                screen,
+            );
+            ui.text(
+                &fit(line2, ((rect.2 - 20.0) / (0.85 * DIALOG_FONT_SCALE * 6.3)).floor() as usize),
+                rect.0 + 10.0,
+                rect.1 + 47.0,
+                0.85,
+                [0.72, 0.80, 0.86],
+                screen,
+            );
+        }
+
+        let message_color = if dialog.report.is_none() {
+            [1.0, 0.68, 0.58]
+        } else if dialog.scope.is_none() {
+            [1.0, 0.88, 0.58]
+        } else {
+            [0.80, 0.95, 0.84]
+        };
+        ui.text(
+            &fit(&dialog.message, chars_for(0.95, 36.0)),
+            x + 18.0,
+            y + h - 96.0,
+            0.95,
+            message_color,
+            screen,
+        );
+
+        let apply_ready = dialog.report.is_some() && dialog.scope.is_some();
+        ui.rect(
+            cancel_rect.0,
+            cancel_rect.1,
+            cancel_rect.2,
+            cancel_rect.3,
+            [0.16, 0.19, 0.24],
+            screen,
+        );
+        ui.text(
+            "CANCEL",
+            cancel_rect.0 + 12.0,
+            cancel_rect.1 + 8.0,
+            0.92,
+            [0.88, 0.92, 0.96],
+            screen,
+        );
+        ui.rect(
+            apply_rect.0,
+            apply_rect.1,
+            apply_rect.2,
+            apply_rect.3,
+            if apply_ready {
+                [0.20, 0.42, 0.31]
+            } else {
+                [0.11, 0.14, 0.17]
+            },
+            screen,
+        );
+        ui.rect(
+            apply_rect.0,
+            apply_rect.1,
+            apply_rect.2,
+            1.5,
+            if apply_ready {
+                [0.48, 0.78, 0.58]
+            } else {
+                [0.24, 0.28, 0.32]
+            },
+            screen,
+        );
+        ui.text(
+            "APPLY",
+            apply_rect.0 + 12.0,
+            apply_rect.1 + 8.0,
+            0.95,
+            if apply_ready {
+                [0.86, 0.98, 0.88]
+            } else {
+                [0.45, 0.50, 0.54]
+            },
+            screen,
+        );
+    }
+
     fn refresh_mods(&mut self) {
         self.nexus_key_set = nexus::read_api_key().is_ok();
         self.nexus_usage = nexus::load_nexus_usage().or_else(nexus::cached_nexus_usage);
@@ -19109,8 +19749,8 @@ impl App {
             String::new()
         };
         self.prompt = Some(Prompt {
-            title: "Import profile (ModSmith / MO2 / Vortex)".to_owned(),
-            hint: "ModSmith archive .zip, or mo2:<instance>::<profile> or vortex:<state.json>::<profile>".to_owned(),
+            title: "Import profile (ModSmith / Wabbajack / MO2 / Vortex)".to_owned(),
+            hint: "ModSmith .zip, Wabbajack .wabbajack, mo2:<instance>::<profile> or vortex:<state.json>::<profile>".to_owned(),
             value: default,
             action: PromptAction::ImportProfile,
             secret: false,
@@ -19372,6 +20012,41 @@ impl App {
         }
     }
 
+    fn import_wabbajack_from(&mut self, path: &Path, overwrite: bool) {
+        let path = path.to_path_buf();
+        let label = format!(
+            "Importing Wabbajack {}",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("modlist")
+        );
+        self.start_mods_job_outcome(label, move |progress| {
+            progress("reading Wabbajack list", 0, 0);
+            let store = match Store::open_default() {
+                Ok(store) => store,
+                Err(error) => {
+                    return ModsJobOutcome::Failed(format!("Wabbajack import failed: {error}"));
+                }
+            };
+            let options = wabbajack::WabbajackImportOptions {
+                include_disabled: true,
+                overwrite,
+                progress: Some(progress),
+                ..Default::default()
+            };
+            match wabbajack::import_wabbajack_profile(&store, &path, &options) {
+                Ok(report) => ModsJobOutcome::Done {
+                    message: wabbajack_import_message(&report),
+                    profile: Some(report.target_profile),
+                },
+                Err(modsmith_core::error::Error::Conflict(message)) if !overwrite => {
+                    ModsJobOutcome::WabbajackConflict { path, message }
+                }
+                Err(error) => ModsJobOutcome::Failed(format!("Wabbajack import failed: {error}")),
+            }
+        });
+    }
+
     fn poll_mods_job(&mut self) {
         let result = self.mods_job.as_ref().and_then(|job| {
             job.result
@@ -19382,16 +20057,39 @@ impl App {
         if let Some(result) = result {
             self.mods_job = None;
             self.refresh_mods();
-            self.mods_status = match result {
-                Ok(message) => message,
-                Err(message) => message,
-            };
+            match result {
+                ModsJobOutcome::Done { message, profile } => {
+                    if let Some(profile) = profile {
+                        self.refresh_collections_data();
+                        self.select_profile_after_import(&profile);
+                    }
+                    self.mods_status = message;
+                }
+                ModsJobOutcome::Failed(message) => self.mods_status = message,
+                ModsJobOutcome::WabbajackConflict { path, message } => {
+                    self.mods_confirm = Some(ModsConfirm::ImportWabbajackOverwrite { path });
+                    self.mods_status = format!("{message}; press Y/Enter to overwrite");
+                }
+            }
         }
     }
 
     fn start_mods_job<F>(&mut self, label: String, work: F)
     where
         F: FnOnce(&dyn Fn(&'static str, usize, usize)) -> Result<String, String> + Send + 'static,
+    {
+        self.start_mods_job_outcome(label, move |progress| match work(progress) {
+            Ok(message) => ModsJobOutcome::Done {
+                message,
+                profile: None,
+            },
+            Err(message) => ModsJobOutcome::Failed(message),
+        });
+    }
+
+    fn start_mods_job_outcome<F>(&mut self, label: String, work: F)
+    where
+        F: FnOnce(&dyn Fn(&'static str, usize, usize)) -> ModsJobOutcome + Send + 'static,
     {
         if self.mods_job.is_some() {
             self.mods_status =
@@ -21313,7 +22011,9 @@ impl App {
             }
             PromptAction::SetWorkbenchArmor => self.set_workbench_armor_override(&value),
             PromptAction::ImportProfile => {
-                if let Some(rest) = value.strip_prefix("mo2:") {
+                if let Some(path) = wabbajack_import_path(&value) {
+                    self.import_wabbajack_from(&path, false);
+                } else if let Some(rest) = value.strip_prefix("mo2:") {
                     let (instance, profile) = match rest.split_once("::") {
                         Some((instance, profile)) => (
                             instance.trim(),
@@ -21810,6 +22510,14 @@ impl App {
         self.status.clear();
     }
 
+    fn mods_toolbar_button_count(&self) -> usize {
+        if self.mods_game().eq_ignore_ascii_case("fo4") {
+            13
+        } else {
+            12
+        }
+    }
+
     fn mods_button_rects(&self, state_width: f32) -> Vec<(usize, f32, f32, f32, f32)> {
         let main_x = self.mods_sidebar_width();
         let available = (state_width - main_x - 16.0).max(80.0);
@@ -21818,7 +22526,7 @@ impl App {
         let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 10);
         let button_width = ((available - gap * (cols - 1) as f32) / cols as f32).min(118.0);
         let mut rects = Vec::new();
-        for index in 0..12 {
+        for index in 0..self.mods_toolbar_button_count() {
             let row = index / cols;
             let col = index % cols;
             let x = main_x + 16.0 + col as f32 * (button_width + gap);
@@ -21834,7 +22542,7 @@ impl App {
         let gap = 6.0f32;
         let min_width = 86.0f32;
         let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 10);
-        12usize.div_ceil(cols)
+        self.mods_toolbar_button_count().div_ceil(cols)
     }
 
     fn mods_list_top(&self, state_width: f32) -> f32 {
@@ -22878,28 +23586,17 @@ impl App {
                     .play_in_progress
                     .as_deref()
                     .is_some_and(|active| active.eq_ignore_ascii_case(&profile.name));
-                ui.rect(
-                    bx,
-                    by,
-                    bw,
-                    bh,
-                    if busy {
-                        [0.26, 0.22, 0.13]
-                    } else {
-                        [0.14, 0.30, 0.22]
-                    },
-                    screen,
-                );
+                let blocked = self.mods_job.is_some()
+                    || self.collections_busy
+                    || (self.play_in_progress.is_some() && !busy);
+                let (label, fill, text_color) = play_button_visual(blocked, busy);
+                ui.rect(bx, by, bw, bh, fill, screen);
                 ui.text(
-                    if busy { "..." } else { "Play" },
+                    label,
                     bx + if busy { 18.0 } else { 12.0 },
                     by + 3.0,
                     0.95,
-                    if busy {
-                        [0.95, 0.85, 0.55]
-                    } else {
-                        [0.75, 0.95, 0.80]
-                    },
+                    text_color,
                     screen,
                 );
             }
@@ -23033,11 +23730,12 @@ impl App {
             "Materials...",
             "Export...",
             "Import...",
+            "MenuRepair...",
         ];
         let collection_warning_count = self.collection_warning_lines().len();
         let studio_available = self.studio_tools_available();
         for (index, x, y, width, height) in self.mods_button_rects(state.width) {
-            let warning_button = index == 9 && collection_warning_count > 0;
+            let warning_button = index == 7 && collection_warning_count > 0;
             let disabled_tool = index == 9 && !studio_available;
             ui.rect(
                 x,
@@ -23065,10 +23763,13 @@ impl App {
                         "Category"
                     }
                 }
-                9 if warning_button && width < 110.0 => "Coll [!]",
-                9 if width < 110.0 => "Collections",
-                10 if width < 100.0 => "Nexus",
-                11 if width < 110.0 => "Materials",
+                7 if warning_button && width < 110.0 => "Coll [!]",
+                7 if width < 110.0 => "Collections",
+                8 if width < 100.0 => "Nexus",
+                9 if width < 110.0 => "Materials",
+                10 if width < 100.0 => "Export",
+                11 if width < 100.0 => "Import",
+                12 if width < 112.0 => "Repair",
                 _ => raw,
             };
             let max_chars = (((width - 10.0) / 6.5).floor() as usize).max(3);
@@ -23083,6 +23784,8 @@ impl App {
                     [0.40, 0.44, 0.48]
                 } else if warning_button {
                     [1.0, 0.86, 0.55]
+                } else if index == 12 {
+                    [0.82, 0.95, 0.88]
                 } else {
                     [0.90, 0.94, 0.97]
                 },
@@ -23677,6 +24380,14 @@ impl App {
                     format!(
                         "Vortex import will overwrite conflicting items from: {}",
                         state.display()
+                    ),
+                    "ENTER / Y = IMPORT       ESC / N = CANCEL",
+                ),
+                ModsConfirm::ImportWabbajackOverwrite { path } => (
+                    "Replace existing profile/mods?".to_owned(),
+                    format!(
+                        "Wabbajack import will overwrite conflicting items from: {}",
+                        path.display()
                     ),
                     "ENTER / Y = IMPORT       ESC / N = CANCEL",
                 ),
@@ -26450,6 +27161,9 @@ impl App {
         if self.asset_merge_dialog.is_some() {
             self.draw_asset_merge_dialog(ui, state, screen);
         }
+        if self.menu_repair_dialog.is_some() {
+            self.draw_menu_repair_dialog(ui, state, screen);
+        }
         if self.ini_dialog.is_some() {
             self.draw_ini_editor_dialog(ui, state, screen);
         }
@@ -28465,6 +29179,9 @@ impl App {
             let l = archive_layout_dialog_layout(width, height);
             return Some((l.x, l.y, l.width, l.height));
         }
+        if self.menu_repair_dialog.is_some() {
+            return Some(menu_repair_dialog_layout(width, height));
+        }
         if self.mods_confirm.is_some() {
             let w = (width - 100.0)
                 .clamp(380.0, 560.0)
@@ -28660,6 +29377,11 @@ impl App {
         if self.layout_dialog.is_some() {
             self.layout_dialog = None;
             self.mods_status = "archive import cancelled".to_owned();
+            return;
+        }
+        if self.menu_repair_dialog.is_some() {
+            self.menu_repair_dialog = None;
+            self.mods_status = "MenuRepair cancelled".to_owned();
             return;
         }
         if self.mods_confirm.is_some() {
@@ -29129,14 +29851,16 @@ impl ApplicationHandler for App {
         }
         let mod_drag_autoscroll = self.update_mod_drag_autoscroll(now);
         let forced_frames = self.args.max_frames > 0;
-        // The window is only drawn when focused and not occluded. On X11 an
-        // inactive niri workspace (or another hidden window) keeps the X
-        // window mapped, so a continuous redraw loop blocks inside
-        // vkAcquireNextImageKHR until the workspace becomes visible again and
-        // the UI stops reacting. Polling workers while hidden stays cheap
-        // because redraws are skipped until the window is shown/focused.
-        let busy = was_busy || self.background_busy() || mod_drag_autoscroll || forced_frames;
-        let visible = self.focused && !self.occluded;
+        // Draw while focused, and also keep drawing an unfocused but on-screen
+        // window while a background worker or drag-autoscroll is active so
+        // deploy/collections/nexus/menu progress and the final "finished"
+        // status stay visible when the user clicks another window. Idle
+        // unfocused windows still wait for focus/events, and occluded windows
+        // never draw (avoiding vkAcquireNextImageKHR stalls on hidden X11
+        // windows in inactive compositor workspaces).
+        let live_work = was_busy || self.background_busy() || mod_drag_autoscroll;
+        let busy = live_work || forced_frames;
+        let visible = !self.occluded && (self.focused || live_work);
         // Always present a first frame: on XWayland the compositor only
         // maps/focuses the X11 window after the surface has a buffer.
         let first_frame = self
@@ -29329,6 +30053,12 @@ impl App {
                     if self.layout_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_layout_dialog_click(x, y, state.width, state.height);
+                        }
+                        return;
+                    }
+                    if self.menu_repair_dialog.is_some() {
+                        if button == MouseButton::Left {
+                            self.handle_menu_repair_click(x, y, state.width, state.height);
                         }
                         return;
                     }
@@ -29674,6 +30404,7 @@ impl App {
                                     }
                                     10 => self.open_export_profile_prompt(),
                                     11 => self.open_import_profile_prompt(),
+                                    12 => self.open_menu_repair_dialog(),
                                     _ => {}
                                 }
                             } else if y >= self.mods_list_top(state.width) {
@@ -29958,6 +30689,7 @@ impl App {
                 if self.prerequisites_open
                     || self.layout_dialog.is_some()
                     || self.games_dialog.is_some()
+                    || self.menu_repair_dialog.is_some()
                 {
                     return;
                 }
@@ -30239,6 +30971,10 @@ impl App {
                         Key::Named(NamedKey::ArrowDown) => self.move_layout_selection(true),
                         _ => {}
                     }
+                    return;
+                }
+                if self.menu_repair_dialog.is_some() {
+                    self.handle_menu_repair_key(&key);
                     return;
                 }
                 if self.asset_merge_dialog.is_some() {
@@ -31237,6 +31973,9 @@ impl App {
                                 }
                                 ModsConfirm::ImportVortexOverwrite { state, profile } => {
                                     self.import_vortex_from(&state, profile.as_deref(), true);
+                                }
+                                ModsConfirm::ImportWabbajackOverwrite { path } => {
+                                    self.import_wabbajack_from(&path, true);
                                 }
                             }
                         }
@@ -32265,6 +33004,7 @@ fn main() {
         mods_loaded: false,
         mod_order_edges: Vec::new(),
         mods_confirm: None,
+        menu_repair_dialog: None,
         mods_sidebar_pinned: true,
         mods_sidebar_peek: false,
         studio_sidebar_pinned: true,
@@ -32415,6 +33155,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn play_button_visual_greys_out_during_background_jobs() {
+        assert_eq!(play_button_visual(false, false).0, "Play");
+        let idle = play_button_visual(false, false);
+        let blocked = play_button_visual(true, false);
+        assert_eq!(blocked.0, "Play");
+        assert!(blocked.1[0] < idle.1[0] && blocked.2[0] < idle.2[0]);
+        let launching = play_button_visual(true, true);
+        assert_eq!(launching.0, "...");
+    }
+
+    #[test]
     fn redraw_gating_stops_hidden_windows_without_blocking_first_frame() {
         // Visible + changed (or busy) draws; visible + idle waits for input.
         assert!(should_request_redraw(true, false, false, false, true));
@@ -32427,6 +33178,53 @@ mod tests {
         assert!(!should_request_redraw(false, false, false, false, true));
         // Smoke tests with --max-frames keep rendering regardless of focus.
         assert!(should_request_redraw(false, false, true, true, false));
+    }
+
+    #[test]
+    fn wabbajack_import_path_accepts_extension_and_prefix() {
+        assert_eq!(
+            wabbajack_import_path("/tmp/List.wabbajack").unwrap(),
+            PathBuf::from("/tmp/List.wabbajack")
+        );
+        assert_eq!(
+            wabbajack_import_path("/tmp/List.WABBAJACK").unwrap(),
+            PathBuf::from("/tmp/List.WABBAJACK")
+        );
+        assert_eq!(
+            wabbajack_import_path("wabbajack:/tmp/list-file").unwrap(),
+            PathBuf::from("/tmp/list-file")
+        );
+        assert!(wabbajack_import_path("/tmp/profile.zip").is_none());
+        assert!(wabbajack_import_path("wabbajack:   ").is_none());
+    }
+
+    #[test]
+    fn wabbajack_import_message_reports_counts_and_warnings() {
+        let report = wabbajack::WabbajackImportReport {
+            name: "TestList".to_owned(),
+            version: "1.0".to_owned(),
+            target_profile: "TestList".to_owned(),
+            game: "cp2077".to_owned(),
+            imported_mods: 2,
+            created_mods: 2,
+            reused_mods: 0,
+            enabled_mods: 1,
+            archives_required: 1,
+            cached_archives: 0,
+            downloaded_archives: 1,
+            downloaded_bytes: 2_000_000_000,
+            profile_files: vec!["settings.ini".to_owned()],
+            warnings: vec!["example warning".to_owned()],
+            ..Default::default()
+        };
+        let message = wabbajack_import_message(&report);
+        assert!(message.contains("TestList"));
+        assert!(message.contains("2 mod(s) imported"));
+        assert!(message.contains("1 archive(s)"));
+        assert!(message.contains("2.00 GB"));
+        assert!(message.contains("profile settings: settings.ini"));
+        assert!(message.contains("example warning"));
+        assert!(message.contains("run Deploy"));
     }
 
     #[test]
@@ -32523,6 +33321,32 @@ mod tests {
             assert!(layout.selected_list.4 >= 1);
             assert!(layout.menu_list.4 >= 2);
         }
+    }
+
+    #[test]
+    fn menu_repair_dialog_layout_and_scope_selectors_are_safe() {
+        for (width, height) in [(640.0, 480.0), (1024.0, 600.0), (1920.0, 1080.0)] {
+            assert!(
+                menu_repair_option_fits(width, height),
+                "MenuRepair dialog does not fit at {width}x{height}"
+            );
+            let (main, full, apply, cancel) = menu_repair_dialog_rects(width, height);
+            for (rect, expected) in [
+                (main, MenuRepairHit::Main),
+                (full, MenuRepairHit::Full),
+                (apply, MenuRepairHit::Apply),
+                (cancel, MenuRepairHit::Cancel),
+            ] {
+                let cx = rect.0 + rect.2 * 0.5;
+                let cy = rect.1 + rect.3 * 0.5;
+                assert_eq!(menu_repair_dialog_hit(cx, cy, width, height), expected);
+            }
+        }
+        assert_eq!(
+            MenuRepairScope::Main.selectors(),
+            vec!["WorkshopMenuMain".to_owned()]
+        );
+        assert!(MenuRepairScope::Full.selectors().is_empty());
     }
 
     #[test]

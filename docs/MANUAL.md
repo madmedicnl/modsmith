@@ -631,7 +631,7 @@ modsmith --json profiles import ~/fallout4-modsmith.zip [--name steamdeck] [--dr
 
 **GUI**
 
-The Mods toolbar now has **Export...** and **Import...** (12 responsive buttons). **Export...** opens a path prompt defaulting to `~/<profile>-modsmith.zip`; if the file already exists, a confirmation dialog follows (`Y/Enter` = overwrite). **Import...** asks for an archive path (or `mo2:<MO2-instance>::<profile>` / `vortex:<state.json>::<profile>` for the MO2/Vortex import below); on conflicts with existing profiles/mods, a confirmation dialog follows (`Y/Enter` = import). After import, profiles/mods/collection status are refreshed and the imported profile is selected; the status line shows counts, restored collection, applied INI tweaks, and warnings. For agents/screenshots: `--open-profile-export` and `--open-profile-import` open the respective prompt directly.
+The Mods toolbar has **Export...** and **Import...** (13 responsive buttons for Fallout 4, 12 for other games). **Export...** opens a path prompt defaulting to `~/<profile>-modsmith.zip`; if the file already exists, a confirmation dialog follows (`Y/Enter` = overwrite). **Import...** asks for an archive path, a Wabbajack file (`/path/list.wabbajack` or `wabbajack:/path/list.wabbajack`), or `mo2:<MO2-instance>::<profile>` / `vortex:<state.json>::<profile>` for the MO2/Vortex import below; on conflicts with existing profiles/mods, a confirmation dialog follows (`Y/Enter` = import). Wabbajack and other long imports run in a background job with progress in the status line while the window stays responsive. After import, profiles/mods/collection status are refreshed and the imported profile is selected; the status line shows counts, restored collection, applied INI tweaks, and warnings. For agents/screenshots: `--open-profile-export` and `--open-profile-import` open the respective prompt directly.
 
 **Steam Deck workflow**
 
@@ -645,9 +645,9 @@ The Mods toolbar now has **Export...** and **Import...** (12 responsive buttons)
 - Game paths, Proton prefix paths, downloads, and FOMOD `raw/` directories are not in the archive. Later FOMOD reconfiguration on the Deck requires the source archive again; the chosen/installed content and FOMOD metadata are in the archive.
 - Animations/scripts have not been run on a physical Deck; export/import was tested locally with isolated stores, including mixed-layout mods, collection state, INI tweaks, dry-run, conflicts, and rename.
 
-## 7r. Importing complete MO2 and Vortex profiles
+## 7r. Importing complete MO2, Vortex and Wabbajack profiles
 
-Besides ModSmith's own profile archive, complete profiles from **Mod Organizer 2** and **Vortex** can be imported. Both imports are available headless via CLI (`--json`, `--dry-run`, `--yes`) and via the GUI (**Import...** with a `mo2:` or `vortex:` specification).
+Besides ModSmith's own profile archive, complete profiles from **Mod Organizer 2** and **Vortex** can be imported, and **Wabbajack `.wabbajack` modlists** can be converted into ModSmith profiles. All are available headless via CLI (`--json`, `--dry-run`, `--yes`) and via the GUI **Import...**.
 
 ### Mod Organizer 2
 
@@ -697,18 +697,42 @@ modsmith --json profiles import-vortex /path/state.json --staging /path/Vortex/f
 
 **GUI**
 
-The **Import...** button in the Mods toolbar opens a single prompt that accepts three forms:
+The **Import...** button in the Mods toolbar opens a single prompt that accepts four forms:
 
 - a path to a ModSmith profile archive (`.zip`, see 7q);
+- a path to a Wabbajack modlist (`.wabbajack`, or `wabbajack:<path>`);
 - `mo2:<MO2-instance-dir>::<MO2-profile>` (the `::<profile>` part may be omitted if `Default` or the only profile is used);
 - `vortex:<state.json-or-dir>::<Vortex-profile>` (profile part may be omitted if there is one/Default profile).
 
-On conflicts, the same confirmation dialog appears (`Y/Enter` = overwrite); afterward, mods/profiles/collection state are refreshed and the imported profile is selected. The status line shows counts, plugins/file load orders, and warnings.
+On conflicts, the same confirmation dialog appears (`Y/Enter` = overwrite); afterward, mods/profiles/collection state are refreshed and the imported profile is selected. The status line shows counts, plugins/file load orders, warnings and, for Wabbajack, archive download/extract progress.
 
 **Limitations (honest)**
 - MO2 FOMOD choices have already been applied by MO2; the original MO2 archives/`raw/` directory are not included. MO2 categories are not mapped (all `UNCATEGORIZED`) to preserve the exact MO2 priority.
 - Vortex live `state.v2` is read directly via the underlying LevelDB files (DuckDB's `level_pivot` extension); a JSON export remains usable as an alternative. Vortex dependency/conflict `rules` and collection installer entries are not imported (warnings). Vortex profile-specific saves/INI backups outside the state are not included.
-- No deploy or `plugins sync` during import; afterward, run **Deploy** and, for Fallout 4, **Sync Plugins**. Both imports were tested locally with synthetic fixtures and dry-runs on real MO2 instances; a full large-scale MO2/Vortex import on a clean Steam Deck has not yet been performed in practice.
+- No deploy or `plugins sync` during import; afterward, run **Deploy** and, for Fallout 4, **Sync Plugins**. Both MO2/Vortex imports were tested locally with synthetic fixtures and dry-runs on real MO2 instances; a full large-scale MO2/Vortex import on a clean Steam Deck has not yet been performed in practice.
+
+### Wabbajack modlists
+
+ModSmith imports a `.wabbajack` modlist (Wabbajack's zip container with a `modlist` JSON) for **Cyberpunk 2077**, **Fallout 4** or **Starfield**. The list's `GameType` chooses the game. The GUI **Import...** accepts `/path/to/list.wabbajack` or `wabbajack:/path/to/list.wabbajack` and runs the import as a background job.
+
+```sh
+# Show the import plan without downloading or writing
+modsmith --json profiles import-wabbajack /path/to/list.wabbajack --dry-run
+
+# Import the default/selected Wabbajack profile as a ModSmith profile
+modsmith --json profiles import-wabbajack /path/to/list.wabbajack --name cybervision --yes
+
+# Pick another profile inside the list, or only enabled mods
+modsmith --json profiles import-wabbajack /path/to/list.wabbajack --source-profile "Test" --enabled-only
+
+# Re-apply profile settings and mod order to an existing imported profile
+modsmith --json profiles import-wabbajack /path/to/list.wabbajack --settings-only --yes
+```
+
+- **What is imported:** the selected Wabbajack/MO2 profile (`ModOrganizer.ini` selection, or `--source-profile` / `--wabbajack-profile`), its enabled/disabled mod list and priority order (converted to ModSmith's low-to-high deploy order), `settings.ini` / `UserSettings.json`, all importable mods (disabled mods too by default; `--enabled-only` skips them), inline files, and octodiff patches (`PatchedFrom` / binary patches) applied to archive files.
+- **Archives:** only Nexus archives are downloaded. ModSmith resolves each archive's Nexus `modID`/`fileID` metadata and uses already-downloaded archives in the download cache when present. Missing Nexus archives are fetched with the configured Nexus API key (`~/.config/modsmith/nexus_api_key` or `MODSMITH_NEXUS_KEY`). **A Nexus Premium API key is required for automatic archive downloads**; a free member account cannot supply the direct download links here. Any required archive that is not a Nexus archive makes a full import fail (it aborts before changing the profile) and is listed in the report. `--dry-run` reports archive counts, total size, cached count and unsupported archives without downloading.
+- **GUI behaviour:** the profile is created and selected after the background job finishes; if the target profile already exists, the confirmation dialog asks before overwriting (`Y/Enter` = overwrite). The status line shows the current phase and archive/extract counts. After import, run **Deploy** and (for Fallout 4) **Sync Plugins**.
+- **Limitations (honest):** only Nexus archives are supported; non-Nexus downloaders/archives, Wabbajack-specific installers and game-specific post-install steps are not emulated. Only the default/selected Wabbajack profile is imported (use `--source-profile` in the CLI for another profile); profile naming/game overrides are not exposed in the GUI prompt. The inline fixture and settings-only update are unit-tested; a complete large real-world Wabbajack list has not yet been verified end-to-end in practice.
 
 ## 7s. LOOT masterlist plugin sorting (Fallout 4)
 
@@ -871,7 +895,31 @@ modsmith --json menumaker preview --profile fallout4 --item "fallout4.esm:23843b
 - The generated plugin overwrites `WorkshopMenuMain`, preserving entries from the current winning record and appending custom menus at the end; other mods loading later may override the root menu list.
 - 3D previews require a model path on the created object and a readable NIF (loose files or game Data/store BA2 archives); diffuse textures come from the shape material's diffuse map (`BGSM`/`BGEM`, binary or Material Editor JSON) or embedded NIF texture paths, and missing/unsupported textures fall back to the solid preview color. Previews use a straight-on front view (fallback when the model has no UVs is untextured). MenuMaker has been validated with catalog, plugin-structure, CLI, GUI, textured front-view rendering and orphan-cleanup tests, but **not yet launched inside Fallout 4** on this machine.
 
-## 7v. Bethesda INI Editor (Fallout, Skyrim, Starfield, ...)
+## 7v. MenuRepair: Fallout 4 workshop menu list repair
+
+MenuRepair inspects the vanilla Fallout 4 workshop build menu FormID lists (`FULL`/`FLST` records whose editor ID starts with `WorkshopMenu`) and detects load-order breakage such as an old plugin overriding `WorkshopMenuMain` without later DLC/Creation Club entries. It is headless/CLI-only and never modifies source mods.
+
+**GUI (Mods toolbar, Fallout 4 profiles only)**
+- A **MenuRepair...** button appears on the Mods toolbar when the selected profile is Fallout 4 (`fo4`). It is intentionally multi-step: clicking the button opens a modal dialog, scans the active profile, and shows what is broken. There is **no default scope**: click **MAIN** (`WorkshopMenuMain` only — restores missing Raider/Creation Club entries) or **FULL** (all `WorkshopMenu*` lists needing repair, including dropped additions), then click **APPLY**. APPLY is disabled/dim until a scope is selected and a scan succeeded. Click **CANCEL**, **Esc**, or the window **X** to close without changing anything.
+- **APPLY** creates/updates the `MenuRepair` store mod and enables it last in the profile, refreshes the Mods list, and selects the generated mod; it does **not** deploy or launch. The status bar shows the result and tells you to click **Deploy**, then **Sync Plugins** (or click **Play**), afterwards. Errors (for example a scan failure) stay in the dialog so nothing is partially written. Keyboard shortcuts in the popup: `M`/`1` = Main, `F`/`2` = Full, `Enter` = Apply (only after a scope is chosen), `Esc` = cancel.
+- **Background jobs:** while Deploy, Sync Plugins, Purge, Play or another mods operation is running, the profile **Play** buttons are greyed out (the active Play button shows `...` only while Play itself is launching) so clicking Play cannot race the job. The busy/progress status line and the final "deploy finished" message keep drawing while an unfocused but visible window is open, so you still see progress after clicking another window; a fully occluded/minimized window redraws when it becomes visible again.
+
+**Check**
+- `modsmith menurepair check --profile <profile>` scans the base game/DLC/CC plugins plus every active store plugin for that profile (including generated `ModSmith_MenuMaker.esp`). For every vanilla `WorkshopMenu*` list it reports the winning provider, every provider's entry count, missing vanilla entries, added entries and duplicates.
+- The summary lists menus needing repair and `--all` also prints healthy vanilla menus in human output. JSON always contains every checked menu with `providers`, `missing_vanilla`, `dropped_additions`, `duplicates`, `merged_entries` and `needs_repair`.
+- A **full replacement** is a winning list that contains none of the vanilla entries (for example USO replacing `WorkshopMenu01Raider` with its own `USO Integrated` menu). These are reported as `full_replacement` and are not auto-repaired by `apply`; only partial/missing vanilla entries, duplicates and additions dropped by a later override are repaired. This keeps deliberate overhauls intact while restoring broken parent lists such as `WorkshopMenuMain`.
+
+**Apply / generated patch**
+- `modsmith menurepair apply --profile <profile>` builds a generated store mod named **MenuRepair** (category `OVERWRITE`) containing `ModSmith_MenuRepair.esp`, writes/updates it, and enables it last in the profile (use `--no-enable` to skip enabling, or `--dry-run` to preview without writing anything).
+- For each selected menu needing repair, the generated `FLST` override contains the vanilla base entries in their original order followed by every provider's additions in load order, de-duplicated. All referenced entry plugins are added as masters with remapped FormIDs; the generated plugin is limited by Fallout 4's 254-master limit.
+- State is stored in `<store>/state/menu_repair.json`. Re-running `apply` updates the same generated mod instead of creating a duplicate; if no menus need repair it writes nothing. Use `--menu <key|editor id|name>` (repeatable) to target a subset.
+- After `apply`, run `modsmith deploy --profile <profile>` and `modsmith plugins sync --profile <profile>` (or `modsmith play`, which does both) to deploy the generated plugin into the game's `Data` folder and sync `Plugins.txt`. Re-run `menurepair check` after deploying to verify; because the patch mod is category `OVERWRITE` and enabled last, it wins over earlier `WorkshopMenuMain` overrides.
+
+**Limits**
+- MenuRepair checks plugin records only (`FLST` lists); runtime menu injection/repair from script frameworks such as Settlement Menu Manager or Workshop Framework cannot be seen in plugin files. Duplicate detection is per winner list; runtime duplicates need Workshop Menu Fixer or SMM.
+- The generated patch restores/merges list entries; it does not fix disabled/missing COBJ recipes or script-launched menu behavior. Run `menurepair check` after enabling/disabling mods because winners and additions change with load order.
+
+## 7w. Bethesda INI Editor (Fallout, Skyrim, Starfield, ...)
 
 **File → Game INI Editor... (Bethesda)** opens a safe INI browser/editor for Bethesda games, independent of the selected FO4/CP2077 profile (it also works for games that ModSmith does not manage as mod profiles). Starfield profiles are limited to mod management and collections in the GUI, so Starfield is not listed in this editor; Starfield collection INI tweaks are still applied automatically on collection install/import, and the generic CLI `ini` commands remain available. Supported game ids and default `Documents/My Games/<folder>` names:
 - `fo4` — Fallout 4 (`Fallout4.ini`, `Fallout4Prefs.ini`, `Fallout4Custom.ini`)
@@ -969,6 +1017,8 @@ modsmith --json profiles import-mo2 <MO2-instance|profile-dir> [--mo2-profile <n
     [--enabled-only] [--dry-run] [--yes] [--prefix-path <prefix>] [--skip-ini-tweaks]
 modsmith --json profiles import-vortex <state.v2|Vortex-path|state.json> [--vortex-profile <name|id>] [--staging <path>] [--name <new>] \
     [--game <game>] [--enabled-only] [--dry-run] [--yes] [--prefix-path <prefix>] [--skip-ini-tweaks]
+modsmith --json profiles import-wabbajack <file.wabbajack> [--source-profile <name>] [--name <new>] [--game <game>] \
+    [--enabled-only] [--dry-run] [--yes] [--settings-only]
 modsmith --json deploy --profile <profile> [--dry-run] [--force --yes]
 modsmith --json play --profile <profile> [--game-path <path>] [--prefix-path <prefix>] [--dry-run]
 modsmith --json purge --profile <profile> [--dry-run] [--yes]
