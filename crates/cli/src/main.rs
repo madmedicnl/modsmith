@@ -1328,6 +1328,9 @@ enum ProfilesCommand {
         /// Replace an existing target profile and rebuild existing imported mods
         #[arg(long)]
         yes: bool,
+        /// Only update an existing profile's stored MOD settings and mod order
+        #[arg(long)]
+        settings_only: bool,
     },
     /// Import a Vortex profile from live state.v2 (DuckDB/level_pivot LevelDB) or a JSON state export
     #[command(name = "import-vortex")]
@@ -1508,6 +1511,12 @@ fn wabbajack_import_human(report: &modsmith_core::wabbajack::WabbajackImportRepo
             })
             .collect();
         human.push_str(&format!("\nprofiles: {}", names.join(" | ")));
+    }
+    if !report.profile_files.is_empty() {
+        human.push_str(&format!(
+            "\nprofile settings: {}",
+            report.profile_files.join(", ")
+        ));
     }
     for warning in &report.warnings {
         human.push_str(&format!("\n  warning: {warning}"));
@@ -3912,6 +3921,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     enabled_only,
                     dry_run,
                     yes,
+                    settings_only,
                 } => {
                     let report = modsmith_core::wabbajack::import_wabbajack_profile(
                         &store,
@@ -3923,6 +3933,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             include_disabled: !*enabled_only,
                             dry_run: *dry_run,
                             overwrite: *yes,
+                            settings_only: *settings_only,
                         },
                     )?;
                     let mut human = wabbajack_import_human(&report);

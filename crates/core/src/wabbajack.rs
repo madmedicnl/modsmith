@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::games;
 use crate::hash::sha256_bytes;
 use crate::nexus::NexusClient;
-use crate::store::{NexusRef, Store, validate_profile_name, validate_mod_id};
+use crate::store::{NexusRef, ProfileSettings, Store, validate_profile_name, validate_mod_id};
 
 #[derive(Debug, Clone, Default)]
 pub struct WabbajackImportOptions<'a> {
@@ -25,6 +25,9 @@ pub struct WabbajackImportOptions<'a> {
     pub include_disabled: bool,
     pub dry_run: bool,
     pub overwrite: bool,
+    /// Only update the existing target profile's stored settings/mod order;
+    /// do not download or extract mods.
+    pub settings_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,6 +51,7 @@ pub struct WabbajackImportReport {
     pub selected_profile: Option<String>,
     pub source_profile: Option<String>,
     pub profiles: Vec<WabbajackProfileSummary>,
+    pub profile_files: Vec<String>,
     pub mod_folders: usize,
     pub importable_mods: usize,
     pub skipped_empty_mods: usize,
@@ -158,6 +162,7 @@ struct PlannedMod {
 struct ParsedProfile {
     enabled: Vec<String>,
     disabled: Vec<String>,
+    files: BTreeMap<String, String>,
 }
 
 struct ParsedWabbajack {
@@ -275,7 +280,11 @@ fn parse_modlist_text(text: &str) -> ParsedProfile {
             disabled.push(name.to_owned());
         }
     }
-    ParsedProfile { enabled, disabled }
+    ParsedProfile {
+        enabled,
+        disabled,
+        files: BTreeMap::new(),
+    }
 }
 
 fn parse_selected_profile(ini: &str) -> Option<String> {
@@ -332,7 +341,9 @@ fn parse_wabbajack(path: &Path) -> Result<ParsedWabbajack> {
     }
 
     let mut selected_profile = None;
-    let mut profiles = BTreeMap::new();
+    let mut profiles: BTreeMap<String, ParsedProfile> = BTreeMap::new();
+    let mut profile_local_files: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut profile_warnings: Vec<String> = Vec::new();
     for directive in &raw.directives {
         let to = normalize_to(&directive.to);
         if to.eq_ignore_ascii_case("ModOrganizer.ini")
@@ -344,18 +355,51 @@ fn parse_wabbajack(path: &Path) -> Result<ParsedWabbajack> {
             continue;
         }
         let lower = to.to_ascii_lowercase();
-        if lower.starts_with("profiles/") && lower.ends_with("/modlist.txt") {
-            let Some(name) = to.split('/').nth(1) else {
+        if lower.starts_with("profiles/") {
+            let parts: Vec<&str> = to.split('/').collect();
+            if parts.len() != 3 {
                 continue;
-            };
-            let Some(source_id) = directive.source_data_id.as_deref() else {
-                continue;
-            };
-            let bytes = read_zip_entry(&mut zip, source_id)?;
-            profiles.insert(
-                name.to_owned(),
-                parse_modlist_text(&String::from_utf8_lossy(&bytes)),
-            );
+            }
+            let profile_name = parts[1];
+            let file_name = parts[2];
+            if file_name.eq_ignore_ascii_case("modlist.txt") {
+                let Some(source_id) = directive.source_data_id.as_deref() else {
+                    continue;
+                };
+                let bytes = read_zip_entry(&mut zip, source_id)?;
+                profiles.insert(
+                    profile_name.to_owned(),
+                    parse_modlist_text(&String::from_utf8_lossy(&bytes)),
+                );
+            } else if !file_name.to_ascii_lowercase().starts_with("modlist.txt.") {
+                let Some(source_id) = directive.source_data_id.as_deref() else {
+                    continue;
+                };
+                match directive.kind.as_str() {
+                    "InlineFile" | "RemappedInlineFile" => {
+                        let bytes = read_zip_entry(&mut zip, source_id)?;
+                        match String::from_utf8(bytes) {
+                            Ok(text) => {
+                                profile_local_files
+                                    .entry(profile_name.to_owned())
+                                    .or_default()
+                                    .insert(file_name.to_owned(), text);
+                            }
+                            Err(error) => profile_warnings.push(format!(
+                                "profile file '{to}' is not UTF-8 text and was skipped: {error}"
+                            )),
+                        }
+                    }
+                    other => profile_warnings.push(format!(
+                        "profile file '{to}' uses unsupported directive '{other}' and was skipped"
+                    )),
+                }
+            }
+        }
+    }
+    for (profile_name, files) in profile_local_files {
+        if let Some(profile) = profiles.get_mut(&profile_name) {
+            profile.files = files;
         }
     }
 
@@ -364,7 +408,7 @@ fn parse_wabbajack(path: &Path) -> Result<ParsedWabbajack> {
     let mut skipped_empty_mods = 0usize;
     let mut directives_in_mods = 0usize;
     let mut ignored_non_mod_directives = 0usize;
-    let mut warnings = Vec::new();
+    let mut warnings = profile_warnings;
     let mut remapped_inline_non_meta = Vec::new();
     let mut meta_only_mods: BTreeSet<String> = BTreeSet::new();
 
@@ -834,6 +878,15 @@ pub fn import_wabbajack_profile(
         }
     }
 
+    let profile_settings = if source_profile.files.is_empty() {
+        None
+    } else {
+        Some(ProfileSettings {
+            source_profile: Some(source_profile_name.to_owned()),
+            source: Some(format!("{} ({})", path.display(), parsed.name)),
+            files: source_profile.files.clone(),
+        })
+    };
     let enabled_importable: Vec<&PlannedMod> = source_profile
         .enabled
         .iter()
@@ -927,6 +980,10 @@ pub fn import_wabbajack_profile(
                 disabled_mods: profile.disabled.len(),
             })
             .collect(),
+        profile_files: profile_settings
+            .as_ref()
+            .map(|settings| settings.files.keys().cloned().collect())
+            .unwrap_or_default(),
         mod_folders: parsed.mod_folders,
         importable_mods: parsed.mods.len(),
         skipped_empty_mods: parsed.skipped_empty_mods,
@@ -949,6 +1006,26 @@ pub fn import_wabbajack_profile(
     };
 
     if options.dry_run {
+        return Ok(report);
+    }
+
+    if options.settings_only {
+        if !profile_exists {
+            return Err(Error::NotFound(format!(
+                "profile '{target_profile}' does not exist; run a full import first"
+            )));
+        }
+        let mut profile = store.load_profile(&target_profile)?;
+        let mut enabled_ids: Vec<String> = enabled_importable
+            .iter()
+            .map(|plan| mod_id_for(&parsed.name, &plan.name))
+            .collect();
+        enabled_ids.reverse();
+        profile.mods = enabled_ids;
+        profile.settings = profile_settings.clone();
+        store.save_profile(&profile)?;
+        report.reused_mods = selected.len();
+        report.imported_mods = selected.len();
         return Ok(report);
     }
 
@@ -1207,10 +1284,12 @@ pub fn import_wabbajack_profile(
     if profile_exists {
         let mut profile = store.load_profile(&target_profile)?;
         profile.mods = enabled_ids;
+        profile.settings = profile_settings;
         store.save_profile(&profile)?;
     } else {
         let mut profile = store.create_profile(&target_profile, &parsed.game)?;
         profile.mods = enabled_ids;
+        profile.settings = profile_settings;
         store.save_profile(&profile)?;
     }
 
@@ -1349,6 +1428,27 @@ mod tests {
                 },
                 {
                     "$type": "InlineFile",
+                    "To": "profiles\\Test\\settings.ini",
+                    "SourceDataID": "settings-test",
+                    "Hash": "",
+                    "Size": 0
+                },
+                {
+                    "$type": "InlineFile",
+                    "To": "profiles\\Test\\UserSettings.json",
+                    "SourceDataID": "user-settings-test",
+                    "Hash": "",
+                    "Size": 0
+                },
+                {
+                    "$type": "InlineFile",
+                    "To": "profiles\\Test\\modlist.txt.2026_01_01_00_00_00",
+                    "SourceDataID": "old-modlist",
+                    "Hash": "",
+                    "Size": 0
+                },
+                {
+                    "$type": "InlineFile",
                     "To": "mods\\Mod A\\meta.ini",
                     "SourceDataID": "meta-a",
                     "Hash": "",
@@ -1390,6 +1490,9 @@ mod tests {
             std::io::Write::write_all(&mut zip, modlist.to_string().as_bytes()).unwrap();
             for (name, bytes) in [
                 ("profile-test", b"+Mod A\n+Mod B\n-Separator_separator\n".as_slice()),
+                ("settings-test", b"[General]\nLocalSettings=true\n".as_slice()),
+                ("user-settings-test", b"{\"version\":140}\n".as_slice()),
+                ("old-modlist", b"+Old\n".as_slice()),
                 ("meta-a", b"[General]\nmodID=1\n".as_slice()),
                 ("file-a", b"archive-bytes".as_slice()),
                 ("file-b", b"reds-bytes".as_slice()),
@@ -1418,6 +1521,7 @@ mod tests {
         assert_eq!(dry.enabled_mods, 2);
         assert_eq!(dry.enabled_empty_mods, 0);
         assert_eq!(dry.source_profile.as_deref(), Some("Test"));
+        assert_eq!(dry.profile_files, vec!["UserSettings.json".to_owned(), "settings.ini".to_owned()]);
         assert_eq!(dry.inline_files, 2);
         assert_eq!(store.list_mods().unwrap().len(), 0);
 
@@ -1435,7 +1539,20 @@ mod tests {
         assert_eq!(std::fs::read(store.mod_content_path(&mod_b.id, "r6/scripts/b.reds")).unwrap(), b"reds-bytes");
         let profile = store.load_profile("TestList").unwrap();
         assert_eq!(profile.mods, vec![mod_b.id.clone(), mod_a.id.clone()]);
+        let settings = profile.settings.as_ref().expect("profile settings imported");
+        assert_eq!(settings.files["settings.ini"], "[General]\nLocalSettings=true\n");
+        assert_eq!(settings.files["UserSettings.json"], "{\"version\":140}\n");
+        assert!(!settings.files.contains_key("modlist.txt"));
         // A second import without --yes must refuse to overwrite the profile.
         assert!(import_wabbajack_profile(&store, &wabbajack_path, &options).is_err());
+        // --settings-only updates the profile without rebuilding mods.
+        let settings_only = WabbajackImportOptions {
+            overwrite: true,
+            settings_only: true,
+            ..options.clone()
+        };
+        let update = import_wabbajack_profile(&store, &wabbajack_path, &settings_only).unwrap();
+        assert_eq!(update.created_mods, 0);
+        assert_eq!(store.load_profile("TestList").unwrap().settings.unwrap().files.len(), 2);
     }
 }

@@ -19,6 +19,7 @@ pub mod nxm;
 pub mod plugins;
 pub mod steam_launch;
 pub mod portability;
+pub mod profile_settings;
 pub mod prerequisites;
 pub mod records;
 pub mod store;

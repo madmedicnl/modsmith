@@ -154,12 +154,27 @@ pub struct AddOutcome {
     pub record: ModRecord,
 }
 
+/// Profile-local files captured from a Wabbajack/MO2 profile (for example
+/// `UserSettings.json`, `initweaks.ini` and `settings.ini`). Preserved verbatim
+/// so collection settings can be applied when the profile is deployed/played.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProfileSettings {
+    #[serde(default)]
+    pub source_profile: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
     pub game: String,
     pub mods: Vec<String>,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<ProfileSettings>,
 }
 
 pub struct Store {
@@ -1127,6 +1142,7 @@ impl Store {
             game: game.to_owned(),
             mods: Vec::new(),
             created_at: config::now_unix(),
+            settings: None,
         };
         write_json_atomic(&path, &profile)?;
         Ok(profile)

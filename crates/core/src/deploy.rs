@@ -8,6 +8,7 @@ use crate::collections;
 use crate::config;
 use crate::error::{Error, Result};
 use crate::games;
+use crate::profile_settings;
 use crate::hash::sha256_file;
 use crate::loadorder::{self, LoadOrderEntry};
 use crate::store::{Store, read_json, safe_target_path, write_json_atomic};
@@ -233,6 +234,9 @@ pub struct OperationReport {
     /// with deployed `mods/<folder>` REDmods (Proton/Wine).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redmod_deploy: Option<RedmodDeployReport>,
+    /// Profile-local game settings applied during deploy (e.g. CP2077 UserSettings.json).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_settings: Option<profile_settings::ProfileSettingsReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -1378,6 +1382,14 @@ fn deploy_impl(
             }
         }
         report.removed = stale_remove.len();
+        if profile.settings.is_some() {
+            report.profile_settings = Some(profile_settings::apply_profile_settings(
+                store,
+                &profile,
+                install_prefix_dir.as_deref().map(Path::new),
+                true,
+            )?);
+        }
         return Ok(report);
     }
 
@@ -1550,6 +1562,14 @@ fn deploy_impl(
     };
     report_progress(&mut progress, "writing deploy manifest", 0, 1);
     write_json_atomic(&manifest_path(store, profile_name), &manifest)?;
+    if profile.settings.is_some() {
+        report.profile_settings = Some(profile_settings::apply_profile_settings(
+            store,
+            &profile,
+            install_prefix_dir.as_deref().map(Path::new),
+            false,
+        )?);
+    }
     if profile.game.eq_ignore_ascii_case("cp2077")
         && !cp2077_redmod_folders(&desired).is_empty()
     {
@@ -1800,6 +1820,17 @@ fn purge_impl(
             };
             write_json_atomic(&path, &updated)?;
         }
+    }
+    if profile.settings.is_some() && profile.game.eq_ignore_ascii_case("cp2077") {
+        let prefix_dir = games::detect_game(&profile.game, Some(&data_dir))
+            .ok()
+            .flatten()
+            .and_then(|install| install.prefix_dir);
+        report.profile_settings = Some(profile_settings::restore_profile_settings(
+            &profile,
+            prefix_dir.as_deref().map(Path::new),
+            dry_run,
+        )?);
     }
     Ok(report)
 }

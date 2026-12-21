@@ -692,6 +692,7 @@ pub fn import_profile(
             game: game.to_owned(),
             mods: manifest.profile.mods.clone(),
             created_at: manifest.profile.created_at,
+            settings: manifest.profile.settings.clone(),
         };
         store.save_profile(&profile)?;
         let collection_path = state_path(store, &target_name);

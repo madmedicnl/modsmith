@@ -282,6 +282,25 @@ pub fn starfield_local_appdata_dir(prefix: &Path) -> PathBuf {
     local_appdata_dir(prefix, "Starfield")
 }
 
+/// Resolve the Cyberpunk 2077 `UserSettings.json` path inside a Wine/Proton
+/// prefix (`AppData/Local/CD Projekt Red/Cyberpunk 2077/UserSettings.json`).
+pub fn cp2077_user_settings_path(prefix: &Path) -> PathBuf {
+    for user in prefix_users(prefix) {
+        if let Some(found) = resolve_existing_ci(
+            &user,
+            &["AppData", "Local", "CD Projekt Red", "Cyberpunk 2077"],
+        ) {
+            return found.join("UserSettings.json");
+        }
+    }
+    prefix_fallback_user(prefix)
+        .join("AppData")
+        .join("Local")
+        .join("CD Projekt Red")
+        .join("Cyberpunk 2077")
+        .join("UserSettings.json")
+}
+
 /// Resolve `Documents/My Games/Fallout4` inside a Wine/Proton prefix.
 pub fn fo4_documents_dir(prefix: &Path) -> PathBuf {
     documents_my_games_dir(prefix, "Fallout4")

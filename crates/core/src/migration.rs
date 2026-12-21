@@ -633,6 +633,7 @@ fn finalize_import(
             game: data.game.to_owned(),
             mods: profile_mods,
             created_at: config::now_unix(),
+            settings: None,
         };
         store.save_profile(&profile)?;
 
