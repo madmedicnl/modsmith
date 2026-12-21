@@ -18339,8 +18339,9 @@ impl App {
         }
         let name = profile_name.to_owned();
         self.play_in_progress = Some(name.clone());
-        self.mods_status =
-            format!("deploying + syncing + launching profile '{name}'... (this can take a while)");
+        self.mods_status = format!(
+            "preparing launch for profile '{name}' (checking deployment, syncing plugins and starting the game)..."
+        );
         let slot = self.play_result.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<String, String> {
