@@ -22,3 +22,4 @@ pub mod portability;
 pub mod prerequisites;
 pub mod records;
 pub mod store;
+pub mod wabbajack;

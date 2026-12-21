@@ -815,6 +815,58 @@ impl Store {
         })
     }
 
+    /// Finalize a mod whose files were written directly into its store root
+    /// (for importers that assemble a mod from several sources, such as
+    /// Wabbajack directives). Metadata is written last so a partial import
+    /// never appears in the mod list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_prepared_mod(
+        &self,
+        id: &str,
+        name: &str,
+        game: &str,
+        source: String,
+        archive_sha256: String,
+        archive_size: u64,
+        nexus: Option<NexusRef>,
+        data_root: Option<String>,
+        category: Option<String>,
+        nexus_category: Option<String>,
+    ) -> Result<ModRecord> {
+        validate_mod_id(id)?;
+        let root = self.mod_root(id);
+        if !root.is_dir() {
+            return Err(Error::NotFound(format!(
+                "prepared mod root not found: {}",
+                root.display()
+            )));
+        }
+        let files = collect_files(&root)?;
+        if files.is_empty() {
+            return Err(Error::Invalid(format!(
+                "prepared mod '{name}' has no files"
+            )));
+        }
+        let record = ModRecord {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            source,
+            archive_sha256,
+            archive_size,
+            added_at: config::now_unix(),
+            files,
+            nexus,
+            fomod: None,
+            category,
+            deploy_root: None,
+            game: Some(game.to_owned()),
+            nexus_category,
+            data_root,
+        };
+        write_json_atomic(&self.mod_meta_path(id), &record)?;
+        Ok(record)
+    }
+
     /// Assign a load-order category to a mod. Built-in categories are
     /// canonicalized; custom categories must have been added with
     /// [`Store::add_custom_category`] first.

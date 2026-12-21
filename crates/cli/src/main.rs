@@ -1305,6 +1305,30 @@ enum ProfilesCommand {
         #[arg(long)]
         prefix_path: Option<PathBuf>,
     },
+    /// Import a Wabbajack (.wabbajack) modlist profile into ModSmith (Nexus archives)
+    #[command(name = "import-wabbajack")]
+    ImportWabbajack {
+        /// Wabbajack modlist file (.wabbajack)
+        wabbajack: PathBuf,
+        /// Wabbajack/MO2 profile folder inside the list (default: selected profile in ModOrganizer.ini)
+        #[arg(long, alias = "wabbajack-profile")]
+        source_profile: Option<String>,
+        /// Target ModSmith profile name (default: sanitized Wabbajack list name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Game override (fo4, cp2077, starfield); the list's GameType is used when omitted
+        #[arg(long)]
+        game: Option<String>,
+        /// Only import enabled mods (default imports disabled mods into the store too)
+        #[arg(long)]
+        enabled_only: bool,
+        /// Show the import plan without downloading archives or writing to the store
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace an existing target profile and rebuild existing imported mods
+        #[arg(long)]
+        yes: bool,
+    },
     /// Import a Vortex profile from live state.v2 (DuckDB/level_pivot LevelDB) or a JSON state export
     #[command(name = "import-vortex")]
     ImportVortex {
@@ -1419,6 +1443,77 @@ type StudioValueMaps = (
     Option<String>,
     Vec<String>,
 );
+
+fn wabbajack_import_human(report: &modsmith_core::wabbajack::WabbajackImportReport) -> String {
+    let mut human = format!(
+        "{} {} {} ({} / {}): {} profile '{}' -> ModSmith profile '{}'\n",
+        if report.dry_run { "would import" } else { "imported" },
+        report.name,
+        report.version,
+        report.game_type,
+        report.game,
+        if report.dry_run { "selected" } else { "from" },
+        report.source_profile.as_deref().unwrap_or("?"),
+        report.target_profile,
+    );
+    human.push_str(&format!(
+        "mods: {} importable of {} folder(s) ({} metadata-only skipped); profile enables {} ({} empty/separator), importing {} ({} new, {} reused)\n",
+        report.importable_mods,
+        report.mod_folders,
+        report.skipped_empty_mods,
+        report.enabled_mods,
+        report.enabled_empty_mods,
+        report.imported_mods,
+        report.created_mods,
+        report.reused_mods,
+    ));
+    human.push_str(&format!(
+        "files: {} directive(s) under mods, {} deployable ({} inline, {} patched); {} non-mod directive(s) ignored\n",
+        report.directives_in_mods,
+        report.deploy_files,
+        report.inline_files,
+        report.patched_files,
+        report.ignored_non_mod_directives,
+    ));
+    human.push_str(&format!(
+        "archives: {} required of {} total, {} Nexus, {:.2} GB download ({} cached)",
+        report.archives_required,
+        report.archives_total,
+        report.archives_nexus,
+        report.archive_bytes as f64 / 1_000_000_000.0,
+        report.cached_archives,
+    ));
+    if report.downloaded_archives > 0 || report.downloaded_bytes > 0 {
+        human.push_str(&format!(
+            "; downloaded {} archive(s), {:.2} GB",
+            report.downloaded_archives,
+            report.downloaded_bytes as f64 / 1_000_000_000.0
+        ));
+    }
+    if !report.archives_unsupported.is_empty() {
+        human.push_str(&format!(
+            "\nunsupported archives: {}",
+            report.archives_unsupported.join("; ")
+        ));
+    }
+    if !report.profiles.is_empty() {
+        let names: Vec<String> = report
+            .profiles
+            .iter()
+            .map(|profile| {
+                format!(
+                    "{} ({} enabled, {} disabled)",
+                    profile.name, profile.enabled_mods, profile.disabled_mods
+                )
+            })
+            .collect();
+        human.push_str(&format!("\nprofiles: {}", names.join(" | ")));
+    }
+    for warning in &report.warnings {
+        human.push_str(&format!("\n  warning: {warning}"));
+    }
+    human
+}
 
 fn manager_import_human(report: &modsmith_core::migration::ManagerImportReport) -> String {
     let mut human = format!(
@@ -3803,6 +3898,38 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                         human.push_str(&format!(
                             "\nnext: modsmith deploy --profile {} (and plugins sync for Fallout 4)",
                             report.profile
+                        ));
+                    }
+                    let mut output = json_output(&report)?;
+                    output.human = human;
+                    Ok(output)
+                }
+                ProfilesCommand::ImportWabbajack {
+                    wabbajack,
+                    source_profile,
+                    name,
+                    game,
+                    enabled_only,
+                    dry_run,
+                    yes,
+                } => {
+                    let report = modsmith_core::wabbajack::import_wabbajack_profile(
+                        &store,
+                        wabbajack,
+                        &modsmith_core::wabbajack::WabbajackImportOptions {
+                            name: name.as_deref(),
+                            source_profile: source_profile.as_deref(),
+                            game: game.as_deref(),
+                            include_disabled: !*enabled_only,
+                            dry_run: *dry_run,
+                            overwrite: *yes,
+                        },
+                    )?;
+                    let mut human = wabbajack_import_human(&report);
+                    if !report.dry_run {
+                        human.push_str(&format!(
+                            "\nnext: modsmith deploy --profile {}",
+                            report.target_profile
                         ));
                     }
                     let mut output = json_output(&report)?;

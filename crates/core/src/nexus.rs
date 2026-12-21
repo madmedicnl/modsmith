@@ -396,6 +396,7 @@ pub fn clear_api_key() -> Result<bool, NexusError> {
 
 pub struct NexusClient {
     http: reqwest::blocking::Client,
+    download_http: reqwest::blocking::Client,
     api_key: String,
 }
 
@@ -405,7 +406,13 @@ impl NexusClient {
             .user_agent(format!("{APPLICATION_NAME}/{APPLICATION_VERSION}"))
             .timeout(Duration::from_secs(15))
             .build()?;
-        Ok(Self { http, api_key })
+        // Large mod archives can take many minutes; do not cap the total body
+        // transfer time (keep only a connection timeout).
+        let download_http = reqwest::blocking::Client::builder()
+            .user_agent(format!("{APPLICATION_NAME}/{APPLICATION_VERSION}"))
+            .connect_timeout(Duration::from_secs(30))
+            .build()?;
+        Ok(Self { http, download_http, api_key })
     }
 
     pub fn from_config() -> Result<Self, NexusError> {
@@ -670,7 +677,7 @@ impl NexusClient {
             "part-{}",
             std::process::id()
         ));
-        let mut response = self.http.get(url).send()?;
+        let mut response = self.download_http.get(url).send()?;
         let status = response.status();
         if !status.is_success() {
             let body: String = response.text().unwrap_or_default().chars().take(300).collect();

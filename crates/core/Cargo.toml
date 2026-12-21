@@ -11,7 +11,7 @@ serde_json = "1"
 thiserror = "2"
 sha2 = "0.11"
 walkdir = "2"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate", "deflate64"] }
 sevenz-rust2 = "0.28"
 url = "2"
 md-5 = "0.11"
@@ -23,7 +23,7 @@ flate2 = "1"
 
 [dev-dependencies]
 tempfile = "3"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate", "deflate64"] }
 
 [lints]
 workspace = true
