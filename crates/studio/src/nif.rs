@@ -124,6 +124,94 @@ unsafe extern "C" {
         err: *mut c_char,
         err_len: usize,
     ) -> c_int;
+    fn ms_nif_build_inline_precombine(
+        out_path: *const c_char,
+        root_name: *const c_char,
+        sources: *const PrecombineSourceRaw,
+        count: u32,
+        out_shapes: *mut u32,
+        out_skipped: *mut u32,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+}
+
+#[repr(C)]
+struct PrecombineSourceRaw {
+    path: *const c_char,
+    label: *const c_char,
+    translation: [f32; 3],
+    rotation: [f32; 9],
+    scale: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct InlinePrecombineSource {
+    pub path: std::path::PathBuf,
+    pub label: String,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 9],
+    pub scale: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InlinePrecombineOutcome {
+    pub shapes: u32,
+    pub skipped: u32,
+}
+
+/// Build a standard inline-geometry NIF combining static source meshes at
+/// world transforms. Used by the own offline precombine builder (step 3b).
+pub fn build_inline_precombine(
+    out_path: &Path,
+    root_name: &str,
+    sources: &[InlinePrecombineSource],
+) -> Result<InlinePrecombineOutcome, NifError> {
+    let c_out = CString::new(out_path.to_string_lossy().as_bytes()).map_err(|_| NifError::BadPath)?;
+    let c_root = CString::new(root_name).map_err(|_| NifError::BadPath)?;
+    let mut c_paths = Vec::with_capacity(sources.len());
+    let mut c_labels = Vec::with_capacity(sources.len());
+    for source in sources {
+        c_paths.push(
+            CString::new(source.path.to_string_lossy().as_bytes()).map_err(|_| NifError::BadPath)?,
+        );
+        c_labels.push(CString::new(source.label.as_str()).map_err(|_| NifError::BadPath)?);
+    }
+    let raw: Vec<PrecombineSourceRaw> = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| PrecombineSourceRaw {
+            path: c_paths[index].as_ptr(),
+            label: c_labels[index].as_ptr(),
+            translation: source.translation,
+            rotation: source.rotation,
+            scale: source.scale,
+        })
+        .collect();
+    let mut shapes = 0u32;
+    let mut skipped = 0u32;
+    let mut err = error_buffer();
+    // SAFETY: pointers reference live CStrings/raw array for the call duration.
+    let rc = unsafe {
+        ms_nif_build_inline_precombine(
+            c_out.as_ptr(),
+            c_root.as_ptr(),
+            raw.as_ptr(),
+            raw.len() as u32,
+            &mut shapes,
+            &mut skipped,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if rc != 0 {
+        return Err(NifError::ShapeOp {
+            path: out_path.display().to_string(),
+            index: 0,
+            message: message_from(&err),
+        });
+    }
+    Ok(InlinePrecombineOutcome { shapes, skipped })
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -2574,6 +2574,7 @@ pub struct PrecombineBaseRefPlan {
     pub position: Option<[f32; 3]>,
     pub rotation: Option<[f32; 3]>,
     pub in_base_xcri: bool,
+    pub base_xcri_hash: Option<String>,
     pub eligible: bool,
     pub exclusion_reasons: Vec<String>,
     pub scrap_category: Option<String>,
@@ -2591,6 +2592,7 @@ pub struct PrecombineBaseCellPlan {
     pub eligible: usize,
     pub base_xcri_meshes: Option<usize>,
     pub base_xcri_pairs: Option<usize>,
+    pub xcri_mesh_hashes: Vec<String>,
     pub eligible_in_base_xcri: usize,
     pub eligible_not_in_base_xcri: usize,
     pub base_xcri_not_eligible: usize,
@@ -3155,13 +3157,17 @@ pub fn plan_base_precombine_cells(
     warnings.extend(archive_warnings);
     let mut cells = Vec::new();
     for cell in walk.cells.into_values() {
-        let base_pairs: HashSet<u32> = cell
+        let base_hash_by_ref: HashMap<u32, String> = cell
             .xcri
             .as_ref()
             .map(|xcri| {
                 xcri.pairs
                     .iter()
-                    .filter_map(|(reference, _)| u32::from_str_radix(reference, 16).ok())
+                    .filter_map(|(reference, mesh_hash)| {
+                        u32::from_str_radix(reference, 16)
+                            .ok()
+                            .map(|form_id| (form_id, mesh_hash.clone()))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -3214,7 +3220,8 @@ pub fn plan_base_precombine_cells(
                     scale,
                     position,
                     rotation,
-                    in_base_xcri: base_pairs.contains(&reference.form_id),
+                    in_base_xcri: base_hash_by_ref.contains_key(&reference.form_id),
+                    base_xcri_hash: base_hash_by_ref.get(&reference.form_id).cloned(),
                     eligible: false,
                     exclusion_reasons: reasons.clone(),
                     scrap_category: None,
@@ -3270,7 +3277,7 @@ pub fn plan_base_precombine_cells(
                         .entry(scrap_category.to_owned())
                         .or_insert(0) += 1;
                 }
-                if base_pairs.contains(&reference.form_id) {
+                if base_hash_by_ref.contains_key(&reference.form_id) {
                     eligible_in_base += 1;
                 } else {
                     eligible_not_in_base += 1;
@@ -3309,7 +3316,8 @@ pub fn plan_base_precombine_cells(
                 scale,
                 position,
                 rotation,
-                in_base_xcri: base_pairs.contains(&reference.form_id),
+                in_base_xcri: base_hash_by_ref.contains_key(&reference.form_id),
+                base_xcri_hash: base_hash_by_ref.get(&reference.form_id).cloned(),
                 eligible,
                 exclusion_reasons: reasons,
                 scrap_category: Some(scrap_category.to_owned()),
@@ -3338,6 +3346,11 @@ pub fn plan_base_precombine_cells(
             eligible,
             base_xcri_meshes: cell.xcri.as_ref().map(|xcri| xcri.mesh_count),
             base_xcri_pairs: cell.xcri.as_ref().map(|xcri| xcri.pair_count),
+            xcri_mesh_hashes: cell
+                .xcri
+                .as_ref()
+                .map(|xcri| xcri.mesh_hashes.clone())
+                .unwrap_or_default(),
             eligible_in_base_xcri: eligible_in_base,
             eligible_not_in_base_xcri: eligible_not_in_base,
             base_xcri_not_eligible,

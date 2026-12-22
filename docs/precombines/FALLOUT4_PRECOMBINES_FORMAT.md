@@ -199,3 +199,48 @@ Example (base planner, all-except-terrain):
 | RedRocket01 | 533 | 231 | debris 101, foliage 52, structures 78 | 301 |
 
 The high `unknown` counts show why unclassified objects stay protected by default and why a real builder needs explicit per-cell review before leaving structures out.
+
+## Step 3b — verified precombine/CSG mechanics and inline builder
+
+Step 3b research verified the actual vanilla geometry storage and the first own builder path.
+
+### Vanilla precombined geometry
+
+- `_OC.NIF` files are zlib-compressed in `Fallout4 - Meshes*.ba2` (raw start `78 9c`), then become normal NIF v20.2.0.7 `/ 12 / 130` when decompressed.
+- Vanilla `_OC.NIF` root is a `NiNode`/`BSFadeNode` tree. Bulk geometry is referenced through `BSPackedCombinedSharedGeomDataExtra` attached as extra data; leftover `BSMeshLODTriShape` / `BSTriShape` blocks are ordinary inline shapes (decals/animated/leftover pieces).
+- `BSPackedCombinedSharedGeomDataExtra` entries reference source geometry by:
+  - `fileNameHash = 0xDDF19A67`, which equals the Bethesda TX/FNV path hash of `Fallout4 - Geometry` (no extension; separators/case-normalized), not the model path;
+  - `dataOffset`, a byte offset into `Fallout4 - Geometry.csg`.
+  - The `combined[]` records hold `grayscaleToPaletteScale`, a 3x3 rotation, translation, scale and local bounding sphere for each placed reference.
+- In `combined[]`, the 3x3 matrix is stored row-major in the NIF as nifly reads it, but the engine uses the transpose convention: for REFR Euler `(rx, ry, rz)` the standard `R = Rz(rz) * Ry(ry) * Rx(rx)` matches the **transpose** of the stored 3x3 matrix. Translation and uniform scale match the REFR position and `XSCL` directly. The builder therefore applies `world = R * (local * scale) + REFR.position`, which reproduces vanilla geometry position/orientation.
+- `Fallout4 - Geometry.csg` format (vanilla ~240 MB):
+  - magic `bcsg` (`0x67736362`), `uint32` object slot count, `uint32` chunk count;
+  - chunk table: `chunk_count` × `(uint32 compressed_size, uint32 file_offset)`, chunks decompress to 64 KiB (65536-byte) blocks at absolute offsets `chunk_index * 65536 + chunk_offset`;
+  - record table before geometry chunks: `record_count` × `(uint32 data_offset, uint64 vertex_desc, uint32 num_vertices, uint32 num_indices)` — 20 bytes per record, sorted by `data_offset`;
+  - each geometry record is a packed vertex buffer (`num_vertices`) plus `uint16` triangle indices (`num_indices`), zlib-compressed chunked.
+  - vertex flags in `vertex_desc`: `0x3b` = position + UV0 + normal + tangent; main size 8 bytes (half-precision positions/bitangentX for `0x3b`; full-precision 16-byte variant in other records); UVs/normals/tangents follow the nifly `BSVertexData` layout.
+- Separate `<CELL>_Physics.NIF` holds cell collision (`bhkNPCollisionObject`/`bhkPhysicsSystem`); vanilla `_OC.NIF` can additionally contain some `bhk` blocks. The first test builder deliberately does not regenerate or modify collision/physics, previs/UVD, or XCRI/CELL records.
+
+### Own inline builder (first test implementation)
+
+`modsmith precombines build --profile fallout4 --cell <cell>... --name <mod> [--dry-run] [--enable-in <profile>]`:
+
+1. Runs the read-only base-cell planner; all base-XCRI refs in the chosen cells must pass the conservative eligibility rule.
+2. Rebuilds each existing `(CELL8_HASH_OC.NIF)` bucket using only the refs whose base XCRI pairs list that hash. Extra eligible refs not in base XCRI remain untouched standalone refs.
+3. Resolves each source `MODL` from loose Data or `Fallout4 - MeshesExtra.ba2` / `Fallout4 - Meshes.ba2`, decompresses nested zlib if present, and caches the source NIF.
+4. Uses nifly to combine the source shapes into a normal FO4 NIF containing standard `BSTriShape` geometry: source shape transforms and REFR position/rotation/scale are baked into vertex positions; normals are rotated and normalized; UVs and original shaders/textures are cloned. Shapes without static `BSTriShape` geometry and named editor/visibility/collision markers are skipped.
+5. Writes `Data/Meshes/PreCombined/<CELL8>_<HASH>_OC.NIF` into a new `PATCHES` store mod; no existing game/mod file is edited. `--enable-in` enables it last in the profile.
+6. Leaves `<CELL>_Physics.NIF`, `.UVD` previs, CELL/XCRI/PCMB and all source plugin records unchanged. Because vanilla previs and physics already reference the same refs/bounds and our geometry keeps the same world bounds, the first test is intended to validate the visual precombine path without touching collision/previs.
+
+Built and verified structurally (not yet visually in the running game at the time of writing):
+
+- `Gluttonydiner`: 29 NIF files, 144 base refs → 245 shapes + 35 skipped marker shapes; 29/29 XCRI hashes covered.
+- `SanctuaryExt`: 26 files; `RedRocketExt`: 45; `RedRocketExt02`: 41; `RedRocketCaveExt`: 37; `RedRocket01`: 17 → 166 files, 3484 shapes, 308 skipped; all 166 generated NIFs load back through nifly and have world-space bounds matching the transformed source geometry.
+- Checked generated bounds against vanilla `combined[]` transforms (e.g. FoothillsShrubLarge01 and TreeCluster01) and they agree after applying the transpose convention above.
+
+Known limitations / next work:
+
+- No in-game visual verification has been recorded here yet; test cells require launching through ModSmith/Proton after deploy.
+- Active profile CELL overrides are not yet re-planned; the builder uses the base `Fallout4.esm` cell refs. Current profile winners that drop XCRI/PCMB (e.g. Scrap Everything on SanctuaryExt/RedRocketExt02/RedRocketCaveExt in the active baseline) keep precombines off unless another winner changes that.
+- No scrap opt-in application in the builder yet: `build` rejects non-empty `--scrap-opt-in` instead of leaving objects visible-but-removed from XCRI. Applying the safe-scrap policy needs a CELL XCRI/PCMB override writer and per-ref omission; the planner already classifies candidates.
+- No previs/UVD rebuild, no collision/Physics NIF rebuild, no CSG generation, no workshop scrap recipes, no scaled/skinned/animated/landscape/terrain baking. Those remain later 3b/3c work.

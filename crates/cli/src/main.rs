@@ -15,7 +15,7 @@ use modsmith_core::plugins;
 use modsmith_core::precombines;
 use modsmith_core::store::Store;
 use modsmith_studio::weights::{self, VertexSelection};
-use modsmith_studio::{assets, materials, menu, menu_repair, morph, plugin, render, slider};
+use modsmith_studio::{assets, materials, menu, menu_repair, morph, plugin, precombine_build, render, slider};
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -1255,6 +1255,24 @@ enum PrecombinesCommand {
         /// Categories to leave uncombined as optional scrap candidates (comma-separated or repeatable): debris, foliage, props, vehicles, structures, workshop_objects, or all-except-terrain. Terrain and unknown stay protected.
         #[arg(long = "scrap-opt-in", value_delimiter = ',')]
         scrap_opt_in: Vec<String>,
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+    },
+    /// Build an own inline visual precombine test mod for base cells (step 3b)
+    Build {
+        #[arg(long)]
+        profile: String,
+        /// Cell Editor ID or FormID/key (e.g. Gluttonydiner); repeatable
+        #[arg(long = "cell", required = true)]
+        cells: Vec<String>,
+        /// Store mod name for the generated PATCHES mod
+        #[arg(long, default_value = "Precombine Builder Test")]
+        name: String,
+        #[arg(long)]
+        dry_run: bool,
+        /// Enable the generated mod last in this profile after building
+        #[arg(long)]
+        enable_in: Option<String>,
         #[arg(long)]
         game_path: Option<PathBuf>,
     },
@@ -4185,6 +4203,58 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             "\n    extra eligible samples: {}",
                             cell.eligible_not_in_base_sample.join(", ")
                         ));
+                    }
+                }
+                for warning in &report.warnings {
+                    human.push_str(&format!("\nwarning: {warning}"));
+                }
+                let mut out = json_output(&report)?;
+                out.human = human;
+                Ok(out)
+            }
+            PrecombinesCommand::Build {
+                profile,
+                cells,
+                name,
+                dry_run,
+                enable_in,
+                game_path,
+            } => {
+                let report = precombine_build::build_inline_precombine_mod(
+                    &store,
+                    profile,
+                    cells,
+                    &[],
+                    name,
+                    *dry_run,
+                    enable_in.as_deref(),
+                    game_path.as_deref(),
+                )
+                .map_err(|error| CoreError::Other(error.to_string()))?;
+                let mut human = format!(
+                    "precombines build '{}': {} file(s), {} shape(s), {} skipped shape(s){}",
+                    report.name,
+                    report.files_written,
+                    report.total_shapes,
+                    report.total_skipped_shapes,
+                    if report.dry_run { " (dry run)" } else { "" }
+                );
+                if let Some(id) = &report.mod_id {
+                    human.push_str(&format!(" -> PATCHES mod {id}"));
+                }
+                if let Some(enabled) = &report.enabled_in {
+                    human.push_str(&format!(" (enabled last in {enabled})"));
+                }
+                for cell in &report.cells {
+                    human.push_str(&format!(
+                        "\n  {} {}: {} hash file(s), {} extra eligible ref(s) left standalone",
+                        cell.key,
+                        cell.editor_id.as_deref().unwrap_or(""),
+                        cell.hashes.len(),
+                        cell.skipped_extra_refs
+                    ));
+                    for warning in &cell.warnings {
+                        human.push_str(&format!("\n    warning: {warning}"));
                     }
                 }
                 for warning in &report.warnings {

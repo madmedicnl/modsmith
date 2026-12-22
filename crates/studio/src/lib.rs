@@ -12,6 +12,7 @@ pub mod morph;
 pub mod nif;
 pub mod osd;
 pub mod plugin;
+pub mod precombine_build;
 pub mod render;
 pub mod slider;
 pub mod tri;

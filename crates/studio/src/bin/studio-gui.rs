@@ -34,6 +34,7 @@ use modsmith_studio::morph::MorphSession;
 use modsmith_studio::nif::Mesh;
 use modsmith_studio::nif::NifFile;
 use modsmith_studio::plugin;
+use modsmith_studio::precombine_build;
 use modsmith_studio::render as studio_render;
 use modsmith_studio::slider;
 use modsmith_studio::weights::WeightEditor;
@@ -5867,6 +5868,7 @@ struct PrecombinesDialog {
     audit_running: bool,
     audit_error: Option<String>,
     scrap_opt_in: BTreeSet<String>,
+    build_running: bool,
     message: String,
 }
 
@@ -5875,8 +5877,17 @@ const PRECOMBINE_SCRAP_END: usize = PRECOMBINE_SCRAP_START + precombines::SCRAP_
 const PRECOMBINE_ACTION_SAVE: usize = PRECOMBINE_SCRAP_END;
 const PRECOMBINE_ACTION_OFFLINE: usize = PRECOMBINE_ACTION_SAVE + 1;
 const PRECOMBINE_ACTION_AUDIT: usize = PRECOMBINE_ACTION_SAVE + 2;
-const PRECOMBINE_ACTION_CLOSE: usize = PRECOMBINE_ACTION_SAVE + 3;
+const PRECOMBINE_ACTION_BUILD: usize = PRECOMBINE_ACTION_SAVE + 3;
+const PRECOMBINE_ACTION_CLOSE: usize = PRECOMBINE_ACTION_SAVE + 4;
 const PRECOMBINE_ROW_COUNT: usize = PRECOMBINE_ACTION_CLOSE + 1;
+const PRECOMBINE_TEST_CELLS: [&str; 6] = [
+    "Gluttonydiner",
+    "SanctuaryExt",
+    "RedRocketExt",
+    "RedRocketExt02",
+    "RedRocketCaveExt",
+    "RedRocket01",
+];
 
 fn precombine_scrap_label(category: &str) -> &'static str {
     match category {
@@ -6029,6 +6040,8 @@ struct App {
     prerequisite_statuses: Vec<modsmith_core::prerequisites::PrerequisiteStatus>,
     precombines_dialog: Option<PrecombinesDialog>,
     precombines_audit_result: Arc<Mutex<Option<Result<precombines::PrecombineAuditReport, String>>>>,
+    precombine_build_result:
+        Arc<Mutex<Option<Result<precombine_build::PrecombineBuildReport, String>>>>,
     settings_selected: usize,
     capturing_binding: Option<usize>,
     hidden_shapes: BTreeSet<String>,
@@ -20541,6 +20554,7 @@ impl App {
             audit_running: true,
             audit_error: None,
             scrap_opt_in,
+            build_running: false,
             message: String::new(),
         });
         self.status = "Precombines Baker dialog opened; audit running in background".to_owned();
@@ -20601,6 +20615,79 @@ impl App {
             dialog.audit_running = true;
             dialog.audit_error = None;
             dialog.message = "audit running...".to_owned();
+        }
+    }
+
+    fn run_precombines_build_test(&mut self) {
+        let Some(dialog) = self.precombines_dialog.as_ref() else {
+            return;
+        };
+        if dialog.build_running {
+            return;
+        }
+        let profile = dialog.profile.clone();
+        let result_slot = self.precombine_build_result.clone();
+        if let Ok(mut slot) = result_slot.lock() {
+            *slot = None;
+        }
+        let build_profile = profile.clone();
+        std::thread::spawn(move || {
+            let cells: Vec<String> = PRECOMBINE_TEST_CELLS
+                .iter()
+                .map(|cell| (*cell).to_owned())
+                .collect();
+            let result = match Store::open_default() {
+                Ok(store) => precombine_build::build_inline_precombine_mod(
+                    &store,
+                    &build_profile,
+                    &cells,
+                    &[],
+                    "Precombine Test Cells",
+                    false,
+                    Some(&build_profile),
+                    None,
+                )
+                .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            if let Ok(mut slot) = result_slot.lock() {
+                *slot = Some(result);
+            }
+        });
+        if let Some(dialog) = self.precombines_dialog.as_mut() {
+            dialog.build_running = true;
+            dialog.message = "building inline precombine test mod for 6 test cells in background...".to_owned();
+        }
+    }
+
+    fn poll_precombine_build_test(&mut self) {
+        let result = self
+            .precombine_build_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(result) = result else {
+            return;
+        };
+        if let Some(dialog) = self.precombines_dialog.as_mut() {
+            dialog.build_running = false;
+            match result {
+                Ok(report) => {
+                    dialog.message = format!(
+                        "inline precombine test mod built: {} file(s), {} shape(s){}",
+                        report.files_written,
+                        report.total_shapes,
+                        report
+                            .mod_id
+                            .as_ref()
+                            .map(|id| format!(" (PATCHES mod {id}, enabled last in {})", dialog.profile))
+                            .unwrap_or_default()
+                    );
+                }
+                Err(error) => {
+                    dialog.message = format!("inline precombine build failed: {error}");
+                }
+            }
         }
     }
 
@@ -20747,6 +20834,7 @@ impl App {
         let mut save = false;
         let mut offline = false;
         let mut refresh = false;
+        let mut build = false;
         if let Some(dialog) = self.precombines_dialog.as_mut() {
             match key {
                 Key::Named(NamedKey::Escape) => close = true,
@@ -20803,6 +20891,7 @@ impl App {
                             PRECOMBINE_ACTION_SAVE => save = true,
                             PRECOMBINE_ACTION_OFFLINE => offline = true,
                             PRECOMBINE_ACTION_AUDIT => refresh = true,
+                            PRECOMBINE_ACTION_BUILD => build = true,
                             PRECOMBINE_ACTION_CLOSE => close = true,
                             _ => {}
                         }
@@ -20820,6 +20909,8 @@ impl App {
             self.run_precombines_offline();
         } else if refresh {
             self.refresh_precombines_audit();
+        } else if build {
+            self.run_precombines_build_test();
         }
     }
 
@@ -20957,6 +21048,10 @@ impl App {
                     PRECOMBINE_ACTION_AUDIT => (
                         "Refresh precombines audit".to_owned(),
                         if dialog.audit_running { "running..." } else { "Enter" }.to_owned(),
+                    ),
+                    PRECOMBINE_ACTION_BUILD => (
+                        "Build inline precombine test mod (6 test cells)".to_owned(),
+                        if dialog.build_running { "running..." } else { "Enter" }.to_owned(),
                     ),
                     PRECOMBINE_ACTION_CLOSE => ("Close dialog".to_owned(), "Esc".to_owned()),
                     _ => (String::new(), String::new()),
@@ -30614,6 +30709,7 @@ impl ApplicationHandler for App {
         self.poll_asset_merge_result();
         self.poll_batch_result();
         self.poll_precombines_audit();
+        self.poll_precombine_build_test();
         self.poll_mods_job();
         let now = Instant::now();
         let over_mod_list = if let Some(state) = &self.state {
@@ -33790,6 +33886,7 @@ fn main() {
         prerequisite_statuses: Vec::new(),
         precombines_dialog: None,
         precombines_audit_result: std::sync::Arc::new(Mutex::new(None)),
+        precombine_build_result: std::sync::Arc::new(Mutex::new(None)),
         settings_selected: 0,
         capturing_binding: None,
         hidden_shapes: BTreeSet::new(),

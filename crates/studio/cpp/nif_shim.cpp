@@ -7,6 +7,10 @@
 #include <cstring>
 #include <new>
 #include <vector>
+#include <map>
+#include <memory>
+#include <string>
+#include <cmath>
 
 using namespace nifly;
 
@@ -135,6 +139,14 @@ int ms_nif_shape_mesh(MsNif* handle, uint32_t index, MsMesh* out, char* err, siz
 	out->index_count = static_cast<uint32_t>(tris.size() * 3);
 	return 0;
 }
+
+struct MsPrecombineSource {
+	const char* path;
+	const char* label;
+	float translation[3];
+	float rotation[9];
+	float scale;
+};
 
 void ms_mesh_free(MsMesh* mesh) {
 	if (!mesh) {
@@ -478,5 +490,142 @@ int ms_nif_set_vert_weights_batch(MsNif* handle, uint32_t index, const uint16_t*
 	}
 	return 0;
 }
+
+
+int ms_nif_build_inline_precombine(const char* out_path,
+                                   const char* root_name,
+                                   const MsPrecombineSource* sources,
+                                   uint32_t count,
+                                   uint32_t* out_shapes,
+                                   uint32_t* out_skipped,
+                                   char* err,
+                                   size_t err_len) {
+	if (!out_path || !root_name || (!sources && count > 0)) {
+		ms_set_error(err, err_len, "invalid argument");
+		return -1;
+	}
+	NifFile dest;
+	dest.Create(NiVersion::getFO4());
+	auto* root = dest.GetRootNode();
+	if (root) {
+		root->name.get() = root_name;
+	}
+	std::map<std::string, std::unique_ptr<NifFile>> cache;
+	uint32_t built_shapes = 0;
+	uint32_t skipped = 0;
+	for (uint32_t si = 0; si < count; ++si) {
+		const MsPrecombineSource& entry = sources[si];
+		if (!entry.path || !entry.label) {
+			skipped++;
+			continue;
+		}
+		std::string path_key(entry.path);
+		auto it = cache.find(path_key);
+		if (it == cache.end()) {
+			auto loaded = std::make_unique<NifFile>();
+			int rc = loaded->Load(std::filesystem::path(entry.path));
+			if (rc != 0 || !loaded->IsValid()) {
+				char msg[256];
+				std::snprintf(msg, sizeof(msg), "failed to load source NIF: %s", entry.path);
+				ms_set_error(err, err_len, msg);
+				return -2;
+			}
+			it = cache.emplace(path_key, std::move(loaded)).first;
+		}
+		NifFile& src = *it->second;
+		MatTransform refr;
+		refr.translation = Vector3(entry.translation[0], entry.translation[1], entry.translation[2]);
+		refr.rotation = Matrix3(entry.rotation[0], entry.rotation[1], entry.rotation[2],
+		                        entry.rotation[3], entry.rotation[4], entry.rotation[5],
+		                        entry.rotation[6], entry.rotation[7], entry.rotation[8]);
+		refr.scale = entry.scale;
+		auto shapes = src.GetShapes();
+		for (uint32_t shi = 0; shi < shapes.size(); ++shi) {
+			NiShape* shape = shapes[shi];
+			auto* bsShape = dynamic_cast<BSTriShape*>(shape);
+			if (!bsShape) {
+				skipped++;
+				continue;
+			}
+			if (shape->IsSkinned()) {
+				skipped++;
+				continue;
+			}
+			std::string srcName = shape->name.get();
+			if (srcName.find("VisibilityEditorMarker") != std::string::npos ||
+			    srcName.find("EditorMarker") != std::string::npos ||
+			    srcName.find("CollisionMarker") != std::string::npos) {
+				skipped++;
+				continue;
+			}
+			const auto* verts = src.GetVertsForShape(shape);
+			std::vector<Triangle> tris;
+			if (!verts || verts->empty() || !shape->GetTriangles(tris) || tris.empty()) {
+				skipped++;
+				continue;
+			}
+			MatTransform srcGlobal = shape->GetTransformToParent();
+			NiNode* parent = src.GetParentNode(shape);
+			while (parent) {
+				srcGlobal = parent->GetTransformToParent().ComposeTransforms(srcGlobal);
+				parent = src.GetParentNode(parent);
+			}
+			MatTransform world = refr.ComposeTransforms(srcGlobal);
+			std::string destName = std::string(entry.label) + "_" + std::to_string(shi);
+			NiShape* destShape = dest.CloneShape(shape, destName, &src);
+			if (!destShape) {
+				ms_set_error(err, err_len, "CloneShape failed");
+				return -3;
+			}
+			destShape->SetTransformToParent(MatTransform());
+			destShape->collisionRef.Clear();
+			if (auto* skinInst = destShape->SkinInstanceRef()) {
+				skinInst->Clear();
+			}
+			destShape->controllerRef.Clear();
+			destShape->extraDataRefs.Clear();
+			std::vector<Vector3> worldVerts;
+			worldVerts.reserve(verts->size());
+			for (const auto& v : *verts) {
+				worldVerts.push_back(world.ApplyTransform(v));
+			}
+			dest.SetVertsForShape(destShape, worldVerts);
+			const auto* normals = src.GetNormalsForShape(shape);
+			if (normals && normals->size() == verts->size()) {
+				std::vector<Vector3> worldNorms;
+				worldNorms.reserve(normals->size());
+				for (const auto& n : *normals) {
+					Vector3 wn = world.ApplyTransformToDir(n);
+					if (std::fabs(wn.x) + std::fabs(wn.y) + std::fabs(wn.z) > 1e-12f) {
+						wn.Normalize();
+					} else {
+						wn = Vector3(0.0f, 0.0f, 1.0f);
+					}
+					worldNorms.push_back(wn);
+				}
+				dest.SetNormalsForShape(destShape, worldNorms);
+			}
+			const auto* uvs = src.GetUvsForShape(shape);
+			if (uvs && uvs->size() == verts->size()) {
+				dest.SetUvsForShape(destShape, *uvs);
+			}
+			if (auto* destBs = dynamic_cast<BSTriShape*>(destShape)) {
+				destBs->CalcTangentSpace();
+				destBs->UpdateBounds();
+			}
+			built_shapes++;
+		}
+	}
+	dest.Optimize();
+	int save_rc = dest.Save(std::filesystem::path(out_path));
+	if (save_rc != 0) {
+		ms_set_error(err, err_len, "nifly failed to save generated precombine NIF");
+		return -4;
+	}
+	if (out_shapes) *out_shapes = built_shapes;
+	if (out_skipped) *out_skipped = skipped;
+	return 0;
+}
+
 
 } // extern "C"

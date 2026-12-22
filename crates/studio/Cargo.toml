@@ -19,6 +19,7 @@ path = "src/bin/studio-gui.rs"
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
+flate2 = "1"
 glam = "0.30"
 pollster = "0.4"
 png = "0.18"
