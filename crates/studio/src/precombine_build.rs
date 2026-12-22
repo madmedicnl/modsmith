@@ -9,7 +9,7 @@ use modsmith_core::precombines;
 use modsmith_core::store::Store;
 
 use crate::StudioError;
-use crate::assets::AssetResolver;
+use crate::assets::LazyAssetResolver;
 use crate::nif::{self, InlinePrecombineSource};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +29,8 @@ pub struct PrecombineBuildCellReport {
     pub editor_id: Option<String>,
     pub hashes: Vec<PrecombineBuildHashReport>,
     pub skipped_extra_refs: usize,
+    pub active_winning_plugin: Option<String>,
+    pub active_precombines_enabled: bool,
     pub warnings: Vec<String>,
 }
 
@@ -134,7 +136,7 @@ pub fn build_inline_precombine_mod(
         .map_err(|error| StudioError::Invalid(error.to_string()))?
         .ok_or_else(|| StudioError::Invalid("Fallout 4 install not found".to_owned()))?;
     let data_dir = PathBuf::from(install.data_dir);
-    let plan = precombines::plan_base_precombine_cells(
+    let plan = precombines::plan_profile_precombine_cells(
         store,
         profile_name,
         cells,
@@ -143,14 +145,27 @@ pub fn build_inline_precombine_mod(
     )
     .map_err(|error| StudioError::Invalid(error.to_string()))?;
 
-    let mut ba2_paths = Vec::new();
-    for archive in ["Fallout4 - MeshesExtra.ba2", "Fallout4 - Meshes.ba2"] {
-        let candidate = data_dir.join(archive);
-        if candidate.is_file() {
-            ba2_paths.push(candidate);
-        }
-    }
-    let resolver = AssetResolver::new(std::slice::from_ref(&data_dir), &ba2_paths)?;
+    let mut ba2_paths: Vec<PathBuf> = std::fs::read_dir(&data_dir)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("ba2"))
+        })
+        .collect();
+    // Prefer loose files and non-base/mod archives; base mesh archives are last.
+    ba2_paths.sort_by_key(|path| {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let base_mesh = name == "fallout4 - meshesextra.ba2" || name == "fallout4 - meshes.ba2";
+        (base_mesh, name)
+    });
+    let resolver = LazyAssetResolver::new(vec![data_dir.clone()], ba2_paths);
 
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -177,7 +192,7 @@ pub fn build_inline_precombine_mod(
             total_skipped_shapes: 0,
             cells: Vec::new(),
             warnings: plan.warnings.clone(),
-            note: "inline visual precombine builder (step 3b): standard BSTriShape geometry baked from static source meshes; no CSG, no previs, no physics/collision regeneration, no scrap opt-in yet".to_owned(),
+            note: "inline visual precombine builder (step 3b): active-profile winners overlaid; standard BSTriShape geometry baked from static source meshes; no CSG, no previs, no physics/collision regeneration, no scrap opt-in yet".to_owned(),
         };
         let mut source_cache: HashMap<String, PathBuf> = HashMap::new();
         let mut source_index = 0usize;
@@ -186,26 +201,49 @@ pub fn build_inline_precombine_mod(
             let mut by_hash: BTreeMap<String, Vec<&precombines::PrecombineBaseRefPlan>> =
                 BTreeMap::new();
             let mut skipped_extra_refs = 0usize;
-            let mut cell_warnings = Vec::new();
+            let mut cell_warnings = cell.active_notes.clone();
+            if !cell.active_precombines_enabled {
+                cell_warnings.push(format!(
+                    "skipped: active CELL winner {} does not enable precombines",
+                    cell.active_winning_plugin.as_deref().unwrap_or("unknown")
+                ));
+                cell_reports.push(PrecombineBuildCellReport {
+                    key: cell.key.clone(),
+                    editor_id: cell.editor_id.clone(),
+                    hashes: Vec::new(),
+                    skipped_extra_refs,
+                    active_winning_plugin: cell.active_winning_plugin.clone(),
+                    active_precombines_enabled: false,
+                    warnings: cell_warnings,
+                });
+                continue;
+            }
             for reference in &cell.refs {
-                if reference.in_base_xcri {
-                    if !reference.eligible {
+                if reference.active_in_xcri {
+                    if reference.active_deleted_by_override {
                         cell_warnings.push(format!(
-                            "{}: base-XCRI reference is not eligible: {}",
+                            "{}: active override deletes this XCRI reference; omitted from rebuilt geometry",
+                            reference.refr_form_id
+                        ));
+                        continue;
+                    }
+                    if !reference.active_eligible {
+                        cell_warnings.push(format!(
+                            "{}: active-XCRI reference is not eligible: {}",
                             reference.refr_form_id,
                             reference.exclusion_reasons.join(", ")
                         ));
                         continue;
                     }
-                    let Some(hash) = reference.base_xcri_hash.as_ref() else {
+                    let Some(hash) = reference.active_xcri_hash.as_ref() else {
                         cell_warnings.push(format!(
-                            "{}: base-XCRI reference has no mesh hash",
+                            "{}: active-XCRI reference has no mesh hash",
                             reference.refr_form_id
                         ));
                         continue;
                     };
                     by_hash.entry(hash.clone()).or_default().push(reference);
-                } else if reference.eligible {
+                } else if reference.active_eligible {
                     skipped_extra_refs += 1;
                 }
             }
@@ -220,7 +258,7 @@ pub fn build_inline_precombine_mod(
                 )));
             }
             let mut hash_reports = Vec::new();
-            for hash in &cell.xcri_mesh_hashes {
+            for hash in &cell.active_xcri_mesh_hashes {
                 let hash_upper = hash.to_ascii_uppercase();
                 let Some(references) = by_hash.get(&hash_upper) else {
                     cell_warnings.push(format!("hash {hash_upper}: no references in planner output"));
@@ -244,6 +282,11 @@ pub fn build_inline_precombine_mod(
                                 "source model not found in loose Data/BA2: {logical}"
                             ))
                         })?;
+                        if bytes.is_empty() {
+                            return Err(StudioError::Invalid(format!(
+                                "source model resolved empty from Data/BA2: {logical}"
+                            )));
+                        }
                         let bytes = maybe_unzlib(bytes)?;
                         if !bytes.starts_with(b"Gamebryo File Format") {
                             return Err(StudioError::Invalid(format!(
@@ -306,14 +349,19 @@ pub fn build_inline_precombine_mod(
                 editor_id: cell.editor_id.clone(),
                 hashes: hash_reports,
                 skipped_extra_refs,
+                active_winning_plugin: cell.active_winning_plugin.clone(),
+                active_precombines_enabled: true,
                 warnings: cell_warnings,
             });
         }
         report.cells = cell_reports;
         if report.files_written == 0 {
-            return Err(StudioError::Invalid(
-                "precombine builder produced no files".to_owned(),
-            ));
+            report.warnings.push(
+                "precombine builder produced no files (all requested cells skipped or empty)"
+                    .to_owned(),
+            );
+            report.note = "no files generated; see per-cell warnings".to_owned();
+            return Ok(report);
         }
         if !dry_run {
             let zip_path = temp_dir.join("precombine-build.zip");

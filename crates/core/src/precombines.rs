@@ -2579,6 +2579,19 @@ pub struct PrecombineBaseRefPlan {
     pub exclusion_reasons: Vec<String>,
     pub scrap_category: Option<String>,
     pub scrap_leave_uncombined: bool,
+    /// Active profile overlay: winning profile override for this reference, if any.
+    #[serde(default)]
+    pub active_override_plugin: Option<String>,
+    #[serde(default)]
+    pub active_in_xcri: bool,
+    #[serde(default)]
+    pub active_xcri_hash: Option<String>,
+    #[serde(default)]
+    pub active_deleted_by_override: bool,
+    #[serde(default)]
+    pub active_eligible: bool,
+    #[serde(default)]
+    pub active_base_record_changed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2604,6 +2617,19 @@ pub struct PrecombineBaseCellPlan {
     pub leave_uncombined_by_scrap_category: BTreeMap<String, usize>,
     pub protected_unknown_candidates: usize,
     pub refs: Vec<PrecombineBaseRefPlan>,
+    /// Active profile overlay for this CELL (winner metadata + effective XCRI).
+    #[serde(default)]
+    pub active_winning_plugin: Option<String>,
+    #[serde(default)]
+    pub active_xcri_present: bool,
+    #[serde(default)]
+    pub active_pcmb_present: bool,
+    #[serde(default)]
+    pub active_precombines_enabled: bool,
+    #[serde(default)]
+    pub active_xcri_mesh_hashes: Vec<String>,
+    #[serde(default)]
+    pub active_notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3226,6 +3252,12 @@ pub fn plan_base_precombine_cells(
                     exclusion_reasons: reasons.clone(),
                     scrap_category: None,
                     scrap_leave_uncombined: false,
+                    active_override_plugin: None,
+                    active_in_xcri: base_hash_by_ref.contains_key(&reference.form_id),
+                    active_xcri_hash: base_hash_by_ref.get(&reference.form_id).cloned(),
+                    active_deleted_by_override: false,
+                    active_eligible: false,
+                    active_base_record_changed: false,
                 });
                 for reason in reasons {
                     *exclusion_counts.entry(reason).or_insert(0) += 1;
@@ -3322,6 +3354,12 @@ pub fn plan_base_precombine_cells(
                 exclusion_reasons: reasons,
                 scrap_category: Some(scrap_category.to_owned()),
                 scrap_leave_uncombined: eligible && scrap_selected,
+                active_override_plugin: None,
+                active_in_xcri: base_hash_by_ref.contains_key(&reference.form_id),
+                active_xcri_hash: base_hash_by_ref.get(&reference.form_id).cloned(),
+                active_deleted_by_override: false,
+                active_eligible: eligible,
+                active_base_record_changed: false,
             });
         }
         refs.sort_by_key(|reference| reference.refr_form_id.clone());
@@ -3362,6 +3400,16 @@ pub fn plan_base_precombine_cells(
             leave_uncombined_by_scrap_category,
             protected_unknown_candidates,
             refs,
+            active_winning_plugin: None,
+            active_xcri_present: cell.xcri.is_some(),
+            active_pcmb_present: cell.xcri.is_some(),
+            active_precombines_enabled: cell.xcri.is_some(),
+            active_xcri_mesh_hashes: cell
+                .xcri
+                .as_ref()
+                .map(|xcri| xcri.mesh_hashes.clone())
+                .unwrap_or_default(),
+            active_notes: Vec::new(),
         });
     }
     Ok(PrecombinePlanReport {
@@ -3378,6 +3426,324 @@ pub fn plan_base_precombine_cells(
             .collect(),
         warnings,
     })
+}
+
+
+/// Build a precombine plan with active-profile CELL/REFR/object overrides
+/// applied on top of the base Fallout4.esm plan. Read-only.
+///
+/// The active winning CELL decides whether the cell still has precombines
+/// enabled (`XCRI` + `PCMB`) and which XCRI hash buckets/pairs are effective.
+/// Winning REFR/STAT/SCOL overrides update transforms, base models and
+/// existence flags for the builder; base fields remain available for
+/// diagnostics.
+pub fn plan_profile_precombine_cells(
+    store: &Store,
+    profile_name: &str,
+    queries: &[String],
+    game_path: Option<&Path>,
+    scrap_opt_in_requested: &[String],
+) -> Result<PrecombinePlanReport> {
+    let mut report =
+        plan_base_precombine_cells(store, profile_name, queries, game_path, scrap_opt_in_requested)?;
+    report.source_note =
+        "base Fallout4.esm plan overlaid with active profile CELL/REFR/STAT/SCOL winners".to_owned();
+    let index = records::index_profile_plugins(
+        store,
+        profile_name,
+        game_path,
+        None,
+        &PluginsSyncOptions::default(),
+        |_| {},
+    )?;
+    report.warnings.extend(index.warnings.clone());
+    let conflicts: HashMap<String, &records::ConflictRecord> = index
+        .conflicts
+        .iter()
+        .map(|conflict| (conflict.key.to_ascii_lowercase(), conflict))
+        .collect();
+    let plugin_paths: HashMap<usize, PathBuf> = index
+        .plugins
+        .iter()
+        .map(|plugin| (plugin.order, PathBuf::from(&plugin.path)))
+        .collect();
+    let mut masters_cache: HashMap<usize, Vec<String>> = HashMap::new();
+    let plugin_by_name: HashMap<String, (usize, PathBuf, Vec<String>)> = index
+        .plugins
+        .iter()
+        .map(|plugin| {
+            (
+                plugin.name.to_ascii_lowercase(),
+                (
+                    plugin.order,
+                    PathBuf::from(&plugin.path),
+                    plugin.masters.clone(),
+                ),
+            )
+        })
+        .collect();
+    let mut plugin_summaries: HashMap<usize, Vec<records::PluginRecordSummary>> = HashMap::new();
+    type SingleObjectRecord = Option<(String, String, Option<String>, u32)>;
+    let mut single_object_cache: HashMap<String, SingleObjectRecord> = HashMap::new();
+
+    let read_winner = |conflict: &records::ConflictRecord,
+                           masters_cache: &mut HashMap<usize, Vec<String>>|
+     -> Result<Option<(String, records::RawRecord, Vec<String>)>> {
+        let Some(provider) = conflict.providers.last() else {
+            return Ok(None);
+        };
+        let Some(path) = plugin_paths.get(&provider.plugin_order) else {
+            return Ok(None);
+        };
+        let masters = if let Some(cached) = masters_cache.get(&provider.plugin_order) {
+            cached.clone()
+        } else {
+            let masters = records::read_plugin_header(path)
+                .map(|header| header.masters)
+                .unwrap_or_default();
+            masters_cache.insert(provider.plugin_order, masters.clone());
+            masters
+        };
+        let raw = records::read_raw_record(path, provider.offset)?;
+        Ok(Some((provider.plugin_name.clone(), raw, masters)))
+    };
+
+    for cell in &mut report.cells {
+        cell.active_notes.clear();
+        let cell_key_lower = cell.key.to_ascii_lowercase();
+        if let Some(conflict) = conflicts.get(&cell_key_lower)
+            && let Some((winner_plugin, raw, _masters)) =
+                read_winner(conflict, &mut masters_cache)?
+        {
+            cell.active_winning_plugin = Some(winner_plugin.clone());
+            let mut pair_map: HashMap<String, String> = HashMap::new();
+            let mut mesh_hashes = Vec::new();
+            let mut xcri_present = false;
+            if let Some(xcri_payload) = raw_field(&raw, "XCRI") {
+                xcri_present = true;
+                match parse_xcri(xcri_payload) {
+                    Ok(xcri) => {
+                        mesh_hashes = xcri.mesh_hashes.clone();
+                        for (reference, hash) in &xcri.pairs {
+                            pair_map.insert(reference.to_ascii_uppercase(), hash.to_ascii_uppercase());
+                        }
+                        cell.active_notes.extend(xcri.warnings);
+                    }
+                    Err(error) => {
+                        cell.active_xcri_present = false;
+                        cell.active_precombines_enabled = false;
+                        cell.active_notes.push(format!(
+                            "winning CELL from {winner_plugin} has unreadable XCRI: {error}"
+                        ));
+                        cell.active_xcri_mesh_hashes.clear();
+                        for reference in &mut cell.refs {
+                            reference.active_in_xcri = false;
+                            reference.active_xcri_hash = None;
+                            reference.active_eligible = false;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let pcmb_present = raw_field(&raw, "PCMB").is_some();
+            cell.active_xcri_present = xcri_present;
+            cell.active_pcmb_present = pcmb_present;
+            cell.active_precombines_enabled = xcri_present && pcmb_present;
+            cell.active_xcri_mesh_hashes = mesh_hashes.clone();
+            if let Some(editor_id) = raw_field(&raw, "EDID").and_then(text_payload) {
+                cell.editor_id = Some(editor_id);
+            }
+            if let Some(full_name) = raw_field(&raw, "FULL").and_then(text_payload) {
+                cell.full_name = Some(full_name);
+            }
+            if !cell.active_precombines_enabled {
+                cell.active_notes.push(format!(
+                    "winning CELL from {winner_plugin} has no effective precombines (XCRI present: {xcri_present}, PCMB present: {pcmb_present})"
+                ));
+            }
+            for reference in &mut cell.refs {
+                let low6 = reference
+                    .refr_form_id
+                    .chars()
+                    .rev()
+                    .take(6)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                reference.active_in_xcri = pair_map.contains_key(&low6);
+                reference.active_xcri_hash = pair_map.get(&low6).cloned();
+                reference.active_eligible = reference.eligible;
+            }
+        } else {
+            cell.active_winning_plugin = Some("Fallout4.esm".to_owned());
+            cell.active_precombines_enabled =
+                cell.active_xcri_present && cell.active_pcmb_present;
+        }
+
+        let ref_keys: Vec<String> = cell
+            .refs
+            .iter()
+            .map(|reference| {
+                let low6 = reference
+                    .refr_form_id
+                    .chars()
+                    .rev()
+                    .take(6)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                format!("fallout4.esm:{low6}").to_ascii_lowercase()
+            })
+            .collect();
+        for (reference, key) in cell
+            .refs
+            .iter_mut()
+            .zip(ref_keys.iter())
+        {
+            let Some(conflict) = conflicts.get(key) else {
+                continue;
+            };
+            let Some((winner_plugin, raw, masters)) =
+                read_winner(conflict, &mut masters_cache)?
+            else {
+                continue;
+            };
+            reference.active_override_plugin = Some(winner_plugin.clone());
+            let ref_fields: Vec<(String, Vec<u8>)> = raw
+                .fields
+                .iter()
+                .map(|field| (field.signature.clone(), field.data.clone()))
+                .collect();
+            reference.ref_flags = raw.flags & !RECORD_FLAG_COMPRESSED;
+            reference.subrecords = raw.fields.iter().map(|field| field.signature.clone()).collect();
+            if raw.flags & RECORD_FLAG_DELETED != 0 {
+                reference.active_deleted_by_override = true;
+                cell.active_notes.push(format!(
+                    "{} is deleted by active override {winner_plugin}",
+                    reference.refr_form_id
+                ));
+            }
+            // Active overrides commonly add metadata (XLRL/XBSD/etc.) and may
+            // change flags while the winning XCRI still keeps the reference.
+            // The active XCRI membership is authoritative for precombines, so
+            // these are not treated as builder exclusions; deleted refs are
+            // skipped separately below.
+            let (position, rotation, scale) = refr_transform(&ref_fields);
+            if let Some(position) = position {
+                reference.position = Some(position);
+            }
+            if let Some(rotation) = rotation {
+                reference.rotation = Some(rotation);
+            }
+            if let Some(scale) = scale {
+                reference.scale = Some(scale);
+            }
+            if let Some(name_bytes) = subrecord(&ref_fields, "NAME")
+                && name_bytes.len() >= 4
+                && let Some(raw_form) = u32_at(name_bytes, 0)
+            {
+                let object_key = canonical_form_key(&winner_plugin, &masters, raw_form);
+                let base_key = format!(
+                    "fallout4.esm:{}",
+                    reference
+                        .base_form_id
+                        .as_deref()
+                        .unwrap_or("000000")
+                        .chars()
+                        .rev()
+                        .take(6)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>()
+                );
+                if let Some(object_conflict) = conflicts.get(&object_key.to_ascii_lowercase()) {
+                    if let Some((_object_plugin, object_raw, _)) =
+                        read_winner(object_conflict, &mut masters_cache)?
+                    {
+                        reference.active_base_record_changed = true;
+                        if let Some(model) = raw_field(&object_raw, "MODL").and_then(text_payload) {
+                            reference.model = Some(model);
+                        }
+                        if let Some(editor_id) =
+                            raw_field(&object_raw, "EDID").and_then(text_payload)
+                        {
+                            reference.base_editor_id = Some(editor_id);
+                        }
+                        reference.base_flags = object_raw.flags & !RECORD_FLAG_COMPRESSED;
+                        reference.base_signature = Some(object_conflict.signature.clone());
+                    }
+                } else if object_key.eq_ignore_ascii_case(&base_key) {
+                    // Same base object, only REFR fields changed.
+                } else {
+                    // Object defined as a single-provider record by an active mod
+                    // plugin (not present in the multi-provider conflict list).
+                    let cached = if let Some(entry) = single_object_cache.get(&object_key.to_ascii_lowercase()) {
+                        entry.clone()
+                    } else {
+                        let mut resolved = None;
+                        let owner = owner_of_key(&object_key).to_ascii_lowercase();
+                        if let Some((order, path, object_masters)) = plugin_by_name.get(&owner) {
+                            if !plugin_summaries.contains_key(order)
+                                && let Ok(summaries) = records::list_plugin_records(path)
+                            {
+                                plugin_summaries.insert(*order, summaries);
+                            }
+                            if let Some(summaries) = plugin_summaries.get(order) {
+                                for summary in summaries {
+                                    let key = canonical_form_key(
+                                        &owner,
+                                        object_masters,
+                                        summary.raw_form_id,
+                                    );
+                                    if !key.eq_ignore_ascii_case(&object_key) {
+                                        continue;
+                                    }
+                                    if let Ok(object_raw) =
+                                        records::read_raw_record(path, summary.offset)
+                                    {
+                                        let model = raw_field(&object_raw, "MODL")
+                                            .and_then(text_payload);
+                                        let editor_id = raw_field(&object_raw, "EDID")
+                                            .and_then(text_payload);
+                                        resolved = Some((
+                                            summary.signature.clone(),
+                                            editor_id.unwrap_or_default(),
+                                            model,
+                                            object_raw.flags & !RECORD_FLAG_COMPRESSED,
+                                        ));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        single_object_cache.insert(object_key.to_ascii_lowercase(), resolved.clone());
+                        resolved
+                    };
+                    if let Some((signature, editor_id, model, flags)) = cached {
+                        reference.active_base_record_changed = true;
+                        reference.base_signature = Some(signature);
+                        reference.base_flags = flags;
+                        if !editor_id.is_empty() {
+                            reference.base_editor_id = Some(editor_id);
+                        }
+                        reference.model = model;
+                    } else {
+                        reference.model = None;
+                        cell.active_notes.push(format!(
+                            "{} active override {winner_plugin} points at object {object_key} that could not be resolved",
+                            reference.refr_form_id
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

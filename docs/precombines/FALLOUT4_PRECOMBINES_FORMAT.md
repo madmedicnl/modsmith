@@ -244,3 +244,20 @@ Known limitations / next work:
 - Active profile CELL overrides are not yet re-planned; the builder uses the base `Fallout4.esm` cell refs. Current profile winners that drop XCRI/PCMB (e.g. Scrap Everything on SanctuaryExt/RedRocketExt02/RedRocketCaveExt in the active baseline) keep precombines off unless another winner changes that.
 - No scrap opt-in application in the builder yet: `build` rejects non-empty `--scrap-opt-in` instead of leaving objects visible-but-removed from XCRI. Applying the safe-scrap policy needs a CELL XCRI/PCMB override writer and per-ref omission; the planner already classifies candidates.
 - No previs/UVD rebuild, no collision/Physics NIF rebuild, no CSG generation, no workshop scrap recipes, no scaled/skinned/animated/landscape/terrain baking. Those remain later 3b/3c work.
+
+## Active-profile overlay (post-test correction)
+
+After the first in-game test reported that the old Broadway Diner building returned (and A Forest trees became scrappable), the builder was changed from the base-only plan to an active-profile plan:
+
+- `plan_profile_precombine_cells` starts from the base `Fallout4.esm` plan and overlays:
+  - the winning CELL provider per cell (last provider in `records::index_profile_plugins`): effective `XCRI` mesh hashes/pairs and `PCMB` presence; if the winning CELL has no effective precombines, the cell is skipped by the builder instead of writing unused files;
+  - winning REFR overrides: position/rotation/scale, reference flags/subrecords, deleted flag (`UDR`/0x20), and changed base-object NAME;
+  - winning STAT/SCOL/MSTT/CONT/... base-object overrides (including single-provider records defined by active mod plugins), so active `MODL` model paths and editor IDs are used.
+- Builder asset lookup now uses loose `Data` first and then all `.ba2` archives in `Data`, sorting mod archives before the base `Fallout4 - Meshes*.ba2` archives, so active mod model overrides resolve.
+- Deleted/edited XCRI refs: deleted references are omitted from rebuilt geometry; other winning overrides remain included when the winning XCRI still lists them. XCRI membership from the winning CELL is authoritative for grouping.
+- Active dry-run results (6 test cells, current `fallout4` profile):
+  - Gluttonydiner: winner `broadwaydiner.esp`, 28 files (one hash bucket had only a deleted ref), 238 shapes, 5 deleted XCRI refs omitted.
+  - RedRocketExt: winner `nimrouthomedecorexp.esp`, 45 files.
+  - RedRocket01: winner `OA_LootableMaterialsCrates_vanilla_mergedDLC.esp`, 17 files.
+  - SanctuaryExt, RedRocketExt02, RedRocketCaveExt: winner `Scrap Everything - Ultimate Edition.esp`; no effective precombines (`XCRI=false`, `PCMB=false`) → skipped.
+- The active-profile test mod `Precombine Test Active Profile` (mod `33ea8b7a6375fcf0`) was built and deployed with 90 NIF files; the older base-only test mods were disabled and their 105 deployed files removed. In-game check of this active-profile rebuild is still required.

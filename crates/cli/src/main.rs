@@ -4247,11 +4247,12 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 }
                 for cell in &report.cells {
                     human.push_str(&format!(
-                        "\n  {} {}: {} hash file(s), {} extra eligible ref(s) left standalone",
+                        "\n  {} {}: {} hash file(s), {} extra eligible ref(s) left standalone, winner {}",
                         cell.key,
                         cell.editor_id.as_deref().unwrap_or(""),
                         cell.hashes.len(),
-                        cell.skipped_extra_refs
+                        cell.skipped_extra_refs,
+                        cell.active_winning_plugin.as_deref().unwrap_or("unknown")
                     ));
                     for warning in &cell.warnings {
                         human.push_str(&format!("\n    warning: {warning}"));
