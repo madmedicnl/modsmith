@@ -12,6 +12,7 @@ use modsmith_core::menus;
 use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
 use modsmith_core::nxm;
 use modsmith_core::plugins;
+use modsmith_core::precombines;
 use modsmith_core::store::Store;
 use modsmith_studio::weights::{self, VertexSelection};
 use modsmith_studio::{assets, materials, menu, menu_repair, morph, plugin, render, slider};
@@ -72,6 +73,11 @@ enum Command {
     Ini {
         #[command(subcommand)]
         command: IniCommand,
+    },
+    /// Precombines Baker integration: status/settings, Offline Baker and precombine impact audit
+    Precombines {
+        #[command(subcommand)]
+        command: PrecombinesCommand,
     },
     /// Manage profiles
     Profiles {
@@ -1179,6 +1185,82 @@ enum MenuRepairCommand {
         /// Create/update the patch plugin but do not enable it in the profile
         #[arg(long)]
         no_enable: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrecombinesCommand {
+    /// Show Precombines Baker detection, settings, cache location, conflicts and deployment state
+    Status {
+        #[arg(long)]
+        profile: String,
+        /// Override the Fallout 4 install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Override the Proton/Wine prefix directory (contains drive_c)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+    },
+    /// Show or change Precombines Baker INI settings
+    Config {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        #[command(subcommand)]
+        command: PrecombinesConfigCommand,
+    },
+    /// Run RuntimeBakerOffline.exe through Proton for the active deployed profile
+    Offline {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        /// Show the Proton command without starting it
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm launching the external Offline Baker executable
+        #[arg(long)]
+        yes: bool,
+        /// Wait for RuntimeBakerOffline.exe to exit and report its output
+        #[arg(long)]
+        wait: bool,
+        /// Extra arguments passed to RuntimeBakerOffline.exe (after --)
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Audit active Fallout 4 plugins for cell/reference changes that can invalidate precombines
+    Audit {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        /// Maximum affected cells returned in JSON/human output (0 = all)
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrecombinesConfigCommand {
+    /// Show effective settings (plugin INI overridden by MCM Settings when present)
+    Show,
+    /// Change one setting (see status/list; updates plugin INI and MCM override when used)
+    Set {
+        /// Setting name/key, e.g. enabled, bake-mode, previs-quality, cache-location
+        setting: String,
+        value: String,
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm editing RuntimeBaker.ini (a backup is created)
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -3643,6 +3725,345 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     out.human = human;
                     Ok(out)
                 }
+            }
+        }
+        Command::Precombines { command } => {
+            let store = Store::open_default()?;
+            match command {
+            PrecombinesCommand::Status {
+                profile,
+                game_path,
+                prefix_path,
+            } => {
+                let report = precombines::status_report(
+                    &store,
+                    profile,
+                    game_path.as_deref(),
+                    prefix_path.as_deref(),
+                )?;
+                let mut human = String::new();
+                human.push_str(&format!(
+                    "profile '{}' ({}) - Precombines Baker {}{}",
+                    report.profile,
+                    report.game,
+                    report
+                        .paths
+                        .version
+                        .as_deref()
+                        .map(|version| format!("v{version}"))
+                        .unwrap_or_else(|| "(not installed)".to_owned()),
+                    if report.paths.installed {
+                        if report.paths.complete {
+                            " [installed]"
+                        } else {
+                            " [incomplete]"
+                        }
+                    } else {
+                        " [not found]"
+                    }
+                ));
+                human.push_str(&format!("\n  data dir: {}", report.paths.data_dir));
+                human.push_str(&format!(
+                    "\n  DLL: {}",
+                    report.paths.dll.as_deref().unwrap_or("(missing)")
+                ));
+                human.push_str(&format!(
+                    "\n  Offline Baker: {}",
+                    report.paths.offline_exe.as_deref().unwrap_or("(missing)")
+                ));
+                human.push_str(&format!(
+                    "\n  INI: {}",
+                    report.paths.ini.as_deref().unwrap_or("(missing)")
+                ));
+                human.push_str(&format!(
+                    "\n  F4SE loader: {}",
+                    report.paths.f4se_loader.as_deref().unwrap_or("(missing)")
+                ));
+                human.push_str(&format!(
+                    "\n  cache: {} ({})",
+                    report.paths.cache_dir,
+                    if report.paths.cache_exists {
+                        "exists"
+                    } else {
+                        "not found"
+                    }
+                ));
+                human.push_str(&format!(
+                    "\n  deployment: {}",
+                    if report.deployment_current {
+                        "current"
+                    } else {
+                        "not current (deploy before Offline Baker)"
+                    }
+                ));
+                human.push_str("\nsettings (effective):");
+                for spec in precombines::SETTING_SPECS {
+                    let value = report
+                        .settings
+                        .value_for(spec.name)
+                        .unwrap_or_default();
+                    human.push_str(&format!(
+                        "\n  [{}.{}] {}={}  ({})",
+                        spec.section, spec.key, spec.key, value, spec.label
+                    ));
+                }
+                if !report.warnings.is_empty() {
+                    human.push_str("\nwarnings:");
+                    for warning in &report.warnings {
+                        human.push_str(&format!("\n  warning: {warning}"));
+                    }
+                }
+                if !report.notes.is_empty() {
+                    human.push_str("\nnotes:");
+                    for note in &report.notes {
+                        human.push_str(&format!("\n  - {note}"));
+                    }
+                }
+                let mut out = json_output(&report)?;
+                out.human = human;
+                Ok(out)
+            }
+            PrecombinesCommand::Config {
+                profile,
+                game_path,
+                prefix_path,
+                command,
+            } => match command {
+                PrecombinesConfigCommand::Show => {
+                    let report = precombines::status_report(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                    )?;
+                    let mut human = format!(
+                        "Precombines Baker effective settings for '{}' ({}):",
+                        report.profile,
+                        report.paths.ini.as_deref().unwrap_or("INI missing")
+                    );
+                    for spec in precombines::SETTING_SPECS {
+                        let value = report
+                            .settings
+                            .value_for(spec.name)
+                            .unwrap_or_default();
+                        human.push_str(&format!(
+                            "\n  [{}.{}] {}={}  ({})",
+                            spec.section, spec.key, spec.key, value, spec.label
+                        ));
+                    }
+                    if !report.mcm_overrides_ini.is_empty() {
+                        human.push_str(&format!(
+                            "\nMCM overrides: {}",
+                            report.mcm_overrides_ini.join(", ")
+                        ));
+                    }
+                    let mut out = json_output(&serde_json::json!({
+                        "profile": report.profile,
+                        "ini": report.paths.ini,
+                        "mcm_settings": report.paths.mcm_settings,
+                        "settings": report.settings,
+                        "mcm_overrides_ini": report.mcm_overrides_ini,
+                    }))?;
+                    out.human = human;
+                    Ok(out)
+                }
+                PrecombinesConfigCommand::Set {
+                    setting,
+                    value,
+                    dry_run,
+                    yes,
+                } => {
+                    let report = precombines::set_setting(
+                        &store,
+                        profile,
+                        setting,
+                        value,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                        *dry_run,
+                        *yes,
+                    )?;
+                    let mut human = format!(
+                        "{} [{}.{}] {}: {} -> {} ({})",
+                        if *dry_run {
+                            "would set"
+                        } else if report.changed {
+                            "set"
+                        } else {
+                            "unchanged"
+                        },
+                        report.section,
+                        report.key,
+                        report.key,
+                        report.previous.as_deref().unwrap_or("(missing)"),
+                        report.value,
+                        report.plugin_ini
+                    );
+                    if let Some(mcm) = &report.mcm_settings {
+                        human.push_str(&format!("; MCM override also updated: {mcm}"));
+                    }
+                    if let Some(backup) = &report.backup {
+                        human.push_str(&format!("; backup: {backup}"));
+                    }
+                    if *dry_run {
+                        human.push_str("\nrun again with --yes to write");
+                    }
+                    let mut out = json_output(&report)?;
+                    out.human = human;
+                    Ok(out)
+                }
+            },
+            PrecombinesCommand::Offline {
+                profile,
+                game_path,
+                prefix_path,
+                dry_run,
+                yes,
+                wait,
+                args,
+            } => {
+                let report = precombines::run_offline_baker(
+                    &store,
+                    profile,
+                    precombines::OfflineBakerOptions {
+                        game_path: game_path.clone(),
+                        prefix_path: prefix_path.clone(),
+                        proton_script: None,
+                        dry_run: *dry_run,
+                        yes: *yes,
+                        wait: *wait,
+                        args: args.to_vec(),
+                    },
+                )?;
+                let mut human = format!(
+                    "Precombines Baker Offline Baker for '{}' ({})",
+                    report.profile, report.exe
+                );
+                human.push_str(&format!("\n  command: {}", report.display));
+                human.push_str(&format!(
+                    "\n  deployment: {}",
+                    if report.deployment_current {
+                        "current"
+                    } else {
+                        "not current"
+                    }
+                ));
+                if report.dry_run {
+                    human.push_str("\n  dry run; pass --yes to start");
+                } else if report.launched {
+                    if report.detached {
+                        human.push_str("\n  started in the background");
+                    } else {
+                        human.push_str(&format!(
+                            "\n  finished with exit code {}",
+                            report
+                                .exit_code
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "(none)".to_owned())
+                        ));
+                    }
+                    if !report.output.trim().is_empty() {
+                        human.push_str(&format!("\n  output:\n{}", report.output));
+                    }
+                }
+                for warning in &report.warnings {
+                    human.push_str(&format!("\nwarning: {warning}"));
+                }
+                let mut out = json_output(&report)?;
+                out.human = human;
+                Ok(out)
+            }
+            PrecombinesCommand::Audit {
+                profile,
+                game_path,
+                prefix_path,
+                limit,
+            } => {
+                let report = precombines::audit_profile(
+                    &store,
+                    profile,
+                    game_path.as_deref(),
+                    prefix_path.as_deref(),
+                    *limit,
+                )?;
+                let mut human = format!(
+                    "precombines audit '{}': {} affected cell(s): {} changed ref(s), {} added, {} deleted, {} cell record override(s) (scanned {} mod plugin(s), {} records)",
+                    report.profile,
+                    report.cells_affected,
+                    report.changed_refs,
+                    report.added_refs,
+                    report.deleted_refs,
+                    report.cell_record_overrides,
+                    report.mod_plugins_scanned,
+                    report.records_scanned
+                );
+                if !report.plugins.is_empty() {
+                    human.push_str("\nplugins:");
+                    for plugin in &report.plugins {
+                        human.push_str(&format!(
+                            "\n  {} (order {}): {} changed, {} added, {} deleted, {} cell overrides, {} cell(s)",
+                            plugin.plugin,
+                            plugin.order,
+                            plugin.changed_refs,
+                            plugin.added_refs,
+                            plugin.deleted_refs,
+                            plugin.cell_record_overrides,
+                            plugin.cells_affected
+                        ));
+                    }
+                }
+                if !report.cells.is_empty() {
+                    human.push_str(&format!(
+                        "\ncells ({} shown{}):",
+                        report.cells.len(),
+                        if report.cells_truncated {
+                            " of affected"
+                        } else {
+                            ""
+                        }
+                    ));
+                    for cell in &report.cells {
+                        let name = cell
+                            .full_name
+                            .as_deref()
+                            .or(cell.editor_id.as_deref())
+                            .map(|name| format!(" ({name})"))
+                            .unwrap_or_default();
+                        human.push_str(&format!(
+                            "\n  {}{} [{}]{}: {} changed, {} added, {} deleted, {} cell override(s)",
+                            cell.cell_key,
+                            name,
+                            if cell.interior { "interior" } else { "exterior" },
+                            cell.worldspace_key
+                                .as_deref()
+                                .map(|world| format!(" world={world}"))
+                                .unwrap_or_default(),
+                            cell.changed_refs,
+                            cell.added_refs,
+                            cell.deleted_refs,
+                            cell.cell_record_overrides
+                        ));
+                        if !cell.plugins.is_empty() {
+                            human.push_str(&format!("\n    plugins: {}", cell.plugins.join(", ")));
+                        }
+                        for example in &cell.examples {
+                            human.push_str(&format!(
+                                "\n    {} {} ({}) by {}",
+                                example.change, example.signature, example.form_key, example.plugin
+                            ));
+                        }
+                    }
+                }
+                if !report.warnings.is_empty() {
+                    human.push_str("\nwarnings:");
+                    for warning in &report.warnings {
+                        human.push_str(&format!("\n  warning: {warning}"));
+                    }
+                }
+                let mut out = json_output(&report)?;
+                out.human = human;
+                Ok(out)
+            }
             }
         }
         Command::Ini { command } => match command {

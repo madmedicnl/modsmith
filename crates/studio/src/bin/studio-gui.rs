@@ -18,6 +18,7 @@ use modsmith_core::menus;
 use modsmith_core::migration::{self, ManagerImportOptions};
 use modsmith_core::nexus::{self, NexusClient, NexusUsage};
 use modsmith_core::nxm;
+use modsmith_core::precombines;
 use modsmith_core::portability::{self, ImportProfileOptions};
 use modsmith_core::records;
 use modsmith_core::store::{ModRecord, Profile, Store};
@@ -1738,7 +1739,7 @@ impl Settings {
     }
 
     fn row_count() -> usize {
-        ACTION_COUNT + 15
+        ACTION_COUNT + 16
     }
 
     fn row_label(index: usize) -> String {
@@ -1760,7 +1761,8 @@ impl Settings {
                 11 => "Games: add/manage installed games (Enter)".to_owned(),
                 12 => "Plugins: sort with LOOT masterlist (Sync Plugins)".to_owned(),
                 13 => "Steam launch options: apply for selected profile game (Enter)".to_owned(),
-                _ => "Game prerequisites: F4SE / REDmod / SFSE (Enter)".to_owned(),
+                14 => "Game prerequisites: F4SE / REDmod / SFSE (Enter)".to_owned(),
+                _ => "Precombines Baker: status, settings & audit (Enter)".to_owned(),
             }
         }
     }
@@ -1952,6 +1954,9 @@ struct Args {
     /// Start with the game prerequisites (F4SE/REDmod/SFSE) dialog open (agent testing)
     #[arg(long)]
     open_prerequisites: bool,
+    /// Start with the Precombines Baker status/settings/audit dialog open (agent testing)
+    #[arg(long)]
+    open_precombines: bool,
     /// Start with the FOMOD Configure dialog open for this mod id (Mods workspace)
     #[arg(long)]
     open_fomod: Option<String>,
@@ -5849,6 +5854,94 @@ struct Mannequin {
     preset_small: Vec<f32>,
 }
 
+struct PrecombinesDialog {
+    profile: String,
+    status: precombines::PrecombineStatusReport,
+    draft: BTreeMap<String, String>,
+    selected: usize,
+    audit: Option<precombines::PrecombineAuditReport>,
+    audit_running: bool,
+    audit_error: Option<String>,
+    message: String,
+}
+
+const PRECOMBINE_ACTION_SAVE: usize = precombines::SETTING_SPECS.len();
+const PRECOMBINE_ACTION_OFFLINE: usize = PRECOMBINE_ACTION_SAVE + 1;
+const PRECOMBINE_ACTION_AUDIT: usize = PRECOMBINE_ACTION_SAVE + 2;
+const PRECOMBINE_ACTION_CLOSE: usize = PRECOMBINE_ACTION_SAVE + 3;
+const PRECOMBINE_ROW_COUNT: usize = PRECOMBINE_ACTION_CLOSE + 1;
+
+impl PrecombinesDialog {
+    fn draft_value(&self, spec: precombines::SettingSpec) -> String {
+        self.draft
+            .get(spec.name)
+            .cloned()
+            .or_else(|| self.status.settings.value_for(spec.name))
+            .unwrap_or_default()
+    }
+
+    fn dirty_count(&self) -> usize {
+        precombines::SETTING_SPECS
+            .iter()
+            .filter(|spec| {
+                let current = self
+                    .status
+                    .settings
+                    .value_for(spec.name)
+                    .unwrap_or_default();
+                self.draft
+                    .get(spec.name)
+                    .is_some_and(|draft| *draft != current)
+            })
+            .count()
+    }
+}
+
+fn adjust_precombines_draft(
+    dialog: &mut PrecombinesDialog,
+    spec: precombines::SettingSpec,
+    direction: i32,
+) {
+    let current = dialog.draft_value(spec);
+    let next = match spec.kind {
+        precombines::SettingKind::Bool => {
+            if current.trim() == "1" { "0" } else { "1" }.to_owned()
+        }
+        precombines::SettingKind::BakeMode => {
+            if current.trim() == "1" { "0" } else { "1" }.to_owned()
+        }
+        precombines::SettingKind::PrevisQuality => {
+            let value: i32 = current.trim().parse().unwrap_or(2);
+            ((value + direction).rem_euclid(3)).to_string()
+        }
+        precombines::SettingKind::CacheLocation => {
+            let value: i32 = current.trim().parse().unwrap_or(0);
+            ((value + direction).rem_euclid(3)).to_string()
+        }
+        precombines::SettingKind::Threads => {
+            let value: i32 = current.trim().parse().unwrap_or(0);
+            (value + direction).clamp(0, 64).to_string()
+        }
+        precombines::SettingKind::CacheFolder => {
+            dialog.message =
+                "custom cache folder: use `modsmith precombines config set cache-folder <path> --yes`"
+                    .to_owned();
+            return;
+        }
+    };
+    dialog.draft.insert(spec.name.to_owned(), next);
+}
+
+fn precombines_dialog_layout(state_width: f32, state_height: f32) -> (f32, f32, f32, f32) {
+    let width = (state_width - 60.0)
+        .clamp(520.0, 900.0)
+        .min((state_width - 12.0).max(320.0));
+    let height = (state_height - 50.0)
+        .clamp(460.0, 760.0)
+        .min((state_height - 12.0).max(300.0));
+    ((state_width - width) * 0.5, (state_height - height) * 0.5, width, height)
+}
+
 struct App {
     args: Args,
     session: MorphSession,
@@ -5913,6 +6006,8 @@ struct App {
     settings_open: bool,
     prerequisites_open: bool,
     prerequisite_statuses: Vec<modsmith_core::prerequisites::PrerequisiteStatus>,
+    precombines_dialog: Option<PrecombinesDialog>,
+    precombines_audit_result: Arc<Mutex<Option<Result<precombines::PrecombineAuditReport, String>>>>,
     settings_selected: usize,
     capturing_binding: Option<usize>,
     hidden_shapes: BTreeSet<String>,
@@ -20363,6 +20458,513 @@ impl App {
         }
     }
 
+    fn open_precombines_dialog(&mut self) {
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.status = "Precombines Baker: no profile selected".to_owned();
+            return;
+        };
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                self.status = format!("Precombines Baker: cannot open store: {error}");
+                return;
+            }
+        };
+        let status = match precombines::status_report(&store, &profile_name, None, None) {
+            Ok(status) => status,
+            Err(error) => {
+                self.status = format!("Precombines Baker: {error}");
+                return;
+            }
+        };
+        let mut draft = BTreeMap::new();
+        for spec in precombines::SETTING_SPECS {
+            draft.insert(
+                spec.name.to_owned(),
+                status.settings.value_for(spec.name).unwrap_or_default(),
+            );
+        }
+        self.precombines_audit_result = Arc::new(Mutex::new(None));
+        if let Ok(mut slot) = self.precombines_audit_result.lock() {
+            *slot = None;
+        }
+        let result_slot = self.precombines_audit_result.clone();
+        let audit_profile = profile_name.clone();
+        std::thread::spawn(move || {
+            let result = Store::open_default()
+                .and_then(|store| {
+                    precombines::audit_profile(&store, &audit_profile, None, None, 40)
+                })
+                .map_err(|error| error.to_string());
+            if let Ok(mut slot) = result_slot.lock() {
+                *slot = Some(result);
+            }
+        });
+        self.precombines_dialog = Some(PrecombinesDialog {
+            profile: profile_name,
+            status,
+            draft,
+            selected: 0,
+            audit: None,
+            audit_running: true,
+            audit_error: None,
+            message: String::new(),
+        });
+        self.status = "Precombines Baker dialog opened; audit running in background".to_owned();
+    }
+
+    fn poll_precombines_audit(&mut self) {
+        let result = self
+            .precombines_audit_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(result) = result else {
+            return;
+        };
+        if let Some(dialog) = self.precombines_dialog.as_mut() {
+            dialog.audit_running = false;
+            match result {
+                Ok(report) => {
+                    dialog.audit_error = None;
+                    dialog.message = format!(
+                        "audit finished: {} cell(s), {} changed / {} added / {} deleted ref(s)",
+                        report.cells_affected,
+                        report.changed_refs,
+                        report.added_refs,
+                        report.deleted_refs
+                    );
+                    dialog.audit = Some(report);
+                }
+                Err(error) => {
+                    dialog.audit_error = Some(error.clone());
+                    dialog.message = format!("audit failed: {error}");
+                }
+            }
+        }
+    }
+
+    fn refresh_precombines_audit(&mut self) {
+        let Some(profile_name) = self
+            .precombines_dialog
+            .as_ref()
+            .map(|dialog| dialog.profile.clone())
+        else {
+            return;
+        };
+        self.precombines_audit_result = Arc::new(Mutex::new(None));
+        let result_slot = self.precombines_audit_result.clone();
+        std::thread::spawn(move || {
+            let result = Store::open_default()
+                .and_then(|store| {
+                    precombines::audit_profile(&store, &profile_name, None, None, 40)
+                })
+                .map_err(|error| error.to_string());
+            if let Ok(mut slot) = result_slot.lock() {
+                *slot = Some(result);
+            }
+        });
+        if let Some(dialog) = self.precombines_dialog.as_mut() {
+            dialog.audit_running = true;
+            dialog.audit_error = None;
+            dialog.message = "audit running...".to_owned();
+        }
+    }
+
+    fn save_precombines_dialog(&mut self) {
+        let Some(dialog) = self.precombines_dialog.as_ref() else {
+            return;
+        };
+        let profile = dialog.profile.clone();
+        let draft: Vec<(String, String)> = precombines::SETTING_SPECS
+            .iter()
+            .filter_map(|spec| {
+                let value = dialog.draft_value(*spec);
+                let current = dialog
+                    .status
+                    .settings
+                    .value_for(spec.name)
+                    .unwrap_or_default();
+                (value != current).then(|| (spec.name.to_owned(), value))
+            })
+            .collect();
+        if draft.is_empty() {
+            if let Some(dialog) = self.precombines_dialog.as_mut() {
+                dialog.message = "no setting changes to save".to_owned();
+            }
+            return;
+        }
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                if let Some(dialog) = self.precombines_dialog.as_mut() {
+                    dialog.message = format!("cannot open store: {error}");
+                }
+                return;
+            }
+        };
+        let mut changed = 0usize;
+        let mut error_text = None;
+        for (setting, value) in &draft {
+            match precombines::set_setting(
+                &store, &profile, setting, value, None, None, false, true,
+            ) {
+                Ok(report) => {
+                    if report.changed {
+                        changed += 1;
+                    }
+                }
+                Err(error) => {
+                    error_text = Some(format!("{setting}: {error}"));
+                    break;
+                }
+            }
+        }
+        let refreshed = precombines::status_report(&store, &profile, None, None).ok();
+        if let Some(dialog) = self.precombines_dialog.as_mut() {
+            if let Some(status) = refreshed {
+                let mut new_draft = BTreeMap::new();
+                for spec in precombines::SETTING_SPECS {
+                    new_draft.insert(
+                        spec.name.to_owned(),
+                        status.settings.value_for(spec.name).unwrap_or_default(),
+                    );
+                }
+                dialog.status = status;
+                dialog.draft = new_draft;
+            }
+            dialog.message = if let Some(error) = error_text {
+                format!("saving Precombines Baker settings failed: {error}")
+            } else {
+                format!("saved {changed} Precombines Baker setting(s) (INI backup created)")
+            };
+        }
+    }
+
+    fn run_precombines_offline(&mut self) {
+        let Some(dialog) = self.precombines_dialog.as_ref() else {
+            return;
+        };
+        let profile = dialog.profile.clone();
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                if let Some(dialog) = self.precombines_dialog.as_mut() {
+                    dialog.message = format!("cannot open store: {error}");
+                }
+                return;
+            }
+        };
+        let outcome = precombines::run_offline_baker(
+            &store,
+            &profile,
+            precombines::OfflineBakerOptions {
+                dry_run: false,
+                yes: true,
+                wait: false,
+                ..precombines::OfflineBakerOptions::default()
+            },
+        );
+        if let Some(dialog) = self.precombines_dialog.as_mut() {
+            dialog.message = match outcome {
+                Ok(report) => format!("Offline Baker started: {}", report.display),
+                Err(error) => format!("Offline Baker not started: {error}"),
+            };
+        }
+    }
+
+    fn handle_precombines_key(&mut self, key: &Key) {
+        let mut close = false;
+        let mut save = false;
+        let mut offline = false;
+        let mut refresh = false;
+        if let Some(dialog) = self.precombines_dialog.as_mut() {
+            match key {
+                Key::Named(NamedKey::Escape) => close = true,
+                Key::Named(NamedKey::ArrowUp) => {
+                    dialog.selected = dialog.selected.saturating_sub(1);
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    dialog.selected = (dialog.selected + 1).min(PRECOMBINE_ROW_COUNT - 1);
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if dialog.selected < precombines::SETTING_SPECS.len() {
+                        let spec = precombines::SETTING_SPECS[dialog.selected];
+                        adjust_precombines_draft(dialog, spec, -1);
+                    }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if dialog.selected < precombines::SETTING_SPECS.len() {
+                        let spec = precombines::SETTING_SPECS[dialog.selected];
+                        adjust_precombines_draft(dialog, spec, 1);
+                    }
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if dialog.selected < precombines::SETTING_SPECS.len() {
+                        let spec = precombines::SETTING_SPECS[dialog.selected];
+                        adjust_precombines_draft(dialog, spec, 1);
+                    } else {
+                        match dialog.selected {
+                            PRECOMBINE_ACTION_SAVE => save = true,
+                            PRECOMBINE_ACTION_OFFLINE => offline = true,
+                            PRECOMBINE_ACTION_AUDIT => refresh = true,
+                            PRECOMBINE_ACTION_CLOSE => close = true,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if close {
+            self.precombines_dialog = None;
+            self.status = "Precombines Baker dialog closed".to_owned();
+        } else if save {
+            self.save_precombines_dialog();
+        } else if offline {
+            self.run_precombines_offline();
+        } else if refresh {
+            self.refresh_precombines_audit();
+        }
+    }
+
+    fn draw_precombines_dialog(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        let Some(dialog) = self.precombines_dialog.as_ref() else {
+            return;
+        };
+        ui.rect(0.0, 0.0, state.width, state.height, [0.025, 0.03, 0.045], screen);
+        let (x, y, width, height) = precombines_dialog_layout(state.width, state.height);
+        ui.rect(x, y, width, height, [0.11, 0.13, 0.17], screen);
+        ui.rect(x, y, width, 2.0, [0.35, 0.42, 0.50], screen);
+        let title = ui.fit_text(
+            &format!("Precombines Baker - {}", dialog.profile),
+            width - 80.0,
+            1.35,
+        );
+        ui.text(&title, x + 18.0, y + 12.0, 1.35, [1.0, 0.94, 0.78], screen);
+        let state_line = format!(
+            "{} | {} | {} | cache {} | deployment {}",
+            if dialog.status.paths.installed {
+                if dialog.status.paths.complete {
+                    "installed"
+                } else {
+                    "incomplete install"
+                }
+            } else {
+                "not installed"
+            },
+            dialog
+                .status
+                .paths
+                .version
+                .as_deref()
+                .map(|v| format!("v{v}"))
+                .unwrap_or_else(|| "version unknown".to_owned()),
+            dialog
+                .status
+                .paths
+                .ini
+                .as_deref()
+                .map(|path| format!("INI {}", path))
+                .unwrap_or_else(|| "INI missing".to_owned()),
+            if dialog.status.paths.cache_exists {
+                "found"
+            } else {
+                "not found"
+            },
+            if dialog.status.deployment_current {
+                "current"
+            } else {
+                "not current"
+            }
+        );
+        let state_line = ui.fit_text(&state_line, width - 36.0, 0.86);
+        ui.text(&state_line, x + 18.0, y + 36.0, 0.86, [0.66, 0.74, 0.82], screen);
+        let cache_line = format!("cache path: {}", dialog.status.paths.cache_dir);
+        let cache_line = ui.fit_text(&cache_line, width - 36.0, 0.86);
+        ui.text(&cache_line, x + 18.0, y + 52.0, 0.86, [0.66, 0.74, 0.82], screen);
+        let hint = ui.fit_text(
+            "UP/DOWN select | LEFT/RIGHT or ENTER changes setting | Enter action | Esc close",
+            width - 36.0,
+            0.82,
+        );
+        ui.text(&hint, x + 18.0, y + 68.0, 0.82, [0.58, 0.66, 0.72], screen);
+        ui.rect(x + 18.0, y + 84.0, width - 36.0, 1.0, [0.24, 0.29, 0.36], screen);
+
+        let audit_panel_h = 116.0;
+        let row_height = 21.0;
+        let top = y + 94.0;
+        let bottom = y + height - audit_panel_h;
+        let max_rows = (((bottom - top) / row_height).floor().max(1.0)) as usize;
+        let start_row = if dialog.selected >= max_rows {
+            dialog.selected + 1 - max_rows
+        } else {
+            0
+        };
+        for slot in 0..max_rows {
+            let index = start_row + slot;
+            if index >= PRECOMBINE_ROW_COUNT {
+                break;
+            }
+            let row_y = top + slot as f32 * row_height;
+            let selected = index == dialog.selected;
+            if selected {
+                ui.rect(
+                    x + 10.0,
+                    row_y - 2.0,
+                    width - 20.0,
+                    row_height - 1.0,
+                    [0.20, 0.26, 0.34],
+                    screen,
+                );
+            }
+            let (label, value) = if index < precombines::SETTING_SPECS.len() {
+                let spec = precombines::SETTING_SPECS[index];
+                let current = dialog
+                    .status
+                    .settings
+                    .value_for(spec.name)
+                    .unwrap_or_default();
+                let draft = dialog.draft_value(spec);
+                let marker = if draft != current { " *" } else { "" };
+                (
+                    format!("[{}] {}{}", spec.section, spec.label, marker),
+                    draft,
+                )
+            } else {
+                match index {
+                    PRECOMBINE_ACTION_SAVE => (
+                        format!("Save settings ({} changed)", dialog.dirty_count()),
+                        "Enter".to_owned(),
+                    ),
+                    PRECOMBINE_ACTION_OFFLINE => (
+                        "Run Offline Baker via Proton".to_owned(),
+                        if dialog.status.paths.offline_exe.is_some()
+                            && dialog.status.deployment_current
+                        {
+                            "Enter".to_owned()
+                        } else {
+                            "deploy/install first".to_owned()
+                        },
+                    ),
+                    PRECOMBINE_ACTION_AUDIT => (
+                        "Refresh precombines audit".to_owned(),
+                        if dialog.audit_running { "running..." } else { "Enter" }.to_owned(),
+                    ),
+                    PRECOMBINE_ACTION_CLOSE => ("Close dialog".to_owned(), "Esc".to_owned()),
+                    _ => (String::new(), String::new()),
+                }
+            };
+            let label = ui.fit_text(&label, width - 210.0, 0.95);
+            let value = ui.fit_text(&value, 140.0, 0.95);
+            let color = if selected {
+                [1.0, 0.95, 0.78]
+            } else if index < precombines::SETTING_SPECS.len() {
+                [0.82, 0.86, 0.90]
+            } else {
+                [0.72, 0.86, 0.92]
+            };
+            ui.text(&label, x + 18.0, row_y, 0.95, color, screen);
+            let value_width = ui.text_width(&value, 0.95);
+            ui.text(&value, x + width - 18.0 - value_width, row_y, 0.95, color, screen);
+        }
+
+        let audit_y = y + height - audit_panel_h + 4.0;
+        ui.rect(x + 18.0, audit_y - 4.0, width - 36.0, 1.0, [0.24, 0.29, 0.36], screen);
+        let mut audit_lines: Vec<String> = Vec::new();
+        if dialog.audit_running {
+            audit_lines.push("Audit: running in background...".to_owned());
+        } else if let Some(error) = &dialog.audit_error {
+            audit_lines.push(format!("Audit failed: {error}"));
+        } else if let Some(audit) = &dialog.audit {
+            audit_lines.push(format!(
+                "Audit: {} affected cell(s), {} changed / {} added / {} deleted ref(s), {} cell override(s)",
+                audit.cells_affected,
+                audit.changed_refs,
+                audit.added_refs,
+                audit.deleted_refs,
+                audit.cell_record_overrides
+            ));
+            if let Some(plugin) = audit.plugins.first() {
+                audit_lines.push(format!(
+                    "Top mod: {} ({} changed, {} added, {} deleted refs; {} cell(s))",
+                    plugin.plugin,
+                    plugin.changed_refs,
+                    plugin.added_refs,
+                    plugin.deleted_refs,
+                    plugin.cells_affected
+                ));
+            }
+            if let Some(cell) = audit.cells.first() {
+                audit_lines.push(format!(
+                    "Top cell: {}{} ({} changed, {} added, {} deleted refs)",
+                    cell.cell_key,
+                    cell.full_name
+                        .as_deref()
+                        .or(cell.editor_id.as_deref())
+                        .map(|name| format!(" {name}"))
+                        .unwrap_or_default(),
+                    cell.changed_refs,
+                    cell.added_refs,
+                    cell.deleted_refs
+                ));
+            }
+            if audit.cells_truncated {
+                audit_lines.push(format!(
+                    "Showing top {} of {} cells; use CLI `modsmith precombines audit --limit 0` for all",
+                    audit.cells.len(),
+                    audit.cells_affected
+                ));
+            }
+        } else {
+            audit_lines.push("Audit: not run yet".to_owned());
+        }
+        for (index, line) in audit_lines.iter().take(4).enumerate() {
+            let line = ui.fit_text(line, width - 36.0, 0.86);
+            let color = if index == 0 {
+                [0.76, 0.90, 0.96]
+            } else {
+                [0.64, 0.72, 0.80]
+            };
+            ui.text(&line, x + 18.0, audit_y + index as f32 * 17.0, 0.86, color, screen);
+        }
+        let message_y = y + height - 28.0;
+        let warning_text = if dialog.status.warnings.is_empty() {
+            dialog.message.clone()
+        } else if dialog.message.is_empty() {
+            format!(
+                "warnings: {} (first: {})",
+                dialog.status.warnings.len(),
+                dialog.status.warnings[0]
+            )
+        } else {
+            format!(
+                "{} | warnings: {} (first: {})",
+                dialog.message,
+                dialog.status.warnings.len(),
+                dialog.status.warnings[0]
+            )
+        };
+        let warning_text = ui.fit_text(&warning_text, width - 36.0, 0.86);
+        ui.text(
+            &warning_text,
+            x + 18.0,
+            message_y,
+            0.86,
+            if dialog.status.warnings.is_empty() {
+                [0.74, 0.82, 0.88]
+            } else {
+                [1.0, 0.82, 0.56]
+            },
+            screen,
+        );
+    }
+
     fn open_prerequisites_dialog(&mut self) {
         self.prerequisites_open = true;
         self.prerequisite_statuses =
@@ -28998,6 +29600,9 @@ impl App {
                 .collect();
             ui.text(&note, x + 16.0, y + 118.0, 0.95, [0.55, 0.62, 0.68], screen);
         }
+        if self.precombines_dialog.is_some() {
+            self.draw_precombines_dialog(ui, state, screen);
+        }
         if self.prerequisites_open {
             self.draw_prerequisites_dialog(ui, state, screen);
         }
@@ -29143,6 +29748,9 @@ impl App {
         // Common overlays are rendered after workspace-specific modals.
         if self.prerequisites_open {
             return Some(prerequisites_layout(width, height));
+        }
+        if self.precombines_dialog.is_some() {
+            return Some(precombines_dialog_layout(width, height));
         }
         if self.asset_merge_dialog.is_some() {
             let l = asset_merge_layout(width, height);
@@ -29315,6 +29923,11 @@ impl App {
     }
 
     fn close_active_dialog(&mut self) {
+        if self.precombines_dialog.is_some() {
+            self.precombines_dialog = None;
+            self.status = "Precombines Baker dialog closed".to_owned();
+            return;
+        }
         if self.prerequisites_open {
             self.close_prerequisites_dialog();
             return;
@@ -29692,6 +30305,10 @@ impl App {
                 .batch_dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.busy)
+            || self
+                .precombines_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.audit_running)
     }
 }
 
@@ -29894,6 +30511,7 @@ impl ApplicationHandler for App {
         self.poll_menu_background();
         self.poll_asset_merge_result();
         self.poll_batch_result();
+        self.poll_precombines_audit();
         self.poll_mods_job();
         let now = Instant::now();
         let over_mod_list = if let Some(state) = &self.state {
@@ -30780,6 +31398,7 @@ impl App {
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
                 if self.prerequisites_open
+                    || self.precombines_dialog.is_some()
                     || self.layout_dialog.is_some()
                     || self.games_dialog.is_some()
                     || self.menu_repair_dialog.is_some()
@@ -31038,6 +31657,10 @@ impl App {
                     ) {
                         self.close_prerequisites_dialog();
                     }
+                    return;
+                }
+                if self.precombines_dialog.is_some() {
+                    self.handle_precombines_key(&key);
                     return;
                 }
                 if self.override_dialog.is_some() {
@@ -31896,6 +32519,10 @@ impl App {
                                 self.settings_open = false;
                                 self.save_settings();
                                 self.open_prerequisites_dialog();
+                            } else if self.settings_selected == ACTION_COUNT + 15 {
+                                self.settings_open = false;
+                                self.save_settings();
+                                self.open_precombines_dialog();
                             }
                         }
                         Key::Named(NamedKey::ArrowLeft) => {
@@ -33059,6 +33686,8 @@ fn main() {
         settings_open: false,
         prerequisites_open: first_run_prerequisites,
         prerequisite_statuses: Vec::new(),
+        precombines_dialog: None,
+        precombines_audit_result: std::sync::Arc::new(Mutex::new(None)),
         settings_selected: 0,
         capturing_binding: None,
         hidden_shapes: BTreeSet::new(),
@@ -33226,6 +33855,13 @@ fn main() {
             app.open_collections_dialog();
         }
         app.open_collection_tools_dialog();
+    }
+    if app.args.open_precombines {
+        app.args.open_precombines = false;
+        if app.profiles.is_empty() {
+            app.refresh_mods();
+        }
+        app.open_precombines_dialog();
     }
     if app.args.open_games {
         app.open_games_dialog();
@@ -33497,10 +34133,21 @@ mod tests {
     }
 
     #[test]
+    fn precombines_dialog_layout_fits_common_windows() {
+        for (width, height) in [(800.0, 600.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+            let (x, y, w, h) = precombines_dialog_layout(width, height);
+            assert!(x >= 0.0 && y >= 0.0, "{width}x{height}");
+            assert!(x + w <= width + 0.01 && y + h <= height + 0.01, "{width}x{height}");
+            assert!(w >= 320.0 && h >= 300.0, "{width}x{height}");
+        }
+    }
+
+    #[test]
     fn settings_has_steam_launch_options_helper_row() {
-        assert_eq!(Settings::row_count(), ACTION_COUNT + 15);
+        assert_eq!(Settings::row_count(), ACTION_COUNT + 16);
         assert!(Settings::row_label(ACTION_COUNT + 13).contains("Steam launch options"));
         assert!(Settings::row_label(ACTION_COUNT + 14).contains("Game prerequisites"));
+        assert!(Settings::row_label(ACTION_COUNT + 15).contains("Precombines Baker"));
         assert!(Settings::row_label(ACTION_COUNT + 12).contains("LOOT"));
     }
 

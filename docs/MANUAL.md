@@ -991,6 +991,86 @@ The report lists per file `changed/created/backup_path` and per edit `section/ke
 
 **Limits:** this is the safe read/edit/backups layer plus the starter presets above. The full BethINI preset database, per-setting validation/descriptions and game-version-specific tuning are **not** included yet; values are edited raw and presets are simple key/value sets. ModSmith does not manage Skyrim/Fallout 3/NV/Oblivion/Morrowind as mod profiles (only their INI files can be edited). Tested live by reading the installed Fallout 4 INI folder and the local Starfield Proton prefix (`StarfieldPrefs.ini`); `modding-ready`, editing/add/remove/restore, starter presets and custom folders were tested on isolated files; no real Skyrim installation was present for live detection testing.
 
+## 7x. Precombines Baker integration and precombine audit
+
+ModSmith can manage an externally installed **Precombines Baker** (Nexus Fallout 4 mod 111987) and report which Fallout 4 cells have references changed by the active load order. ModSmith does not bundle, rewrite or copy the mod or its source code; install it as a normal Fallout 4 mod and deploy it.
+
+### What the integration detects
+
+Fallout 4 only (profile game `fo4`). Files expected inside the Fallout 4 `Data` folder:
+
+- `F4SE/Plugins/RuntimeBaker.dll`
+- `F4SE/Plugins/RuntimeBaker/RuntimeBakerOffline.exe`
+- `F4SE/Plugins/RuntimeBaker.ini`
+- optional `MCM/Config/RuntimeBaker/config.json` and `MCM/Settings/RuntimeBaker.ini`
+
+F4SE (`f4se_loader.exe` in the game root) is also checked. `RuntimeBaker.ini` is the effective configuration; when `Data/MCM/Settings/RuntimeBaker.ini` exists and contains a key, it overrides the same key from the plugin INI. ModSmith reads that layering and updates both files when you change a setting that is overridden in the MCM file.
+
+Status also resolves the cache location from `iCacheLocation` (`0` next to `Fallout4.exe` as `Runtime Baker Cache`, `1` `%LOCALAPPDATA%\RuntimeBaker` in the detected prefix, `2` the `sCacheFolder` path) and warns about known compatibility problems found in the active profile:
+
+- `PRP.esp`/PRP precombine patches: Precombines Baker replaces them; disable `PRP.esp` (keep only `PPF.esm` if you want its base mesh/flicker fixes).
+- BROC/CBRO/Room Bounds and Portals / `No PreVis and PreCombines for Interior Cells`: incompatible, disable.
+- Precombine/Previs Guardian and Precombines Runtime Breaker: no longer needed, remove.
+- Scrap Everything/Spring Cleaning: supported (rebuilt settlement cells leave scrappable objects out).
+
+These findings are advisory warnings only; ModSmith never changes your load order or plugins for them.
+
+### CLI
+
+```sh
+modsmith precombines status --profile fallout4 [--game-path <path>] [--prefix-path <path>]
+modsmith precombines config --profile fallout4 show
+modsmith precombines config --profile fallout4 set <setting> <value> [--dry-run] [--yes]
+modsmith precombines offline --profile fallout4 [--dry-run] [--yes] [--wait] [-- <extra args>]
+modsmith precombines audit --profile fallout4 [--limit 200] [--game-path <path>] [--prefix-path <path>]
+```
+
+- `status` prints installation/version, paths, cache path, effective settings, deployment state, warnings and notes. `--json` returns the same data.
+- `config set` changes one curated setting in `Data/F4SE/Plugins/RuntimeBaker.ini` (and in `Data/MCM/Settings/RuntimeBaker.ini` when that file already contains the same key). A backup `*.ini.modsmith.bak-<unix>` is made before writing; writing requires `--yes` unless `--dry-run`. Accepted setting names (INI key names also work):
+
+| Setting | INI key | Values |
+| --- | --- | --- |
+| `enabled` | `[General] bEnabled` | `0`/`1` |
+| `status-overlay` | `[General] bStatusOverlay` | `0`/`1` |
+| `cache-location` | `[Cache] iCacheLocation` | `0` game folder, `1` `%LOCALAPPDATA%\RuntimeBaker`, `2` custom `sCacheFolder` |
+| `cache-folder` | `[Cache] sCacheFolder` | path string (max 240 chars; `%LOCALAPPDATA%` supported; `%MO2%`/`%VORTEX%` reported unresolved) |
+| `compress-files` | `[Cache] bCompressFiles` | `0`/`1` |
+| `settlements` | `[Features] bSettlements` | `0`/`1` |
+| `bake-mode` | `[Pipeline] iBakeMode` | `0` in-game, `1` offline only |
+| `bake-previs` | `[Pipeline] bBakePrevis` | `0`/`1` |
+| `optimize-intact-cells` | `[Pipeline] bOptimizeIntactCells` | `0`/`1` |
+| `bake-during-play` | `[Pipeline] bBakeDuringPlay` | `0`/`1` |
+| `previs-quality` | `[Pipeline] iPrevisQuality` | `0` Fast, `1` Exact, `2` Fast then Exact (aliases `fast`, `exact`, `fast-then-exact`) |
+| `previs-menu-threads` | `[Pipeline] iPrevisMenuThreads` | `0` auto, or `1`..`64` |
+
+Unknown keys are left untouched. Missing keys keep Precombines Baker's documented defaults, which ModSmith shows for a fresh install.
+
+- `offline` runs `Data/F4SE/Plugins/RuntimeBaker/RuntimeBakerOffline.exe` through Proton (`proton run Z:\...\RuntimeBakerOffline.exe ...`) with `STEAM_COMPAT_DATA_PATH`, `STEAM_COMPAT_APP_ID=377160` and the Steam client path. **Deploy the profile first**: a real run refuses unless the deployment is current. Without `--yes` it refuses to launch an external executable; `--dry-run` prints the planned command without running it. By default the process is detached; `--wait` waits and reports its exit code and tail output. Extra arguments after `--` go to the Offline Baker (for example `-- --author MyMod.esp --companion` or `-- --help`; see the mod's own documentation). The integration does not pass undocumented flags for you.
+- `audit` is ModSmith's own read-only plugin scanner (see below).
+
+### GUI
+
+Open **File → Settings...** and scroll to the bottom row **Precombines Baker: status, settings & audit (Enter)**. It opens a dialog for the currently selected Fallout 4 profile:
+
+- header: installation/version status, INI path, cache found/not found, deployment current/not current and the resolved cache path;
+- rows for the 12 settings above: `↑`/`↓` selects, `←`/`→` or `Enter` changes a value; changed rows are marked `*` against the saved effective value; `cache-folder` is read-only in the dialog (use `precombines config set cache-folder <path> --yes` for a custom path);
+- **Save settings**: writes changed values with the same backup/MCM behaviour as the CLI;
+- **Run Offline Baker via Proton**: starts the Offline Baker detached; requires the mod installed and deployment current; reports why when it cannot start;
+- **Refresh precombines audit**: reruns the audit in a background thread; results (counts, top mod, top cell) are shown at the bottom of the dialog;
+- status warnings (conflicts, missing files, cache issues) are shown at the bottom; `Esc` or `X` closes the dialog.
+
+`--open-precombines` opens this dialog directly on startup (smoke tests/agents).
+
+### Precombine impact audit
+
+`precombines audit` scans active non-base Fallout 4 plugins and reports cell references that the effective load order changes relative to the master/owner records. It is a diagnostic, not a precombine builder: it does not generate meshes, visibility or plugins and does not touch any files.
+
+- It groups record occurrences by plugin GRUP context: interior cell children (`GRUP` type 6/8/9/10 label = cell FormID) and exterior world children (type 1 label = worldspace FormID), then normalizes FormIDs through each plugin's master list.
+- It uses ModSmith's record index to keep only the **effective winning provider** per record and ignores ITM (identical-to-master) overrides. Reference signatures reported are `REFR`, `ACHR`, `ACRE`, `PHZD`, `PGRE` and `PMIS`.
+- Per cell it reports `changed_refs` (winning override that differs from the master), `deleted_refs` (deleted flag or UDR), `added_refs` (new reference in an existing cell), `cell_record_overrides` (winning non-ITM `CELL` record) and up to five example records, plus the contributing plugins.
+- New cells/records belonging to the plugin itself are not counted as broken base-game precombines. `CELL` record overrides are counted separately because not every CELL edit changes placed objects.
+- JSON is complete except `cells`, which is capped by `--limit` (default 200; `0` returns all). `cells_affected`, `cells_truncated`, per-plugin totals and warnings are always included. The audit can be noisy on large load orders; use it to find hotspots and decide whether to run the Offline Baker, not as proof that every flagged cell is visibly broken.
+
 ## 8. Command overview
 
 ```sh
@@ -1021,6 +1101,11 @@ modsmith --json profiles import-wabbajack <file.wabbajack> [--source-profile <na
     [--enabled-only] [--dry-run] [--yes] [--settings-only]
 modsmith --json deploy --profile <profile> [--dry-run] [--force --yes]
 modsmith --json play --profile <profile> [--game-path <path>] [--prefix-path <prefix>] [--dry-run]
+modsmith --json precombines status --profile <profile> [--game-path <path>] [--prefix-path <prefix>]
+modsmith --json precombines config --profile <profile> show
+modsmith --json precombines config --profile <profile> set <setting> <value> [--dry-run] [--yes]
+modsmith --json precombines offline --profile <profile> [--dry-run] [--yes] [--wait] [-- <args>...]
+modsmith --json precombines audit --profile <profile> [--limit N] [--game-path <path>] [--prefix-path <prefix>]
 modsmith --json purge --profile <profile> [--dry-run] [--yes]
 modsmith --json plugins sync --profile <profile> [--dry-run] [--loot] [--loot-masterlist <path>] [--loot-userlist <path>]
 modsmith --json plugins conflicts --profile <profile> [--filter <text>] [--limit N] [--loot] [--game-path <path>] [--prefix-path <prefix>]

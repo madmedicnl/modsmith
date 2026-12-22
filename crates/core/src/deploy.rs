@@ -1620,7 +1620,7 @@ fn deploy_impl(
 
 /// Compute a cheap fingerprint of the profile state that determines a deploy:
 /// mod order, mod metadata files (mtime + size) and profile-local settings.
-fn profile_fingerprint(store: &Store, profile: &crate::store::Profile) -> Result<String> {
+pub(crate) fn profile_fingerprint(store: &Store, profile: &crate::store::Profile) -> Result<String> {
     let mut data = String::new();
     data.push_str(&profile.name);
     data.push('\n');

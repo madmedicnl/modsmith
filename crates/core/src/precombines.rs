@@ -1,0 +1,2298 @@
+//! Precombines Baker integration and a read-only precombine impact audit.
+//!
+//! The integration manages an externally installed F4SE mod (Precombines Baker):
+//! it detects its files, reads/writes its INI settings, reports known conflicts
+//! and can start its Offline Baker through Proton. The audit is ModSmith's own
+//! plugin scanner: it lists cell references changed, added or deleted by active
+//! mods, which are the changes that can invalidate Fallout 4 precombines.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use flate2::read::ZlibDecoder;
+use serde::{Deserialize, Serialize};
+
+use crate::deploy;
+use crate::error::{Error, Result};
+use crate::games;
+use crate::plugins::PluginsSyncOptions;
+use crate::records;
+use crate::store::Store;
+
+const RECORD_FLAG_COMPRESSED: u32 = 0x0004_0000;
+const RECORD_FLAG_DELETED: u32 = 0x0000_0020;
+
+fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn cstr(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn resolve_ci(base: &Path, relative: &str) -> Option<PathBuf> {
+    let parts: Vec<&str> = relative
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut current = base.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        let entries = std::fs::read_dir(&current).ok()?;
+        let mut exact = None;
+        let mut fallback = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == *part {
+                exact = Some(entry.path());
+                break;
+            }
+            if fallback.is_none() && name.eq_ignore_ascii_case(part) {
+                fallback = Some(entry.path());
+            }
+        }
+        current = exact.or(fallback)?;
+        if index + 1 == parts.len() {
+            return current.exists().then_some(current);
+        }
+        if !current.is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
+fn display_opt(path: &Option<PathBuf>) -> Option<String> {
+    path.as_ref().map(|path| path.display().to_string())
+}
+
+fn game_root_from_data(data_dir: &Path) -> PathBuf {
+    if data_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("data"))
+    {
+        data_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| data_dir.to_path_buf())
+    } else {
+        data_dir.to_path_buf()
+    }
+}
+
+/// One expected key/value pair of the Precombines Baker configuration.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SettingSpec {
+    pub name: &'static str,
+    pub section: &'static str,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub kind: SettingKind,
+    pub default: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingKind {
+    Bool,
+    BakeMode,
+    PrevisQuality,
+    CacheLocation,
+    CacheFolder,
+    Threads,
+}
+
+pub const SETTING_SPECS: [SettingSpec; 12] = [
+    SettingSpec {
+        name: "enabled",
+        section: "General",
+        key: "bEnabled",
+        label: "Precombines Baker enabled",
+        kind: SettingKind::Bool,
+        default: "1",
+    },
+    SettingSpec {
+        name: "status-overlay",
+        section: "General",
+        key: "bStatusOverlay",
+        label: "Status overlay",
+        kind: SettingKind::Bool,
+        default: "0",
+    },
+    SettingSpec {
+        name: "cache-location",
+        section: "Cache",
+        key: "iCacheLocation",
+        label: "Cache location (0 game, 1 LocalAppData, 2 custom)",
+        kind: SettingKind::CacheLocation,
+        default: "0",
+    },
+    SettingSpec {
+        name: "cache-folder",
+        section: "Cache",
+        key: "sCacheFolder",
+        label: "Custom cache folder",
+        kind: SettingKind::CacheFolder,
+        default: "",
+    },
+    SettingSpec {
+        name: "compress-files",
+        section: "Cache",
+        key: "bCompressFiles",
+        label: "Compress cache files",
+        kind: SettingKind::Bool,
+        default: "1",
+    },
+    SettingSpec {
+        name: "settlements",
+        section: "Features",
+        key: "bSettlements",
+        label: "Merge player-built settlements",
+        kind: SettingKind::Bool,
+        default: "1",
+    },
+    SettingSpec {
+        name: "bake-mode",
+        section: "Pipeline",
+        key: "iBakeMode",
+        label: "Bake mode (0 in-game, 1 offline only)",
+        kind: SettingKind::BakeMode,
+        default: "0",
+    },
+    SettingSpec {
+        name: "bake-previs",
+        section: "Pipeline",
+        key: "bBakePrevis",
+        label: "Bake previs",
+        kind: SettingKind::Bool,
+        default: "1",
+    },
+    SettingSpec {
+        name: "optimize-intact-cells",
+        section: "Pipeline",
+        key: "bOptimizeIntactCells",
+        label: "Optimize intact cells",
+        kind: SettingKind::Bool,
+        default: "1",
+    },
+    SettingSpec {
+        name: "bake-during-play",
+        section: "Pipeline",
+        key: "bBakeDuringPlay",
+        label: "Bake during play",
+        kind: SettingKind::Bool,
+        default: "1",
+    },
+    SettingSpec {
+        name: "previs-quality",
+        section: "Pipeline",
+        key: "iPrevisQuality",
+        label: "Previs quality (0 Fast, 1 Exact, 2 Fast then Exact)",
+        kind: SettingKind::PrevisQuality,
+        default: "2",
+    },
+    SettingSpec {
+        name: "previs-menu-threads",
+        section: "Pipeline",
+        key: "iPrevisMenuThreads",
+        label: "Menu/Offline Baker threads (0 auto)",
+        kind: SettingKind::Threads,
+        default: "0",
+    },
+];
+
+pub fn setting_spec(name: &str) -> Option<SettingSpec> {
+    let needle = name.trim().to_ascii_lowercase();
+    SETTING_SPECS.iter().copied().find(|spec| {
+        spec.name.eq_ignore_ascii_case(&needle)
+            || spec.key.eq_ignore_ascii_case(&needle)
+            || spec.label.eq_ignore_ascii_case(&needle)
+    })
+}
+
+fn normalize_setting(spec: SettingSpec, raw: &str) -> Result<String> {
+    let value = raw.trim();
+    match spec.kind {
+        SettingKind::Bool => match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" | "enabled" => Ok("1".to_owned()),
+            "0" | "false" | "off" | "no" | "disabled" => Ok("0".to_owned()),
+            _ => Err(Error::Invalid(format!(
+                "{} expects 0/1 (on/off), got '{}'",
+                spec.name, raw
+            ))),
+        },
+        SettingKind::BakeMode => match value {
+            "0" | "1" => Ok(value.to_owned()),
+            _ => Err(Error::Invalid(format!(
+                "{} expects 0 (in-game) or 1 (offline only), got '{}'",
+                spec.name, raw
+            ))),
+        },
+        SettingKind::PrevisQuality => match value {
+            "0" | "1" | "2" => Ok(value.to_owned()),
+            "fast" => Ok("0".to_owned()),
+            "exact" => Ok("1".to_owned()),
+            "fast-then-exact" | "fast_then_exact" | "fastthenexact" => Ok("2".to_owned()),
+            _ => Err(Error::Invalid(format!(
+                "{} expects 0 (Fast), 1 (Exact) or 2 (Fast then Exact), got '{}'",
+                spec.name, raw
+            ))),
+        },
+        SettingKind::CacheLocation => match value.to_ascii_lowercase().as_str() {
+            "0" | "game" => Ok("0".to_owned()),
+            "1" | "localappdata" | "local" => Ok("1".to_owned()),
+            "2" | "custom" => Ok("2".to_owned()),
+            _ => Err(Error::Invalid(format!(
+                "{} expects 0 (game), 1 (LocalAppData) or 2 (custom), got '{}'",
+                spec.name, raw
+            ))),
+        },
+        SettingKind::CacheFolder => {
+            if value.contains(['\n', '\r']) {
+                return Err(Error::Invalid(format!(
+                    "{} cannot contain line breaks",
+                    spec.name
+                )));
+            }
+            if value.len() > 240 {
+                return Err(Error::Invalid(format!(
+                    "{} is too long (max 240 characters)",
+                    spec.name
+                )));
+            }
+            Ok(value.to_owned())
+        }
+        SettingKind::Threads => {
+            let value: u32 = value.parse().map_err(|_| {
+                Error::Invalid(format!(
+                    "{} expects a whole number from 0 to 64, got '{}'",
+                    spec.name, raw
+                ))
+            })?;
+            if value > 64 {
+                return Err(Error::Invalid(format!(
+                    "{} must be between 0 and 64, got {value}",
+                    spec.name
+                )));
+            }
+            Ok(value.to_string())
+        }
+    }
+}
+
+fn parse_bool(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(|value| value.trim().to_ascii_lowercase()) {
+        Some(value) if matches!(value.as_str(), "1" | "true" | "on" | "yes") => true,
+        Some(value) if matches!(value.as_str(), "0" | "false" | "off" | "no") => false,
+        _ => default,
+    }
+}
+
+fn parse_u8(raw: Option<&str>, default: u8, max: u8) -> u8 {
+    raw.and_then(|value| value.trim().parse::<u8>().ok())
+        .filter(|value| *value <= max)
+        .unwrap_or(default)
+}
+
+fn parse_u32(raw: Option<&str>, default: u32) -> u32 {
+    raw.and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(default)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrecombineSettings {
+    pub enabled: bool,
+    pub status_overlay: bool,
+    pub cache_location: u8,
+    pub cache_folder: String,
+    pub compress_files: bool,
+    pub settlements: bool,
+    pub bake_mode: u8,
+    pub bake_previs: bool,
+    pub optimize_intact_cells: bool,
+    pub bake_during_play: bool,
+    pub previs_quality: u8,
+    pub previs_menu_threads: u32,
+}
+
+impl PrecombineSettings {
+    /// Effective value formatted as it is written to RuntimeBaker.ini.
+    pub fn value_for(&self, name: &str) -> Option<String> {
+        let value = match name {
+            "enabled" => (if self.enabled { "1" } else { "0" }).to_owned(),
+            "status-overlay" => (if self.status_overlay { "1" } else { "0" }).to_owned(),
+            "cache-location" => self.cache_location.to_string(),
+            "cache-folder" => self.cache_folder.clone(),
+            "compress-files" => (if self.compress_files { "1" } else { "0" }).to_owned(),
+            "settlements" => (if self.settlements { "1" } else { "0" }).to_owned(),
+            "bake-mode" => self.bake_mode.to_string(),
+            "bake-previs" => (if self.bake_previs { "1" } else { "0" }).to_owned(),
+            "optimize-intact-cells" => (if self.optimize_intact_cells { "1" } else { "0" }).to_owned(),
+            "bake-during-play" => (if self.bake_during_play { "1" } else { "0" }).to_owned(),
+            "previs-quality" => self.previs_quality.to_string(),
+            "previs-menu-threads" => self.previs_menu_threads.to_string(),
+            _ => return None,
+        };
+        Some(value)
+    }
+}
+
+impl Default for PrecombineSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            status_overlay: false,
+            cache_location: 0,
+            cache_folder: String::new(),
+            compress_files: true,
+            settlements: true,
+            bake_mode: 0,
+            bake_previs: true,
+            optimize_intact_cells: true,
+            bake_during_play: true,
+            previs_quality: 2,
+            previs_menu_threads: 0,
+        }
+    }
+}
+
+/// Parse the effective value of a key from one INI-ish file (last match wins).
+fn ini_get(path: &Path, section: &str, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut current = String::new();
+    let mut found = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            current = rest.trim().to_owned();
+            continue;
+        }
+        if !current.eq_ignore_ascii_case(section) {
+            continue;
+        }
+        if let Some((left, right)) = trimmed.split_once('=')
+            && left.trim().eq_ignore_ascii_case(key)
+        {
+            found = Some(right.trim().to_owned());
+        }
+    }
+    found
+}
+
+fn effective_raw(plugin_ini: &Path, mcm_settings: Option<&Path>, spec: SettingSpec) -> Option<String> {
+    if let Some(mcm) = mcm_settings
+        && let Some(value) = ini_get(mcm, spec.section, spec.key)
+    {
+        return Some(value);
+    }
+    ini_get(plugin_ini, spec.section, spec.key)
+}
+
+fn settings_from_files(plugin_ini: &Path, mcm_settings: Option<&Path>) -> PrecombineSettings {
+    let raw = |spec: SettingSpec| effective_raw(plugin_ini, mcm_settings, spec);
+    let defaults = PrecombineSettings::default();
+    PrecombineSettings {
+        enabled: parse_bool(raw(SETTING_SPECS[0]).as_deref(), defaults.enabled),
+        status_overlay: parse_bool(raw(SETTING_SPECS[1]).as_deref(), defaults.status_overlay),
+        cache_location: parse_u8(raw(SETTING_SPECS[2]).as_deref(), defaults.cache_location, 2),
+        cache_folder: raw(SETTING_SPECS[3]).unwrap_or_default().trim().to_owned(),
+        compress_files: parse_bool(raw(SETTING_SPECS[4]).as_deref(), defaults.compress_files),
+        settlements: parse_bool(raw(SETTING_SPECS[5]).as_deref(), defaults.settlements),
+        bake_mode: parse_u8(raw(SETTING_SPECS[6]).as_deref(), defaults.bake_mode, 1),
+        bake_previs: parse_bool(raw(SETTING_SPECS[7]).as_deref(), defaults.bake_previs),
+        optimize_intact_cells: parse_bool(
+            raw(SETTING_SPECS[8]).as_deref(),
+            defaults.optimize_intact_cells,
+        ),
+        bake_during_play: parse_bool(raw(SETTING_SPECS[9]).as_deref(), defaults.bake_during_play),
+        previs_quality: parse_u8(
+            raw(SETTING_SPECS[10]).as_deref(),
+            defaults.previs_quality,
+            2,
+        ),
+        previs_menu_threads: parse_u32(
+            raw(SETTING_SPECS[11]).as_deref(),
+            defaults.previs_menu_threads,
+        ),
+    }
+}
+
+/// Replace/add a key in an INI text while keeping comments, sections and
+/// unrelated lines untouched. Returns true when the text changed.
+fn ini_set_text(text: &str, section: &str, key: &str, value: &str) -> (String, bool) {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
+        .collect();
+    if trailing_newline && lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let mut current = String::new();
+    let mut section_found = false;
+    let mut key_found = false;
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            current = rest.trim().to_owned();
+            if current.eq_ignore_ascii_case(section) {
+                section_found = true;
+            }
+            continue;
+        }
+        if current.eq_ignore_ascii_case(section)
+            && let Some((left, _)) = trimmed.split_once('=')
+            && left.trim().eq_ignore_ascii_case(key)
+        {
+            let prefix_len = line.len() - line.trim_start().len();
+            let prefix = &line[..prefix_len];
+            let left_trimmed_end = left.trim_end();
+            *line = format!("{prefix}{left_trimmed_end}={value}");
+            key_found = true;
+        }
+    }
+    if !key_found {
+        if section_found {
+            // Insert after the last non-empty line of the target section.
+            let mut insert_at = lines.len();
+            let mut in_section = false;
+            for (index, line) in lines.iter().enumerate() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+                    if in_section {
+                        insert_at = index;
+                        while insert_at > 0 && lines[insert_at - 1].trim().is_empty() {
+                            insert_at -= 1;
+                        }
+                        break;
+                    }
+                    in_section = rest.trim().eq_ignore_ascii_case(section);
+                }
+            }
+            lines.insert(insert_at, format!("{key}={value}"));
+        } else {
+            if !lines.is_empty() && lines.last().is_some_and(|line| !line.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{section}]"));
+            lines.push(format!("{key}={value}"));
+        }
+    }
+    let mut out = lines.join(newline);
+    if trailing_newline || out.is_empty() {
+        out.push_str(newline);
+    }
+    let changed = out != text;
+    (out, changed)
+}
+
+fn write_ini_with_backup(path: &Path, text: &str) -> Result<Option<PathBuf>> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::Invalid("INI path has no parent folder".to_owned()))?;
+    std::fs::create_dir_all(parent)?;
+    let backup = if path.is_file() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_secs())
+            .unwrap_or(0);
+        let backup = path.with_extension(format!("ini.modsmith.bak-{stamp}"));
+        std::fs::copy(path, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+    let tmp = path.with_extension(format!(
+        "ini.modsmith.tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(backup)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineConfigChange {
+    pub setting: String,
+    pub section: String,
+    pub key: String,
+    pub previous: Option<String>,
+    pub value: String,
+    pub changed: bool,
+    pub plugin_ini: String,
+    pub mcm_settings: Option<String>,
+    pub backup: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineToolPaths {
+    pub data_dir: String,
+    pub game_root: String,
+    pub dll: Option<String>,
+    pub offline_exe: Option<String>,
+    pub ini: Option<String>,
+    pub mcm_config: Option<String>,
+    pub mcm_settings: Option<String>,
+    pub f4se_loader: Option<String>,
+    pub installed: bool,
+    pub complete: bool,
+    pub version: Option<String>,
+    pub cache_dir: String,
+    pub cache_exists: bool,
+}
+
+fn extract_version(text: &str) -> Option<String> {
+    // Look for "Precombines Baker X.Y.Z" / "Runtime Baker X.Y.Z".
+    let lower = text.to_ascii_lowercase();
+    for needle in ["precombines baker ", "runtime baker "] {
+        if let Some(pos) = lower.find(needle) {
+            let rest = &text[pos + needle.len()..];
+            let version: String = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
+                .collect::<String>()
+                .trim_end_matches('.')
+                .to_owned();
+            if version.matches('.').count() >= 1 {
+                return Some(version);
+            }
+        }
+    }
+    None
+}
+
+fn read_version(paths: &PrecombineToolPaths) -> Option<String> {
+    if let Some(config) = paths.mcm_config.as_deref()
+        && let Ok(text) = std::fs::read_to_string(config)
+        && let Some(version) = extract_version(&text)
+    {
+        return Some(version);
+    }
+    if let Some(ini) = paths.ini.as_deref()
+        && let Ok(text) = std::fs::read_to_string(ini)
+    {
+        return extract_version(&text.lines().take(5).collect::<Vec<_>>().join("\n"));
+    }
+    None
+}
+
+fn local_appdata_runtime_baker(prefix: Option<&Path>) -> Option<PathBuf> {
+    let prefix = prefix?;
+    let local = games::fo4_local_appdata_dir(prefix)
+        .parent()
+        .map(Path::to_path_buf)?;
+    Some(local.join("RuntimeBaker"))
+}
+
+fn expand_cache_folder(raw: &str, prefix: Option<&Path>) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), Some("iCacheLocation=2 but sCacheFolder is empty".to_owned()));
+    }
+    let local_appdata = local_appdata_runtime_baker(prefix)
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let mut expanded = trimmed.to_owned();
+    if expanded.to_ascii_lowercase().contains("%localappdata%") {
+        if let Some(local_appdata) = &local_appdata {
+            expanded = replace_case_insensitive(
+                &expanded,
+                "%LOCALAPPDATA%",
+                &local_appdata.display().to_string(),
+            );
+        } else {
+            return (
+                expanded,
+                Some("cannot resolve %LOCALAPPDATA% (Pass --prefix-path or configure the prefix)".to_owned()),
+            );
+        }
+    }
+    if expanded.contains('%') {
+        let mut warning = None;
+        for token in ["%MO2%", "%VORTEX%"] {
+            if expanded.to_ascii_lowercase().contains(&token.to_ascii_lowercase()) {
+                warning = Some(format!(
+                    "cache folder uses {token}, which ModSmith cannot resolve outside Mod Organizer 2/Vortex"
+                ));
+            }
+        }
+        if warning.is_none() {
+            warning = Some(format!(
+                "cache folder contains an unresolved environment variable: {expanded}"
+            ));
+        }
+        return (expanded, warning);
+    }
+    if expanded.chars().nth(1) == Some(':') {
+        return (
+            expanded.clone(),
+            Some(format!(
+                "cache folder is a Windows path; inspect it from Windows/Proton: {expanded}"
+            )),
+        );
+    }
+    (expanded, None)
+}
+
+fn replace_case_insensitive(text: &str, needle: &str, replacement: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
+    if let Some(pos) = lower.find(&needle_lower) {
+        let mut out = String::new();
+        out.push_str(&text[..pos]);
+        out.push_str(replacement);
+        out.push_str(&text[pos + needle.len()..]);
+        out
+    } else {
+        text.to_owned()
+    }
+}
+
+fn resolve_cache_dir(settings: &PrecombineSettings, game_root: &Path, prefix: Option<&Path>) -> (String, bool, Option<String>) {
+    match settings.cache_location {
+        1 => {
+            if let Some(path) = local_appdata_runtime_baker(prefix) {
+                let exists = path.is_dir();
+                (path.display().to_string(), exists, None)
+            } else {
+                (
+                    "%LOCALAPPDATA%\\RuntimeBaker".to_owned(),
+                    false,
+                    Some("cannot resolve prefix for iCacheLocation=1 (%LOCALAPPDATA%\\RuntimeBaker)".to_owned()),
+                )
+            }
+        }
+        2 => {
+            let (expanded, warning) = expand_cache_folder(&settings.cache_folder, prefix);
+            let exists = !expanded.is_empty()
+                && !expanded.contains('%')
+                && expanded.chars().nth(1) != Some(':')
+                && Path::new(&expanded).is_dir();
+            (expanded, exists, warning)
+        }
+        _ => {
+            let primary = game_root.join("Runtime Baker Cache");
+            if primary.is_dir() {
+                return (primary.display().to_string(), true, None);
+            }
+            if let Some(fallback) = local_appdata_runtime_baker(prefix)
+                && fallback.is_dir()
+            {
+                return (
+                    fallback.display().to_string(),
+                    true,
+                    Some(format!(
+                        "game-folder cache not found; using fallback {}",
+                        fallback.display()
+                    )),
+                );
+            }
+            (primary.display().to_string(), false, None)
+        }
+    }
+}
+
+/// Detect the installed Precombines Baker files and read its effective settings.
+pub fn detect_tool(
+    data_dir: &Path,
+    game_root: &Path,
+    prefix: Option<&Path>,
+) -> (PrecombineToolPaths, PrecombineSettings) {
+    let dll = resolve_ci(data_dir, "F4SE/Plugins/RuntimeBaker.dll").filter(|path| path.is_file());
+    let offline_exe = resolve_ci(
+        data_dir,
+        "F4SE/Plugins/RuntimeBaker/RuntimeBakerOffline.exe",
+    )
+    .filter(|path| path.is_file());
+    let ini = resolve_ci(data_dir, "F4SE/Plugins/RuntimeBaker.ini").filter(|path| path.is_file());
+    let mcm_config = resolve_ci(data_dir, "MCM/Config/RuntimeBaker/config.json")
+        .filter(|path| path.is_file());
+    let mcm_settings = resolve_ci(data_dir, "MCM/Settings/RuntimeBaker.ini")
+        .filter(|path| path.is_file());
+    let f4se_loader = resolve_ci(game_root, "f4se_loader.exe").filter(|path| path.is_file());
+    let settings = match ini.as_deref() {
+        Some(ini_path) => settings_from_files(ini_path, mcm_settings.as_deref()),
+        None => PrecombineSettings::default(),
+    };
+    let (cache_dir, cache_exists, cache_warning) =
+        resolve_cache_dir(&settings, game_root, prefix);
+    let installed = dll.is_some() || offline_exe.is_some() || ini.is_some();
+    let complete = dll.is_some() && offline_exe.is_some() && ini.is_some();
+    let mut paths = PrecombineToolPaths {
+        data_dir: data_dir.display().to_string(),
+        game_root: game_root.display().to_string(),
+        dll: display_opt(&dll),
+        offline_exe: display_opt(&offline_exe),
+        ini: display_opt(&ini),
+        mcm_config: display_opt(&mcm_config),
+        mcm_settings: display_opt(&mcm_settings),
+        f4se_loader: display_opt(&f4se_loader),
+        installed,
+        complete,
+        version: None,
+        cache_dir,
+        cache_exists,
+    };
+    paths.version = read_version(&paths);
+    // Cache resolution warnings are surfaced by status_report; keep this helper
+    // warning-free by deriving them again there.
+    let _ = cache_warning;
+    (paths, settings)
+}
+
+fn collect_active_plugin_names(store: &Store, profile_name: &str) -> Result<Vec<String>> {
+    let profile = store.load_profile(profile_name)?;
+    let mut names = BTreeSet::new();
+    for mod_id in &profile.mods {
+        let Ok(record) = store.load_mod(mod_id) else {
+            continue;
+        };
+        for file in &record.files {
+            let Some(name) = Path::new(&file.path)
+                .file_name()
+                .and_then(|name| name.to_str())
+            else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".esp") || lower.ends_with(".esm") || lower.ends_with(".esl") {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+fn known_compat_findings(names: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut warnings = BTreeSet::new();
+    let mut notes = BTreeSet::new();
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        if lower == "prp.esp"
+            || (lower.starts_with("prp") && lower.ends_with(".esp"))
+        {
+            warnings.insert(format!(
+                "{name}: Precombines Baker replaces PRP; disable PRP.esp and keep only PPF.esm if you want its base-game mesh/flicker fixes"
+            ));
+        }
+        if lower.contains("broc")
+            || lower.contains("cbro")
+            || lower.contains("room bounds")
+            || lower.contains("roombounds")
+        {
+            warnings.insert(format!(
+                "{name}: BROC/CBRO/Room Bounds and Portals is listed as incompatible with Precombines Baker; disable it"
+            ));
+        }
+        if lower.contains("guardian") || lower.contains("runtime breaker") {
+            warnings.insert(format!(
+                "{name}: Precombine/Previs Guardian or Runtime Breaker is no longer needed with Precombines Baker; remove it"
+            ));
+        } else if lower.contains("no previs") || lower.contains("noprevis") {
+            warnings.insert(format!(
+                "{name}: Previs/Precombine removal mod is listed as incompatible with Precombines Baker"
+            ));
+        }
+        if lower.contains("scrap everything") || lower.contains("spring cleaning") {
+            notes.insert(format!(
+                "{name}: supported; rebuilt settlement cells leave scrappable objects out"
+            ));
+        }
+    }
+    (warnings.into_iter().collect(), notes.into_iter().collect())
+}
+
+/// Deployment readiness for the Offline Baker: the manifest must match the
+/// current profile fingerprint. Unlike Play's strict check this tolerates a
+/// stale, user-modified managed file that deploy deliberately kept (for example
+/// a customized MCM settings file) because it does not affect the baked cells.
+fn baker_deployment_ready(
+    store: &Store,
+    profile_name: &str,
+    profile: &crate::store::Profile,
+    game_path: Option<&Path>,
+) -> bool {
+    let Ok(Some(install)) = games::detect_fo4(game_path) else {
+        return false;
+    };
+    let Ok(data_dir) = std::fs::canonicalize(&install.data_dir) else {
+        return false;
+    };
+    let Ok(Some(manifest)) = deploy::load_manifest(store, profile_name) else {
+        return false;
+    };
+    if manifest.profile != profile.name || manifest.game != profile.game {
+        return false;
+    }
+    let Ok(manifest_dir) = std::fs::canonicalize(&manifest.data_dir) else {
+        return false;
+    };
+    if manifest_dir != data_dir || !manifest.generated_files.is_empty() {
+        return false;
+    }
+    let Some(stored) = manifest.profile_fingerprint.as_deref() else {
+        return false;
+    };
+    match deploy::profile_fingerprint(store, profile) {
+        Ok(current) => stored == current,
+        Err(_) => false,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineStatusReport {
+    pub profile: String,
+    pub game: String,
+    pub paths: PrecombineToolPaths,
+    pub settings: PrecombineSettings,
+    pub deployment_current: bool,
+    pub mcm_overrides_ini: Vec<String>,
+    pub warnings: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+pub fn status_report(
+    store: &Store,
+    profile_name: &str,
+    game_path: Option<&Path>,
+    prefix_override: Option<&Path>,
+) -> Result<PrecombineStatusReport> {
+    let profile = store.load_profile(profile_name)?;
+    if profile.game != "fo4" {
+        return Err(Error::Invalid(format!(
+            "Precombines Baker is Fallout 4 only (profile '{}' is '{}')",
+            profile_name, profile.game
+        )));
+    }
+    let install = games::detect_fo4(game_path)?
+        .ok_or_else(|| Error::NotFound("Fallout 4 install not found".to_owned()))?;
+    let data_dir = PathBuf::from(&install.data_dir);
+    let game_root = game_root_from_data(&data_dir);
+    let prefix = prefix_override
+        .map(Path::to_path_buf)
+        .or_else(|| install.prefix_dir.as_ref().map(PathBuf::from));
+    let (paths, settings) = detect_tool(&data_dir, &game_root, prefix.as_deref());
+    let mut warnings = Vec::new();
+    let mut notes = Vec::new();
+    if paths.dll.is_none() {
+        warnings.push(format!(
+            "RuntimeBaker.dll not found under {}/F4SE/Plugins",
+            data_dir.display()
+        ));
+    }
+    if paths.offline_exe.is_none() {
+        warnings.push(format!(
+            "RuntimeBakerOffline.exe not found under {}/F4SE/Plugins/RuntimeBaker",
+            data_dir.display()
+        ));
+    }
+    if paths.ini.is_none() {
+        warnings.push(format!(
+            "RuntimeBaker.ini not found under {}/F4SE/Plugins",
+            data_dir.display()
+        ));
+    }
+    if paths.f4se_loader.is_none() {
+        warnings.push(format!(
+            "f4se_loader.exe not found in {}; Precombines Baker needs F4SE",
+            game_root.display()
+        ));
+    }
+    if !paths.installed {
+        notes.push(
+            "Install Precombines Baker (Nexus Fallout 4 mod 111987) or copy its F4SE folder into Data first"
+                .to_owned(),
+        );
+    }
+    let (cache_dir, cache_exists, cache_warning) =
+        resolve_cache_dir(&settings, &game_root, prefix.as_deref());
+    let mut paths = paths;
+    paths.cache_dir = cache_dir;
+    paths.cache_exists = cache_exists;
+    if let Some(warning) = cache_warning {
+        warnings.push(warning);
+    }
+    if paths.installed && settings.cache_location == 0 && !cache_exists {
+        notes.push(format!(
+            "Runtime Baker Cache not found yet ({})",
+            paths.cache_dir
+        ));
+    }
+    if paths.installed {
+        if settings.enabled {
+            notes.push("runtime plugin bEnabled=1 (Precombines Baker active in game)".to_owned());
+        } else {
+            notes.push("runtime plugin bEnabled=0 (Precombines Baker disabled in game)".to_owned());
+        }
+        if settings.bake_mode == 1 {
+            notes.push(
+                "iBakeMode=1: in-game baking of the load order is off; run the Offline Baker after load-order changes"
+                    .to_owned(),
+            );
+        }
+    }
+    let mut mcm_overrides_ini = Vec::new();
+    if let (Some(ini), Some(mcm)) = (paths.ini.as_deref(), paths.mcm_settings.as_deref()) {
+        let ini_path = PathBuf::from(ini);
+        let mcm_path = PathBuf::from(mcm);
+        for spec in SETTING_SPECS {
+            let ini_value = ini_get(&ini_path, spec.section, spec.key);
+            let mcm_value = ini_get(&mcm_path, spec.section, spec.key);
+            if mcm_value.is_some() && mcm_value != ini_value {
+                mcm_overrides_ini.push(format!("{}.{}", spec.section, spec.key));
+            }
+        }
+        if !mcm_overrides_ini.is_empty() {
+            warnings.push(format!(
+                "MCM settings override RuntimeBaker.ini keys: {} (ModSmith updates both files when you change a setting)",
+                mcm_overrides_ini.join(", ")
+            ));
+        }
+    }
+    let active_plugins = collect_active_plugin_names(store, profile_name)?;
+    let (compat_warnings, compat_notes) = known_compat_findings(&active_plugins);
+    warnings.extend(compat_warnings);
+    notes.extend(compat_notes);
+    let deployment_current = baker_deployment_ready(store, profile_name, &profile, game_path);
+    if !deployment_current {
+        notes.push(
+            "profile deployment is not current; deploy before running the Offline Baker"
+                .to_owned(),
+        );
+    }
+    Ok(PrecombineStatusReport {
+        profile: profile_name.to_owned(),
+        game: profile.game,
+        paths,
+        settings: settings.clone(),
+        deployment_current,
+        mcm_overrides_ini,
+        warnings,
+        notes,
+    })
+}
+
+fn update_ini_file(path: &Path, spec: SettingSpec, value: &str) -> Result<(bool, Option<PathBuf>)> {
+    let text = std::fs::read_to_string(path)?;
+    let (new_text, changed) = ini_set_text(&text, spec.section, spec.key, value);
+    if !changed {
+        return Ok((false, None));
+    }
+    let backup = write_ini_with_backup(path, &new_text)?;
+    Ok((true, backup))
+}
+
+/// Change one Precombines Baker setting. Writes the plugin INI (and an existing
+/// MCM Settings override file when it contains the same section/key).
+#[allow(clippy::too_many_arguments)]
+pub fn set_setting(
+    store: &Store,
+    profile_name: &str,
+    setting: &str,
+    raw_value: &str,
+    game_path: Option<&Path>,
+    prefix_override: Option<&Path>,
+    dry_run: bool,
+    yes: bool,
+) -> Result<PrecombineConfigChange> {
+    let spec = setting_spec(setting)
+        .ok_or_else(|| Error::Invalid(format!("unknown Precombines Baker setting '{setting}'")))?;
+    let value = normalize_setting(spec, raw_value)?;
+    if !dry_run && !yes {
+        return Err(Error::Invalid(
+            "refusing to edit RuntimeBaker.ini without --yes (or use --dry-run)".to_owned(),
+        ));
+    }
+    let profile = store.load_profile(profile_name)?;
+    if profile.game != "fo4" {
+        return Err(Error::Invalid(format!(
+            "Precombines Baker is Fallout 4 only (profile '{}' is '{}')",
+            profile_name, profile.game
+        )));
+    }
+    let install = games::detect_fo4(game_path)?
+        .ok_or_else(|| Error::NotFound("Fallout 4 install not found".to_owned()))?;
+    let data_dir = PathBuf::from(&install.data_dir);
+    let game_root = game_root_from_data(&data_dir);
+    let prefix = prefix_override
+        .map(Path::to_path_buf)
+        .or_else(|| install.prefix_dir.as_ref().map(PathBuf::from));
+    let (paths, _) = detect_tool(&data_dir, &game_root, prefix.as_deref());
+    let ini = paths
+        .ini
+        .as_deref()
+        .ok_or_else(|| Error::NotFound("RuntimeBaker.ini not found; install Precombines Baker first".to_owned()))?;
+    let previous_raw = effective_raw(
+        Path::new(ini),
+        paths.mcm_settings.as_deref().map(Path::new),
+        spec,
+    );
+    let mut changed = false;
+    let mut backup = None;
+    let mut mcm_settings_written = None;
+    if !dry_run {
+        let (plugin_changed, plugin_backup) = update_ini_file(Path::new(ini), spec, &value)?;
+        changed |= plugin_changed;
+        backup = plugin_backup;
+        if let Some(mcm) = paths.mcm_settings.as_deref() {
+            let mcm_path = Path::new(mcm);
+            if ini_get(mcm_path, spec.section, spec.key).is_some() {
+                let (mcm_changed, mcm_backup) = update_ini_file(mcm_path, spec, &value)?;
+                changed |= mcm_changed;
+                if backup.is_none() {
+                    backup = mcm_backup;
+                }
+                mcm_settings_written = Some(mcm.to_owned());
+            }
+        }
+    } else {
+        let text = std::fs::read_to_string(ini)?;
+        let (new_text, plugin_changed) = ini_set_text(&text, spec.section, spec.key, &value);
+        changed |= plugin_changed;
+        if let Some(mcm) = paths.mcm_settings.as_deref() {
+            let text = std::fs::read_to_string(mcm)?;
+            let (new_text, mcm_changed) = ini_set_text(&text, spec.section, spec.key, &value);
+            let _ = new_text;
+            changed |= mcm_changed;
+            mcm_settings_written = Some(mcm.to_owned());
+        }
+        let _ = new_text;
+    }
+    Ok(PrecombineConfigChange {
+        setting: spec.name.to_owned(),
+        section: spec.section.to_owned(),
+        key: spec.key.to_owned(),
+        previous: previous_raw,
+        value,
+        changed,
+        plugin_ini: ini.to_owned(),
+        mcm_settings: mcm_settings_written,
+        backup: backup.map(|path| path.display().to_string()),
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OfflineBakerOptions {
+    pub game_path: Option<PathBuf>,
+    pub prefix_path: Option<PathBuf>,
+    pub proton_script: Option<PathBuf>,
+    pub dry_run: bool,
+    pub yes: bool,
+    pub wait: bool,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfflineBakerReport {
+    pub profile: String,
+    pub game: String,
+    pub exe: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub env: BTreeMap<String, String>,
+    pub runner: String,
+    pub display: String,
+    pub dry_run: bool,
+    pub deployment_current: bool,
+    pub launched: bool,
+    pub detached: bool,
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub output: String,
+    pub warnings: Vec<String>,
+}
+
+fn compat_data_from_prefix(prefix: &Path) -> PathBuf {
+    let is_compat_root = prefix
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("pfx"));
+    if is_compat_root {
+        prefix.parent().map(Path::to_path_buf).unwrap_or_else(|| prefix.to_path_buf())
+    } else if prefix.join("pfx").is_dir() {
+        prefix.to_path_buf()
+    } else {
+        prefix.parent().map(Path::to_path_buf).unwrap_or_else(|| prefix.to_path_buf())
+    }
+}
+
+fn find_steam_compat_data(app_id: &str) -> Option<PathBuf> {
+    for library in games::steam_libraries() {
+        let candidate = library
+            .join("steamapps")
+            .join("compatdata")
+            .join(app_id);
+        if candidate.join("pfx").is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn shell_quote_arg(text: &str) -> String {
+    if !text.is_empty()
+        && text.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(ch, '_' | '-' | '.' | '/' | ':' | '=' | '+' | '@' | '%' | ',')
+        })
+    {
+        return text.to_owned();
+    }
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Start Precombines Baker's Offline Baker for an already deployed profile.
+pub fn run_offline_baker(
+    store: &Store,
+    profile_name: &str,
+    options: OfflineBakerOptions,
+) -> Result<OfflineBakerReport> {
+    let profile = store.load_profile(profile_name)?;
+    if profile.game != "fo4" {
+        return Err(Error::Invalid(format!(
+            "Precombines Baker is Fallout 4 only (profile '{}' is '{}')",
+            profile_name, profile.game
+        )));
+    }
+    if !options.dry_run && !options.yes {
+        return Err(Error::Invalid(
+            "refusing to start RuntimeBakerOffline.exe without --yes (or use --dry-run)".to_owned(),
+        ));
+    }
+    let install = games::detect_fo4(options.game_path.as_deref())?
+        .ok_or_else(|| Error::NotFound("Fallout 4 install not found".to_owned()))?;
+    let data_dir = PathBuf::from(&install.data_dir);
+    let game_root = game_root_from_data(&data_dir);
+    let prefix = options
+        .prefix_path
+        .clone()
+        .or_else(|| install.prefix_dir.as_ref().map(PathBuf::from));
+    let (paths, _) = detect_tool(&data_dir, &game_root, prefix.as_deref());
+    let exe = paths
+        .offline_exe
+        .as_deref()
+        .ok_or_else(|| Error::NotFound("RuntimeBakerOffline.exe not found; install Precombines Baker first".to_owned()))?;
+    let exe_path = PathBuf::from(exe);
+    let deployment_current = baker_deployment_ready(
+        store,
+        profile_name,
+        &profile,
+        options.game_path.as_deref(),
+    );
+    let mut warnings = Vec::new();
+    if !deployment_current {
+        if options.dry_run {
+            warnings.push(
+                "profile deployment is not current; the Offline Baker would bake the wrong load order"
+                    .to_owned(),
+            );
+        } else {
+            return Err(Error::Invalid(format!(
+                "profile '{profile_name}' deployment is not current; deploy it first (`modsmith deploy --profile {profile_name}`)"
+            )));
+        }
+    }
+    let proton = options
+        .proton_script
+        .clone()
+        .or_else(|| {
+            std::env::var_os("MODSMITH_PROTON")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(deploy::find_proton_script)
+        .ok_or_else(|| {
+            Error::NotFound(
+                "RuntimeBakerOffline.exe requires Proton (set MODSMITH_PROTON to a Proton script)".to_owned(),
+            )
+        })?;
+    if !proton.is_file() {
+        return Err(Error::NotFound(format!(
+            "Proton script not found: {}",
+            proton.display()
+        )));
+    }
+    let compat = prefix
+        .as_deref()
+        .map(compat_data_from_prefix)
+        .filter(|path| path.join("pfx").is_dir())
+        .or_else(|| find_steam_compat_data(games::FO4_APP_ID))
+        .ok_or_else(|| {
+            Error::NotFound(format!(
+                "Proton prefix compatdata/{} not found for RuntimeBakerOffline.exe (pass --prefix-path)",
+                games::FO4_APP_ID
+            ))
+        })?;
+    let mut env = BTreeMap::new();
+    env.insert(
+        "STEAM_COMPAT_DATA_PATH".to_owned(),
+        compat.display().to_string(),
+    );
+    env.insert(
+        "STEAM_COMPAT_APP_ID".to_owned(),
+        games::FO4_APP_ID.to_owned(),
+    );
+    if let Some(steam_root) = deploy::steam_root_from_compat_data(&compat) {
+        env.insert(
+            "STEAM_COMPAT_CLIENT_INSTALL_PATH".to_owned(),
+            steam_root.display().to_string(),
+        );
+    }
+    let wine_exe = deploy::wine_path(&exe_path);
+    let mut display_args = vec![
+        "run".to_owned(),
+        exe_path.display().to_string(),
+    ];
+    display_args.extend(options.args.iter().cloned());
+    let display = format!(
+        "{} {}",
+        shell_quote_arg(&proton.display().to_string()),
+        display_args
+            .iter()
+            .map(|arg| shell_quote_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    if options.dry_run {
+        return Ok(OfflineBakerReport {
+            profile: profile_name.to_owned(),
+            game: profile.game,
+            exe: exe.to_owned(),
+            args: options.args,
+            cwd: game_root.display().to_string(),
+            env,
+            runner: "proton".to_owned(),
+            display,
+            dry_run: true,
+            deployment_current,
+            launched: false,
+            detached: false,
+            exit_code: None,
+            success: false,
+            output: String::new(),
+            warnings,
+        });
+    }
+    let mut command = Command::new(&proton);
+    command.arg("run").arg(&wine_exe);
+    command.args(&options.args);
+    command.current_dir(&game_root);
+    command.envs(&env);
+    command.stdin(Stdio::null());
+    let wait = options.wait;
+    let mut report = OfflineBakerReport {
+        profile: profile_name.to_owned(),
+        game: profile.game,
+        exe: exe.to_owned(),
+        args: options.args,
+        cwd: game_root.display().to_string(),
+        env,
+        runner: "proton".to_owned(),
+        display,
+        dry_run: false,
+        deployment_current,
+        launched: false,
+        detached: !wait,
+        exit_code: None,
+        success: false,
+        output: String::new(),
+        warnings,
+    };
+    if wait {
+        let output = command.output().map_err(|error| {
+            Error::Other(format!("could not start RuntimeBakerOffline.exe: {error}"))
+        })?;
+        report.launched = true;
+        report.exit_code = output.status.code();
+        report.success = output.status.success();
+        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+        combined.push_str(&String::from_utf8_lossy(&output.stderr));
+        if combined.chars().count() > 4000 {
+            combined = combined
+                .chars()
+                .rev()
+                .take(4000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+        }
+        report.output = combined;
+    } else {
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        command.spawn().map_err(|error| {
+            Error::Other(format!("could not start RuntimeBakerOffline.exe: {error}"))
+        })?;
+        report.launched = true;
+        report.success = true;
+    }
+    let _ = &report.warnings;
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Precombine impact audit (own plugin scanner)
+// ---------------------------------------------------------------------------
+
+fn is_reference_signature(sig: &str) -> bool {
+    matches!(sig, "REFR" | "ACHR" | "ACRE" | "PHZD" | "PGRE" | "PMIS")
+}
+
+fn record_flags_deleted(flags: u32) -> bool {
+    flags & RECORD_FLAG_DELETED != 0
+}
+
+fn decompress_record_data(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() <= 4 {
+        return None;
+    }
+    let mut decoder = ZlibDecoder::new(&data[4..]);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn record_edid(stored: &[u8], flags: u32) -> Option<String> {
+    let owned = if flags & RECORD_FLAG_COMPRESSED != 0 {
+        decompress_record_data(stored)
+    } else {
+        None
+    };
+    let data: &[u8] = if flags & RECORD_FLAG_COMPRESSED != 0 {
+        owned.as_deref()?
+    } else {
+        stored
+    };
+    let mut offset = 0usize;
+    while offset + 6 <= data.len() {
+        let sig = data.get(offset..offset + 4)?;
+        let size = u16::from_le_bytes([data[offset + 4], data[offset + 5]]) as usize;
+        if sig == b"XXXX" {
+            if size != 4 || offset + 10 + 6 > data.len() {
+                return None;
+            }
+            let real_size = u32_at(data, offset + 6)? as usize;
+            let real_sig = data.get(offset + 10..offset + 14)?;
+            let start = offset + 14;
+            let end = start.checked_add(real_size)?;
+            if end > data.len() {
+                return None;
+            }
+            if real_sig == b"EDID" {
+                return Some(cstr(&data[start..end]));
+            }
+            offset = end;
+            continue;
+        }
+        let start = offset + 6;
+        let end = start.checked_add(size)?;
+        if end > data.len() {
+            return None;
+        }
+        if sig == b"EDID" {
+            return Some(cstr(&data[start..end]));
+        }
+        offset = end;
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct ScannedInfo {
+    signature: String,
+    raw_form_id: u32,
+    offset: u64,
+    flags: u32,
+    cell_raw: Option<u32>,
+    world_raw: Option<u32>,
+    editor_id: Option<String>,
+}
+
+fn parse_plugin_header(bytes: &[u8]) -> Result<(usize, Vec<String>)> {
+    if bytes.len() < 24 || &bytes[0..4] != b"TES4" {
+        return Err(Error::Invalid("file is not a TES4 plugin".to_owned()));
+    }
+    let data_size = u32_at(bytes, 4)
+        .ok_or_else(|| Error::Invalid("truncated TES4 header".to_owned()))?
+        as usize;
+    let data_end = 24usize
+        .checked_add(data_size)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| Error::Invalid("TES4 header extends past end of file".to_owned()))?;
+    let mut masters = Vec::new();
+    let mut offset = 24usize;
+    while offset + 6 <= data_end {
+        let sig = &bytes[offset..offset + 4];
+        let size = u16::from_le_bytes([bytes[offset + 4], bytes[offset + 5]]) as usize;
+        let start = offset + 6;
+        let Some(end) = start.checked_add(size) else {
+            break;
+        };
+        if end > data_end {
+            break;
+        }
+        if sig == b"MAST" {
+            masters.push(cstr(&bytes[start..end]));
+        }
+        offset = end;
+    }
+    Ok((data_end, masters))
+}
+
+fn walk_groups(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    cell_ctx: Option<u32>,
+    world_ctx: Option<u32>,
+    out: &mut Vec<ScannedInfo>,
+) -> Result<()> {
+    let limit = end.min(bytes.len());
+    let mut offset = start;
+    while offset + 4 <= limit {
+        if &bytes[offset..offset + 4] == b"GRUP" {
+            if offset + 24 > limit {
+                return Err(Error::Invalid("truncated GRUP header".to_owned()));
+            }
+            let group_size = u32_at(bytes, offset + 4)
+                .ok_or_else(|| Error::Invalid("bad GRUP size".to_owned()))?
+                as usize;
+            if group_size < 24 || offset + group_size > limit {
+                return Err(Error::Invalid("GRUP extends past end of plugin".to_owned()));
+            }
+            let label = u32_at(bytes, offset + 8).unwrap_or(0);
+            let group_type = u32_at(bytes, offset + 12).unwrap_or(0);
+            let mut next_cell = cell_ctx;
+            let mut next_world = world_ctx;
+            match group_type {
+                0 => {
+                    next_cell = None;
+                    next_world = None;
+                }
+                1 => {
+                    next_world = Some(label);
+                    next_cell = None;
+                }
+                6 | 8 | 9 | 10 => {
+                    next_cell = Some(label);
+                }
+                _ => {}
+            }
+            walk_groups(
+                bytes,
+                offset + 24,
+                offset + group_size,
+                next_cell,
+                next_world,
+                out,
+            )?;
+            offset += group_size;
+            continue;
+        }
+        if offset + 24 > limit {
+            break;
+        }
+        let data_size = u32_at(bytes, offset + 4)
+            .ok_or_else(|| Error::Invalid("bad record size".to_owned()))?
+            as usize;
+        let flags = u32_at(bytes, offset + 8)
+            .ok_or_else(|| Error::Invalid("bad record flags".to_owned()))?;
+        let raw_form_id = u32_at(bytes, offset + 12)
+            .ok_or_else(|| Error::Invalid("bad record FormID".to_owned()))?;
+        let start = offset + 24;
+        let end = start
+            .checked_add(data_size)
+            .ok_or_else(|| Error::Invalid("record size overflow".to_owned()))?;
+        if end > limit {
+            return Err(Error::Invalid("record extends past end of plugin".to_owned()));
+        }
+        let signature = String::from_utf8_lossy(&bytes[offset..offset + 4]).into_owned();
+        let editor_id = if signature == "CELL" {
+            record_edid(&bytes[start..end], flags)
+        } else {
+            None
+        };
+        out.push(ScannedInfo {
+            signature,
+            raw_form_id,
+            offset: offset as u64,
+            flags,
+            cell_raw: cell_ctx,
+            world_raw: world_ctx,
+            editor_id,
+        });
+        offset = end;
+    }
+    Ok(())
+}
+
+fn scan_plugin_structure(bytes: &[u8]) -> Result<Vec<ScannedInfo>> {
+    let (data_end, _masters) = parse_plugin_header(bytes)?;
+    let mut out = Vec::new();
+    walk_groups(bytes, data_end, bytes.len(), None, None, &mut out)?;
+    Ok(out)
+}
+
+fn resolve_owner<'a>(plugin_name: &'a str, masters: &'a [String], raw_form_id: u32) -> &'a str {
+    let high = (raw_form_id >> 24) as usize;
+    if high == 0xFE {
+        plugin_name
+    } else if high < masters.len() {
+        &masters[high]
+    } else {
+        plugin_name
+    }
+}
+
+fn canonical_form_key(plugin_name: &str, masters: &[String], raw_form_id: u32) -> String {
+    let owner = resolve_owner(plugin_name, masters, raw_form_id);
+    let low = raw_form_id & 0x00FF_FFFF;
+    format!("{}:{low:06X}", owner.to_ascii_lowercase())
+}
+
+fn owner_of_key(key: &str) -> &str {
+    key.split(':').next().unwrap_or("")
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProviderState {
+    itm: bool,
+    udr: bool,
+    winning: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefImpactExample {
+    pub form_key: String,
+    pub signature: String,
+    pub change: String,
+    pub plugin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineCellImpact {
+    pub cell_key: String,
+    pub editor_id: Option<String>,
+    pub full_name: Option<String>,
+    pub worldspace_key: Option<String>,
+    pub interior: bool,
+    pub changed_refs: usize,
+    pub added_refs: usize,
+    pub deleted_refs: usize,
+    pub cell_record_overrides: usize,
+    pub plugins: Vec<String>,
+    pub examples: Vec<RefImpactExample>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombinePluginImpact {
+    pub plugin: String,
+    pub order: usize,
+    pub changed_refs: usize,
+    pub added_refs: usize,
+    pub deleted_refs: usize,
+    pub cell_record_overrides: usize,
+    pub cells_affected: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineAuditReport {
+    pub profile: String,
+    pub game: String,
+    pub data_dir: String,
+    pub plugins_in_load_order: usize,
+    pub mod_plugins_scanned: usize,
+    pub records_scanned: usize,
+    pub cells_affected: usize,
+    pub changed_refs: usize,
+    pub added_refs: usize,
+    pub deleted_refs: usize,
+    pub cell_record_overrides: usize,
+    pub cells_truncated: bool,
+    pub plugins: Vec<PrecombinePluginImpact>,
+    pub cells: Vec<PrecombineCellImpact>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CellAccumulator {
+    cell_key: String,
+    editor_id: Option<String>,
+    full_name: Option<String>,
+    worldspace_key: Option<String>,
+    interior: Option<bool>,
+    changed_refs: usize,
+    added_refs: usize,
+    deleted_refs: usize,
+    cell_record_overrides: usize,
+    plugins: BTreeSet<String>,
+    examples: Vec<RefImpactExample>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PluginAccumulator {
+    plugin: String,
+    order: usize,
+    changed_refs: usize,
+    added_refs: usize,
+    deleted_refs: usize,
+    cell_record_overrides: usize,
+    cells: BTreeSet<String>,
+}
+
+/// Audit active Fallout 4 plugins for CELL/REFR changes that invalidate
+/// precombines. Read-only. Only effective winning, non-ITM overrides and new
+/// references in existing cells are reported; references inside new mod cells
+/// are ignored.
+#[allow(clippy::too_many_arguments)]
+pub fn audit_profile(
+    store: &Store,
+    profile_name: &str,
+    game_path: Option<&Path>,
+    prefix_override: Option<&Path>,
+    cell_limit: usize,
+) -> Result<PrecombineAuditReport> {
+    let profile = store.load_profile(profile_name)?;
+    if profile.game != "fo4" {
+        return Err(Error::Invalid(format!(
+            "Precombines Baker audit is Fallout 4 only (profile '{}' is '{}')",
+            profile_name, profile.game
+        )));
+    }
+    let index = records::index_profile_plugins(
+        store,
+        profile_name,
+        game_path,
+        prefix_override,
+        &PluginsSyncOptions::default(),
+        |_| {},
+    )?;
+    let mut providers: HashMap<(String, u64), ProviderState> = HashMap::new();
+    let mut cell_names: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    for conflict in &index.conflicts {
+        let key_lower = conflict.key.to_ascii_lowercase();
+        if conflict.signature == "CELL" {
+            cell_names.insert(
+                key_lower,
+                (conflict.editor_id.clone(), conflict.full_name.clone()),
+            );
+        }
+        let last_index = conflict.providers.len().saturating_sub(1);
+        for (position, provider) in conflict.providers.iter().enumerate() {
+            providers.insert(
+                (provider.plugin_name.to_ascii_lowercase(), provider.offset),
+                ProviderState {
+                    itm: provider.itm,
+                    udr: provider.udr,
+                    winning: position == last_index,
+                },
+            );
+        }
+    }
+    let mut report = PrecombineAuditReport {
+        profile: profile_name.to_owned(),
+        game: profile.game.clone(),
+        data_dir: index
+            .plugins
+            .first()
+            .map(|plugin| {
+                Path::new(&plugin.path)
+                    .parent()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default(),
+        plugins_in_load_order: index.plugins.len(),
+        mod_plugins_scanned: 0,
+        records_scanned: 0,
+        cells_affected: 0,
+        changed_refs: 0,
+        added_refs: 0,
+        deleted_refs: 0,
+        cell_record_overrides: 0,
+        cells_truncated: false,
+        plugins: Vec::new(),
+        cells: Vec::new(),
+        warnings: index.warnings.clone(),
+    };
+    let mut cells: BTreeMap<String, CellAccumulator> = BTreeMap::new();
+    let mut plugin_acc: BTreeMap<String, PluginAccumulator> = BTreeMap::new();
+    let mut unscoped_refs = 0usize;
+    for plugin in &index.plugins {
+        if plugin.base_game {
+            continue;
+        }
+        let path = Path::new(&plugin.path);
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                report
+                    .warnings
+                    .push(format!("skipping {}: {error}", plugin.name));
+                continue;
+            }
+        };
+        let (_, masters) = match parse_plugin_header(&bytes) {
+            Ok(header) => header,
+            Err(error) => {
+                report
+                    .warnings
+                    .push(format!("skipping {}: {error}", plugin.name));
+                continue;
+            }
+        };
+        let scans = match scan_plugin_structure(&bytes) {
+            Ok(scans) => scans,
+            Err(error) => {
+                report
+                    .warnings
+                    .push(format!("stopped scanning {}: {error}", plugin.name));
+                continue;
+            }
+        };
+        report.mod_plugins_scanned += 1;
+        report.records_scanned += scans.len();
+        let provider_for = |offset: u64| -> Option<&ProviderState> {
+            providers.get(&(plugin.name.to_ascii_lowercase(), offset))
+        };
+        let mut new_cells: HashSet<String> = HashSet::new();
+        for info in &scans {
+            if info.signature != "CELL" {
+                continue;
+            }
+            let key = canonical_form_key(&plugin.name, &masters, info.raw_form_id);
+            if provider_for(info.offset).is_none() && owner_of_key(&key) == plugin.name.to_ascii_lowercase() {
+                new_cells.insert(key);
+            }
+        }
+        for info in &scans {
+            let state = provider_for(info.offset);
+            if info.signature == "CELL" {
+                let key = canonical_form_key(&plugin.name, &masters, info.raw_form_id);
+                let changed = match state {
+                    Some(state) => state.winning && !state.itm,
+                    None => !new_cells.contains(&key) && owner_of_key(&key) != plugin.name.to_ascii_lowercase(),
+                };
+                if changed {
+                    report.cell_record_overrides += 1;
+                    let acc = cells.entry(key.clone()).or_insert_with(|| CellAccumulator {
+                        cell_key: key.clone(),
+                        editor_id: info.editor_id.clone(),
+                        interior: info.world_raw.is_none().then_some(true),
+                        ..CellAccumulator::default()
+                    });
+                    if acc.editor_id.is_none() {
+                        acc.editor_id = info.editor_id.clone();
+                    }
+                    if let Some((editor_id, full_name)) = cell_names.get(&key) {
+                        if acc.editor_id.is_none() {
+                            acc.editor_id = editor_id.clone();
+                        }
+                        if acc.full_name.is_none() {
+                            acc.full_name = full_name.clone();
+                        }
+                    }
+                    acc.cell_record_overrides += 1;
+                    acc.plugins.insert(plugin.name.clone());
+                    let p = plugin_acc
+                        .entry(plugin.name.to_ascii_lowercase())
+                        .or_insert_with(|| PluginAccumulator {
+                            plugin: plugin.name.clone(),
+                            order: plugin.order,
+                            ..PluginAccumulator::default()
+                        });
+                    p.cell_record_overrides += 1;
+                    p.cells.insert(key);
+                }
+                continue;
+            }
+            if !is_reference_signature(&info.signature) {
+                continue;
+            }
+            let Some(cell_raw) = info.cell_raw else {
+                unscoped_refs += 1;
+                continue;
+            };
+            let cell_key = canonical_form_key(&plugin.name, &masters, cell_raw);
+            if new_cells.contains(&cell_key)
+                || (owner_of_key(&cell_key) == plugin.name.to_ascii_lowercase()
+                    && !cell_names.contains_key(&cell_key))
+            {
+                continue;
+            }
+            let form_key = canonical_form_key(&plugin.name, &masters, info.raw_form_id);
+            let change = match state {
+                Some(state) => {
+                    if state.itm || !state.winning {
+                        continue;
+                    }
+                    if state.udr || record_flags_deleted(info.flags) {
+                        "deleted"
+                    } else {
+                        "changed"
+                    }
+                }
+                None => "added",
+            };
+            let worldspace_key = info
+                .world_raw
+                .map(|raw| canonical_form_key(&plugin.name, &masters, raw));
+            let acc = cells.entry(cell_key.clone()).or_insert_with(|| CellAccumulator {
+                cell_key: cell_key.clone(),
+                interior: Some(worldspace_key.is_none()),
+                worldspace_key: worldspace_key.clone(),
+                ..CellAccumulator::default()
+            });
+            if acc.worldspace_key.is_none() {
+                acc.worldspace_key = worldspace_key;
+            }
+            acc.interior = Some(acc.worldspace_key.is_none());
+            if let Some((editor_id, full_name)) = cell_names.get(&cell_key) {
+                if acc.editor_id.is_none() {
+                    acc.editor_id = editor_id.clone();
+                }
+                if acc.full_name.is_none() {
+                    acc.full_name = full_name.clone();
+                }
+            }
+            match change {
+                "deleted" => {
+                    acc.deleted_refs += 1;
+                    report.deleted_refs += 1;
+                }
+                "added" => {
+                    acc.added_refs += 1;
+                    report.added_refs += 1;
+                }
+                _ => {
+                    acc.changed_refs += 1;
+                    report.changed_refs += 1;
+                }
+            }
+            acc.plugins.insert(plugin.name.clone());
+            if acc.examples.len() < 5 {
+                acc.examples.push(RefImpactExample {
+                    form_key: form_key.clone(),
+                    signature: info.signature.clone(),
+                    change: change.to_owned(),
+                    plugin: plugin.name.clone(),
+                });
+            }
+            let p = plugin_acc
+                .entry(plugin.name.to_ascii_lowercase())
+                .or_insert_with(|| PluginAccumulator {
+                    plugin: plugin.name.clone(),
+                    order: plugin.order,
+                    ..PluginAccumulator::default()
+                });
+            match change {
+                "deleted" => p.deleted_refs += 1,
+                "added" => p.added_refs += 1,
+                _ => p.changed_refs += 1,
+            }
+            p.cells.insert(cell_key);
+        }
+    }
+    if unscoped_refs > 0 {
+        report.warnings.push(format!(
+            "{unscoped_refs} reference record(s) were outside a cell group and could not be attributed to a cell"
+        ));
+    }
+    report.cells_affected = cells.len();
+    let mut cell_list: Vec<PrecombineCellImpact> = cells
+        .into_values()
+        .map(|acc| PrecombineCellImpact {
+            cell_key: acc.cell_key,
+            editor_id: acc.editor_id,
+            full_name: acc.full_name,
+            worldspace_key: acc.worldspace_key,
+            interior: acc.interior.unwrap_or(true),
+            changed_refs: acc.changed_refs,
+            added_refs: acc.added_refs,
+            deleted_refs: acc.deleted_refs,
+            cell_record_overrides: acc.cell_record_overrides,
+            plugins: acc.plugins.into_iter().collect(),
+            examples: acc.examples,
+        })
+        .collect();
+    cell_list.sort_by(|left, right| {
+        let left_score = left.changed_refs + left.added_refs + left.deleted_refs + left.cell_record_overrides;
+        let right_score = right.changed_refs + right.added_refs + right.deleted_refs + right.cell_record_overrides;
+        right_score
+            .cmp(&left_score)
+            .then_with(|| left.cell_key.cmp(&right.cell_key))
+    });
+    if cell_limit > 0 && cell_list.len() > cell_limit {
+        cell_list.truncate(cell_limit);
+        report.cells_truncated = true;
+    }
+    report.cells = cell_list;
+    let mut plugin_list: Vec<PrecombinePluginImpact> = plugin_acc
+        .into_values()
+        .map(|acc| PrecombinePluginImpact {
+            plugin: acc.plugin,
+            order: acc.order,
+            changed_refs: acc.changed_refs,
+            added_refs: acc.added_refs,
+            deleted_refs: acc.deleted_refs,
+            cell_record_overrides: acc.cell_record_overrides,
+            cells_affected: acc.cells.len(),
+        })
+        .collect();
+    plugin_list.sort_by(|left, right| {
+        let left_score = left.changed_refs + left.added_refs + left.deleted_refs + left.cell_record_overrides;
+        let right_score = right.changed_refs + right.added_refs + right.deleted_refs + right.cell_record_overrides;
+        right_score
+            .cmp(&left_score)
+            .then_with(|| left.order.cmp(&right.order))
+            .then_with(|| left.plugin.cmp(&right.plugin))
+    });
+    report.plugins = plugin_list;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "modsmith-precombines-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn record(sig: &[u8; 4], form_id: u32, flags: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(sig);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&form_id.to_le_bytes());
+        out.extend_from_slice(&[0u8; 8]);
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn sub(sig: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(sig);
+        out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn group(label: [u8; 4], group_type: u32, content: &[u8]) -> Vec<u8> {
+        let size = 24 + content.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GRUP");
+        out.extend_from_slice(&(size as u32).to_le_bytes());
+        out.extend_from_slice(&label);
+        out.extend_from_slice(&group_type.to_le_bytes());
+        out.extend_from_slice(&[0u8; 8]);
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn plugin_header(masters: &[&str]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend(sub(b"HEDR", &[0u8; 12]));
+        for master in masters {
+            let mut payload = master.as_bytes().to_vec();
+            payload.push(0);
+            data.extend(sub(b"MAST", &payload));
+            data.extend(sub(b"DATA", &[0u8; 8]));
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"TES4");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    #[test]
+    fn ini_set_preserves_comments_sections_and_updates_existing_key() {
+        let text = "; header\n[General]\nbEnabled=1\n\n[Cache]\n; where\niCacheLocation=0\nsCacheFolder=\n";
+        let (updated, changed) = ini_set_text(text, "Cache", "iCacheLocation", "2");
+        assert!(changed);
+        assert!(updated.contains("; header\n[General]\nbEnabled=1"));
+        assert!(updated.contains("; where\niCacheLocation=2"));
+        let (again, changed_again) = ini_set_text(&updated, "Cache", "iCacheLocation", "2");
+        assert!(!changed_again);
+        assert_eq!(again, updated);
+        let (added, added_changed) = ini_set_text(&updated, "Pipeline", "iBakeMode", "1");
+        assert!(added_changed);
+        assert!(added.contains("[Pipeline]\niBakeMode=1"));
+        assert_eq!(ini_get_from_text(&added, "Pipeline", "iBakeMode").as_deref(), Some("1"));
+    }
+
+    fn ini_get_from_text(text: &str, section: &str, key: &str) -> Option<String> {
+        let mut current = String::new();
+        let mut found = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+                current = rest.trim().to_owned();
+                continue;
+            }
+            if current.eq_ignore_ascii_case(section)
+                && let Some((left, right)) = trimmed.split_once('=')
+                && left.trim().eq_ignore_ascii_case(key)
+            {
+                found = Some(right.trim().to_owned());
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn settings_are_read_from_plugin_ini_with_mcm_override() {
+        let dir = temp_dir("ini");
+        let ini = dir.join("RuntimeBaker.ini");
+        let mcm = dir.join("RuntimeBaker.mcm.ini");
+        std::fs::write(
+            &ini,
+            "[Pipeline]\niBakeMode=0\niPrevisQuality=2\nbOptimizeIntactCells=1\n\n[Cache]\niCacheLocation=0\n",
+        )
+        .unwrap();
+        std::fs::write(&mcm, "[Pipeline]\niBakeMode=1\n").unwrap();
+        let settings = settings_from_files(&ini, Some(&mcm));
+        assert_eq!(settings.bake_mode, 1);
+        assert_eq!(settings.previs_quality, 2);
+        assert!(settings.optimize_intact_cells);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detection_finds_layout_version_and_default_cache() {
+        let dir = temp_dir("detect");
+        let data = dir.join("Data");
+        std::fs::create_dir_all(data.join("F4SE/Plugins/RuntimeBaker")).unwrap();
+        std::fs::create_dir_all(data.join("MCM/Config/RuntimeBaker")).unwrap();
+        std::fs::write(data.join("F4SE/Plugins/RuntimeBaker.dll"), b"dll").unwrap();
+        std::fs::write(
+            data.join("F4SE/Plugins/RuntimeBaker/RuntimeBakerOffline.exe"),
+            b"exe",
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("F4SE/Plugins/RuntimeBaker.ini"),
+            "; Precombines Baker 1.4.3 settings. Missing keys and invalid values use the defaults shown here.\n[General]\nbEnabled=1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("MCM/Config/RuntimeBaker/config.json"),
+            r#"{"displayName":"Precombines Baker","content":[{"text":"Precombines Baker 1.4.3. Changes apply after you restart the game."}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("f4se_loader.exe"), b"loader").unwrap();
+        std::fs::create_dir_all(dir.join("Runtime Baker Cache")).unwrap();
+        let (paths, settings) = detect_tool(&data, &dir, None);
+        assert!(paths.installed && paths.complete);
+        assert_eq!(paths.version.as_deref(), Some("1.4.3"));
+        assert!(settings.enabled);
+        assert!(paths.cache_exists);
+        assert!(paths.cache_dir.ends_with("Runtime Baker Cache"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_conflicts_warn_for_prp_and_incompatible_mods() {
+        let names = vec![
+            "PRP.esp".to_owned(),
+            "BROC.esp".to_owned(),
+            "Precombines Runtime Breaker.esp".to_owned(),
+            "Scrap Everything - Ultimate Edition.esp".to_owned(),
+        ];
+        let (warnings, notes) = known_compat_findings(&names);
+        assert!(warnings.iter().any(|line| line.contains("PRP.esp")));
+        assert!(warnings.iter().any(|line| line.contains("BROC.esp")));
+        assert!(warnings.iter().any(|line| line.contains("Runtime Breaker")));
+        assert!(notes.iter().any(|line| line.contains("Scrap Everything")));
+    }
+
+    #[test]
+    fn scanner_tracks_interior_and_exterior_cell_context() {
+        let mut interior_group = Vec::new();
+        let cell_edid = sub(b"EDID", b"TestCell\0");
+        interior_group.extend(record(b"CELL", 0x0000_0101, 0, &cell_edid));
+        let mut refs = Vec::new();
+        refs.extend(record(b"REFR", 0x0000_0202, 0, &[]));
+        interior_group.extend(group([0x01, 0x01, 0x00, 0x00], 6, &refs));
+        let interior_top = group(*b"CELL", 0, &group([1, 0, 0, 0], 2, &group([1, 0, 0, 0], 3, &interior_group)));
+
+        let world_cell = record(b"CELL", 0x0000_0303, 0, &[]);
+        let mut world_refs = Vec::new();
+        world_refs.extend(record(b"REFR", 0x0000_0404, 0, &[]));
+        let world_children = group([0x03, 0x03, 0x00, 0x00], 6, &world_refs);
+        let mut world_group_content = Vec::new();
+        world_group_content.extend(world_cell);
+        world_group_content.extend(world_children);
+        let world_top = group(*b"WRLD", 0, &{
+            let mut content = record(b"WRLD", 0x0000_0010, 0, &[]);
+            content.extend(group([0x10, 0x00, 0x00, 0x00], 1, &world_group_content));
+            content
+        });
+
+        let mut bytes = plugin_header(&["Fallout4.esm"]);
+        bytes.extend(interior_top);
+        bytes.extend(world_top);
+        let scans = scan_plugin_structure(&bytes).unwrap();
+        let cell = scans.iter().find(|info| info.signature == "CELL" && info.raw_form_id == 0x101).unwrap();
+        assert_eq!(cell.editor_id.as_deref(), Some("TestCell"));
+        let interior_ref = scans.iter().find(|info| info.signature == "REFR" && info.raw_form_id == 0x202).unwrap();
+        assert_eq!(interior_ref.cell_raw, Some(0x101));
+        assert_eq!(interior_ref.world_raw, None);
+        let exterior_ref = scans.iter().find(|info| info.signature == "REFR" && info.raw_form_id == 0x404).unwrap();
+        assert_eq!(exterior_ref.cell_raw, Some(0x303));
+        assert_eq!(exterior_ref.world_raw, Some(0x10));
+    }
+
+    fn test_tool_game(tag: &str) -> (PathBuf, PathBuf) {
+        let root = temp_dir(tag);
+        let data = root.join("Data");
+        std::fs::create_dir_all(data.join("F4SE/Plugins/RuntimeBaker")).unwrap();
+        std::fs::write(data.join("F4SE/Plugins/RuntimeBaker.dll"), b"dll").unwrap();
+        std::fs::write(
+            data.join("F4SE/Plugins/RuntimeBaker/RuntimeBakerOffline.exe"),
+            b"exe",
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("F4SE/Plugins/RuntimeBaker.ini"),
+            "; Precombines Baker 1.4.3 settings.\n[General]\nbEnabled=1\n\n[Pipeline]\niBakeMode=0\niPrevisQuality=2\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("compat/pfx/drive_c")).unwrap();
+        (root, data)
+    }
+
+    #[test]
+    fn set_setting_updates_plugin_ini_and_mcm_override_with_backup() {
+        let (game_root, data) = test_tool_game("set-setting");
+        let store = Store::open(temp_root_for(&game_root)).unwrap();
+        store.create_profile("test", "fo4").unwrap();
+        let mcm_dir = data.join("MCM/Settings");
+        std::fs::create_dir_all(&mcm_dir).unwrap();
+        let mcm = mcm_dir.join("RuntimeBaker.ini");
+        std::fs::write(&mcm, "[Pipeline]\niBakeMode=0\n").unwrap();
+        let err = set_setting(
+            &store,
+            "test",
+            "bake-mode",
+            "1",
+            Some(&game_root),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--yes"));
+        let report = set_setting(
+            &store,
+            "test",
+            "bake-mode",
+            "1",
+            Some(&game_root),
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(report.changed);
+        assert!(report.setting == "bake-mode");
+        assert!(report.previous.as_deref() == Some("0"));
+        assert!(report.value == "1");
+        assert!(report.backup.is_some());
+        let ini_text = std::fs::read_to_string(data.join("F4SE/Plugins/RuntimeBaker.ini")).unwrap();
+        assert!(ini_text.contains("iBakeMode=1"));
+        assert!(!ini_text.contains("bPrevisQuality"));
+        let mcm_text = std::fs::read_to_string(&mcm).unwrap();
+        assert!(mcm_text.contains("iBakeMode=1"));
+        let (_, settings) = detect_tool(&data, &game_root, None);
+        assert_eq!(settings.bake_mode, 1);
+        let _ = std::fs::remove_dir_all(&game_root);
+        let _ = std::fs::remove_dir_all(store.root().parent().unwrap().join("store"));
+    }
+
+    fn temp_root_for(game_root: &Path) -> PathBuf {
+        game_root.join("store")
+    }
+
+    #[test]
+    fn offline_baker_dry_run_builds_proton_command_for_deployed_profile() {
+        let (game_root, _data) = test_tool_game("offline-dry");
+        let store = Store::open(temp_root_for(&game_root)).unwrap();
+        store.create_profile("test", "fo4").unwrap();
+        let proton = game_root.join("fake-proton");
+        std::fs::write(&proton, "#!/bin/sh\nexit 0\n").unwrap();
+        let prefix = game_root.join("compat/pfx");
+        let report = run_offline_baker(
+            &store,
+            "test",
+            OfflineBakerOptions {
+                game_path: Some(game_root.clone()),
+                prefix_path: Some(prefix),
+                proton_script: Some(proton.clone()),
+                dry_run: true,
+                yes: false,
+                wait: false,
+                args: vec!["--author".to_owned(), "Test.esp".to_owned()],
+            },
+        )
+        .unwrap();
+        assert!(report.dry_run);
+        assert!(!report.launched);
+        assert!(!report.deployment_current);
+        assert!(report.display.contains("fake-proton"));
+        assert!(report.display.contains("RuntimeBakerOffline.exe"));
+        assert!(report.display.contains("--author Test.esp"));
+        assert_eq!(
+            report.env.get("STEAM_COMPAT_APP_ID").map(String::as_str),
+            Some(games::FO4_APP_ID)
+        );
+        assert!(report
+            .env
+            .get("STEAM_COMPAT_DATA_PATH")
+            .is_some_and(|path| path.ends_with("compat")));
+        let _ = std::fs::remove_dir_all(&game_root);
+    }
+
+    #[test]
+    fn normalize_setting_validates_ranges_and_aliases() {
+        let quality = setting_spec("previs-quality").unwrap();
+        assert_eq!(normalize_setting(quality, "fast").unwrap(), "0");
+        assert_eq!(normalize_setting(quality, "exact").unwrap(), "1");
+        assert_eq!(normalize_setting(quality, "fast-then-exact").unwrap(), "2");
+        assert!(normalize_setting(quality, "9").is_err());
+        let enabled = setting_spec("bEnabled").unwrap();
+        assert_eq!(normalize_setting(enabled, "on").unwrap(), "1");
+        assert_eq!(normalize_setting(enabled, "off").unwrap(), "0");
+        let threads = setting_spec("previs-menu-threads").unwrap();
+        assert_eq!(normalize_setting(threads, "8").unwrap(), "8");
+        assert!(normalize_setting(threads, "99").is_err());
+    }
+}
