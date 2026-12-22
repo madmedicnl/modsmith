@@ -1047,6 +1047,7 @@ Unknown keys are left untouched. Missing keys keep Precombines Baker's documente
 
 - `offline` runs `Data/F4SE/Plugins/RuntimeBaker/RuntimeBakerOffline.exe` through Proton (`proton run Z:\...\RuntimeBakerOffline.exe ...`) with `STEAM_COMPAT_DATA_PATH`, `STEAM_COMPAT_APP_ID=377160` and the Steam client path. **Deploy the profile first**: a real run refuses unless the deployment is current. Without `--yes` it refuses to launch an external executable; `--dry-run` prints the planned command without running it. By default the process is detached; `--wait` waits and reports its exit code and tail output. Extra arguments after `--` go to the Offline Baker (for example `-- --author MyMod.esp --companion` or `-- --help`; see the mod's own documentation). The integration does not pass undocumented flags for you.
 - `audit` is ModSmith's own read-only plugin scanner (see below).
+- `probe` (step 3a research, read-only): `modsmith precombines probe --profile fallout4 --cell <EditorID|FormID|key> [--cell ...]`. It resolves the active winning CELL record, parses its `XCRI` precombined mesh hashes and `(REFR -> mesh hash)` reference pairs, resolves `RVIS`, and verifies the expected `Meshes/PreCombined/<cell8>_<hash>_OC.NIF`, `<cell8>_Physics.NIF` and `Vis/<owner>/<uvd8>.UVD` entries in loose `Data` and the base `Fallout4 - MeshesExtra.ba2` / `Fallout4 - Meshes.ba2` archives. Format findings and the Broadway Diner / Red Rocket / Sanctuary baseline are in `docs/precombines/FALLOUT4_PRECOMBINES_FORMAT.md`. No files are written.
 
 ### GUI
 
@@ -1106,6 +1107,7 @@ modsmith --json precombines config --profile <profile> show
 modsmith --json precombines config --profile <profile> set <setting> <value> [--dry-run] [--yes]
 modsmith --json precombines offline --profile <profile> [--dry-run] [--yes] [--wait] [-- <args>...]
 modsmith --json precombines audit --profile <profile> [--limit N] [--game-path <path>] [--prefix-path <prefix>]
+modsmith --json precombines probe --profile <profile> --cell <EditorID|FormID|key> [--cell ...] [--game-path <path>] [--prefix-path <prefix>]
 modsmith --json purge --profile <profile> [--dry-run] [--yes]
 modsmith --json plugins sync --profile <profile> [--dry-run] [--loot] [--loot-masterlist <path>] [--loot-userlist <path>]
 modsmith --json plugins conflicts --profile <profile> [--filter <text>] [--limit N] [--loot] [--game-path <path>] [--prefix-path <prefix>]

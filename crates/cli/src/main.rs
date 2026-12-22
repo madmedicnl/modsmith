@@ -1233,6 +1233,18 @@ enum PrecombinesCommand {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Probe CELL XCRI/RVIS precombine/previs data and expected assets for specific cells (read-only)
+    Probe {
+        #[arg(long)]
+        profile: String,
+        /// Cell Editor ID, FormID/key (e.g. Gluttonydiner, Fallout4.esm:00DAA6 or 0000DD60); repeatable
+        #[arg(long = "cell", required = true)]
+        cells: Vec<String>,
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+    },
     /// Audit active Fallout 4 plugins for cell/reference changes that can invalidate precombines
     Audit {
         #[arg(long)]
@@ -3964,6 +3976,103 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     }
                     if !report.output.trim().is_empty() {
                         human.push_str(&format!("\n  output:\n{}", report.output));
+                    }
+                }
+                for warning in &report.warnings {
+                    human.push_str(&format!("\nwarning: {warning}"));
+                }
+                let mut out = json_output(&report)?;
+                out.human = human;
+                Ok(out)
+            }
+            PrecombinesCommand::Probe {
+                profile,
+                cells,
+                game_path,
+                prefix_path,
+            } => {
+                let report = precombines::probe_precombine_cells(
+                    &store,
+                    profile,
+                    cells,
+                    game_path.as_deref(),
+                    prefix_path.as_deref(),
+                )?;
+                let mut human = format!(
+                    "precombines probe '{}': {} cell(s), {} base archive(s) scanned",
+                    report.profile,
+                    report.cells.len(),
+                    report.archives_scanned
+                );
+                for cell in &report.cells {
+                    let name = cell
+                        .full_name
+                        .as_deref()
+                        .or(cell.editor_id.as_deref())
+                        .map(|name| format!(" ({name})"))
+                        .unwrap_or_default();
+                    let xcri_text = match cell
+                        .winning_record
+                        .as_ref()
+                        .and_then(|record| record.xcri.as_ref())
+                    {
+                        Some(xcri) => format!(
+                            "XCRI {} mesh(es) / {} reference pair(s)",
+                            xcri.mesh_count, xcri.pair_count
+                        ),
+                        None => "no winning XCRI".to_owned(),
+                    };
+                    human.push_str(&format!(
+                        "\n  {}{}: winner {} (order {}, ITM={}): {}; OC files {}/{} found",
+                        cell.key,
+                        name,
+                        cell.winning_plugin,
+                        cell.winning_order,
+                        cell.winning_itm,
+                        xcri_text,
+                        cell.oc_found,
+                        cell.oc_expected
+                    ));
+                    if let Some(base) = &cell.base_record {
+                        let base_xcri = base
+                            .xcri
+                            .as_ref()
+                            .map(|xcri| format!("{} mesh / {} pairs", xcri.mesh_count, xcri.pair_count))
+                            .unwrap_or_else(|| "no XCRI".to_owned());
+                        human.push_str(&format!("\n    base Fallout4.esm: {base_xcri}"));
+                    }
+                    if let Some(physics) = &cell.physics {
+                        human.push_str(&format!(
+                            "\n    physics: {} ({})",
+                            if physics.found { "found" } else { "missing" },
+                            physics.source.as_deref().unwrap_or("-")
+                        ));
+                    }
+                    if let Some(previs) = &cell.previs {
+                        human.push_str(&format!(
+                            "\n    previs: {} ({})",
+                            previs.path,
+                            if previs.found {
+                                previs.source.as_deref().unwrap_or("found").to_owned()
+                            } else {
+                                "missing".to_owned()
+                            }
+                        ));
+                    }
+                    if !cell.oc_missing.is_empty() {
+                        human.push_str(&format!(
+                            "\n    missing OC ({}): {}",
+                            cell.oc_missing.len(),
+                            cell.oc_missing
+                                .iter()
+                                .take(3)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    for warning in &cell.warnings {
+                        human.push_str(&format!("\n    warning: {warning}"));
                     }
                 }
                 for warning in &report.warnings {

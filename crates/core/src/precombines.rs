@@ -7,7 +7,7 @@
 //! mods, which are the changes that can invalidate Fallout 4 precombines.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -1968,6 +1968,578 @@ pub fn audit_profile(
     Ok(report)
 }
 
+// ---------------------------------------------------------------------------
+// Step 3a: read-only precombine/previs probe and BA2 name lookup
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineXcriSummary {
+    pub mesh_count: usize,
+    pub pair_count: usize,
+    /// Hash suffixes (8 uppercase hex digits) of `Meshes/PreCombined/<cell>_<hash>_OC.NIF`.
+    pub mesh_hashes: Vec<String>,
+    /// `(reference FormID low-24 hex, mesh hash 8 hex)` mapping for each combined reference.
+    pub pairs: Vec<(String, String)>,
+    pub warnings: Vec<String>,
+}
+
+fn parse_xcri(payload: &[u8]) -> Result<PrecombineXcriSummary> {
+    if payload.len() < 8 {
+        return Err(Error::Invalid(format!(
+            "XCRI payload is too short ({})",
+            payload.len()
+        )));
+    }
+    let mesh_count = u32_at(payload, 0).unwrap() as usize;
+    let word_count = u32_at(payload, 4).unwrap() as usize;
+    let expected = 8usize
+        .checked_add(mesh_count.saturating_mul(4))
+        .and_then(|value| value.checked_add(word_count.saturating_mul(4)))
+        .ok_or_else(|| Error::Invalid("XCRI size overflow".to_owned()))?;
+    if expected != payload.len() {
+        return Err(Error::Invalid(format!(
+            "XCRI size mismatch: header says {mesh_count} hashes and {word_count} words, expected {expected} bytes, got {}",
+            payload.len()
+        )));
+    }
+    if !word_count.is_multiple_of(2) {
+        return Err(Error::Invalid(format!(
+            "XCRI pair word count {word_count} is odd"
+        )));
+    }
+    let mut cursor = 8usize;
+    let mut hashes = Vec::with_capacity(mesh_count);
+    for _ in 0..mesh_count {
+        hashes.push(format!("{:08X}", u32_at(payload, cursor).unwrap()));
+        cursor += 4;
+    }
+    let hash_set: HashSet<&str> = hashes.iter().map(String::as_str).collect();
+    let mut pairs = Vec::with_capacity(word_count / 2);
+    let mut warnings = Vec::new();
+    for _ in 0..word_count / 2 {
+        let reference = u32_at(payload, cursor).unwrap();
+        let hash = u32_at(payload, cursor + 4).unwrap();
+        cursor += 8;
+        let hash_text = format!("{hash:08X}");
+        if !hash_set.contains(hash_text.as_str()) {
+            warnings.push(format!(
+                "XCRI pair references mesh hash {hash_text} not present in its mesh hash list"
+            ));
+        }
+        pairs.push((format!("{reference:06X}"), hash_text));
+    }
+    Ok(PrecombineXcriSummary {
+        mesh_count,
+        pair_count: pairs.len(),
+        mesh_hashes: hashes,
+        pairs,
+        warnings,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PrecombineCellRecordProbe {
+    pub plugin: String,
+    pub order: usize,
+    pub itm: bool,
+    pub editor_id: Option<String>,
+    pub full_name: Option<String>,
+    pub xcri_present: bool,
+    pub xcri_bytes: usize,
+    pub xcri: Option<PrecombineXcriSummary>,
+    pub rvis_raw: Option<u32>,
+    pub rvis_key: Option<String>,
+    pub visi_hex: Option<String>,
+    pub pcmb_hex: Option<String>,
+    pub xclc_grid: Option<(i32, i32)>,
+    pub field_signatures: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineProviderSummary {
+    pub plugin: String,
+    pub order: usize,
+    pub itm: bool,
+    pub xcri_present: bool,
+    pub xcri_mesh_count: Option<usize>,
+    pub xcri_pair_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineAssetProbe {
+    /// Logical Data-relative path with `/` separators.
+    pub path: String,
+    pub found: bool,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineCellProbe {
+    pub query: String,
+    pub key: String,
+    pub editor_id: Option<String>,
+    pub full_name: Option<String>,
+    pub winning_plugin: String,
+    pub winning_order: usize,
+    pub winning_itm: bool,
+    pub providers: Vec<PrecombineProviderSummary>,
+    pub base_record: Option<PrecombineCellRecordProbe>,
+    pub winning_record: Option<PrecombineCellRecordProbe>,
+    pub cell_id8: String,
+    pub oc_expected: usize,
+    pub oc_found: usize,
+    pub oc_missing: Vec<String>,
+    pub physics: Option<PrecombineAssetProbe>,
+    pub previs: Option<PrecombineAssetProbe>,
+    pub previs_id: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineProbeReport {
+    pub profile: String,
+    pub game: String,
+    pub data_dir: String,
+    pub cells: Vec<PrecombineCellProbe>,
+    pub archives_scanned: usize,
+    pub warnings: Vec<String>,
+}
+
+fn raw_field<'a>(raw: &'a records::RawRecord, signature: &str) -> Option<&'a [u8]> {
+    raw.fields
+        .iter()
+        .find(|field| field.signature.eq_ignore_ascii_case(signature))
+        .map(|field| field.data.as_slice())
+}
+
+fn probe_cell_record(
+    plugin_name: &str,
+    plugin_order: usize,
+    plugin_path: &Path,
+    offset: u64,
+    itm: bool,
+) -> Result<PrecombineCellRecordProbe> {
+    let raw = records::read_raw_record(plugin_path, offset)?;
+    let masters = records::read_plugin_header(plugin_path)
+        .map(|header| header.masters)
+        .unwrap_or_default();
+    let mut out = PrecombineCellRecordProbe {
+        plugin: plugin_name.to_owned(),
+        order: plugin_order,
+        itm,
+        ..PrecombineCellRecordProbe::default()
+    };
+    for field in &raw.fields {
+        out.field_signatures.push(field.signature.clone());
+    }
+    let text_field = |signature: &str| -> Option<String> {
+        raw_field(&raw, signature).map(cstr).filter(|text| !text.is_empty())
+    };
+    out.editor_id = text_field("EDID");
+    out.full_name = text_field("FULL");
+    if let Some(xcri) = raw_field(&raw, "XCRI") {
+        out.xcri_present = true;
+        out.xcri_bytes = xcri.len();
+        match parse_xcri(xcri) {
+            Ok(parsed) => {
+                out.xcri = Some(parsed);
+            }
+            Err(error) => {
+                out.warnings.push(error.to_string());
+            }
+        }
+    }
+    if let Some(rvis) = raw_field(&raw, "RVIS")
+        && rvis.len() >= 4
+    {
+        let value = u32_at(rvis, 0).unwrap();
+        out.rvis_raw = Some(value);
+        out.rvis_key = Some(canonical_form_key(plugin_name, &masters, value));
+    }
+    out.visi_hex = raw_field(&raw, "VISI").map(|bytes| bytes.iter().map(|byte| format!("{byte:02x}")).collect());
+    out.pcmb_hex = raw_field(&raw, "PCMB").map(|bytes| bytes.iter().map(|byte| format!("{byte:02x}")).collect());
+    if let Some(xclc) = raw_field(&raw, "XCLC")
+        && xclc.len() >= 8
+    {
+        out.xclc_grid = Some((
+            i32::from_le_bytes([xclc[0], xclc[1], xclc[2], xclc[3]]),
+            i32::from_le_bytes([xclc[4], xclc[5], xclc[6], xclc[7]]),
+        ));
+    }
+    Ok(out)
+}
+
+/// Read the filename table of a Fallout 4/76 General (GNRL) BA2 archive
+/// without extracting data. DX10 texture archives are rejected; precombine
+/// meshes and previs assets are GNRL files.
+fn ba2_gnrl_names(path: &Path) -> Result<Vec<String>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0u8; 24];
+    file.read_exact(&mut header)
+        .map_err(|_| Error::Invalid(format!("truncated BA2 header: {}", path.display())))?;
+    let magic = &header[0..4];
+    let kind = &header[8..12];
+    if magic != b"BTDX" {
+        return Err(Error::Invalid(format!("not a BA2 archive: {}", path.display())));
+    }
+    if kind != b"GNRL" {
+        return Err(Error::Invalid(format!(
+            "unsupported BA2 type {} in {}",
+            String::from_utf8_lossy(kind),
+            path.display()
+        )));
+    }
+    let file_count = u32_at(&header, 12).unwrap_or(0) as usize;
+    let name_table = u64::from_le_bytes([
+        header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+        header[23],
+    ]);
+    let mut record_offset = 24u64;
+    let mut name_offset = name_table;
+    let mut names = Vec::with_capacity(file_count);
+    for _ in 0..file_count {
+        file.seek(SeekFrom::Start(record_offset))?;
+        let mut record = [0u8; 16];
+        file.read_exact(&mut record)?;
+        let chunk_count = record[13] as u64;
+        let chunk_size = u16::from_le_bytes([record[14], record[15]]);
+        if chunk_size != 0x10 {
+            return Err(Error::Invalid(format!(
+                "unexpected GNRL chunk size {chunk_size} in {}",
+                path.display()
+            )));
+        }
+        record_offset = record_offset
+            .checked_add(16)
+            .and_then(|value| value.checked_add(chunk_count.saturating_mul(20)))
+            .ok_or_else(|| Error::Invalid("BA2 record offset overflow".to_owned()))?;
+        file.seek(SeekFrom::Start(name_offset))?;
+        let mut len_bytes = [0u8; 2];
+        file.read_exact(&mut len_bytes)?;
+        let len = u16::from_le_bytes(len_bytes) as usize;
+        let mut bytes = vec![0u8; len];
+        file.read_exact(&mut bytes)?;
+        name_offset += 2 + len as u64;
+        let name = String::from_utf8_lossy(&bytes)
+            .trim_end_matches('\0')
+            .replace('\\', "/");
+        names.push(name);
+    }
+    Ok(names)
+}
+
+fn asset_lookup(
+    data_dir: &Path,
+    wanted: &HashSet<String>,
+    archive_names: &BTreeMap<String, String>,
+) -> BTreeMap<String, PrecombineAssetProbe> {
+    let mut result = BTreeMap::new();
+    for wanted in wanted {
+        let logical = wanted.replace('\\', "/").to_ascii_lowercase();
+        let mut found = archive_names.get(&logical).cloned();
+        let mut source = found.as_ref().map(|archive| format!("ba2:{archive}"));
+        if found.is_none()
+            && let Some(path) = resolve_ci(data_dir, &logical)
+            && path.is_file()
+        {
+            found = Some(path.display().to_string());
+            source = Some("loose".to_owned());
+        }
+        result.insert(
+            logical.clone(),
+            PrecombineAssetProbe {
+                path: logical,
+                found: found.is_some(),
+                source,
+            },
+        );
+    }
+    result
+}
+
+fn load_base_archive_names(data_dir: &Path) -> (BTreeMap<String, String>, usize, Vec<String>) {
+    // Precombined meshes and Vis UVD files ship in Fallout4 - MeshesExtra.ba2
+    // (older/patched installs may also place some in Fallout4 - Meshes.ba2).
+    let mut map = BTreeMap::new();
+    let mut scanned = 0usize;
+    let mut warnings = Vec::new();
+    for archive in ["Fallout4 - MeshesExtra.ba2", "Fallout4 - Meshes.ba2"] {
+        let Some(path) = resolve_ci(data_dir, archive) else {
+            warnings.push(format!("base archive {archive} not found"));
+            continue;
+        };
+        scanned += 1;
+        match ba2_gnrl_names(&path) {
+            Ok(names) => {
+                for name in names {
+                    map.entry(name.to_ascii_lowercase())
+                        .or_insert_with(|| archive.to_owned());
+                }
+            }
+            Err(error) => warnings.push(format!("{archive}: {error}")),
+        }
+    }
+    (map, scanned, warnings)
+}
+
+fn key_local_hex(key: &str, width: usize) -> String {
+    let low = key
+        .rsplit(':')
+        .next()
+        .unwrap_or(key)
+        .trim_start_matches("0x");
+    let upper = low.to_ascii_uppercase();
+    if upper.len() >= width {
+        upper[upper.len() - width..].to_owned()
+    } else {
+        format!("{upper:0>width$}")
+    }
+}
+
+/// Probe one or more active Fallout 4 cells for precombine/previs reference
+/// data (`XCRI`/`RVIS`) and expected archive assets. Read-only; no game files
+/// are changed.
+pub fn probe_precombine_cells(
+    store: &Store,
+    profile_name: &str,
+    queries: &[String],
+    game_path: Option<&Path>,
+    prefix_override: Option<&Path>,
+) -> Result<PrecombineProbeReport> {
+    let profile = store.load_profile(profile_name)?;
+    if profile.game != "fo4" {
+        return Err(Error::Invalid(format!(
+            "precombine probe is Fallout 4 only (profile '{}' is '{}')",
+            profile_name, profile.game
+        )));
+    }
+    if queries.is_empty() {
+        return Err(Error::Invalid(
+            "precombine probe requires at least one --cell (Editor ID or FormID/key)".to_owned(),
+        ));
+    }
+    let index = records::index_profile_plugins(
+        store,
+        profile_name,
+        game_path,
+        prefix_override,
+        &PluginsSyncOptions::default(),
+        |_| {},
+    )?;
+    let install = games::detect_fo4(game_path)?
+        .ok_or_else(|| Error::NotFound("Fallout 4 install not found".to_owned()))?;
+    let data_dir = PathBuf::from(install.data_dir);
+    let (archive_names, archives_scanned, mut report_warnings) = load_base_archive_names(&data_dir);
+    let plugin_paths: HashMap<usize, PathBuf> = index
+        .plugins
+        .iter()
+        .map(|plugin| (plugin.order, PathBuf::from(&plugin.path)))
+        .collect();
+    let mut cells = Vec::new();
+    for query in queries {
+        let needle = query.trim();
+        if needle.is_empty() {
+            continue;
+        }
+        let conflict = index.conflicts.iter().find(|conflict| {
+            if conflict.signature != "CELL" {
+                return false;
+            }
+            conflict
+                .editor_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(needle))
+                || conflict
+                    .full_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(needle))
+                || conflict.key.eq_ignore_ascii_case(needle)
+                || key_local_hex(&conflict.key, 8).eq_ignore_ascii_case(needle)
+                || conflict
+                    .key
+                    .rsplit(':')
+                    .next()
+                    .is_some_and(|low| low.eq_ignore_ascii_case(needle))
+        });
+        let Some(conflict) = conflict else {
+            report_warnings.push(format!(
+                "cell '{query}' was not found in the active plugin conflict index (only cells overridden by 2+ active plugins are indexed; check the Editor ID/FormID and active plugins)"
+            ));
+            continue;
+        };
+        let Some(last) = conflict.providers.last() else {
+            continue;
+        };
+        let winning_plugin = last.plugin_name.clone();
+        let winning_order = last.plugin_order;
+        let winning_itm = last.itm;
+        let mut warnings = Vec::new();
+        let mut providers = Vec::new();
+        let mut base_record = None;
+        let mut winning_record = None;
+        let mut winning_xcri_present = false;
+        for provider in &conflict.providers {
+            let Some(path) = plugin_paths.get(&provider.plugin_order) else {
+                warnings.push(format!(
+                    "plugin path unknown for {} (order {})",
+                    provider.plugin_name, provider.plugin_order
+                ));
+                continue;
+            };
+            let record = probe_cell_record(
+                &provider.plugin_name,
+                provider.plugin_order,
+                path,
+                provider.offset,
+                provider.itm,
+            );
+            match record {
+                Ok(record) => {
+                    providers.push(PrecombineProviderSummary {
+                        plugin: provider.plugin_name.clone(),
+                        order: provider.plugin_order,
+                        itm: provider.itm,
+                        xcri_present: record.xcri_present,
+                        xcri_mesh_count: record.xcri.as_ref().map(|xcri| xcri.mesh_count),
+                        xcri_pair_count: record.xcri.as_ref().map(|xcri| xcri.pair_count),
+                    });
+                    if provider.plugin_name.eq_ignore_ascii_case("Fallout4.esm") {
+                        base_record = Some(record);
+                    } else if provider.plugin_name.eq_ignore_ascii_case(&winning_plugin)
+                        && provider.plugin_order == winning_order
+                    {
+                        winning_xcri_present = record.xcri_present;
+                        winning_record = Some(record);
+                    }
+                }
+                Err(error) => warnings.push(format!(
+                    "cannot read CELL record from {} at {}: {error}",
+                    provider.plugin_name, provider.offset
+                )),
+            }
+        }
+        if winning_record.is_none() {
+            // In rare cases the winner is the base Fallout4.esm provider itself.
+            winning_record = base_record.clone();
+        }
+        let source_record = winning_record
+            .as_ref()
+            .filter(|record| record.xcri.is_some())
+            .or_else(|| base_record.as_ref().filter(|record| record.xcri.is_some()));
+        let cell_id8 = key_local_hex(&conflict.key, 8);
+        let mut wanted: HashSet<String> = HashSet::new();
+        let mut oc_expected = 0usize;
+        if let Some(xcri) = source_record.and_then(|record| record.xcri.as_ref()) {
+            oc_expected = xcri.mesh_count;
+            for hash in &xcri.mesh_hashes {
+                wanted.insert(format!(
+                    "meshes/precombined/{cell_id8}_{hash}_OC.NIF"
+                ));
+            }
+            wanted.insert(format!("meshes/precombined/{cell_id8}_physics.nif"));
+        }
+        let winning_rvis_key = winning_record
+            .as_ref()
+            .and_then(|record| record.rvis_key.clone())
+            .or_else(|| base_record.as_ref().and_then(|record| record.rvis_key.clone()));
+        let cell_owner = conflict
+            .key
+            .split(':')
+            .next()
+            .unwrap_or("Fallout4.esm")
+            .to_owned();
+        let previs_id = winning_rvis_key.clone();
+        // RVIS (resolved through the winning plugin's masters) names the UVD
+        // file ID; without RVIS the interior cell's own FormID is used.
+        let (previs_owner, previs_low) = if let Some(key) = winning_rvis_key.as_deref() {
+            let (owner, low) = key.split_once(':').unwrap_or((&cell_owner, &cell_id8));
+            (
+                owner.to_owned(),
+                u32::from_str_radix(low, 16).unwrap_or(0),
+            )
+        } else {
+            let low = u32::from_str_radix(&cell_id8, 16).unwrap_or(0);
+            (cell_owner.clone(), low)
+        };
+        let previs_logical = format!(
+            "vis/{}/{previs_low:08X}.UVD",
+            previs_owner
+        );
+        if source_record.is_some() {
+            wanted.insert(previs_logical.to_ascii_lowercase());
+        }
+        let assets = asset_lookup(&data_dir, &wanted, &archive_names);
+        if let Some(xcri) = source_record.and_then(|record| record.xcri.as_ref()) {
+            warnings.extend(xcri.warnings.clone());
+        }
+        let mut oc_found = 0usize;
+        let mut oc_missing = Vec::new();
+        let mut physics = None;
+        let mut previs = None;
+        for (path, status) in &assets {
+            if path.ends_with("_oc.nif") {
+                if status.found {
+                    oc_found += 1;
+                } else {
+                    oc_missing.push(path.clone());
+                }
+            } else if path.ends_with("_physics.nif") {
+                physics = Some(status.clone());
+            } else if path.ends_with(".uvd") {
+                previs = Some(status.clone());
+            }
+        }
+        if !winning_xcri_present && base_record.is_some() {
+            warnings.push(format!(
+                "winning CELL record from {winning_plugin} has no XCRI (precombine reference index); base precombine files were probed for reference"
+            ));
+        }
+        for record in [base_record.as_ref(), winning_record.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            warnings.extend(record.warnings.iter().cloned());
+        }
+        cells.push(PrecombineCellProbe {
+            query: query.clone(),
+            key: conflict.key.clone(),
+            editor_id: conflict
+                .editor_id
+                .clone()
+                .or_else(|| winning_record.as_ref().and_then(|r| r.editor_id.clone()))
+                .or_else(|| base_record.as_ref().and_then(|r| r.editor_id.clone())),
+            full_name: conflict
+                .full_name
+                .clone()
+                .or_else(|| winning_record.as_ref().and_then(|r| r.full_name.clone()))
+                .or_else(|| base_record.as_ref().and_then(|r| r.full_name.clone())),
+            winning_plugin,
+            winning_order,
+            winning_itm,
+            providers,
+            base_record,
+            winning_record,
+            cell_id8,
+            oc_expected,
+            oc_found,
+            oc_missing,
+            physics,
+            previs,
+            previs_id,
+            warnings,
+        });
+    }
+    Ok(PrecombineProbeReport {
+        profile: profile_name.to_owned(),
+        game: profile.game,
+        data_dir: data_dir.display().to_string(),
+        cells,
+        archives_scanned,
+        warnings: report_warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2279,6 +2851,67 @@ mod tests {
             .get("STEAM_COMPAT_DATA_PATH")
             .is_some_and(|path| path.ends_with("compat")));
         let _ = std::fs::remove_dir_all(&game_root);
+    }
+
+    #[test]
+    fn xcri_payload_parses_mesh_hashes_and_reference_pairs() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&2u32.to_le_bytes()); // mesh hashes
+        payload.extend_from_slice(&4u32.to_le_bytes()); // pair words (2 pairs)
+        payload.extend_from_slice(&u32::from_le_bytes([0xEF, 0xCD, 0xAB, 0x89]).to_le_bytes());
+        payload.extend_from_slice(&0x0123_4567u32.to_le_bytes());
+        payload.extend_from_slice(&0x001E_4E12u32.to_le_bytes()); // ref 1
+        payload.extend_from_slice(&u32::from_le_bytes([0xEF, 0xCD, 0xAB, 0x89]).to_le_bytes());
+        payload.extend_from_slice(&0x001E_4E0Bu32.to_le_bytes()); // ref 2
+        payload.extend_from_slice(&0x0123_4567u32.to_le_bytes());
+        let parsed = parse_xcri(&payload).unwrap();
+        assert_eq!(parsed.mesh_count, 2);
+        assert_eq!(parsed.pair_count, 2);
+        assert_eq!(parsed.mesh_hashes, vec!["89ABCDEF", "01234567"]);
+        assert_eq!(
+            parsed.pairs,
+            vec![
+                ("1E4E12".to_owned(), "89ABCDEF".to_owned()),
+                ("1E4E0B".to_owned(), "01234567".to_owned()),
+            ]
+        );
+        assert!(parsed.warnings.is_empty());
+
+        let mut wrong_hash = payload.clone();
+        wrong_hash[8 + 8 + 4..8 + 8 + 8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let parsed = parse_xcri(&wrong_hash).unwrap();
+        assert!(parsed.warnings.iter().any(|line| line.contains("not present")));
+
+        let mut odd = payload.clone();
+        odd[4..8].copy_from_slice(&3u32.to_le_bytes());
+        odd.extend_from_slice(&[0u8; 4]);
+        assert!(parse_xcri(&odd).is_err());
+        assert!(parse_xcri(&payload[..payload.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn key_local_hex_and_ba2_name_listing() {
+        assert_eq!(key_local_hex("Fallout4.esm:00DAA6", 8), "0000DAA6");
+        assert_eq!(key_local_hex("Fallout4.esm:05E62F", 8), "0005E62F");
+        let dir = temp_dir("ba2");
+        let path = dir.join("test.ba2");
+        let name = "Meshes\\PreCombined\\0000DAA6_01B8656E_OC.NIF";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"BTDX");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(b"GNRL");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let name_table_offset = 24 + 16 + 20;
+        bytes.extend_from_slice(&(name_table_offset as u64).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 12]);
+        bytes.extend_from_slice(&[0, 1, 0x10, 0]);
+        bytes.extend_from_slice(&[0u8; 20]);
+        bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let listed = ba2_gnrl_names(&path).unwrap();
+        assert_eq!(listed, vec!["Meshes/PreCombined/0000DAA6_01B8656E_OC.NIF"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
