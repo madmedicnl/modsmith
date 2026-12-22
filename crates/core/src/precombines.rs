@@ -34,6 +34,21 @@ fn cstr(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
+fn text_payload(payload: &[u8]) -> Option<String> {
+    let end = payload.iter().position(|byte| *byte == 0).unwrap_or(payload.len());
+    let bytes = &payload[..end];
+    if bytes.is_empty() {
+        return None;
+    }
+    let printable = bytes
+        .iter()
+        .all(|byte| (0x20..0x7F).contains(byte) || *byte >= 0xA0);
+    if !printable {
+        return None;
+    }
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
 fn resolve_ci(base: &Path, relative: &str) -> Option<PathBuf> {
     let parts: Vec<&str> = relative
         .split('/')
@@ -2134,7 +2149,7 @@ fn probe_cell_record(
         out.field_signatures.push(field.signature.clone());
     }
     let text_field = |signature: &str| -> Option<String> {
-        raw_field(&raw, signature).map(cstr).filter(|text| !text.is_empty())
+        raw_field(&raw, signature).and_then(text_payload)
     };
     out.editor_id = text_field("EDID");
     out.full_name = text_field("FULL");
@@ -2540,6 +2555,651 @@ pub fn probe_precombine_cells(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Step 3b: read-only base-cell precombine planner (eligibility + models)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineBaseRefPlan {
+    pub refr_form_id: String,
+    pub base_form_id: Option<String>,
+    pub base_signature: Option<String>,
+    pub base_editor_id: Option<String>,
+    pub base_flags: u32,
+    pub model: Option<String>,
+    pub group_type: u32,
+    pub ref_flags: u32,
+    pub subrecords: Vec<String>,
+    pub scale: Option<f32>,
+    pub position: Option<[f32; 3]>,
+    pub rotation: Option<[f32; 3]>,
+    pub in_base_xcri: bool,
+    pub eligible: bool,
+    pub exclusion_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombineBaseCellPlan {
+    pub key: String,
+    pub editor_id: Option<String>,
+    pub full_name: Option<String>,
+    pub grid: Option<(i32, i32)>,
+    pub refs_seen: usize,
+    pub candidates: usize,
+    pub eligible: usize,
+    pub base_xcri_meshes: Option<usize>,
+    pub base_xcri_pairs: Option<usize>,
+    pub eligible_in_base_xcri: usize,
+    pub eligible_not_in_base_xcri: usize,
+    pub base_xcri_not_eligible: usize,
+    pub model_missing: usize,
+    pub exclusion_counts: BTreeMap<String, usize>,
+    pub eligible_not_in_base_sample: Vec<String>,
+    pub refs: Vec<PrecombineBaseRefPlan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecombinePlanReport {
+    pub profile: String,
+    pub game: String,
+    pub source_plugin: String,
+    pub source_note: String,
+    pub cells: Vec<PrecombineBaseCellPlan>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct BaseRefScan {
+    form_id: u32,
+    flags: u32,
+    subrecords: Vec<(String, Vec<u8>)>,
+    group_type: u32,
+}
+
+#[derive(Debug, Clone)]
+struct BaseCellScan {
+    form_id: u32,
+    editor_id: Option<String>,
+    full_name: Option<String>,
+    grid: Option<(i32, i32)>,
+    xcri: Option<PrecombineXcriSummary>,
+    refs: Vec<BaseRefScan>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BaseObjectScan {
+    signature: String,
+    flags: u32,
+    editor_id: Option<String>,
+    model: Option<String>,
+}
+
+fn parse_subrecords_owned(stored: &[u8], flags: u32) -> Vec<(String, Vec<u8>)> {
+    let owned = if flags & RECORD_FLAG_COMPRESSED != 0 {
+        decompress_record_data(stored)
+    } else {
+        None
+    };
+    let data: &[u8] = if flags & RECORD_FLAG_COMPRESSED != 0 {
+        match owned.as_deref() {
+            Some(data) => data,
+            None => return Vec::new(),
+        }
+    } else {
+        stored
+    };
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset + 6 <= data.len() {
+        let sig = &data[offset..offset + 4];
+        let size = u16::from_le_bytes([data[offset + 4], data[offset + 5]]) as usize;
+        if sig == b"XXXX" {
+            if size != 4 || offset + 16 > data.len() {
+                break;
+            }
+            let Some(real_size) = u32_at(data, offset + 6) else {
+                break;
+            };
+            let real_size = real_size as usize;
+            let real_sig = String::from_utf8_lossy(&data[offset + 10..offset + 14]).into_owned();
+            let start = offset + 14;
+            let Some(end) = start.checked_add(real_size) else {
+                break;
+            };
+            if end > data.len() {
+                break;
+            }
+            out.push((real_sig, data[start..end].to_vec()));
+            offset = end;
+            continue;
+        }
+        let start = offset + 6;
+        let Some(end) = start.checked_add(size) else {
+            break;
+        };
+        if end > data.len() {
+            break;
+        }
+        out.push((
+            String::from_utf8_lossy(sig).into_owned(),
+            data[start..end].to_vec(),
+        ));
+        offset = end;
+    }
+    out
+}
+
+fn subrecord<'a>(fields: &'a [(String, Vec<u8>)], signature: &str) -> Option<&'a [u8]> {
+    fields
+        .iter()
+        .find(|(sig, _)| sig.eq_ignore_ascii_case(signature))
+        .map(|(_, data)| data.as_slice())
+}
+
+fn refr_transform(fields: &[(String, Vec<u8>)]) -> (Option<[f32; 3]>, Option<[f32; 3]>, Option<f32>) {
+    let data = subrecord(fields, "DATA");
+    let mut position = None;
+    let mut rotation = None;
+    if let Some(data) = data
+        && data.len() >= 24
+    {
+        let float = |offset: usize| {
+            f32::from_le_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ])
+        };
+        position = Some([float(0), float(4), float(8)]);
+        rotation = Some([float(12), float(16), float(20)]);
+    }
+    let scale = subrecord(fields, "XSCL").and_then(|bytes| {
+        (bytes.len() >= 4).then(|| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    });
+    (position, rotation, scale)
+}
+
+fn normalize_model_logical(raw: &str) -> String {
+    let lower = raw.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = lower.trim_start_matches('/');
+    if trimmed.starts_with("meshes/") {
+        trimmed.to_owned()
+    } else {
+        format!("meshes/{trimmed}")
+    }
+}
+
+fn base_query_matches(query: &str, form_id: u32, editor_id: Option<&str>, full_name: Option<&str>) -> bool {
+    let needle = query.trim();
+    let hex = format!("{form_id:08X}");
+    let low6 = format!("{:06X}", form_id & 0x00FF_FFFF);
+    editor_id.is_some_and(|id| id.eq_ignore_ascii_case(needle))
+        || full_name.is_some_and(|name| name.eq_ignore_ascii_case(needle))
+        || hex.eq_ignore_ascii_case(needle)
+        || low6.eq_ignore_ascii_case(needle)
+        || format!("fallout4.esm:{low6}").eq_ignore_ascii_case(needle)
+}
+
+struct BasePlanWalk<'a> {
+    bytes: &'a [u8],
+    queries: &'a [String],
+    matched_queries: HashSet<usize>,
+    cells: BTreeMap<u32, BaseCellScan>,
+}
+
+impl<'a> BasePlanWalk<'a> {
+    fn walk(&mut self, start: usize, end: usize, world: Option<u32>, cell: Option<u32>, group_type: Option<u32>) -> Result<()> {
+        let limit = end.min(self.bytes.len());
+        let mut offset = start;
+        while offset + 4 <= limit {
+            let sig = &self.bytes[offset..offset + 4];
+            if sig == b"GRUP" {
+                if offset + 24 > limit {
+                    return Err(Error::Invalid("truncated GRUP header".to_owned()));
+                }
+                let group_size = u32_at(self.bytes, offset + 4)
+                    .ok_or_else(|| Error::Invalid("bad GRUP size".to_owned()))?
+                    as usize;
+                if group_size < 24 || offset + group_size > limit {
+                    return Err(Error::Invalid("GRUP extends past end of plugin".to_owned()));
+                }
+                let label = u32_at(self.bytes, offset + 8).unwrap_or(0);
+                let typ = u32_at(self.bytes, offset + 12).unwrap_or(0);
+                let mut next_world = world;
+                let mut next_cell = cell;
+                let mut next_type = Some(typ);
+                match typ {
+                    0 => {
+                        next_world = None;
+                        next_cell = None;
+                    }
+                    1 => {
+                        next_world = Some(label);
+                        next_cell = None;
+                    }
+                    6 | 8 | 9 | 10 => {
+                        next_cell = Some(label);
+                    }
+                    _ => {}
+                }
+                self.walk(
+                    offset + 24,
+                    offset + group_size,
+                    next_world,
+                    next_cell,
+                    next_type,
+                )?;
+                next_type = None;
+                let _ = next_type;
+                offset += group_size;
+                continue;
+            }
+            if offset + 24 > limit {
+                break;
+            }
+            let data_size = u32_at(self.bytes, offset + 4)
+                .ok_or_else(|| Error::Invalid("bad record size".to_owned()))? as usize;
+            let flags = u32_at(self.bytes, offset + 8)
+                .ok_or_else(|| Error::Invalid("bad record flags".to_owned()))?;
+            let form_id = u32_at(self.bytes, offset + 12)
+                .ok_or_else(|| Error::Invalid("bad record FormID".to_owned()))?;
+            let data_start = offset + 24;
+            let done = data_start
+                .checked_add(data_size)
+                .filter(|end| *end <= limit)
+                .ok_or_else(|| Error::Invalid("record extends past end of plugin".to_owned()))?;
+            if sig == b"CELL" {
+                let fields = parse_subrecords_owned(&self.bytes[data_start..done], flags);
+                let editor_id = subrecord(&fields, "EDID").and_then(text_payload);
+                let full_name = subrecord(&fields, "FULL").and_then(text_payload);
+                let mut is_target = self.cells.contains_key(&form_id);
+                for (index, query) in self.queries.iter().enumerate() {
+                    if base_query_matches(query, form_id, editor_id.as_deref(), full_name.as_deref()) {
+                        is_target = true;
+                        self.matched_queries.insert(index);
+                    }
+                }
+                if is_target {
+                    let grid = subrecord(&fields, "XCLC").and_then(|xclc| {
+                        (xclc.len() >= 8).then(|| {
+                            (
+                                i32::from_le_bytes([xclc[0], xclc[1], xclc[2], xclc[3]]),
+                                i32::from_le_bytes([xclc[4], xclc[5], xclc[6], xclc[7]]),
+                            )
+                        })
+                    });
+                    let xcri = subrecord(&fields, "XCRI").and_then(|bytes| parse_xcri(bytes).ok());
+                    self.cells.insert(
+                        form_id,
+                        BaseCellScan {
+                            form_id,
+                            editor_id,
+                            full_name,
+                            grid,
+                            xcri,
+                            refs: Vec::new(),
+                        },
+                    );
+                }
+            } else if sig == b"REFR"
+                && let Some(cell_id) = cell
+                && let Some(cell_scan) = self.cells.get_mut(&cell_id)
+            {
+                let fields = parse_subrecords_owned(&self.bytes[data_start..done], flags);
+                cell_scan.refs.push(BaseRefScan {
+                    form_id,
+                    flags,
+                    subrecords: fields,
+                    group_type: group_type.unwrap_or(0),
+                });
+            }
+            offset = done;
+        }
+        Ok(())
+    }
+}
+
+fn collect_base_objects(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    needed: &HashSet<u32>,
+    out: &mut HashMap<u32, BaseObjectScan>,
+) {
+    let limit = end.min(bytes.len());
+    let mut offset = start;
+    while offset + 4 <= limit {
+        if &bytes[offset..offset + 4] == b"GRUP" {
+            if offset + 24 > limit {
+                break;
+            }
+            let group_size = u32_at(bytes, offset + 4).unwrap_or(0) as usize;
+            if group_size < 24 || offset + group_size > limit {
+                break;
+            }
+            collect_base_objects(bytes, offset + 24, offset + group_size, needed, out);
+            offset += group_size;
+            continue;
+        }
+        if offset + 24 > limit {
+            break;
+        }
+        let data_size = u32_at(bytes, offset + 4).unwrap_or(0) as usize;
+        let flags = u32_at(bytes, offset + 8).unwrap_or(0);
+        let form_id = u32_at(bytes, offset + 12).unwrap_or(0);
+        let data_start = offset + 24;
+        let Some(done) = data_start.checked_add(data_size).filter(|done| *done <= limit) else {
+            break;
+        };
+        let sig = &bytes[offset..offset + 4];
+        if needed.contains(&form_id) && sig != b"CELL" && sig != b"REFR" {
+            let fields = parse_subrecords_owned(&bytes[data_start..done], flags);
+            let editor_id = subrecord(&fields, "EDID").and_then(text_payload);
+            let model = subrecord(&fields, "MODL").and_then(text_payload);
+            out.entry(form_id).or_insert_with(|| BaseObjectScan {
+                signature: String::from_utf8_lossy(sig).into_owned(),
+                flags,
+                editor_id,
+                model,
+            });
+        }
+        offset = done;
+    }
+}
+
+const ALLOWED_PRECOMBINE_REF_SUBRECORDS: [&str; 6] =
+    ["NAME", "DATA", "XSCL", "XLYR", "XMSP", "XALP"];
+
+/// Build a read-only precombine eligibility plan from base `Fallout4.esm` CELL
+/// records for the requested cells and compare it with the shipped XCRI pairs.
+/// No files are written and active mod overrides are not merged (step 3b
+/// starts from the base cells as golden references).
+pub fn plan_base_precombine_cells(
+    store: &Store,
+    profile_name: &str,
+    queries: &[String],
+    game_path: Option<&Path>,
+) -> Result<PrecombinePlanReport> {
+    let profile = store.load_profile(profile_name)?;
+    if profile.game != "fo4" {
+        return Err(Error::Invalid(format!(
+            "precombine plan is Fallout 4 only (profile '{}' is '{}')",
+            profile_name, profile.game
+        )));
+    }
+    if queries.is_empty() {
+        return Err(Error::Invalid(
+            "precombine plan requires at least one --cell (Editor ID or FormID/key)".to_owned(),
+        ));
+    }
+    let install = games::detect_fo4(game_path)?
+        .ok_or_else(|| Error::NotFound("Fallout 4 install not found".to_owned()))?;
+    let data_dir = PathBuf::from(install.data_dir);
+    let mut warnings = Vec::new();
+    let mut expanded_queries = Vec::new();
+    let needs_alias = queries.iter().any(|query| {
+        let trimmed = query.trim();
+        !trimmed.chars().all(|ch| ch.is_ascii_hexdigit() || ch == ':' || ch == ' ')
+    });
+    let alias_index = if needs_alias {
+        Some(records::index_profile_plugins(
+            store,
+            profile_name,
+            game_path,
+            None,
+            &PluginsSyncOptions::default(),
+            |_| {},
+        )?)
+    } else {
+        None
+    };
+    for query in queries {
+        let trimmed = query.trim();
+        let mut resolved = trimmed.to_owned();
+        if let Some(index) = alias_index.as_ref()
+            && !trimmed.chars().all(|ch| ch.is_ascii_hexdigit() || ch == ':')
+            && let Some(conflict) = index.conflicts.iter().find(|conflict| {
+                conflict.signature == "CELL"
+                    && (conflict
+                        .editor_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(trimmed))
+                        || conflict
+                            .full_name
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(trimmed)))
+            })
+        {
+            let owner = conflict
+                .key
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if owner == "fallout4.esm" {
+                resolved = conflict.key.clone();
+            } else {
+                warnings.push(format!(
+                    "cell query '{query}' resolves to {} from {owner}; the base planner can only plan cells owned by Fallout4.esm",
+                    conflict.key
+                ));
+            }
+        }
+        expanded_queries.push(resolved);
+    }
+    let queries = expanded_queries.as_slice();
+    let Some(base_path) = resolve_ci(&data_dir, "Fallout4.esm") else {
+        return Err(Error::NotFound("Fallout4.esm not found in Data".to_owned()));
+    };
+    let bytes = std::fs::read(&base_path)?;
+    let (data_end, _masters) = parse_plugin_header(&bytes)?;
+    let mut walk = BasePlanWalk {
+        bytes: &bytes,
+        queries,
+        matched_queries: HashSet::new(),
+        cells: BTreeMap::new(),
+    };
+    walk.walk(data_end, bytes.len(), None, None, None)?;
+    for (index, query) in queries.iter().enumerate() {
+        if !walk.matched_queries.contains(&index) {
+            warnings.push(format!(
+                "cell query '{query}' did not match a base Fallout4.esm CELL record"
+            ));
+        }
+    }
+    let mut needed_objects = HashSet::new();
+    for cell in walk.cells.values() {
+        for reference in &cell.refs {
+            if let Some(name) = subrecord(&reference.subrecords, "NAME")
+                && name.len() >= 4
+                && let Some(value) = u32_at(name, 0)
+            {
+                needed_objects.insert(value);
+            }
+        }
+    }
+    let mut objects = HashMap::new();
+    collect_base_objects(&bytes, data_end, bytes.len(), &needed_objects, &mut objects);
+    let (archive_names, _archives_scanned, archive_warnings) = load_base_archive_names(&data_dir);
+    warnings.extend(archive_warnings);
+    let mut cells = Vec::new();
+    for cell in walk.cells.into_values() {
+        let base_pairs: HashSet<u32> = cell
+            .xcri
+            .as_ref()
+            .map(|xcri| {
+                xcri.pairs
+                    .iter()
+                    .filter_map(|(reference, _)| u32::from_str_radix(reference, 16).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut refs = Vec::new();
+        let mut exclusion_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut eligible_in_base = 0usize;
+        let mut eligible_not_in_base = 0usize;
+        let mut eligible_not_in_base_sample = Vec::new();
+        let mut model_missing = 0usize;
+        for reference in &cell.refs {
+            let name_form = subrecord(&reference.subrecords, "NAME")
+                .and_then(|name| (name.len() >= 4).then(|| u32_at(name, 0)).flatten());
+            let object = name_form.and_then(|form| objects.get(&form));
+            let mut reasons = Vec::new();
+            if reference.group_type != 9 {
+                reasons.push(format!("group type {} (not temporary children)", reference.group_type));
+            }
+            if !matches!(reference.flags & !RECORD_FLAG_COMPRESSED, 0 | 0x8000) {
+                reasons.push(format!(
+                    "reference flags 0x{:X}",
+                    reference.flags & !RECORD_FLAG_COMPRESSED
+                ));
+            }
+            if subrecord(&reference.subrecords, "NAME").is_none()
+                || subrecord(&reference.subrecords, "DATA").is_none()
+            {
+                reasons.push("missing NAME or DATA".to_owned());
+            }
+            let Some(object) = object else {
+                reasons.push("base object record not found".to_owned());
+                let (position, rotation, scale) = refr_transform(&reference.subrecords);
+                refs.push(PrecombineBaseRefPlan {
+                    refr_form_id: format!("{:08X}", reference.form_id),
+                    base_form_id: name_form.map(|form| format!("{form:08X}")),
+                    base_signature: None,
+                    base_editor_id: None,
+                    base_flags: 0,
+                    model: None,
+                    group_type: reference.group_type,
+                    ref_flags: reference.flags & !RECORD_FLAG_COMPRESSED,
+                    subrecords: reference
+                        .subrecords
+                        .iter()
+                        .map(|(sig, _)| sig.clone())
+                        .collect(),
+                    scale,
+                    position,
+                    rotation,
+                    in_base_xcri: base_pairs.contains(&reference.form_id),
+                    eligible: false,
+                    exclusion_reasons: reasons.clone(),
+                });
+                for reason in reasons {
+                    *exclusion_counts.entry(reason).or_insert(0) += 1;
+                }
+                continue;
+            };
+            if !matches!(object.signature.as_str(), "STAT" | "SCOL") {
+                reasons.push(format!("base type {}", object.signature));
+            }
+            if object.flags & 0x0080_0000 != 0 {
+                reasons.push("base marker flag (0x800000)".to_owned());
+            }
+            let model_logical = object.model.as_deref().map(normalize_model_logical);
+            let model_found = model_logical
+                .as_ref()
+                .is_some_and(|model| archive_names.contains_key(model));
+            if object.model.is_none() {
+                reasons.push("base record has no MODL".to_owned());
+            } else if !model_found {
+                model_missing += 1;
+                reasons.push("base model missing from base mesh archives".to_owned());
+            }
+            for (sig, _) in &reference.subrecords {
+                if !ALLOWED_PRECOMBINE_REF_SUBRECORDS
+                    .iter()
+                    .any(|allowed| sig.eq_ignore_ascii_case(allowed))
+                {
+                    reasons.push(format!("reference subrecord {sig}"));
+                }
+            }
+            let eligible = reasons.is_empty();
+            if eligible {
+                if base_pairs.contains(&reference.form_id) {
+                    eligible_in_base += 1;
+                } else {
+                    eligible_not_in_base += 1;
+                    if eligible_not_in_base_sample.len() < 12 {
+                        eligible_not_in_base_sample.push(format!(
+                            "{:08X}{}",
+                            reference.form_id,
+                            object
+                                .editor_id
+                                .as_deref()
+                                .map(|id| format!(" ({id})"))
+                                .unwrap_or_default()
+                        ));
+                    }
+                }
+            } else {
+                for reason in &reasons {
+                    *exclusion_counts.entry(reason.clone()).or_insert(0) += 1;
+                }
+            }
+            let (position, rotation, scale) = refr_transform(&reference.subrecords);
+            refs.push(PrecombineBaseRefPlan {
+                refr_form_id: format!("{:08X}", reference.form_id),
+                base_form_id: name_form.map(|form| format!("{form:08X}")),
+                base_signature: Some(object.signature.clone()),
+                base_editor_id: object.editor_id.clone(),
+                base_flags: object.flags & !RECORD_FLAG_COMPRESSED,
+                model: object.model.clone(),
+                group_type: reference.group_type,
+                ref_flags: reference.flags & !RECORD_FLAG_COMPRESSED,
+                subrecords: reference
+                    .subrecords
+                    .iter()
+                    .map(|(sig, _)| sig.clone())
+                    .collect(),
+                scale,
+                position,
+                rotation,
+                in_base_xcri: base_pairs.contains(&reference.form_id),
+                eligible,
+                exclusion_reasons: reasons,
+            });
+        }
+        refs.sort_by_key(|reference| reference.refr_form_id.clone());
+        let eligible = refs.iter().filter(|reference| reference.eligible).count();
+        let base_xcri_not_eligible = refs
+            .iter()
+            .filter(|reference| reference.in_base_xcri && !reference.eligible)
+            .count();
+        warnings.extend(
+            cell.xcri
+                .as_ref()
+                .map(|xcri| xcri.warnings.clone())
+                .unwrap_or_default(),
+        );
+        cells.push(PrecombineBaseCellPlan {
+            key: format!("fallout4.esm:{:06X}", cell.form_id & 0x00FF_FFFF),
+            editor_id: cell.editor_id,
+            full_name: cell.full_name,
+            grid: cell.grid,
+            refs_seen: cell.refs.len(),
+            candidates: refs.len(),
+            eligible,
+            base_xcri_meshes: cell.xcri.as_ref().map(|xcri| xcri.mesh_count),
+            base_xcri_pairs: cell.xcri.as_ref().map(|xcri| xcri.pair_count),
+            eligible_in_base_xcri: eligible_in_base,
+            eligible_not_in_base_xcri: eligible_not_in_base,
+            base_xcri_not_eligible,
+            model_missing,
+            exclusion_counts,
+            eligible_not_in_base_sample,
+            refs,
+        });
+    }
+    Ok(PrecombinePlanReport {
+        profile: profile_name.to_owned(),
+        game: profile.game,
+        source_plugin: base_path.display().to_string(),
+        source_note: "base Fallout4.esm only; active mod overrides are not merged yet (read-only step 3b planner)".to_owned(),
+        cells,
+        warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2912,6 +3572,44 @@ mod tests {
         let listed = ba2_gnrl_names(&path).unwrap();
         assert_eq!(listed, vec!["Meshes/PreCombined/0000DAA6_01B8656E_OC.NIF"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_helpers_parse_models_transforms_and_queries() {
+        assert_eq!(
+            normalize_model_logical("SetDressing\\Park\\PicnicTable03.nif"),
+            "meshes/setdressing/park/picnictable03.nif"
+        );
+        assert_eq!(
+            normalize_model_logical("meshes/Already/Here.nif"),
+            "meshes/already/here.nif"
+        );
+        assert_eq!(text_payload(b"RedRocketExt\0"), Some("RedRocketExt".to_owned()));
+        assert_eq!(text_payload(&[0, 1, 2]), None);
+        assert_eq!(text_payload(b""), None);
+        assert!(base_query_matches("0000DAA6", 0xDAA6, None, None));
+        assert!(base_query_matches("fallout4.esm:00DAA6", 0xDAA6, None, None));
+        assert!(!base_query_matches("Gluttonydiner", 0xDAA6, None, None));
+        assert!(base_query_matches("Gluttonydiner", 0xDAA6, Some("Gluttonydiner"), None));
+
+        let mut data = Vec::new();
+        for value in [1.0f32, 2.0, 3.0, 0.5, 0.25, 0.125] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let fields = vec![
+            ("DATA".to_owned(), data),
+            ("XSCL".to_owned(), 1.5f32.to_le_bytes().to_vec()),
+        ];
+        let (position, rotation, scale) = refr_transform(&fields);
+        assert_eq!(position, Some([1.0, 2.0, 3.0]));
+        assert_eq!(rotation, Some([0.5, 0.25, 0.125]));
+        assert_eq!(scale, Some(1.5));
+
+        let sub = parse_subrecords_owned(b"NAME\x04\x00\x01\x02\x03\x04DATA\x02\x00ab", 0);
+        assert_eq!(sub.len(), 2);
+        assert_eq!(sub[0].0, "NAME");
+        assert_eq!(sub[0].1, vec![1, 2, 3, 4]);
+        assert_eq!(sub[1].0, "DATA");
     }
 
     #[test]

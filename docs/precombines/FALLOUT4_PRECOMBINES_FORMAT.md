@@ -134,3 +134,36 @@ These are only observations; full NIF block layout and geometry-merging generati
 - Resolves `RVIS` through the winning plugin's masters.
 - Checks loose files and base `Fallout4 - MeshesExtra.ba2` / `Fallout4 - Meshes.ba2` for every expected `_OC.NIF`, `_Physics.NIF` and `.UVD` entry.
 - Makes no writes and does not deploy, purge or change the load order, so the game stays playable via ModSmith.
+
+
+## Step 3b start — read-only base planner and eligibility rule
+
+`modsmith precombines plan --profile fallout4 --cell <EditorID|FormID|key> ...` reads the base `Fallout4.esm` CELL/REFR records, builds a conservative precombine eligibility plan, resolves each candidate's base `STAT`/`SCOL` record and `MODL` path, checks model presence in the base mesh BA2 names, and compares the plan with the shipped `XCRI` pairs. It writes nothing and does not merge active mod overrides yet.
+
+Current conservative eligibility rule (step 3b start):
+
+1. `REFR` is in the cell's temporary children group (`GRUP` type 9).
+2. Reference flags (without compressed 0x40000) are `0` or `0x8000`.
+3. Reference has `NAME` + `DATA`, and only allowed extra subrecords: `XSCL`, `XLYR`, `XMSP`, `XALP`.
+4. Base object signature is `STAT` or `SCOL`, has `MODL`, and does not have marker flag `0x800000`.
+5. `MODL` resolves case-insensitively to a file in `Fallout4 - MeshesExtra.ba2` or `Fallout4 - Meshes.ba2`.
+
+Base comparison results (six test cells):
+
+| Cell | Temporary REFRs | Eligible by rule | Shipped XCRI pairs | Eligible in base XCRI | Eligible extra | Base XCRI pair not eligible | Models missing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Gluttonydiner` | 194 | 144 | 144 | 144 | 0 | 0 | 0 |
+| `RedRocket01` | 795 | 533 | 532 | 532 | 1 | 0 | 1 |
+| `RedRocketExt` | 478 | 400 | 367 | 367 | 33 | 0 | 0 |
+| `RedRocketExt02` | 508 | 357 | 317 | 317 | 40 | 0 | 1 |
+| `RedRocketCaveExt` | 196 | 148 | 148 | 148 | 0 | 0 | 2 |
+| `SanctuaryExt` | 756 | 601 | 488 | 488 | 113 | 0 | 0 |
+
+Conclusions:
+
+- Recall against shipped `XCRI` is 100% across the six cells: every reference paired in base XCRI passes the conservative rule.
+- `Gluttonydiner` and `RedRocketCaveExt` match the shipped precombine set exactly.
+- Extras are mostly settlement/workshop-style objects (debris, ruined player-house furniture, street lamps, branches, vehicles) plus a few markers/missing-model entries excluded by the explicit filters. They may be deliberately left out of vanilla precombines so they remain individually scrappable/movable, and vanilla plugins may also predate later cell edits. The planner marks these separately (`eligible_not_in_base_xcri`) so 3b can decide a safer settlement/scrap policy before geometry generation.
+- `RedRocket01` has one extra eligible ref (`MarshScumM01`), likely a non-precombined/decoration entry in the vanilla cell; it stays visible in the plan as an extra.
+
+Next 3b work: parse the precombined 3D source meshes, determine the chunk assignment (current 45/41/26... XCRI hashes per cell), merge geometry, and rebuild the precombine/Physics NIF pair with collision and XCRI/CELL output. Nothing has been generated or installed.

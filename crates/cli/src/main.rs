@@ -1245,6 +1245,16 @@ enum PrecombinesCommand {
         #[arg(long)]
         prefix_path: Option<PathBuf>,
     },
+    /// Build a read-only base-cell precombine eligibility/model plan and compare it with base XCRI (step 3b research)
+    Plan {
+        #[arg(long)]
+        profile: String,
+        /// Cell Editor ID or FormID/key (e.g. Gluttonydiner or 0000DD60); repeatable
+        #[arg(long = "cell", required = true)]
+        cells: Vec<String>,
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+    },
     /// Audit active Fallout 4 plugins for cell/reference changes that can invalidate precombines
     Audit {
         #[arg(long)]
@@ -4073,6 +4083,72 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     }
                     for warning in &cell.warnings {
                         human.push_str(&format!("\n    warning: {warning}"));
+                    }
+                }
+                for warning in &report.warnings {
+                    human.push_str(&format!("\nwarning: {warning}"));
+                }
+                let mut out = json_output(&report)?;
+                out.human = human;
+                Ok(out)
+            }
+            PrecombinesCommand::Plan {
+                profile,
+                cells,
+                game_path,
+            } => {
+                let report = precombines::plan_base_precombine_cells(
+                    &store,
+                    profile,
+                    cells,
+                    game_path.as_deref(),
+                )?;
+                let mut human = format!(
+                    "precombines plan '{}': {} cell(s) from Fallout4.esm (read-only base planner)",
+                    report.profile,
+                    report.cells.len()
+                );
+                for cell in &report.cells {
+                    let name = cell
+                        .full_name
+                        .as_deref()
+                        .or(cell.editor_id.as_deref())
+                        .map(|name| format!(" ({name})"))
+                        .unwrap_or_default();
+                    human.push_str(&format!(
+                        "\n  {}{} grid={}: {} refs, {} eligible; base XCRI {} mesh / {} pairs; eligible in base XCRI {}, extra {}, base pair not eligible {}; models missing {}",
+                        cell.key,
+                        name,
+                        cell.grid
+                            .map(|(x, y)| format!("({x},{y})"))
+                            .unwrap_or_else(|| "(none)".to_owned()),
+                        cell.refs_seen,
+                        cell.eligible,
+                        cell.base_xcri_meshes
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "-".to_owned()),
+                        cell.base_xcri_pairs
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "-".to_owned()),
+                        cell.eligible_in_base_xcri,
+                        cell.eligible_not_in_base_xcri,
+                        cell.base_xcri_not_eligible,
+                        cell.model_missing
+                    ));
+                    if !cell.exclusion_counts.is_empty() {
+                        let top: Vec<String> = cell
+                            .exclusion_counts
+                            .iter()
+                            .take(6)
+                            .map(|(reason, count)| format!("{reason}={count}"))
+                            .collect();
+                        human.push_str(&format!("\n    exclusions: {}", top.join(", ")));
+                    }
+                    if !cell.eligible_not_in_base_sample.is_empty() {
+                        human.push_str(&format!(
+                            "\n    extra eligible samples: {}",
+                            cell.eligible_not_in_base_sample.join(", ")
+                        ));
                     }
                 }
                 for warning in &report.warnings {
