@@ -1252,6 +1252,9 @@ enum PrecombinesCommand {
         /// Cell Editor ID or FormID/key (e.g. Gluttonydiner or 0000DD60); repeatable
         #[arg(long = "cell", required = true)]
         cells: Vec<String>,
+        /// Categories to leave uncombined as optional scrap candidates (comma-separated or repeatable): debris, foliage, props, vehicles, structures, workshop_objects, or all-except-terrain. Terrain and unknown stay protected.
+        #[arg(long = "scrap-opt-in", value_delimiter = ',')]
+        scrap_opt_in: Vec<String>,
         #[arg(long)]
         game_path: Option<PathBuf>,
     },
@@ -4095,6 +4098,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
             PrecombinesCommand::Plan {
                 profile,
                 cells,
+                scrap_opt_in,
                 game_path,
             } => {
                 let report = precombines::plan_base_precombine_cells(
@@ -4102,12 +4106,20 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     profile,
                     cells,
                     game_path.as_deref(),
+                    scrap_opt_in,
                 )?;
                 let mut human = format!(
                     "precombines plan '{}': {} cell(s) from Fallout4.esm (read-only base planner)",
                     report.profile,
                     report.cells.len()
                 );
+                if !report.effective_scrap_categories.is_empty() {
+                    human.push_str(&format!(
+                        "\n  scrap opt-in categories: {}; protected: {}",
+                        report.effective_scrap_categories.join(", "),
+                        report.protected_scrap_categories.join(", ")
+                    ));
+                }
                 for cell in &report.cells {
                     let name = cell
                         .full_name
@@ -4143,6 +4155,30 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             .map(|(reason, count)| format!("{reason}={count}"))
                             .collect();
                         human.push_str(&format!("\n    exclusions: {}", top.join(", ")));
+                    }
+                    if !cell.eligible_by_scrap_category.is_empty() {
+                        let categories: Vec<String> = cell
+                            .eligible_by_scrap_category
+                            .iter()
+                            .map(|(category, count)| format!("{category}={count}"))
+                            .collect();
+                        human.push_str(&format!(
+                            "\n    eligible categories: {}; protected unknown={}",
+                            categories.join(", "),
+                            cell.protected_unknown_candidates
+                        ));
+                    }
+                    if cell.leave_uncombined > 0 {
+                        let selected: Vec<String> = cell
+                            .leave_uncombined_by_scrap_category
+                            .iter()
+                            .map(|(category, count)| format!("{category}={count}"))
+                            .collect();
+                        human.push_str(&format!(
+                            "\n    opt-in scrap candidates left uncombined: {} ({})",
+                            cell.leave_uncombined,
+                            selected.join(", ")
+                        ));
                     }
                     if !cell.eligible_not_in_base_sample.is_empty() {
                         human.push_str(&format!(

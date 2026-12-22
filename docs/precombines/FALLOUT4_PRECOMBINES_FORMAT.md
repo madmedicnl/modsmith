@@ -167,3 +167,35 @@ Conclusions:
 - `RedRocket01` has one extra eligible ref (`MarshScumM01`), likely a non-precombined/decoration entry in the vanilla cell; it stays visible in the plan as an extra.
 
 Next 3b work: parse the precombined 3D source meshes, determine the chunk assignment (current 45/41/26... XCRI hashes per cell), merge geometry, and rebuild the precombine/Physics NIF pair with collision and XCRI/CELL output. Nothing has been generated or installed.
+
+
+## Safe scrap policy (optional, planner-side)
+
+`modsmith precombines plan ... --scrap-opt-in <categories>` classifies eligible base-cell references and reports which ones a policy would leave out of a generated precombine (so they stay individual, removable references):
+
+- selectable categories: `debris`, `foliage`, `props`, `vehicles`, `structures`, `workshop_objects`;
+- shortcut `all-except-terrain` selects all six selectable categories;
+- always protected: `terrain` (terrain/ground/water-like paths and EDIDs) and `unknown` (unclassified; never selectable);
+- an explicit `--scrap-opt-in terrain` is rejected.
+
+This is **classification only** in the read-only planner. It does not yet generate precombines, add workshop scrap recipes, or make objects scrappable in game. Classification is heuristic from the base object `EDID` and normalized `MODL` path.
+
+Important design constraints:
+
+- Vanilla base precombines already omit many settlement/workshop debris and player-house objects (the extras visible in the planner table), which keeps them independently removable. A safe builder must preserve that property instead of baking opt-in scrap objects into new combined geometry.
+- Excluding an object from the combined mesh is not enough to make it a good scrap target: load-bearing architecture/floors/stairs, water/terrain, workshop/quest actors/markers, navmesh and collision matters. Removing floors or structures can still make the player fall through or break traversal even if the precombine remains valid.
+- `all-except-terrain` is therefore a broad, reviewable opt-in rather than a blanket safe default. Prefer `debris,foliage,props` or `debris,props,vehicles,workshop_objects` first; add `structures` only per-cell after review.
+- A precombine-breaking scrap mod (Scrap Everything) also changes workshop scrapping mechanics. A builder-side policy can remove the need to disable/break precombines for selected objects, but it does not by itself replace those workshop recipe changes.
+
+Example (base planner, all-except-terrain):
+
+| Cell | Eligible | Leave uncombined | Selected categories | Protected unknown |
+| --- | ---: | ---: | --- | ---: |
+| `Gluttonydiner` | 144 | 89 | debris 39, foliage 42, props 4, structures 4 | 55 |
+| SanctuaryExt | 601 | 454 | debris 133, foliage 274, props 32, structures 14, vehicles 1 | 147 |
+| RedRocketExt | 400 | 317 | debris 104, foliage 195, props 10, structures 6, workshop_objects 2 | 82 |
+| RedRocketExt02 | 357 | 277 | debris 112, foliage 134, props 25, structures 6 | 79 |
+| RedRocketCaveExt | 148 | 121 | debris 25, foliage 61, props 10, structures 25 | 27 |
+| RedRocket01 | 533 | 231 | debris 101, foliage 52, structures 78 | 301 |
+
+The high `unknown` counts show why unclassified objects stay protected by default and why a real builder needs explicit per-cell review before leaving structures out.

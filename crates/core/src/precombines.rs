@@ -2576,6 +2576,8 @@ pub struct PrecombineBaseRefPlan {
     pub in_base_xcri: bool,
     pub eligible: bool,
     pub exclusion_reasons: Vec<String>,
+    pub scrap_category: Option<String>,
+    pub scrap_leave_uncombined: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2595,6 +2597,10 @@ pub struct PrecombineBaseCellPlan {
     pub model_missing: usize,
     pub exclusion_counts: BTreeMap<String, usize>,
     pub eligible_not_in_base_sample: Vec<String>,
+    pub eligible_by_scrap_category: BTreeMap<String, usize>,
+    pub leave_uncombined: usize,
+    pub leave_uncombined_by_scrap_category: BTreeMap<String, usize>,
+    pub protected_unknown_candidates: usize,
     pub refs: Vec<PrecombineBaseRefPlan>,
 }
 
@@ -2605,6 +2611,9 @@ pub struct PrecombinePlanReport {
     pub source_plugin: String,
     pub source_note: String,
     pub cells: Vec<PrecombineBaseCellPlan>,
+    pub scrap_opt_in: Vec<String>,
+    pub effective_scrap_categories: Vec<String>,
+    pub protected_scrap_categories: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -2911,6 +2920,125 @@ fn collect_base_objects(
 const ALLOWED_PRECOMBINE_REF_SUBRECORDS: [&str; 6] =
     ["NAME", "DATA", "XSCL", "XLYR", "XMSP", "XALP"];
 
+const SCRAP_SELECTABLE_CATEGORIES: [&str; 6] = [
+    "debris",
+    "foliage",
+    "props",
+    "vehicles",
+    "structures",
+    "workshop_objects",
+];
+const PROTECTED_SCRAP_CATEGORIES: [&str; 2] = ["terrain", "unknown"];
+
+/// Classify a candidate for the safe-scrap policy.  Paths are normalized model
+/// paths (without `meshes/` prefix is accepted) and editor ids are the base
+/// object EDID.  The rule is deliberately conservative: unknown objects and
+/// terrain stay protected unless a selectable category is explicitly chosen.
+pub fn classify_scrap_category(editor_id: Option<&str>, model: Option<&str>) -> &'static str {
+    let edid = editor_id.unwrap_or("").to_ascii_lowercase();
+    let model = model
+        .unwrap_or("")
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let haystack = format!("{edid} {model}");
+
+    // Terrain, ground, water and world-space safety geometry is never scrap.
+    if model.contains("landscape/terrain")
+        || model.contains("/terrain/")
+        || model.contains("water")
+        || model.contains("ocean")
+        || edid.contains("terrain")
+        || edid.contains("water")
+        || edid.contains("ocean")
+    {
+        return "terrain";
+    }
+    if model.starts_with("meshes/vehicles/") || haystack.contains("stationwagon") {
+        return "vehicles";
+    }
+    if model.starts_with("meshes/architecture/")
+        || model.contains("/architecture/")
+        || edid.starts_with("house")
+        || edid.contains("building")
+        || edid.contains("wall")
+        || edid.contains("floor")
+        || edid.contains("roof")
+        || edid.contains("stair")
+        || edid.contains("foundation")
+        || edid.contains("shack_single")
+    {
+        return "structures";
+    }
+    if model.starts_with("meshes/landscape/plants/")
+        || model.starts_with("meshes/landscape/trees/")
+        || edid.contains("tree")
+        || edid.contains("flora")
+        || edid.contains("vine")
+        || edid.contains("branch")
+        || edid.contains("leaf")
+        || edid.contains("bush")
+        || edid.contains("grass")
+    {
+        return "foliage";
+    }
+    let debris_words = [
+        "trash", "garbage", "rubble", "debris", "leaf", "branch", "pile", "heap",
+        "junk", "scrap", "broken", "burnt", "bottle", "cardboard", "package",
+        "crate", "barrel", "tire", "bathtub", "toilet", "sink", "refrigerator",
+        "marshscum", "privet", "hedge", "rubble", "dead",
+    ];
+    if debris_words.iter().any(|word| haystack.contains(word)) {
+        return "debris";
+    }
+    if edid.starts_with("workshop_") || edid.contains("workshop") {
+        return "workshop_objects";
+    }
+    if model.starts_with("meshes/setdressing/")
+        || model.starts_with("meshes/interiors/")
+        || edid.contains("playerhouse")
+        || edid.contains("furniture")
+        || edid.contains("lamp")
+        || edid.contains("sign")
+        || edid.contains("chair")
+        || edid.contains("table")
+        || edid.contains("rack")
+        || edid.contains("booth")
+        || edid.contains("cooler")
+        || edid.contains("container")
+    {
+        return "props";
+    }
+    "unknown"
+}
+
+fn resolve_scrap_opt_in(requested: &[String]) -> Result<Vec<String>> {
+    let mut selected = BTreeSet::new();
+    for raw in requested {
+        let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+        if normalized.is_empty() {
+            continue;
+        }
+        if normalized == "all_except_terrain" || normalized == "all" {
+            selected.extend(SCRAP_SELECTABLE_CATEGORIES.iter().map(|value| (*value).to_owned()));
+            continue;
+        }
+        if PROTECTED_SCRAP_CATEGORIES.contains(&normalized.as_str()) {
+            return Err(Error::Invalid(format!(
+                "scrap category '{raw}' is always protected and cannot be opted in"
+            )));
+        }
+        if SCRAP_SELECTABLE_CATEGORIES.contains(&normalized.as_str()) {
+            selected.insert(normalized);
+        } else {
+            return Err(Error::Invalid(format!(
+                "unknown scrap category '{raw}'; selectable: {} or all-except-terrain",
+                SCRAP_SELECTABLE_CATEGORIES.join(", ")
+            )));
+        }
+    }
+    Ok(selected.into_iter().collect())
+}
+
 /// Build a read-only precombine eligibility plan from base `Fallout4.esm` CELL
 /// records for the requested cells and compare it with the shipped XCRI pairs.
 /// No files are written and active mod overrides are not merged (step 3b
@@ -2920,6 +3048,7 @@ pub fn plan_base_precombine_cells(
     profile_name: &str,
     queries: &[String],
     game_path: Option<&Path>,
+    scrap_opt_in_requested: &[String],
 ) -> Result<PrecombinePlanReport> {
     let profile = store.load_profile(profile_name)?;
     if profile.game != "fo4" {
@@ -2933,6 +3062,7 @@ pub fn plan_base_precombine_cells(
             "precombine plan requires at least one --cell (Editor ID or FormID/key)".to_owned(),
         ));
     }
+    let effective_scrap_categories = resolve_scrap_opt_in(scrap_opt_in_requested)?;
     let install = games::detect_fo4(game_path)?
         .ok_or_else(|| Error::NotFound("Fallout 4 install not found".to_owned()))?;
     let data_dir = PathBuf::from(install.data_dir);
@@ -3041,6 +3171,10 @@ pub fn plan_base_precombine_cells(
         let mut eligible_not_in_base = 0usize;
         let mut eligible_not_in_base_sample = Vec::new();
         let mut model_missing = 0usize;
+        let mut eligible_by_scrap_category: BTreeMap<String, usize> = BTreeMap::new();
+        let mut leave_uncombined = 0usize;
+        let mut leave_uncombined_by_scrap_category: BTreeMap<String, usize> = BTreeMap::new();
+        let mut protected_unknown_candidates = 0usize;
         for reference in &cell.refs {
             let name_form = subrecord(&reference.subrecords, "NAME")
                 .and_then(|name| (name.len() >= 4).then(|| u32_at(name, 0)).flatten());
@@ -3083,12 +3217,21 @@ pub fn plan_base_precombine_cells(
                     in_base_xcri: base_pairs.contains(&reference.form_id),
                     eligible: false,
                     exclusion_reasons: reasons.clone(),
+                    scrap_category: None,
+                    scrap_leave_uncombined: false,
                 });
                 for reason in reasons {
                     *exclusion_counts.entry(reason).or_insert(0) += 1;
                 }
                 continue;
             };
+            let scrap_category = classify_scrap_category(
+                object.editor_id.as_deref(),
+                object.model.as_deref(),
+            );
+            let scrap_selected = effective_scrap_categories
+                .iter()
+                .any(|category| category == scrap_category);
             if !matches!(object.signature.as_str(), "STAT" | "SCOL") {
                 reasons.push(format!("base type {}", object.signature));
             }
@@ -3115,6 +3258,18 @@ pub fn plan_base_precombine_cells(
             }
             let eligible = reasons.is_empty();
             if eligible {
+                *eligible_by_scrap_category
+                    .entry(scrap_category.to_owned())
+                    .or_insert(0) += 1;
+                if scrap_category == "unknown" {
+                    protected_unknown_candidates += 1;
+                }
+                if scrap_selected {
+                    leave_uncombined += 1;
+                    *leave_uncombined_by_scrap_category
+                        .entry(scrap_category.to_owned())
+                        .or_insert(0) += 1;
+                }
                 if base_pairs.contains(&reference.form_id) {
                     eligible_in_base += 1;
                 } else {
@@ -3157,6 +3312,8 @@ pub fn plan_base_precombine_cells(
                 in_base_xcri: base_pairs.contains(&reference.form_id),
                 eligible,
                 exclusion_reasons: reasons,
+                scrap_category: Some(scrap_category.to_owned()),
+                scrap_leave_uncombined: eligible && scrap_selected,
             });
         }
         refs.sort_by_key(|reference| reference.refr_form_id.clone());
@@ -3187,6 +3344,10 @@ pub fn plan_base_precombine_cells(
             model_missing,
             exclusion_counts,
             eligible_not_in_base_sample,
+            eligible_by_scrap_category,
+            leave_uncombined,
+            leave_uncombined_by_scrap_category,
+            protected_unknown_candidates,
             refs,
         });
     }
@@ -3196,6 +3357,12 @@ pub fn plan_base_precombine_cells(
         source_plugin: base_path.display().to_string(),
         source_note: "base Fallout4.esm only; active mod overrides are not merged yet (read-only step 3b planner)".to_owned(),
         cells,
+        scrap_opt_in: scrap_opt_in_requested.to_vec(),
+        effective_scrap_categories,
+        protected_scrap_categories: PROTECTED_SCRAP_CATEGORIES
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect(),
         warnings,
     })
 }
@@ -3610,6 +3777,47 @@ mod tests {
         assert_eq!(sub[0].0, "NAME");
         assert_eq!(sub[0].1, vec![1, 2, 3, 4]);
         assert_eq!(sub[1].0, "DATA");
+    }
+
+    #[test]
+    fn scrap_policy_classifies_terrain_structures_and_optional_debris() {
+        assert_eq!(
+            classify_scrap_category(Some("TerrainRock"), Some("meshes/landscape/terrain/rock.nif")),
+            "terrain"
+        );
+        assert_eq!(
+            classify_scrap_category(Some("Shack_Single_Plywood01"), Some("meshes/architecture/shacks/shack_single_plywood01.nif")),
+            "structures"
+        );
+        assert_eq!(
+            classify_scrap_category(Some("GRailStrShort01"), Some("meshes/landscape/guardrails/grailstrshort01.nif")),
+            "unknown"
+        );
+        assert_eq!(
+            classify_scrap_category(Some("LeafPile01"), Some("meshes/landscape/plants/leafpile01.nif")),
+            "foliage"
+        );
+        assert_eq!(
+            classify_scrap_category(Some("BathroomBathtubBroken01"), Some("meshes/setdressing/building/bathtubbroken01.nif")),
+            "debris"
+        );
+        assert_eq!(
+            classify_scrap_category(Some("RedRocketGasSign01"), Some("meshes/setdressing/redrocket/redrocketgassign01.nif")),
+            "props"
+        );
+        assert_eq!(
+            classify_scrap_category(Some("StationWagon04A_Static"), Some("meshes/vehicles/automotive/stationwagon01_postwar_static.nif")),
+            "vehicles"
+        );
+        assert_eq!(
+            classify_scrap_category(Some("workshop_Res01ModernRubble02"), Some("meshes/architecture/residential/workshop_res01modernrubble02.nif")),
+            "structures"
+        );
+        assert!(resolve_scrap_opt_in(&["all-except-terrain".to_owned()]).is_ok());
+        assert_eq!(resolve_scrap_opt_in(&["all-except-terrain".to_owned()]).unwrap().len(), 6);
+        assert!(resolve_scrap_opt_in(&["terrain".to_owned()]).is_err());
+        assert!(resolve_scrap_opt_in(&["nonsense".to_owned()]).is_err());
+        assert!(resolve_scrap_opt_in(&["debris".to_owned(), "props".to_owned()]).unwrap().contains(&"debris".to_owned()));
     }
 
     #[test]
