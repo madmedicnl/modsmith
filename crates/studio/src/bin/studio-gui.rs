@@ -1617,6 +1617,9 @@ struct Settings {
     /// First-run external prerequisite notice has been shown/dismissed.
     #[serde(default)]
     prerequisites_seen: bool,
+    /// Optional safe-scrap categories the precombine planner/builder may leave uncombined (never terrain/unknown).
+    #[serde(default)]
+    precombine_scrap_opt_in: Vec<String>,
     settings_version: Option<u32>,
 }
 
@@ -1651,6 +1654,7 @@ impl Default for Settings {
             last_profile: None,
             collapsed_categories: Vec::new(),
             prerequisites_seen: false,
+            precombine_scrap_opt_in: Vec::new(),
             settings_version: Some(3),
         }
     }
@@ -5862,14 +5866,31 @@ struct PrecombinesDialog {
     audit: Option<precombines::PrecombineAuditReport>,
     audit_running: bool,
     audit_error: Option<String>,
+    scrap_opt_in: BTreeSet<String>,
     message: String,
 }
 
-const PRECOMBINE_ACTION_SAVE: usize = precombines::SETTING_SPECS.len();
+const PRECOMBINE_SCRAP_START: usize = precombines::SETTING_SPECS.len();
+const PRECOMBINE_SCRAP_END: usize = PRECOMBINE_SCRAP_START + precombines::SCRAP_SELECTABLE_CATEGORIES.len();
+const PRECOMBINE_ACTION_SAVE: usize = PRECOMBINE_SCRAP_END;
 const PRECOMBINE_ACTION_OFFLINE: usize = PRECOMBINE_ACTION_SAVE + 1;
 const PRECOMBINE_ACTION_AUDIT: usize = PRECOMBINE_ACTION_SAVE + 2;
 const PRECOMBINE_ACTION_CLOSE: usize = PRECOMBINE_ACTION_SAVE + 3;
 const PRECOMBINE_ROW_COUNT: usize = PRECOMBINE_ACTION_CLOSE + 1;
+
+fn precombine_scrap_label(category: &str) -> &'static str {
+    match category {
+        "debris" => "debris / trash / rubble / leaf piles",
+        "foliage" => "trees, shrubs, vines, branches",
+        "props" => "set dressing, signs, lamps, furniture",
+        "vehicles" => "cars, trucks, wagons",
+        "structures" => "buildings, walls, floors, stairs (risky)",
+        "workshop_objects" => "workshop prefabs",
+        "terrain" => "terrain / ground / water (always protected)",
+        "unknown" => "unknown objects (always protected)",
+        _ => "other",
+    }
+}
 
 impl PrecombinesDialog {
     fn draft_value(&self, spec: precombines::SettingSpec) -> String {
@@ -20500,6 +20521,17 @@ impl App {
                 *slot = Some(result);
             }
         });
+        let mut scrap_opt_in = BTreeSet::new();
+        for category in precombines::SCRAP_SELECTABLE_CATEGORIES {
+            if self
+                .settings
+                .precombine_scrap_opt_in
+                .iter()
+                .any(|selected| selected.eq_ignore_ascii_case(category))
+            {
+                scrap_opt_in.insert(category.to_owned());
+            }
+        }
         self.precombines_dialog = Some(PrecombinesDialog {
             profile: profile_name,
             status,
@@ -20508,6 +20540,7 @@ impl App {
             audit: None,
             audit_running: true,
             audit_error: None,
+            scrap_opt_in,
             message: String::new(),
         });
         self.status = "Precombines Baker dialog opened; audit running in background".to_owned();
@@ -20588,9 +20621,36 @@ impl App {
                 (value != current).then(|| (spec.name.to_owned(), value))
             })
             .collect();
-        if draft.is_empty() {
+        let mut scrap_after: Vec<String> = dialog.scrap_opt_in.iter().cloned().collect();
+        scrap_after.sort();
+        let mut scrap_before = self.settings.precombine_scrap_opt_in.clone();
+        scrap_before.sort();
+        let scrap_changed = scrap_before != scrap_after;
+        if draft.is_empty() && !scrap_changed {
             if let Some(dialog) = self.precombines_dialog.as_mut() {
                 dialog.message = "no setting changes to save".to_owned();
+            }
+            return;
+        }
+        if scrap_changed {
+            self.settings.precombine_scrap_opt_in = scrap_after.clone();
+            if let Err(error) = self.settings.save(&self.settings_path) {
+                if let Some(dialog) = self.precombines_dialog.as_mut() {
+                    dialog.message = format!("saving safe-scrap categories failed: {error}");
+                }
+                return;
+            }
+        }
+        if draft.is_empty() {
+            if let Some(dialog) = self.precombines_dialog.as_mut() {
+                dialog.message = if scrap_after.is_empty() {
+                    "saved safe-scrap categories: none selected (terrain/unknown protected)".to_owned()
+                } else {
+                    format!(
+                        "saved safe-scrap categories: {} (terrain/unknown protected)",
+                        scrap_after.join(", ")
+                    )
+                };
             }
             return;
         }
@@ -20635,6 +20695,15 @@ impl App {
             }
             dialog.message = if let Some(error) = error_text {
                 format!("saving Precombines Baker settings failed: {error}")
+            } else if scrap_changed {
+                format!(
+                    "saved {changed} Precombines Baker setting(s) (INI backup created) and safe-scrap categories: {}",
+                    if scrap_after.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        scrap_after.join(", ")
+                    }
+                )
             } else {
                 format!("saved {changed} Precombines Baker setting(s) (INI backup created)")
             };
@@ -20687,22 +20756,48 @@ impl App {
                 Key::Named(NamedKey::ArrowDown) => {
                     dialog.selected = (dialog.selected + 1).min(PRECOMBINE_ROW_COUNT - 1);
                 }
-                Key::Named(NamedKey::ArrowLeft) => {
+                Key::Named(NamedKey::ArrowLeft) | Key::Named(NamedKey::ArrowRight) => {
                     if dialog.selected < precombines::SETTING_SPECS.len() {
                         let spec = precombines::SETTING_SPECS[dialog.selected];
-                        adjust_precombines_draft(dialog, spec, -1);
-                    }
-                }
-                Key::Named(NamedKey::ArrowRight) => {
-                    if dialog.selected < precombines::SETTING_SPECS.len() {
-                        let spec = precombines::SETTING_SPECS[dialog.selected];
-                        adjust_precombines_draft(dialog, spec, 1);
+                        adjust_precombines_draft(
+                            dialog,
+                            spec,
+                            if matches!(key, Key::Named(NamedKey::ArrowLeft)) { -1 } else { 1 },
+                        );
+                    } else if dialog.selected >= PRECOMBINE_SCRAP_START
+                        && dialog.selected < PRECOMBINE_SCRAP_END
+                    {
+                        let category = precombines::SCRAP_SELECTABLE_CATEGORIES
+                            [dialog.selected - PRECOMBINE_SCRAP_START]
+                            .to_owned();
+                        if dialog.scrap_opt_in.contains(&category) {
+                            dialog.scrap_opt_in.remove(&category);
+                        } else {
+                            dialog.scrap_opt_in.insert(category);
+                        }
+                        dialog.message =
+                            "safe-scrap policy changed; press Save settings to persist (terrain/unknown protected)"
+                                .to_owned();
                     }
                 }
                 Key::Named(NamedKey::Enter) => {
                     if dialog.selected < precombines::SETTING_SPECS.len() {
                         let spec = precombines::SETTING_SPECS[dialog.selected];
                         adjust_precombines_draft(dialog, spec, 1);
+                    } else if dialog.selected >= PRECOMBINE_SCRAP_START
+                        && dialog.selected < PRECOMBINE_SCRAP_END
+                    {
+                        let category = precombines::SCRAP_SELECTABLE_CATEGORIES
+                            [dialog.selected - PRECOMBINE_SCRAP_START]
+                            .to_owned();
+                        if dialog.scrap_opt_in.contains(&category) {
+                            dialog.scrap_opt_in.remove(&category);
+                        } else {
+                            dialog.scrap_opt_in.insert(category);
+                        }
+                        dialog.message =
+                            "safe-scrap policy changed; press Save settings to persist (terrain/unknown protected)"
+                                .to_owned();
                     } else {
                         match dialog.selected {
                             PRECOMBINE_ACTION_SAVE => save = true,
@@ -20835,6 +20930,13 @@ impl App {
                 (
                     format!("[{}] {}{}", spec.section, spec.label, marker),
                     draft,
+                )
+            } else if (PRECOMBINE_SCRAP_START..PRECOMBINE_SCRAP_END).contains(&index) {
+                let category = precombines::SCRAP_SELECTABLE_CATEGORIES[index - PRECOMBINE_SCRAP_START];
+                let enabled = dialog.scrap_opt_in.contains(category);
+                (
+                    format!("[Safe scrap] {}: {}", category, precombine_scrap_label(category)),
+                    if enabled { "ON (leave out)" } else { "off" }.to_owned(),
                 )
             } else {
                 match index {

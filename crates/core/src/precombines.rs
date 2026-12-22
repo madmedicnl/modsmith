@@ -2920,7 +2920,7 @@ fn collect_base_objects(
 const ALLOWED_PRECOMBINE_REF_SUBRECORDS: [&str; 6] =
     ["NAME", "DATA", "XSCL", "XLYR", "XMSP", "XALP"];
 
-const SCRAP_SELECTABLE_CATEGORIES: [&str; 6] = [
+pub const SCRAP_SELECTABLE_CATEGORIES: [&str; 6] = [
     "debris",
     "foliage",
     "props",
@@ -2928,7 +2928,7 @@ const SCRAP_SELECTABLE_CATEGORIES: [&str; 6] = [
     "structures",
     "workshop_objects",
 ];
-const PROTECTED_SCRAP_CATEGORIES: [&str; 2] = ["terrain", "unknown"];
+pub const PROTECTED_SCRAP_CATEGORIES: [&str; 2] = ["terrain", "unknown"];
 
 /// Classify a candidate for the safe-scrap policy.  Paths are normalized model
 /// paths (without `meshes/` prefix is accepted) and editor ids are the base
