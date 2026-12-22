@@ -202,11 +202,21 @@ pub fn build_inline_precombine_mod(
                 BTreeMap::new();
             let mut skipped_extra_refs = 0usize;
             let mut cell_warnings = cell.active_notes.clone();
-            if !cell.active_precombines_enabled {
-                cell_warnings.push(format!(
-                    "skipped: active CELL winner {} does not enable precombines",
-                    cell.active_winning_plugin.as_deref().unwrap_or("unknown")
-                ));
+            if !cell.active_precombines_enabled
+                || cell.active_xcri_unmatched_pairs > 0
+            {
+                if cell.active_xcri_unmatched_pairs > 0 {
+                    cell_warnings.push(format!(
+                        "skipped: {} active XCRI pair(s) reference refs outside the base cell temporary children",
+                        cell.active_xcri_unmatched_pairs
+                    ));
+                }
+                if !cell.active_precombines_enabled {
+                    cell_warnings.push(format!(
+                        "skipped: active CELL winner {} does not enable precombines",
+                        cell.active_winning_plugin.as_deref().unwrap_or("unknown")
+                    ));
+                }
                 cell_reports.push(PrecombineBuildCellReport {
                     key: cell.key.clone(),
                     editor_id: cell.editor_id.clone(),

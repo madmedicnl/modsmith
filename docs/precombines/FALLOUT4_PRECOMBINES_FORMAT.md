@@ -261,3 +261,9 @@ After the first in-game test reported that the old Broadway Diner building retur
   - RedRocket01: winner `OA_LootableMaterialsCrates_vanilla_mergedDLC.esp`, 17 files.
   - SanctuaryExt, RedRocketExt02, RedRocketCaveExt: winner `Scrap Everything - Ultimate Edition.esp`; no effective precombines (`XCRI=false`, `PCMB=false`) → skipped.
 - The active-profile test mod `Precombine Test Active Profile` (mod `33ea8b7a6375fcf0`) was built and deployed with 90 NIF files; the older base-only test mods were disabled and their 105 deployed files removed. In-game check of this active-profile rebuild is still required.
+
+### Multi-cell area rebuild after in-game report
+
+The first active-profile test rebuilt only `00DAA6` (Gluttonydiner), but `broadwaydiner.esp` overrides 12 neighboring CELL records with preserved XCRI/PCMB (the mod rearranges the diner area across all of them). The old building remained because neighboring cells' precombinare NIFs were still vanilla. The builder now also accepts base-XCRI refs whose base-plan exclusion was metadata-only (e.g. `XLKR`/`XRFG` subrecords) when the winning CELL XCRI still pairs them, and counts active XCRI pairs unmatched by base temporary-children refs (skipping such cells safely).
+
+Rebuilt and deployed all 12 `broadwaydiner.esp` cells together (`Precombine Test Broadway Area`, mod `3a0b01325de528f6`): `00DA87`, `00DA88`, `00DAA5`, `00DAA6`, `00DAA7`, `00DAA8`, `00DAC5`, `00DAC6`, `00E400`, `00E401`, `00E421`, `00E422` — 445 NIF files, 8404 shapes, 77.7 MB. The previous 90-file active test mod was disabled; 62 deployed files were removed on redeploy. In-game verification of the area rebuild is still pending.

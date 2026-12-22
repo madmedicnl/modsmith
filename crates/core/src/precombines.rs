@@ -2629,6 +2629,8 @@ pub struct PrecombineBaseCellPlan {
     #[serde(default)]
     pub active_xcri_mesh_hashes: Vec<String>,
     #[serde(default)]
+    pub active_xcri_unmatched_pairs: usize,
+    #[serde(default)]
     pub active_notes: Vec<String>,
 }
 
@@ -3409,6 +3411,7 @@ pub fn plan_base_precombine_cells(
                 .as_ref()
                 .map(|xcri| xcri.mesh_hashes.clone())
                 .unwrap_or_default(),
+            active_xcri_unmatched_pairs: 0,
             active_notes: Vec::new(),
         });
     }
@@ -3574,7 +3577,36 @@ pub fn plan_profile_precombine_cells(
                     .to_ascii_uppercase();
                 reference.active_in_xcri = pair_map.contains_key(&low6);
                 reference.active_xcri_hash = pair_map.get(&low6).cloned();
-                reference.active_eligible = reference.eligible;
+                reference.active_eligible = reference.active_in_xcri
+                    && !reference.active_deleted_by_override
+                    && reference.model.is_some();
+            }
+            let matched_low6: HashSet<String> = cell
+                .refs
+                .iter()
+                .filter(|reference| reference.active_in_xcri)
+                .map(|reference| {
+                    reference
+                        .refr_form_id
+                        .chars()
+                        .rev()
+                        .take(6)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>()
+                        .to_ascii_uppercase()
+                })
+                .collect();
+            cell.active_xcri_unmatched_pairs = pair_map
+                .keys()
+                .filter(|key| !matched_low6.contains(*key))
+                .count();
+            if cell.active_xcri_unmatched_pairs > 0 {
+                cell.active_notes.push(format!(
+                    "{} active XCRI pair(s) refer to references not present in the base cell temporary children; builder will skip this cell",
+                    cell.active_xcri_unmatched_pairs
+                ));
             }
         } else {
             cell.active_winning_plugin = Some("Fallout4.esm".to_owned());
@@ -3740,6 +3772,10 @@ pub fn plan_profile_precombine_cells(
                         ));
                     }
                 }
+            }
+            if reference.active_in_xcri {
+                reference.active_eligible =
+                    !reference.active_deleted_by_override && reference.model.is_some();
             }
         }
     }
