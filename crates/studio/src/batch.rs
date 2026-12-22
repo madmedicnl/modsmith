@@ -35,6 +35,10 @@ pub struct BatchReport {
     pub preset: Option<String>,
     pub on_conflict: String,
     pub selected: usize,
+    /// Total slider sets available in the project directory.
+    pub available: usize,
+    /// Sets left out by `--filter`, `--set` or `--exclude` (not by conflict policy).
+    pub excluded: usize,
     pub built: usize,
     pub skipped: usize,
     pub failed: usize,
@@ -151,8 +155,10 @@ fn apply_values(
 /// Mass-build every selected slider set (BodySlide "Batch Build" equivalent)
 /// into `output_root` using the Data-relative layout (`Meshes/...`). Sets that
 /// target the same `OutputPath` + `OutputFile` are reported as a conflict
-/// group and resolved according to `on_conflict`: `skip` (default; skip every
-/// conflicting set), `first`, `last`, or `error`.
+/// group and resolved according to `on_conflict`: `first`, `skip` (skip every
+/// conflicting set), `last`, or `error`. When `require_complete` is true,
+/// a filter/set/exclude selection that omits any available set is rejected
+/// before anything is built.
 #[allow(clippy::too_many_arguments)]
 pub fn batch_build(
     dir: &Path,
@@ -166,6 +172,7 @@ pub fn batch_build(
     output_root: &Path,
     first_person_nif: Option<&Path>,
     first_person_raw: bool,
+    require_complete: bool,
 ) -> Result<BatchReport, StudioError> {
     batch_build_with_progress(
         dir,
@@ -179,6 +186,7 @@ pub fn batch_build(
         output_root,
         first_person_nif,
         first_person_raw,
+        require_complete,
         |_| {},
     )
 }
@@ -198,6 +206,7 @@ pub fn batch_build_with_progress(
     output_root: &Path,
     first_person_nif: Option<&Path>,
     first_person_raw: bool,
+    require_complete: bool,
     mut on_progress: impl FnMut(BatchProgress),
 ) -> Result<BatchReport, StudioError> {
     let policy = on_conflict.to_ascii_lowercase();
@@ -282,6 +291,14 @@ pub fn batch_build_with_progress(
     selected.sort_by_key(|set| set.name.to_ascii_lowercase());
     if selected.is_empty() {
         return Err(StudioError::Invalid("no slider sets selected for batch build".to_owned()));
+    }
+    if require_complete && selected.len() != all_sets.len() {
+        let excluded = all_sets.len().saturating_sub(selected.len());
+        return Err(StudioError::Invalid(format!(
+            "incomplete batch build would skip {excluded} of {} slider set(s) (selected {}); leave the name filter, --set and --exclude empty to build all outfits",
+            all_sets.len(),
+            selected.len()
+        )));
     }
 
     // Group by normalized output target (OutputPath + OutputFile without .nif).
@@ -601,6 +618,8 @@ pub fn batch_build_with_progress(
         preset: preset.map(str::to_owned),
         on_conflict: policy,
         selected: selected.len(),
+        available: all_sets.len(),
+        excluded: all_sets.len().saturating_sub(selected.len()),
         built: built_count,
         skipped: skipped_count,
         failed: failed_count,
@@ -649,19 +668,19 @@ mod tests {
         write_set(&dir, "Outfit A", "Same");
         write_set(&dir, "Outfit B", "Same");
         let out = dir.join("out");
-        let report = batch_build(&dir, None, &[], &[], None, &[], &[], "skip", &out, None, false).unwrap();
+        let report = batch_build(&dir, None, &[], &[], None, &[], &[], "skip", &out, None, false, false).unwrap();
         assert_eq!(report.selected, 2);
         assert_eq!(report.built, 0);
         assert_eq!(report.skipped, 2);
         assert_eq!(report.conflicts.len(), 1);
         assert_eq!(report.conflicts[0].sets.len(), 2);
 
-        let err = batch_build(&dir, None, &[], &[], None, &[], &[], "error", &out, None, false).unwrap_err();
+        let err = batch_build(&dir, None, &[], &[], None, &[], &[], "error", &out, None, false, false).unwrap_err();
         assert!(err.to_string().contains("output conflicts"));
 
         // `first` selects one winner and then fails on the missing NIF, while
         // the other set is reported as skipped.
-        let report = batch_build(&dir, None, &[], &[], None, &[], &[], "first", &out, None, false).unwrap();
+        let report = batch_build(&dir, None, &[], &[], None, &[], &[], "first", &out, None, false, false).unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(report.failed, 1);
         assert_eq!(report.conflicts[0].winner.as_deref(), Some("Outfit A"));
@@ -686,6 +705,7 @@ mod tests {
             "skip",
             &out,
             None,
+            false,
             false,
             |progress| events.push(progress),
         )
@@ -725,9 +745,55 @@ mod tests {
             &out,
             Some(&missing),
             false,
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("first-person NIF not found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn require_complete_rejects_partial_selection_before_building() {
+        let dir = temp_dir("complete");
+        write_set(&dir, "Outfit A", "OutA");
+        write_set(&dir, "Outfit B", "OutB");
+        let out = dir.join("out");
+        let err = batch_build(
+            &dir,
+            None,
+            &[],
+            &[],
+            None,
+            &["Outfit A".to_owned()],
+            &[],
+            "first",
+            &out,
+            None,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("incomplete batch build would skip 1 of 2"));
+        assert!(!out.exists());
+
+        let report = batch_build(
+            &dir,
+            None,
+            &[],
+            &[],
+            Some("Outfit A"),
+            &[],
+            &[],
+            "first",
+            &out,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.available, 2);
+        assert_eq!(report.selected, 1);
+        assert_eq!(report.excluded, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -754,6 +820,7 @@ mod tests {
             &out,
             Some(&source),
             true,
+            false,
         )
         .unwrap();
         assert_eq!(report.selected, 1);

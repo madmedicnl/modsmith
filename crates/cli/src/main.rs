@@ -525,9 +525,12 @@ enum StudioCommand {
         /// Enable the installed batch mod in this profile (implies --install-mod)
         #[arg(long)]
         profile: Option<String>,
-        /// Duplicate OutputPath/OutputFile policy: skip (default: skip all conflicting sets), first, last, error
-        #[arg(long, default_value = "skip")]
+        /// Duplicate OutputPath/OutputFile policy: first (default: build one winner per conflicting output), skip, last, error
+        #[arg(long, default_value = "first")]
         on_conflict: String,
+        /// Allow installing/enabling a partial batch that omits slider sets (normally refused so no outfits are skipped)
+        #[arg(long)]
+        allow_partial: bool,
         /// Optional first-person source NIF; for each built set a morphed `<OutputFile>_1st.nif` is written next to it
         #[arg(long)]
         first_person_nif: Option<PathBuf>,
@@ -6289,6 +6292,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 install_mod,
                 profile,
                 on_conflict,
+                allow_partial,
                 first_person_nif,
                 first_person_raw,
             } => {
@@ -6325,6 +6329,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     Some(path) => path.clone(),
                     None => staging_temp.join("out"),
                 };
+                let require_complete = mod_name.is_some() && !*allow_partial;
                 let report = modsmith_studio::batch::batch_build(
                     dir,
                     preset.as_deref(),
@@ -6337,6 +6342,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     &build_root,
                     first_person_nif.as_deref(),
                     *first_person_raw,
+                    require_complete,
                 )
                 .map_err(|e| CoreError::Other(e.to_string()))?;
                 let mut installed_json = serde_json::Value::Null;

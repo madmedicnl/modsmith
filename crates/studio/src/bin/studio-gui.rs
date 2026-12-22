@@ -2377,7 +2377,7 @@ struct BatchUiOutcome {
 }
 
 const BATCH_FIELD_COUNT: usize = 10;
-const BATCH_CONFLICT_POLICIES: [&str; 4] = ["skip", "first", "last", "error"];
+const BATCH_CONFLICT_POLICIES: [&str; 4] = ["first", "skip", "last", "error"];
 
 impl BatchDialog {
     fn field_label(index: usize) -> String {
@@ -2389,7 +2389,7 @@ impl BatchDialog {
             4 => "First-person source NIF (optional; morphed per set)".to_owned(),
             5 => "First-person copy raw (no morph; Enter/Space toggles)".to_owned(),
             6 => "Profile to enable (optional; Left/Right picks)".to_owned(),
-            7 => "Conflict policy (Enter/Left/Right cycles: skip/first/last/error)".to_owned(),
+            7 => "Conflict policy (Enter/Left/Right cycles: first/skip/last/error)".to_owned(),
             8 => "BUILD BATCH".to_owned(),
             _ => "CANCEL".to_owned(),
         }
@@ -7232,6 +7232,7 @@ impl App {
         let result_slot = self.batch_result.clone();
         let project_dir = self.project_dir.clone();
         let filter_value = (!filter.is_empty()).then_some(filter.clone());
+        let require_complete = !mod_name.is_empty();
         let output_raw_note = output_raw.clone();
         std::thread::spawn(move || {
             let outcome = (|| -> Result<BatchUiOutcome, String> {
@@ -7247,6 +7248,7 @@ impl App {
                     &build_root,
                     first_person_source.as_deref(),
                     first_person_raw,
+                    require_complete,
                     |progress| {
                         if let Ok(mut state) = progress_slot.lock() {
                             *state = BatchUiProgress {
@@ -33922,7 +33924,7 @@ mod tests {
 
     #[test]
     fn batch_dialog_policies_and_labels() {
-        assert_eq!(BATCH_CONFLICT_POLICIES, ["skip", "first", "last", "error"]);
+        assert_eq!(BATCH_CONFLICT_POLICIES, ["first", "skip", "last", "error"]);
         assert_eq!(BATCH_FIELD_COUNT, 10);
         assert!(BatchDialog::field_label(0).contains("Preset"));
         assert!(BatchDialog::field_label(0).contains("current Studio sliders"));
