@@ -323,3 +323,4 @@ The local model is primarily assigned to W4: question/decision log, working-doc/
 - 2026-12-21 — Initial Windows support scope created.
 - 2026-12-21 — Converted to a living working document; added Windows ↔ Steam Deck export/import requirements, FAQ, test cases, question log, extra phase estimate and open decisions.
 - 2026-12-21 — Recorded the four-subagent workstream split, file ownership, model assignment, merge sequence and local-model boundary.
+- Dec 22 2026 — Linux `nxm://` desktop association and GUI positional `nxm://` URL handling implemented; Windows registry registration remains planned for v1.1.

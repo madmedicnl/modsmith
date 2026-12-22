@@ -1994,6 +1994,9 @@ struct Args {
     /// Start with the Import Profile path prompt open (Mods workspace)
     #[arg(long)]
     open_profile_import: bool,
+    /// Optional nxm:// link passed by the desktop protocol handler (starts the Nexus download)
+    #[arg(value_name = "NXM_URL")]
+    nxm_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3551,6 +3554,34 @@ fn parse_nexus_mod_input(raw: &str) -> Option<(String, u64, Option<u64>)> {
         return None;
     }
     Some((domain, mod_id?, file_id))
+}
+
+fn nxm_target_game(raw: &str) -> Result<&'static str, String> {
+    let target = nxm::parse_nxm(raw.trim()).map_err(|error| error.to_string())?;
+    let domain = match target {
+        nxm::NxmTarget::Mod { domain, .. } | nxm::NxmTarget::Collection { domain, .. } => {
+            domain
+        }
+    };
+    games::game_from_domain(&domain)
+        .ok_or_else(|| format!("unsupported Nexus game domain '{domain}'"))
+}
+
+fn select_nxm_profile_index(profiles: &[Profile], selected: usize, game: &str) -> Option<usize> {
+    if profiles
+        .get(selected)
+        .is_some_and(|profile| profile.game.eq_ignore_ascii_case(game))
+    {
+        return Some(selected);
+    }
+    let mut matching = profiles
+        .iter()
+        .enumerate()
+        .filter_map(|(index, profile)| {
+            profile.game.eq_ignore_ascii_case(game).then_some(index)
+        });
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
 }
 
 struct NexusLayout {
@@ -9243,6 +9274,63 @@ impl App {
         self.mods_status =
             "Nexus download: nxm:// link or mod page URL; Fetch lists files; Enter downloads"
                 .to_owned();
+    }
+
+    fn open_nexus_from_url(&mut self, raw: &str) {
+        let url = raw.trim().to_owned();
+        self.open_nexus_dialog();
+        if let Some(dialog) = self.nexus_dialog.as_mut() {
+            dialog.input = url.clone();
+        }
+        let game = match nxm_target_game(&url) {
+            Ok(game) => game,
+            Err(error) => {
+                let message = format!("invalid nxm link: {error}");
+                if let Some(dialog) = self.nexus_dialog.as_mut() {
+                    dialog.message = message.clone();
+                }
+                self.mods_status = format!("Nexus link failed: {error}");
+                return;
+            }
+        };
+        let Some(index) = select_nxm_profile_index(&self.profiles, self.selected_profile, game) else {
+            let count = self
+                .profiles
+                .iter()
+                .filter(|profile| profile.game.eq_ignore_ascii_case(game))
+                .count();
+            let game_name = games::display_name(game);
+            let message = if count == 0 {
+                format!("nxm link received for {game_name}, but no {game_name} profile exists; create or select one, then press Download")
+            } else {
+                format!("nxm link received for {game_name}; multiple profiles exist -- select the target profile, then press Download")
+            };
+            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                dialog.message = message.clone();
+            }
+            self.mods_status = message;
+            return;
+        };
+        self.selected_profile = index;
+        self.selected_mod = None;
+        self.mod_scroll = 0;
+        self.remember_selected_profile();
+        if !self.nexus_key_set {
+            let message = "nxm link received, but no Nexus API key is set (File > Settings > Nexus API key); the link is kept in the input ready for download".to_owned();
+            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                dialog.message = message.clone();
+            }
+            self.mods_status = message;
+            return;
+        }
+        let game_name = games::display_name(game);
+        let profile_name = self.mods_profile_name().unwrap_or_default();
+        if let Some(dialog) = self.nexus_dialog.as_mut() {
+            dialog.message = format!(
+                "nxm link received for {game_name}; downloading into profile '{profile_name}'..."
+            );
+        }
+        self.start_nexus_download();
     }
 
     fn poll_nexus_result(&mut self) {
@@ -29740,6 +29828,9 @@ impl ApplicationHandler for App {
             self.args.open_nexus = false;
             self.open_nexus_dialog();
         }
+        if let Some(url) = self.args.nxm_url.take() {
+            self.open_nexus_from_url(&url);
+        }
         if self.args.open_batch {
             self.args.open_batch = false;
             self.open_batch_dialog();
@@ -33178,6 +33269,45 @@ mod tests {
         assert!(!should_request_redraw(false, false, false, false, true));
         // Smoke tests with --max-frames keep rendering regardless of focus.
         assert!(should_request_redraw(false, false, true, true, false));
+    }
+
+    #[test]
+    fn nxm_target_game_parses_mod_and_collection_links() {
+        assert_eq!(
+            nxm_target_game("nxm://fallout4/mods/1/files/2?key=x&expires=1&user_id=2").unwrap(),
+            "fo4"
+        );
+        assert_eq!(
+            nxm_target_game("nxm://cyberpunk2077/collections/foo/revisions/2").unwrap(),
+            "cp2077"
+        );
+        assert_eq!(
+            nxm_target_game("nxm://starfield/collections/foo").unwrap(),
+            "starfield"
+        );
+        assert!(nxm_target_game("nxm://unknown/mods/1/files/2").is_err());
+        assert!(nxm_target_game("https://nexusmods.com/fallout4/mods/1").is_err());
+    }
+
+    #[test]
+    fn nxm_profile_selection_prefers_selected_then_unique_game_match() {
+        let profile = |name: &str, game: &str| Profile {
+            name: name.to_owned(),
+            game: game.to_owned(),
+            mods: Vec::new(),
+            created_at: 0,
+            settings: None,
+        };
+        let profiles = vec![
+            profile("fo4-a", "fo4"),
+            profile("cp", "cp2077"),
+            profile("fo4-b", "fo4"),
+        ];
+        assert_eq!(select_nxm_profile_index(&profiles, 1, "cp2077"), Some(1));
+        assert_eq!(select_nxm_profile_index(&profiles, 1, "fo4"), None);
+        assert_eq!(select_nxm_profile_index(&profiles[..2], 1, "fo4"), Some(0));
+        assert_eq!(select_nxm_profile_index(&profiles, 2, "fo4"), Some(2));
+        assert_eq!(select_nxm_profile_index(&profiles, 0, "starfield"), None);
     }
 
     #[test]

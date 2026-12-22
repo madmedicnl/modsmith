@@ -67,7 +67,7 @@ chmod +x ModSmith-1.5.0-beta-x86_64.AppImage
 
 ### Mod management (Fallout 4 + Cyberpunk 2077 + Starfield)
 
-- **Import & install:** `.zip`, `.7z` and `.rar` mods, FOMOD installers (automatic defaults, reconfigure later via GUI/CLI with recorded choices), loose/mixed Data layout detection and archive-root chooser, Nexus `nxm://` handling and downloads.
+- **Import & install:** `.zip`, `.7z` and `.rar` mods, FOMOD installers (automatic defaults, reconfigure later via GUI/CLI with recorded choices), loose/mixed Data layout detection and archive-root chooser, Nexus `nxm://` handling and downloads, including Linux desktop `x-scheme-handler/nxm` registration for one-click browser links.
 - **Profiles & deployment:** multiple per-game profiles, enable/disable mods, category and free load order, drag-and-drop ordering, game-aware categories (Fallout 4 category sequence; Cyberpunk 2077 keeps Nexus labels verbatim without reordering).
 - **Physical deploy/purge:** hardlink (or cross-device copy) deployment of the effective last-mod-wins order, conflict checks, backups and restore, stale-file cleanup, and safe parking of DLLs from disabled mods so they can never stay active.
 - **Bethesda plugin load order:** generated `Plugins.txt` for Fallout 4 and Starfield (Starfield writes `AppData/Local/Starfield/Plugins.txt`), `UserDownloadedContent.txt` and Creation Club handling for Fallout 4, pluginRules (`after`/`req`/`requires`/groups), collection/imported order preservation, and optional **LOOT masterlist/userlist sorting** for Fallout 4 plugins (groups, `after`/`req`, plugin master dependencies, incompatibilities; toggled in Settings or `plugins sync --loot`, with userlist overrides and stable user order as final tie-breaker).
