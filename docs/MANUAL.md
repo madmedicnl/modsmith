@@ -1118,6 +1118,36 @@ modsmith settlements patch --profile fallout4 --settlement "Red Rocket" --settle
 
 **Discover:** Fallout 4 has no per-marker console discovery command (only global `tmm`). The generated `.bat` uses the vanilla Papyrus function `ObjectReference.AddToMap(bool)` via `cf`; `prid` targets the marker RefID. It works for vanilla, DLC and statically detected mod-added settlements; dynamic settlements (Conquest) or markers not linked with sufficient confidence need a marker RefID override/runtime helper later. Console is unavailable in Survival without a mod. `AddToMap(true)` reveals/fast-travels the marker but whether it updates the "locations discovered" statistic/XP is not guaranteed; test and back up saves.
 
+### Optional in-game helper mod (MCM/F4SE)
+
+Revealing markers with a console `.bat` works without any extra mod, but some players do not want to use the console. ModSmith therefore offers an **optional** helper mod, **ModSmith Settlement Tools**. It is never installed automatically; install it only if you want the in-game menu.
+
+In the Settlements workspace press **`H`** or click the third action row:
+- not installed: `Optional in-game helper mod (MCM + F4SE): not installed | Install helper mod (H)`;
+- installed but disabled: `... installed, disabled | Enable + update (H)`;
+- installed and enabled: `... installed & enabled (N markers) | Update MCM list (H)`.
+
+Installing/updating runs in the background and creates or updates a normal `PATCHES` store mod named `ModSmith Settlement Tools`:
+- `ModSmithSettlementTools.esp` — empty helper plugin (master `Fallout4.esm`) used for load-order detection and the MCM requirement;
+- `Scripts/ModSmithSettlementTools.pex` — compiled Papyrus script bundled with ModSmith (`assets/helper/ModSmithSettlementTools.psc` is the source);
+- `MCM/Config/ModSmithSettlementTools/config.json` — generated from the current profile settlement scan.
+
+The mod is enabled last in the profile when installed. Run **Deploy** and **Sync Plugins** afterwards (or **Play**), then open the game's Mod Configuration Menu:
+- **Settlements 1-10 / 11-20 / ...** pages list detected settlements that have a linked map marker;
+- **<name> - Discover + fast travel** calls `ObjectReference.AddToMap(true)`;
+- **<name> - Discover only** calls `ObjectReference.AddToMap(false)`;
+- **<name> - Toggle fast travel** checks `CanFastTravelToMarker()` and calls `AddToMap(true)` or `EnableFastTravel(false)`.
+
+The MCM list is static and generated at install/update time: after adding/removing settlement mods or changing the profile, press `H` again to regenerate it. The audit summary shows helper status (`installed + enabled`, marker count, MCM ready). Settlements without a linked map marker are skipped and counted in the status (on the reference load order 59 of 95 detected settlements have markers). The helper mod needs **F4SE** and **Mod Configuration Menu**; if MCM is not detected/enabled ModSmith warns but still lets you install or use the `.bat` fallback. `AddToMap` is effectively one-way: the helper can toggle fast travel and reveal markers, but cannot restore the vanilla "undiscovered" state; save before testing. No external helper code or assets are reused; the script uses only vanilla Papyrus natives.
+
+```sh
+modsmith settlements helper status --profile fallout4
+modsmith settlements helper install --profile fallout4 [--dry-run] [--no-enable]
+modsmith settlements helper disable --profile fallout4
+```
+
+`helper install` installs or updates the helper mod (enabled last by default; `--no-enable` installs/updates without enabling). `--dry-run` scans and reports how many markers/pages would be generated without writing. `helper disable` removes the mod from the profile; the store mod and files remain until you deploy and optionally delete it. The console `.bat` actions remain available regardless of helper status.
+
 **Current limitations / scope:** the scanner resolves the settlement's main cell (marker cell / interior workbench cell). Neighbouring exterior cells that Scrap Everything may also strip are generally restored, not stripped, unless they are the resolved main cell; expanded build areas (All Settlements Extended) and dynamic settlements (Conquest) are not yet expanded automatically. Always review the audit risk warning for dense urban settlements before stripping them. The experimental packed-combine builder (`precombines build`) remains separate and is not required for this feature. Optional mods (Scrap Everything recipes, Wastelander's Janitor Cart automation, Place Everywhere) are auto-detected/reported; ModSmith does not require them for scoping.
 
 ## 8. Command overview

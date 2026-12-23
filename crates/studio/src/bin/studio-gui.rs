@@ -37,6 +37,7 @@ use modsmith_studio::nif::NifFile;
 use modsmith_studio::plugin;
 use modsmith_studio::precombine_build;
 use modsmith_studio::render as studio_render;
+use modsmith_studio::settlement_helper;
 use modsmith_studio::settlement_patch;
 use modsmith_studio::slider;
 use modsmith_studio::weights::WeightEditor;
@@ -6199,6 +6200,12 @@ struct App {
     settlements_scroll: usize,
     settlements_audit_scroll: usize,
     settlements_audit_max_scroll: std::cell::Cell<usize>,
+    settlements_helper: Option<settlement_helper::HelperStatus>,
+    settlements_helper_result:
+        std::sync::Arc<Mutex<Option<Result<settlement_helper::HelperStatus, String>>>>,
+    settlements_helper_install_result:
+        std::sync::Arc<Mutex<Option<Result<settlement_helper::HelperInstallReport, String>>>>,
+    settlements_helper_busy: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -6210,6 +6217,7 @@ struct SettlementsLayout {
     discover_fast: (f32, f32, f32, f32),
     discover_only: (f32, f32, f32, f32),
     patch: (f32, f32, f32, f32),
+    helper: (f32, f32, f32, f32),
     rows: usize,
     audit_rows: usize,
 }
@@ -6231,7 +6239,7 @@ fn settlements_layout(width: f32, height: f32) -> SettlementsLayout {
         (content_bottom - content_top).max(120.0),
     );
     let gap = 6.0;
-    let actions_y = (content_bottom - 62.0).max(content_top + 120.0);
+    let actions_y = (content_bottom - 96.0).max(content_top + 150.0);
     let half = ((right_w - gap) * 0.5).max(80.0);
     let discover_fast = (right_x, actions_y, half, 28.0);
     let discover_only = (
@@ -6241,6 +6249,7 @@ fn settlements_layout(width: f32, height: f32) -> SettlementsLayout {
         28.0,
     );
     let patch = (right_x, actions_y + 34.0, right_w, 28.0);
+    let helper = (right_x, actions_y + 68.0, right_w, 28.0);
     let panels_bottom = (actions_y - gap).max(content_top + 90.0);
     let panels_h = (panels_bottom - content_top).max(80.0);
     let detail_h = (panels_h * 0.48).clamp(40.0, (panels_h - 50.0).max(40.0));
@@ -6265,6 +6274,7 @@ fn settlements_layout(width: f32, height: f32) -> SettlementsLayout {
         discover_fast,
         discover_only,
         patch,
+        helper,
         rows,
         audit_rows,
     }
@@ -11565,6 +11575,8 @@ impl App {
         self.settlements_profile = Some(profile.to_owned());
         self.settlements_report = None;
         self.settlements_audit = None;
+        self.settlements_helper = None;
+        self.settlements_helper_busy = false;
         self.settlements_selected = 0;
         self.settlements_scroll = 0;
         self.settlements_audit_scroll = 0;
@@ -11578,11 +11590,63 @@ impl App {
             Arc::new(Mutex::new(None));
         self.settlements_result = Arc::clone(&slot);
         self.settlements_audit_result = Arc::new(Mutex::new(None));
+        self.settlements_helper_result = Arc::new(Mutex::new(None));
+        self.settlements_helper_install_result = Arc::new(Mutex::new(None));
+        self.start_settlements_helper_status(profile);
         let profile_name = profile.to_owned();
         std::thread::spawn(move || {
             let result = (|| -> Result<settlements::SettlementListReport, String> {
                 let store = Store::open_default().map_err(|error| error.to_string())?;
                 settlements::list_settlements(&store, &profile_name, None, None)
+                    .map_err(|error| error.to_string())
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+        self.redraw_needed = true;
+    }
+
+    fn start_settlements_helper_status(&mut self, profile: &str) {
+        let slot: Arc<Mutex<Option<Result<settlement_helper::HelperStatus, String>>>> =
+            Arc::new(Mutex::new(None));
+        self.settlements_helper_result = Arc::clone(&slot);
+        let profile_name = profile.to_owned();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<settlement_helper::HelperStatus, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                settlement_helper::status(&store, &profile_name).map_err(|error| error.to_string())
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+    }
+
+    fn settlements_install_helper(&mut self) {
+        if self.settlements_helper_busy {
+            self.settlements_status = "helper mod install/update is already running...".to_owned();
+            return;
+        }
+        let Some(profile) = self
+            .settlements_profile
+            .clone()
+            .or_else(|| self.settlements_profile_name())
+        else {
+            self.settlements_status =
+                "helper mod failed: no Fallout 4 profile selected".to_owned();
+            return;
+        };
+        self.settlements_helper_busy = true;
+        self.settlements_status =
+            "Installing/updating optional settlement helper mod (MCM)...".to_owned();
+        let slot: Arc<Mutex<Option<Result<settlement_helper::HelperInstallReport, String>>>> =
+            Arc::new(Mutex::new(None));
+        self.settlements_helper_install_result = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let result = (|| -> Result<settlement_helper::HelperInstallReport, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                settlement_helper::install(&store, &profile, true, false, None, None)
                     .map_err(|error| error.to_string())
             })();
             if let Ok(mut guard) = slot.lock() {
@@ -11706,6 +11770,72 @@ impl App {
                     {
                         self.settlements_status = format!("settlement audit failed: {error}");
                     }
+                }
+            }
+            self.redraw_needed = true;
+        }
+        let helper_result = self
+            .settlements_helper_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(result) = helper_result {
+            match result {
+                Ok(status) => {
+                    if self
+                        .settlements_profile
+                        .as_deref()
+                        .is_some_and(|profile| profile.eq_ignore_ascii_case(&status.profile))
+                    {
+                        self.settlements_helper = Some(status);
+                    }
+                }
+                Err(error) => {
+                    self.settlements_status = format!("helper status failed: {error}");
+                }
+            }
+            self.redraw_needed = true;
+        }
+        let install_result = self
+            .settlements_helper_install_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(result) = install_result {
+            self.settlements_helper_busy = false;
+            match result {
+                Ok(report) => {
+                    if self
+                        .settlements_profile
+                        .as_deref()
+                        .is_some_and(|profile| !profile.eq_ignore_ascii_case(&report.profile))
+                    {
+                        self.redraw_needed = true;
+                        return;
+                    }
+                    self.settlements_status = format!(
+                        "{} helper mod '{}' {}{} | {} marker(s), {} page(s) | Deploy + Sync Plugins nodig, daarna in-game via MCM",
+                        if report.updated_existing { "updated" } else { "installed" },
+                        report.mod_name,
+                        if report.enabled { " (enabled last in profile)" } else { " (disabled)" },
+                        report
+                            .mod_id
+                            .as_deref()
+                            .map(|id| format!(" [{id}]"))
+                            .unwrap_or_default(),
+                        report.marker_count,
+                        report.pages
+                    );
+                    if let Some(profile) = self
+                        .settlements_profile
+                        .clone()
+                        .or_else(|| self.settlements_profile_name())
+                    {
+                        self.start_settlements_helper_status(&profile);
+                    }
+                }
+                Err(error) => {
+                    self.settlements_status = format!("helper mod install failed: {error}");
                 }
             }
             self.redraw_needed = true;
@@ -12101,6 +12231,9 @@ impl App {
             Key::Character(text) if plain && text.eq_ignore_ascii_case("p") => {
                 self.settlements_create_patch();
             }
+            Key::Character(text) if plain && text.eq_ignore_ascii_case("h") => {
+                self.settlements_install_helper();
+            }
             _ => {}
         }
     }
@@ -12121,6 +12254,10 @@ impl App {
         }
         if hit_rect(x, y, layout.patch) {
             self.settlements_create_patch();
+            return;
+        }
+        if hit_rect(x, y, layout.helper) {
+            self.settlements_install_helper();
             return;
         }
         if hit_rect(x, y, layout.list) {
@@ -12234,28 +12371,28 @@ impl App {
         let header_text = if self.settlements_list_loading && self.settlements_report.is_none() {
             match &profile {
                 Some(profile) => {
-                    format!("Settlements · profile '{profile}' · Loading settlements...")
+                    format!("Settlements | profile '{profile}' | Loading settlements...")
                 }
-                None => "Settlements · Loading settlements...".to_owned(),
+                None => "Settlements | Loading settlements...".to_owned(),
             }
         } else if let Some(report) = &self.settlements_report {
             let base = format!(
-                "Settlements · profile '{}' · {} settlement(s) · {} plugin(s) scanned",
+                "Settlements | profile '{}' | {} settlement(s) | {} plugin(s) scanned",
                 report.profile,
                 report.settlements.len(),
                 report.plugins_scanned
             );
             if self.settlements_audit_loading {
-                format!("{base} · Loading audit...")
+                format!("{base} | Loading audit...")
             } else if self.settlements_audit.is_some() {
-                format!("{base} · audit loaded")
+                format!("{base} | audit loaded")
             } else {
                 base
             }
         } else if let Some(profile) = profile {
-            format!("Settlements · profile '{profile}'")
+            format!("Settlements | profile '{profile}'")
         } else {
-            "Settlements · no Fallout 4 profile (create one in Mods)".to_owned()
+            "Settlements | no Fallout 4 profile (create one in Mods)".to_owned()
         };
         let header_width = (layout.refresh_button.0 - 18.0).max(120.0);
         let header_shown = ui.fit_text(&header_text, header_width, 0.90);
@@ -12450,7 +12587,7 @@ impl App {
                         .map(settlement_cell_short_label)
                         .unwrap_or_else(|| "-".to_owned());
                     let line2 = ui.fit_text(
-                        &format!("{} · cell {}", settlement.source_plugin, cell_label),
+                        &format!("{} | cell {}", settlement.source_plugin, cell_label),
                         (lw - 20.0).max(60.0),
                         0.78,
                     );
@@ -12464,7 +12601,7 @@ impl App {
                     );
                     let line3 = ui.fit_text(
                         &format!(
-                            "workbench {} · marker {}",
+                            "workbench {} | marker {}",
                             settlement.workbench_ref_id.as_deref().unwrap_or("-"),
                             settlement.marker_ref_id.as_deref().unwrap_or("-")
                         ),
@@ -12493,7 +12630,7 @@ impl App {
             detail_lines.push((settlement.display_name.clone(), [1.0, 0.95, 0.80]));
             detail_lines.push((
                 format!(
-                    "key: {} · editor ID: {}",
+                    "key: {} | editor ID: {}",
                     settlement.key,
                     settlement.editor_id.as_deref().unwrap_or("-")
                 ),
@@ -12507,12 +12644,12 @@ impl App {
             if let Some(defining) = &settlement.defining_plugin
                 && !defining.eq_ignore_ascii_case(&settlement.source_plugin)
             {
-                plugin_line.push_str(&format!(" · defining: {defining}"));
+                plugin_line.push_str(&format!(" | defining: {defining}"));
             }
             detail_lines.push((plugin_line, [0.80, 0.87, 0.93]));
             detail_lines.push((
                 format!(
-                    "confidence: {} · cell source: {} · cell confidence: {}",
+                    "confidence: {} | cell source: {} | cell confidence: {}",
                     settlement_confidence_label(settlement.confidence),
                     settlement.cell_source.as_deref().unwrap_or("-"),
                     settlement
@@ -12524,7 +12661,7 @@ impl App {
             ));
             detail_lines.push((
                 format!(
-                    "workbench: RefID {} · base {} · base editor {}",
+                    "workbench: RefID {} | base {} | base editor {}",
                     settlement.workbench_ref_id.as_deref().unwrap_or("-"),
                     settlement.workbench_base_key.as_deref().unwrap_or("-"),
                     settlement.workbench_base_editor_id.as_deref().unwrap_or("-")
@@ -12540,7 +12677,7 @@ impl App {
             if let Some(marker_ref) = settlement.marker_ref_id.as_deref() {
                 detail_lines.push((
                     format!(
-                        "marker: RefID {marker_ref} · name {} · editor {} · key {}",
+                        "marker: RefID {marker_ref} | name {} | editor {} | key {}",
                         settlement.marker_name.as_deref().unwrap_or("-"),
                         settlement.marker_editor_id.as_deref().unwrap_or("-"),
                         settlement.marker_key.as_deref().unwrap_or("-")
@@ -12565,7 +12702,7 @@ impl App {
                         .unwrap_or_else(|| "-".to_owned());
                     detail_lines.push((
                         format!(
-                            "  editor: {} · name: {} · grid: {} · {}",
+                            "  editor: {} | name: {} | grid: {} | {}",
                             cell.editor_id.as_deref().unwrap_or("-"),
                             cell.full_name.as_deref().unwrap_or("-"),
                             grid,
@@ -12637,14 +12774,14 @@ impl App {
                         .unwrap_or_default();
                     detail_lines.push((
                         format!(
-                            "audit: precombines={precombines} · previs={previs} · risk={risk}{score} · affected={}",
+                            "audit: precombines={precombines} | previs={previs} | risk={risk}{score} | affected={}",
                             if entry.cell_affected { "yes" } else { "no" }
                         ),
                         settlement_risk_color(entry.cell_risk),
                     ));
                     detail_lines.push((
                         format!(
-                            "audit cell: winning plugin {} · overrides {} · removed [{}]",
+                            "audit cell: winning plugin {} | overrides {} | removed [{}]",
                             entry.winning_cell_plugin.as_deref().unwrap_or("-"),
                             entry.cell_override_plugins.len(),
                             entry.cell_removed_fields.join(",")
@@ -12757,6 +12894,43 @@ impl App {
         } else if let Some(error) = &self.settlements_audit_error {
             audit_lines.push((format!("Audit failed: {error}"), [0.98, 0.68, 0.62]));
         } else if let Some(audit) = &self.settlements_audit {
+            if let Some(helper) = &self.settlements_helper {
+                let state = if helper.enabled_in_profile {
+                    "installed + enabled"
+                } else if helper.installed {
+                    "installed + disabled"
+                } else {
+                    "not installed (optional)"
+                };
+                let markers = helper
+                    .marker_count
+                    .map(|count| count.to_string())
+                    .unwrap_or_else(|| "-".to_owned());
+                audit_lines.push((
+                    format!(
+                        "Helper mod: {} | {} marker(s) | MCM {}",
+                        state,
+                        markers,
+                        if helper.mcm_detected && helper.mcm_enabled {
+                            "ready"
+                        } else if helper.mcm_detected {
+                            "installed/not enabled"
+                        } else {
+                            "not detected"
+                        }
+                    ),
+                    if helper.installed && helper.enabled_in_profile {
+                        [0.76, 0.90, 0.82]
+                    } else {
+                        [0.80, 0.86, 0.92]
+                    },
+                ));
+            } else if self.settlements_helper_busy {
+                audit_lines.push((
+                    "Helper mod: working...".to_owned(),
+                    [0.82, 0.90, 0.98],
+                ));
+            }
             let disabled = &audit.global_precombine.disabled_settings;
             if disabled.is_empty() {
                 audit_lines.push((
@@ -12784,7 +12958,7 @@ impl App {
             let findings = &audit.global_precombine.mod_ini_findings;
             audit_lines.push((
                 format!(
-                    "Mod INIs: {} scanned · {} finding(s)",
+                    "Mod INIs: {} scanned | {} finding(s)",
                     audit.global_precombine.mod_inis_scanned,
                     findings.len()
                 ),
@@ -12834,7 +13008,7 @@ impl App {
                 .count();
             audit_lines.push((
                 format!(
-                    "Risk cells: {} total · {} high · {} medium · {} low",
+                    "Risk cells: {} total | {} high | {} medium | {} low",
                     audit.cells.len(),
                     high,
                     medium,
@@ -12850,7 +13024,7 @@ impl App {
             ));
             audit_lines.push((
                 format!(
-                    "Settlements: {} · affected: {} · plugins scanned: {}",
+                    "Settlements: {} | affected: {} | plugins scanned: {}",
                     audit.settlements.len(),
                     affected,
                     audit.plugins_scanned
@@ -12971,10 +13145,36 @@ impl App {
             ui,
             (self.cursor.x, self.cursor.y),
             layout.patch,
-            "Create scoped patch (P) · strip selected + restore audit cells · PATCHES mod, enabled last",
+            "Create scoped patch (P) | strip selected + restore audit cells | PATCHES mod, enabled last",
             [0.16, 0.27, 0.38],
             [0.24, 0.38, 0.52],
             [0.88, 0.96, 1.0],
+            screen,
+        );
+        let helper_label = if self.settlements_helper_busy {
+            "Optional helper mod: installing/updating...".to_owned()
+        } else {
+            match &self.settlements_helper {
+                Some(status) if status.installed && status.enabled_in_profile => format!(
+                    "Optional helper mod: installed & enabled ({} markers) | Update MCM list (H)",
+                    status.marker_count.unwrap_or(0)
+                ),
+                Some(status) if status.installed => format!(
+                    "Optional helper mod: installed, disabled ({} markers) | Enable + update (H)",
+                    status.marker_count.unwrap_or(0)
+                ),
+                _ => "Optional in-game helper mod (MCM + F4SE): not installed | Install helper mod (H)"
+                    .to_owned(),
+            }
+        };
+        settlements_draw_button(
+            ui,
+            (self.cursor.x, self.cursor.y),
+            layout.helper,
+            &helper_label,
+            [0.17, 0.17, 0.27],
+            [0.25, 0.25, 0.38],
+            [0.90, 0.90, 1.0],
             screen,
         );
 
@@ -13020,7 +13220,7 @@ impl App {
                 screen,
             );
         }
-        let hint = "Up/Down: select · Enter: discover + fast travel · Shift+Enter: discover only · P: strip/restore patch · F5: refresh · Esc: Mods";
+        let hint = "Up/Down: select | Enter: discover + fast travel | Shift+Enter: discover only | P: strip/restore patch | H: optional helper mod | F5: refresh | Esc: Mods";
         let hint = ui.fit_text(hint, status_width, 0.76);
         ui.text(&hint, 10.0, height - 19.0, 0.76, [0.62, 0.72, 0.82], screen);
     }
@@ -13034,7 +13234,7 @@ impl App {
             [0.05, 0.06, 0.08],
             screen,
         );
-        self.draw_topbar(ui, state, screen, "F5: refresh · N: new menu", "");
+        self.draw_topbar(ui, state, screen, "F5: refresh | N: new menu", "");
         ui.text(
             "Workshop Menus",
             WORKSPACE_TITLE_X,
@@ -13401,7 +13601,7 @@ impl App {
                         .map(String::as_str)
                         .unwrap_or("(custom/no menu)");
                     let sub = format!(
-                        "{} · {} · {} · {}",
+                        "{} | {} | {} | {}",
                         item.source_mod_name, item.source_plugin, workbench, existing
                     );
                     let sub = ui.fit_text(&sub, name_width, 0.76);
@@ -13442,7 +13642,7 @@ impl App {
             let title = ui.fit_text(&item.name, inner_w, 1.05);
             ui.text(&title, inner_x, py + 8.0, 1.05, [1.0, 0.95, 0.80], screen);
             let key_line = ui.fit_text(
-                &format!("{}  ·  COBJ {:08X}", item.key, item.source_form_id),
+                &format!("{}  |  COBJ {:08X}", item.key, item.source_form_id),
                 inner_w,
                 0.80,
             );
@@ -19000,7 +19200,7 @@ impl App {
         let title = ui.fit_text("Bethesda INI Editor", layout.width - 90.0, 1.35);
         ui.text(&title, layout.x + 16.0, layout.y + 10.0, 1.35, [0.96, 0.96, 0.96], screen);
         let hint = ui.fit_text(
-            "Tab focus · Up/Down select · Enter/E edit · A add · Delete remove · R restore backup · D set INI folder · C clear folder · F5 reload · Esc close",
+            "Tab focus | Up/Down select | Enter/E edit | A add | Delete remove | R restore backup | D set INI folder | C clear folder | F5 reload | Esc close",
             layout.width - 32.0,
             0.80,
         );
@@ -20059,7 +20259,7 @@ impl App {
                     let suffix = format!(
                         "{}{}",
                         record.category,
-                        if record.enabled { " · enabled" } else { "" }
+                        if record.enabled { " | enabled" } else { "" }
                     );
                     let suffix = ui.fit_text(&suffix, category_width - 8.0, 0.76);
                     ui.text(
@@ -26015,7 +26215,7 @@ impl App {
             }
             Workspace::Records => {
                 ui.text(
-                    "F5: refresh · Esc: back",
+                    "F5: refresh | Esc: back",
                     state.width - 180.0,
                     6.0,
                     1.05,
@@ -26025,7 +26225,7 @@ impl App {
             }
             Workspace::Menu => {
                 ui.text(
-                    "F5: refresh · N: new menu",
+                    "F5: refresh | N: new menu",
                     state.width - 210.0,
                     6.0,
                     1.05,
@@ -26035,7 +26235,7 @@ impl App {
             }
             Workspace::Settlements => {
                 ui.text(
-                    "F5: refresh · Enter: discover",
+                    "F5: refresh | Enter: discover | H: helper",
                     state.width - 230.0,
                     6.0,
                     1.05,
@@ -35827,6 +36027,10 @@ fn main() {
         settlements_scroll: 0,
         settlements_audit_scroll: 0,
         settlements_audit_max_scroll: std::cell::Cell::new(0),
+        settlements_helper: None,
+        settlements_helper_result: std::sync::Arc::new(Mutex::new(None)),
+        settlements_helper_install_result: std::sync::Arc::new(Mutex::new(None)),
+        settlements_helper_busy: false,
     };
     if app.prerequisites_open {
         app.open_prerequisites_dialog();

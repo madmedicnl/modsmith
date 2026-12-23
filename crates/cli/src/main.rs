@@ -15,6 +15,7 @@ use modsmith_core::plugins;
 use modsmith_core::precombines;
 use modsmith_core::settlements;
 use modsmith_core::store::Store;
+use modsmith_studio::settlement_helper;
 use modsmith_studio::settlement_patch;
 use modsmith_studio::weights::{self, VertexSelection};
 use modsmith_studio::{assets, materials, menu, menu_repair, morph, plugin, precombine_build, render, slider};
@@ -1380,6 +1381,42 @@ enum SettlementsCommand {
         /// Override the Proton/Wine prefix directory (contains drive_c)
         #[arg(long)]
         prefix_path: Option<PathBuf>,
+    },
+    /// Optional in-game MCM helper mod for revealing and toggling settlement map markers without console commands
+    Helper {
+        #[command(subcommand)]
+        command: SettlementsHelperCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SettlementsHelperCommand {
+    /// Show whether the optional helper mod is installed, enabled, and how many markers its MCM menu lists
+    Status {
+        #[arg(long)]
+        profile: String,
+    },
+    /// Install or update the optional helper mod and regenerate its MCM settlement list
+    Install {
+        #[arg(long)]
+        profile: String,
+        /// Override the Fallout 4 install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Override the Proton/Wine prefix directory (contains drive_c)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        /// Build the config and report counts without writing/importing the helper mod
+        #[arg(long)]
+        dry_run: bool,
+        /// Install/update only; do not enable the helper mod in the profile
+        #[arg(long)]
+        no_enable: bool,
+    },
+    /// Disable the helper mod in a profile (store files remain; run Deploy afterwards)
+    Disable {
+        #[arg(long)]
+        profile: String,
     },
 }
 
@@ -4407,6 +4444,106 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     output.human = human;
                     Ok(output)
                 }
+                SettlementsCommand::Helper { command } => match command {
+                    SettlementsHelperCommand::Status { profile } => {
+                        let status = settlement_helper::status(&store, profile)?;
+                        let mut human = format!(
+                            "settlement helper for profile '{}': installed={} enabled={} marker(s)={} MCM detected={} MCM enabled={}",
+                            status.profile,
+                            status.installed,
+                            status.enabled_in_profile,
+                            status.marker_count
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "-".to_owned()),
+                            status.mcm_detected,
+                            status.mcm_enabled
+                        );
+                        if let Some(id) = &status.mod_id {
+                            human.push_str(&format!("\n  mod: {} ({})", id, status.mod_name.as_deref().unwrap_or(settlement_helper::HELPER_MOD_NAME)));
+                        }
+                        if let Some(path) = &status.config_path {
+                            human.push_str(&format!("\n  config: {path}"));
+                        }
+                        for warning in &status.warnings {
+                            human.push_str(&format!("\nwarning: {warning}"));
+                        }
+                        let mut output = json_output(&status)?;
+                        output.human = human;
+                        Ok(output)
+                    }
+                    SettlementsHelperCommand::Install {
+                        profile,
+                        game_path,
+                        prefix_path,
+                        dry_run,
+                        no_enable,
+                    } => {
+                        let report = settlement_helper::install(
+                            &store,
+                            profile,
+                            !*no_enable,
+                            *dry_run,
+                            game_path.as_deref(),
+                            prefix_path.as_deref(),
+                        )?;
+                        let mut human = if *dry_run {
+                            format!(
+                                "(dry-run) optional helper mod '{}' for profile '{}': {} settlement(s), {} marker(s), {} page(s), config {} bytes; would {}",
+                                report.mod_name,
+                                report.profile,
+                                report.settlement_count,
+                                report.marker_count,
+                                report.pages,
+                                report.config_bytes,
+                                if !*no_enable { "install and enable last" } else { "install only" }
+                            )
+                        } else {
+                            format!(
+                                "{} helper mod '{}' in profile '{}': mod_id={} {}{} | {} settlement(s), {} marker(s), {} page(s), config {} bytes{}",
+                                if report.updated_existing { "updated" } else { "installed" },
+                                report.mod_name,
+                                report.profile,
+                                report.mod_id.as_deref().unwrap_or("-"),
+                                if report.updated_existing { "(existing)" } else { "(new)" },
+                                if report.enabled { ", enabled last" } else { ", not enabled" },
+                                report.settlement_count,
+                                report.marker_count,
+                                report.pages,
+                                report.config_bytes,
+                                if report.deploy_required { " | run Deploy + Sync Plugins before launching the game" } else { "" }
+                            )
+                        };
+                        if !report.skipped_without_marker.is_empty() {
+                            human.push_str(&format!(
+                                "\n  skipped {} settlement(s) without a map marker",
+                                report.skipped_without_marker.len()
+                            ));
+                        }
+                        for warning in &report.warnings {
+                            human.push_str(&format!("\nwarning: {warning}"));
+                        }
+                        let mut output = json_output(&report)?;
+                        output.human = human;
+                        Ok(output)
+                    }
+                    SettlementsHelperCommand::Disable { profile } => {
+                        let status = settlement_helper::disable(&store, profile)?;
+                        let mut human = format!(
+                            "helper mod in profile '{}': disabled={} (run Deploy afterwards to remove its files)",
+                            status.profile,
+                            !status.enabled_in_profile
+                        );
+                        if let Some(id) = &status.mod_id {
+                            human.push_str(&format!("\n  mod: {id} ({})", status.mod_name.as_deref().unwrap_or(settlement_helper::HELPER_MOD_NAME)));
+                        }
+                        for warning in &status.warnings {
+                            human.push_str(&format!("\nwarning: {warning}"));
+                        }
+                        let mut output = json_output(&status)?;
+                        output.human = human;
+                        Ok(output)
+                    }
+                },
                 SettlementsCommand::Patch {
                     profile,
                     settlements: selectors,
