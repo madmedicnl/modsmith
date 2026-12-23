@@ -132,6 +132,15 @@ pub fn build_inline_precombine_mod(
             profile_name, profile.game
         )));
     }
+    if let Ok(pb) = precombines::status_report(store, profile_name, game_path, None)
+        && pb.paths.installed
+        && pb.settings.enabled
+    {
+        return Err(StudioError::Invalid(
+            "Precombines Baker runtime is enabled (bEnabled=1). Choose one system: turn off Precombines Baker (disable its mod or set enabled=0 in Precombines Baker settings), restart the game, then use ModSmith's internal precombine builder; or keep using Precombines Baker's Offline Baker instead. Never run both on the same profile."
+                .to_owned(),
+        ));
+    }
     let install = games::detect_fo4(game_path)
         .map_err(|error| StudioError::Invalid(error.to_string()))?
         .ok_or_else(|| StudioError::Invalid("Fallout 4 install not found".to_owned()))?;
@@ -401,6 +410,8 @@ pub fn build_inline_precombine_mod(
                 .map_err(|error| StudioError::Invalid(error.to_string()))?;
             let record = store
                 .set_category(&outcome.record.id, Some("PATCHES"))
+                .map_err(|error| StudioError::Invalid(error.to_string()))?;
+            precombines::register_internal_precombine_mod(store, &record.id)
                 .map_err(|error| StudioError::Invalid(error.to_string()))?;
             report.mod_id = Some(record.id.clone());
             report.category = Some("PATCHES".to_owned());
