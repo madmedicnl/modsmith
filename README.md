@@ -69,7 +69,7 @@ The installer does not need root. It downloads the latest beta AppImage to `~/.l
 The starter automatically falls back to `APPIMAGE_EXTRACT_AND_RUN=1` when `libfuse2` is missing. To install a specific release or customize paths:
 
 ```sh
-MODSMITH_VERSION=1.6.1-beta bash install.sh
+MODSMITH_VERSION=1.6.2-beta bash install.sh
 MODSMITH_INSTALL_DIR="$HOME/Applications" MODSMITH_BIN_DIR="$HOME/.local/bin" bash install.sh
 ```
 
@@ -80,13 +80,13 @@ If `~/.local/bin` is not in your `PATH`, the installer prints the line to add to
 Grab the latest **x86_64 AppImage** from [GitHub Releases](https://github.com/madmedicnl/modsmith/releases/latest).
 
 ```sh
-chmod +x ModSmith-1.6.1-beta-x86_64.AppImage
-./ModSmith-1.6.1-beta-x86_64.AppImage
+chmod +x ModSmith-1.6.2-beta-x86_64.AppImage
+./ModSmith-1.6.2-beta-x86_64.AppImage
 ```
 
 - Launch the full **Mods / Studio / Materials / Records / MenuMaker** GUI by default (Starfield profiles show Mods + Collections only). **No `--dir` or `--set` is required**; those are optional and only open a BodySlide Studio project immediately.
-- Run the headless CLI from the same AppImage: `./ModSmith-1.6.1-beta-x86_64.AppImage --cli --json games detect` (or `--cli --help`).
-- If your desktop has no FUSE 2 runtime (`libfuse2`), run with `APPIMAGE_EXTRACT_AND_RUN=1 ./ModSmith-1.6.1-beta-x86_64.AppImage` (or use `--appimage-extract-and-run`). The starter created by `install.sh` checks this automatically.
+- Run the headless CLI from the same AppImage: `./ModSmith-1.6.2-beta-x86_64.AppImage --cli --json games detect` (or `--cli --help`).
+- If your desktop has no FUSE 2 runtime (`libfuse2`), run with `APPIMAGE_EXTRACT_AND_RUN=1 ./ModSmith-1.6.2-beta-x86_64.AppImage` (or use `--appimage-extract-and-run`). The starter created by `install.sh` checks this automatically.
 - The AppImage bundles the non-glibc runtime libraries used by the binaries and is built on Debian 12 bookworm (glibc 2.36). A Vulkan-capable driver is required for the Studio and Materials 3D previews.
 - Linux file pickers hide dot-folders such as `.steam` by default: press **Ctrl+H** to show hidden files, or press **Ctrl+L** and type a path directly (for example `~/.local/share/Steam/steamapps/common/Fallout 4`). Steam installations normally live under `~/.local/share/Steam` or `~/.steam/steam`; Proton prefixes live under `steamapps/compatdata/377160/pfx/drive_c/...`.
 
@@ -146,15 +146,15 @@ chmod +x ModSmith-1.6.1-beta-x86_64.AppImage
 
 ```sh
 # Put the AppImage somewhere convenient and make a CLI symlink/wrapper if desired:
-./ModSmith-1.6.1-beta-x86_64.AppImage --cli --json games detect
+./ModSmith-1.6.2-beta-x86_64.AppImage --cli --json games detect
 
 # Mod management example (Fallout 4)
-./ModSmith-1.6.1-beta-x86_64.AppImage --cli --json games add fo4 --path "$HOME/.local/share/Steam/steamapps/common/Fallout 4"
-./ModSmith-1.6.1-beta-x86_64.AppImage --cli --json mods add /path/to/mod.zip --name "My Mod"
-./ModSmith-1.6.1-beta-x86_64.AppImage --cli --json profiles create main --game fo4
-./ModSmith-1.6.1-beta-x86_64.AppImage --cli --json profiles enable main <mod-id>
-./ModSmith-1.6.1-beta-x86_64.AppImage --cli --json deploy --profile main
-./ModSmith-1.6.1-beta-x86_64.AppImage --cli --json play --profile main
+./ModSmith-1.6.2-beta-x86_64.AppImage --cli --json games add fo4 --path "$HOME/.local/share/Steam/steamapps/common/Fallout 4"
+./ModSmith-1.6.2-beta-x86_64.AppImage --cli --json mods add /path/to/mod.zip --name "My Mod"
+./ModSmith-1.6.2-beta-x86_64.AppImage --cli --json profiles create main --game fo4
+./ModSmith-1.6.2-beta-x86_64.AppImage --cli --json profiles enable main <mod-id>
+./ModSmith-1.6.2-beta-x86_64.AppImage --cli --json deploy --profile main
+./ModSmith-1.6.2-beta-x86_64.AppImage --cli --json play --profile main
 ```
 
 For GUI usage and every command/flag, see the [manual](docs/MANUAL.md). The live data store defaults to `~/.local/share/modsmith`; configuration and the optional Nexus API key live under `~/.config/modsmith`.
@@ -179,7 +179,7 @@ ModSmith can transfer a complete Fallout 4 profile from your PC to a Steam Deck 
    Review the imported profile and load order, then continue below.
 2. On your PC, open **ModSmith → Mods**, select your Fallout 4 profile and click **Export...**. ModSmith creates a single self-contained `<profile>-modsmith.zip` containing all enabled mods, load order, categories, Nexus references, FOMOD choices and collection metadata.
 3. Copy that `.zip` to the Steam Deck (USB drive, SD card or network).
-4. On the Deck, switch to **Desktop Mode**, make the ModSmith AppImage executable and run it. If FUSE/AppImage support is unavailable, start it with `APPIMAGE_EXTRACT_AND_RUN=1 ./ModSmith-1.6.1-beta-x86_64.AppImage`.
+4. On the Deck, switch to **Desktop Mode**, make the ModSmith AppImage executable and run it. If FUSE/AppImage support is unavailable, start it with `APPIMAGE_EXTRACT_AND_RUN=1 ./ModSmith-1.6.2-beta-x86_64.AppImage`.
 5. In ModSmith → **Mods**, click **Import...**, choose the zip and confirm. Select the imported profile and check the Fallout 4 install path in **Settings** if needed.
 6. Click **Deploy** and then **Sync Plugins** (Fallout 4). Launch Fallout 4 through Steam.
 

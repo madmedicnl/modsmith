@@ -263,22 +263,28 @@ fn build_mcm_config(report: &settlements::SettlementListReport) -> (Vec<u8>, usi
                 "html": false,
                 "text": format!("{} (RefID {:08X})", name, *marker as u32)
             }));
+            // Native Fallout 4 MCM parses every JSON number as a Scaleform
+            // Number/Float before calling Papyrus. Use MCM's documented type
+            // prefixes so the arguments reach the Int/Bool function parameters
+            // with their exact Papyrus types (otherwise Papyrus logs
+            // "Type mismatch for argument 1" and the button does nothing).
+            let marker_param = json!(format!("{{i}}{}", marker));
             content.push(button(
                 format!("{} - Discover + fast travel", name),
                 "Discover",
-                vec![json!(*marker), json!(true)],
+                vec![marker_param.clone(), json!("{b}true")],
                 format!("Reveal {} on the map and allow fast travel (AddToMap true).", name),
             ));
             content.push(button(
                 format!("{} - Discover only", name),
                 "Discover",
-                vec![json!(*marker), json!(false)],
+                vec![marker_param.clone(), json!("{b}false")],
                 format!("Reveal {} on the map without allowing fast travel (AddToMap false).", name),
             ));
             content.push(button(
                 format!("{} - Toggle fast travel", name),
                 "ToggleFastTravel",
-                vec![json!(*marker)],
+                vec![marker_param],
                 format!("Flip CanFastTravelToMarker for {}. If disabled, enables AddToMap(true); if enabled, calls EnableFastTravel(false).", name),
             ));
         }
@@ -541,10 +547,21 @@ mod tests {
         let pages = value["pages"].as_array().unwrap();
         assert!(!pages.is_empty());
         let content = pages[0]["content"].as_array().unwrap();
-        let expected = signed_marker_id("FE123456").unwrap() as i64;
+        let expected = format!(
+            "{{i}}{}",
+            signed_marker_id("FE123456").unwrap()
+        );
         assert!(content.iter().any(|item| {
             item["action"]["function"] == "ToggleFastTravel"
-                && item["action"]["params"][0].as_i64() == Some(expected)
+                && item["action"]["params"][0].as_str() == Some(expected.as_str())
+        }));
+        assert!(content.iter().any(|item| {
+            item["action"]["function"] == "Discover"
+                && item["action"]["params"][1].as_str() == Some("{b}true")
+        }));
+        assert!(content.iter().any(|item| {
+            item["action"]["function"] == "Discover"
+                && item["action"]["params"][1].as_str() == Some("{b}false")
         }));
         assert!(value["content"].as_array().unwrap().iter().any(|item| {
             item["type"] == "text" && item["text"].as_str().unwrap().contains("Without a marker")

@@ -1138,6 +1138,8 @@ The mod is enabled last in the profile when installed. Run **Deploy** and **Sync
 - **<name> - Discover only** calls `ObjectReference.AddToMap(false)`;
 - **<name> - Toggle fast travel** checks `CanFastTravelToMarker()` and calls `AddToMap(true)` or `EnableFastTravel(false)`.
 
+The generated MCM buttons pass typed arguments using native MCM prefixes (`{i}` for the marker FormID and `{b}` for the boolean fast-travel flag), because MCM passes plain JSON numbers as Scaleform floats and Papyrus rejects those for `Int` parameters.
+
 The MCM list is static and generated at install/update time: after adding/removing settlement mods or changing the profile, press `H` again to regenerate it. The audit summary shows helper status (`installed + enabled`, marker count, MCM ready). Settlements without a linked map marker are skipped and counted in the status (on the reference load order 59 of 95 detected settlements have markers). The helper mod needs **F4SE** and **Mod Configuration Menu**; if MCM is not detected/enabled ModSmith warns but still lets you install or use the `.bat` fallback. `AddToMap` is effectively one-way: the helper can toggle fast travel and reveal markers, but cannot restore the vanilla "undiscovered" state; save before testing. No external helper code or assets are reused; the script uses only vanilla Papyrus natives.
 
 ```sh

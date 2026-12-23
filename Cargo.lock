@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "modsmith"
-version = "1.6.1-beta"
+version = "1.6.2-beta"
 dependencies = [
  "clap",
  "modsmith-core",
@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "modsmith-core"
-version = "1.6.1-beta"
+version = "1.6.2-beta"
 dependencies = [
  "flate2",
  "md-5",
@@ -1622,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "modsmith-studio"
-version = "1.6.1-beta"
+version = "1.6.2-beta"
 dependencies = [
  "ab_glyph",
  "ba2",
