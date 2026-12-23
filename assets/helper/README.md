@@ -8,7 +8,9 @@ At install time ModSmith adds an empty `ModSmithSettlementTools.esp` (master:
 markers from the active profile.
 
 The helper mod only uses vanilla Papyrus `ObjectReference.AddToMap` and
-`ObjectReference.EnableFastTravel`. No external mod code or assets are reused.
+`ObjectReference.EnableFastTravel`. It defines `Discover`, `ToggleFastTravel`
+(legacy) and `SetSettlementState` (dropdown states 0-3). No external mod code
+or assets are reused.
 
 Rebuild PEX (requires Caprica and Fallout 4 Papyrus source stubs):
 

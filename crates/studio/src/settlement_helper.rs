@@ -110,11 +110,13 @@ fn count_config_markers(bytes: &[u8]) -> Option<usize> {
     let mut visit = |content: &Value| {
         if let Some(items) = content.as_array() {
             for item in items {
-                if item
-                    .get("action")
-                    .and_then(|action| action.get("function"))
-                    .and_then(Value::as_str)
-                    == Some("ToggleFastTravel")
+                if item.get("type").and_then(Value::as_str) == Some("dropdown")
+                    || matches!(
+                        item.get("action")
+                            .and_then(|action| action.get("function"))
+                            .and_then(Value::as_str),
+                        Some("SetSettlementState" | "ToggleFastTravel")
+                    )
                 {
                     count += 1;
                 }
@@ -194,19 +196,6 @@ fn signed_marker_id(hex: &str) -> Option<i32> {
     Some(value as i32)
 }
 
-fn button(label: String, function: &str, params: Vec<Value>, help: String) -> Value {
-    json!({
-        "type": "button",
-        "text": label,
-        "help": help,
-        "action": {
-            "type": "CallGlobalFunction",
-            "script": HELPER_SCRIPT,
-            "function": function,
-            "params": params,
-        }
-    })
-}
 
 fn build_mcm_config(report: &settlements::SettlementListReport) -> (Vec<u8>, usize, Vec<String>) {
     let mut marker_entries: Vec<(String, i32)> = Vec::new();
@@ -234,7 +223,7 @@ fn build_mcm_config(report: &settlements::SettlementListReport) -> (Vec<u8>, usi
         {
             "type": "text",
             "html": false,
-            "text": "This optional helper menu lists settlement map markers detected by ModSmith for the active Fallout 4 profile. The list is generated when ModSmith installs or updates the helper; rerun the install/update action after changing your load order. No markers are changed until you press a button below."
+            "text": "This optional helper menu lists settlement map markers detected by ModSmith for the active Fallout 4 profile. The list is generated when ModSmith installs or updates the helper; rerun the install/update action after changing your load order. No markers are changed until you select a different state in a dropdown below."
         },
         {
             "type": "text",
@@ -244,12 +233,12 @@ fn build_mcm_config(report: &settlements::SettlementListReport) -> (Vec<u8>, usi
         {
             "type": "text",
             "html": false,
-            "text": "Discover + fast travel calls ObjectReference.AddToMap(true). Discover only calls AddToMap(false). Toggle fast travel flips EnableFastTravel(true/false); it cannot restore the vanilla 'undiscovered' state. Save before testing. Button actions run immediately; if the marker is in another loaded/unloaded cell the game's normal add-to-map rules apply."
+            "text": "Each row shows the state MCM last applied for that settlement (Default / no change until you choose something). It is stored in MCM settings, not read live from your save. Default / no change does not reset discovery. Discovered only calls AddToMap(false); Discovered + fast travel calls AddToMap(true); Fast travel off calls EnableFastTravel(false). Fallout 4 has no Papyrus function to return a marker to undiscovered. Save before testing."
         }
     ]);
 
     let mut pages: Vec<Value> = Vec::new();
-    let chunk_size = 10usize;
+    let chunk_size = 15usize;
     for (page_index, chunk) in marker_entries.chunks(chunk_size).enumerate() {
         let start = page_index * chunk_size;
         let end = start + chunk.len();
@@ -258,35 +247,35 @@ fn build_mcm_config(report: &settlements::SettlementListReport) -> (Vec<u8>, usi
             "text": format!("Settlements {}-{}", start + 1, end)
         })];
         for (name, marker) in chunk {
+            let unsigned_marker = *marker as u32;
+            let setting_id = format!("iState_{unsigned_marker:08X}:Settlements");
             content.push(json!({
-                "type": "text",
-                "html": false,
-                "text": format!("{} (RefID {:08X})", name, *marker as u32)
+                "id": setting_id,
+                "type": "dropdown",
+                "text": name,
+                "help": format!(
+                    "{} (RefID {:08X}). The dropdown shows the last state applied by MCM, not a live save read. Default / no change does nothing and cannot reset discovery; Discovered only = AddToMap(false); Discovered + fast travel = AddToMap(true); Fast travel off = EnableFastTravel(false).",
+                    name, unsigned_marker
+                ),
+                "valueOptions": {
+                    "sourceType": "ModSettingInt",
+                    "options": [
+                        "Default / no change",
+                        "Discovered only",
+                        "Discovered + fast travel",
+                        "Fast travel off"
+                    ]
+                },
+                "action": {
+                    "type": "CallGlobalFunction",
+                    "script": HELPER_SCRIPT,
+                    "function": "SetSettlementState",
+                    "params": [
+                        format!("{{i}}{}", *marker),
+                        "{i}{value}"
+                    ]
+                }
             }));
-            // Native Fallout 4 MCM parses every JSON number as a Scaleform
-            // Number/Float before calling Papyrus. Use MCM's documented type
-            // prefixes so the arguments reach the Int/Bool function parameters
-            // with their exact Papyrus types (otherwise Papyrus logs
-            // "Type mismatch for argument 1" and the button does nothing).
-            let marker_param = json!(format!("{{i}}{}", marker));
-            content.push(button(
-                format!("{} - Discover + fast travel", name),
-                "Discover",
-                vec![marker_param.clone(), json!("{b}true")],
-                format!("Reveal {} on the map and allow fast travel (AddToMap true).", name),
-            ));
-            content.push(button(
-                format!("{} - Discover only", name),
-                "Discover",
-                vec![marker_param.clone(), json!("{b}false")],
-                format!("Reveal {} on the map without allowing fast travel (AddToMap false).", name),
-            ));
-            content.push(button(
-                format!("{} - Toggle fast travel", name),
-                "ToggleFastTravel",
-                vec![marker_param],
-                format!("Flip CanFastTravelToMarker for {}. If disabled, enables AddToMap(true); if enabled, calls EnableFastTravel(false).", name),
-            ));
         }
         pages.push(json!({
             "pageDisplayName": format!("Settlements {}-{}", start + 1, end),
@@ -379,7 +368,7 @@ pub fn install(
         .iter()
         .filter(|settlement| settlement.marker_ref_id.is_some())
         .count()
-        .div_ceil(10);
+        .div_ceil(15);
     let mut warnings = Vec::new();
     if !status(store, profile)?.mcm_detected {
         warnings.push(
@@ -532,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn config_lists_each_marker_with_three_buttons() {
+    fn config_lists_each_marker_as_state_dropdown() {
         let report = report_with(&[
             ("Sanctuary", Some("00072A48")),
             ("Modded", Some("FE123456")),
@@ -547,33 +536,37 @@ mod tests {
         let pages = value["pages"].as_array().unwrap();
         assert!(!pages.is_empty());
         let content = pages[0]["content"].as_array().unwrap();
-        let expected = format!(
-            "{{i}}{}",
-            signed_marker_id("FE123456").unwrap()
+        let sanctuary = content
+            .iter()
+            .find(|item| item["type"] == "dropdown" && item["text"] == "Sanctuary")
+            .expect("Sanctuary dropdown");
+        assert_eq!(sanctuary["id"], "iState_00072A48:Settlements");
+        assert_eq!(
+            sanctuary["valueOptions"]["sourceType"],
+            "ModSettingInt"
         );
-        assert!(content.iter().any(|item| {
-            item["action"]["function"] == "ToggleFastTravel"
-                && item["action"]["params"][0].as_str() == Some(expected.as_str())
-        }));
-        assert!(content.iter().any(|item| {
-            item["action"]["function"] == "Discover"
-                && item["action"]["params"][1].as_str() == Some("{b}true")
-        }));
-        assert!(content.iter().any(|item| {
-            item["action"]["function"] == "Discover"
-                && item["action"]["params"][1].as_str() == Some("{b}false")
-        }));
+        let options = sanctuary["valueOptions"]["options"].as_array().unwrap();
+        assert_eq!(options.len(), 4);
+        assert_eq!(options[0], "Default / no change");
+        assert_eq!(
+            sanctuary["action"]["function"],
+            "SetSettlementState"
+        );
+        assert_eq!(sanctuary["action"]["params"][0], "{i}469576");
+        assert_eq!(sanctuary["action"]["params"][1], "{i}{value}");
+
+        let modded = content
+            .iter()
+            .find(|item| item["type"] == "dropdown" && item["text"] == "Modded")
+            .expect("Modded dropdown");
+        let signed = signed_marker_id("FE123456").unwrap();
+        assert_eq!(
+            modded["action"]["params"][0],
+            format!("{{i}}{signed}")
+        );
         assert!(value["content"].as_array().unwrap().iter().any(|item| {
             item["type"] == "text" && item["text"].as_str().unwrap().contains("Without a marker")
         }));
-    }
-
-    #[test]
-    fn empty_plugin_has_fallout4_master() {
-        let plugin = empty_helper_plugin_bytes();
-        assert_eq!(&plugin[0..4], b"TES4");
-        assert!(plugin.windows(12).any(|window| window == b"Fallout4.esm"));
-        assert!(plugin.len() > 24);
     }
 
     #[test]

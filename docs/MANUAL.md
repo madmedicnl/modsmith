@@ -1133,14 +1133,16 @@ Installing/updating runs in the background and creates or updates a normal `PATC
 - `MCM/Config/ModSmithSettlementTools/config.json` — generated from the current profile settlement scan.
 
 The mod is enabled last in the profile when installed. Run **Deploy** and **Sync Plugins** afterwards (or **Play**), then open the game's Mod Configuration Menu:
-- **Settlements 1-10 / 11-20 / ...** pages list detected settlements that have a linked map marker;
-- **<name> - Discover + fast travel** calls `ObjectReference.AddToMap(true)`;
-- **<name> - Discover only** calls `ObjectReference.AddToMap(false)`;
-- **<name> - Toggle fast travel** checks `CanFastTravelToMarker()` and calls `AddToMap(true)` or `EnableFastTravel(false)`.
+- **Settlements 1-15 / 16-30 / ...** pages list detected settlements that have a linked map marker;
+- each settlement is one compact row: **settlement name + a state dropdown**:
+  - `Default / no change` — do nothing (this does **not** reset an already discovered marker);
+  - `Discovered only` — calls `ObjectReference.AddToMap(false)`: marker visible on the map, no fast travel;
+  - `Discovered + fast travel` — calls `ObjectReference.AddToMap(true)`: marker visible and fast-travel enabled;
+  - `Fast travel off` — calls `ObjectReference.EnableFastTravel(false)`: marker stays visible, fast travel is disabled.
 
-The generated MCM buttons pass typed arguments using native MCM prefixes (`{i}` for the marker FormID and `{b}` for the boolean fast-travel flag), because MCM passes plain JSON numbers as Scaleform floats and Papyrus rejects those for `Int` parameters.
+The dropdown shows the **last state MCM applied** for that settlement, stored in MCM settings (`ModSettingInt`, id `iState_<markerFormID>:Settlements`). It is not a live read of the save: a marker discovered by walking/exploration can still show `Default / no change` here. Fallout 4 has no Papyrus function to return a marker to "undiscovered"; `AddToMap` is one-way. Native MCM passes plain JSON numbers as Scaleform floats, so the generated action uses MCM type prefixes (`"{i}<signed marker FormID>"` and `"{i}{value}"` for the dropdown index) to match Papyrus `Int` parameters. Selecting a different dropdown value runs `SetSettlementState` immediately.
 
-The MCM list is static and generated at install/update time: after adding/removing settlement mods or changing the profile, press `H` again to regenerate it. The audit summary shows helper status (`installed + enabled`, marker count, MCM ready). Settlements without a linked map marker are skipped and counted in the status (on the reference load order 59 of 95 detected settlements have markers). The helper mod needs **F4SE** and **Mod Configuration Menu**; if MCM is not detected/enabled ModSmith warns but still lets you install or use the `.bat` fallback. `AddToMap` is effectively one-way: the helper can toggle fast travel and reveal markers, but cannot restore the vanilla "undiscovered" state; save before testing. No external helper code or assets are reused; the script uses only vanilla Papyrus natives.
+The MCM list is static and generated at install/update time: after adding/removing settlement mods or changing the profile, press `H` again to regenerate it. The audit summary shows helper status (`installed + enabled`, marker count, MCM ready). Settlements without a linked map marker are skipped and counted in the status (on the reference load order 59 of 95 detected settlements have markers). The helper mod needs **F4SE** and **Mod Configuration Menu**; if MCM is not detected/enabled ModSmith warns but still lets you install or use the `.bat` fallback. Save before testing. No external helper code or assets are reused; the script uses only vanilla Papyrus natives.
 
 ```sh
 modsmith settlements helper status --profile fallout4
