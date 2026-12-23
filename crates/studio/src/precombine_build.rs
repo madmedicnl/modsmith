@@ -78,8 +78,10 @@ fn rotation_matrix_zyx(rx: f32, ry: f32, rz: f32) -> [f32; 9] {
     let (sx, cx) = rx.sin_cos();
     let (sy, cy) = ry.sin_cos();
     let (sz, cz) = rz.sin_cos();
-    // R = Rz(rz) * Ry(ry) * Rx(rx), row-major 3x3.
-    [
+    // Standard R = Rz(rz) * Ry(ry) * Rx(rx), then transposed because
+    // Fallout 4 combined[] / nifly effectively apply the transpose for REFR
+    // Euler rotations (verified against vanilla combined[] positions).
+    let r = [
         cz * cy,
         cz * sy * sx - sz * cx,
         cz * sy * cx + sz * sx,
@@ -89,6 +91,11 @@ fn rotation_matrix_zyx(rx: f32, ry: f32, rz: f32) -> [f32; 9] {
         -sy,
         cy * sx,
         cy * cx,
+    ];
+    [
+        r[0], r[3], r[6],
+        r[1], r[4], r[7],
+        r[2], r[5], r[8],
     ]
 }
 
@@ -476,14 +483,21 @@ mod tests {
     #[test]
     fn rotation_zyx_matches_refr_basis() {
         let r = rotation_matrix_zyx(-0.0422115, -0.113373, 0.7496074);
-        // Compare against vanilla combined[] transpose convention for A776F5AC.
+        // Effective matrix for A776F5AC: standard Rz*Ry*Rx transposed.
         let expected: [f32; 9] = [
-            0.727_257_4, -0.677_250_2, -0.111_485_06,
-            0.676_977_3, 0.734_557_2, -0.046_125_06,
-            0.113_130_35, -0.041_928_06, 0.992_695_1,
+            0.727_257_4, 0.676_977_3, 0.113_130_35,
+            -0.677_250_2, 0.734_557_2, -0.041_928_06,
+            -0.111_485_06, -0.046_125_06, 0.992_695_1,
         ];
         for (got, want) in r.iter().zip(expected) {
             assert!((got - want).abs() < 0.002, "got {got}, want {want}");
+        }
+        // 90 degrees around Z must map local +X to world -Y for a row-vector
+        // nifly ApplyTransform (matching vanilla 000A529D).
+        let z90 = rotation_matrix_zyx(0.0, 0.0, std::f32::consts::FRAC_PI_2);
+        let expected_z90 = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        for (got, want) in z90.iter().zip(expected_z90) {
+            assert!((got - want).abs() < 1e-5, "got {got}, want {want}");
         }
     }
 }

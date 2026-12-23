@@ -24,5 +24,6 @@ pub mod precombines;
 pub mod profile_settings;
 pub mod prerequisites;
 pub mod records;
+pub mod settlements;
 pub mod store;
 pub mod wabbajack;

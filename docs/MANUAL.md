@@ -1085,6 +1085,41 @@ Open **File → Settings...** and scroll to the bottom row **Precombines Baker: 
 - New cells/records belonging to the plugin itself are not counted as broken base-game precombines. `CELL` record overrides are counted separately because not every CELL edit changes placed objects.
 - JSON is complete except `cells`, which is capped by `--limit` (default 200; `0` returns all). `cells_affected`, `cells_truncated`, per-plugin totals and warnings are always included. The audit can be noisy on large load orders; use it to find hotspots and decide whether to run the Offline Baker, not as proof that every flagged cell is visibly broken.
 
+## 7y. Settlements: scoped precombines, audit and discover
+
+Fallout 4 keeps performance high by baking static objects into **precombines** and precomputed visibility (**previs**). Scrap mods such as Scrap Everything let you scrap normally locked objects by stripping `PCMB`, `XCRI`, `VISI`, `RVIS` and `XPRI` from CELL records. If that happens for many cells (or globally via `bUseCombinedObjects=0`), dense areas such as downtown Boston lose draw-call batching and occlusion culling. This feature keeps the change scoped to the settlements you choose.
+
+### Settlements workspace (GUI)
+Open the **Settlements** tab (also `studio-gui --start-workspace settlements`). On entering the workspace ModSmith reads the selected Fallout 4 profile in the background:
+- the settlement list (name, source plugin, main cell, workbench RefID, map marker RefID, confidence);
+- the audit summary (global/mod precombine INI findings, CELLs missing precombine fields, risk levels, warnings);
+- details for the selected settlement including its cell, workbench/marker and matching CELL audit (precombines/previs present, missing fields, winning/override plugins, risk).
+
+Controls: `↑`/`↓` (or `PgUp`/`PgDn`, `Home`/`End`, mouse wheel/click) select/scroll; `F5` or **Refresh** reloads; `Esc` returns to Mods. Actions:
+- **Discover + fast travel** (`Enter` or button): writes `ModSmith_Discover_<slug>.bat` to the Fallout 4 game root containing `prid <markerRefID>` and `cf "ObjectReference.AddToMap" 1`. Run `bat ModSmith_Discover_<slug>` in the game console.
+- **Discover only** (`Shift+Enter` or button): the same with `AddToMap 0` (reveals the marker without fast travel).
+- **Create scoped patch** (`P` or button): builds a new store mod `ModSmith Settlement Patch <name>` in category `PATCHES`, enabled last in the profile (no automatic deploy). Selected settlement cells keep precombines/previs stripped; non-selected CELLs in the audit that were missing precombine/previs fields are **restored** in the same plugin by merging the nearest earlier provider's `VISI`/`RVIS`/`PCMB`/`XPRI`/`XCRI` into the winning CELL, preserving later non-precombine edits. The action requires the audit to be loaded first so it never accidentally strips only. Then run **Deploy** and **Sync Plugins**.
+
+### CLI
+```sh
+modsmith settlements list --profile fallout4
+modsmith settlements audit --profile fallout4 [--limit N]
+modsmith settlements discover --profile fallout4 "Sanctuary" [--fast-travel] [--dry-run]
+modsmith settlements patch --profile fallout4 --settlement "Sanctuary" --enable
+modsmith settlements patch --profile fallout4 --settlement "Red Rocket" --settlement "Hangman's Alley" --enable
+```
+`--settlement` accepts canonical key, EditorID or unique case-insensitive name/substring. `patch` details:
+- default (`--mode all`): strip `VISI,RVIS,PCMB,XPRI,XCRI` from selected settlement cells; restore those fields on every other audit CELL that lacks them (e.g. Scrap Everything cells), preserving later CELL overrides;
+- `--mode previs`: strip/restore only `VISI,RVIS`;
+- `--delete-fields SIG,...`: custom signatures (restore mirrors the same list);
+- `--no-restore-others` / `--strip-only`: old behavior, only strip selected cells;
+- `--out <plugin.esp>` writes the plugin directly instead of packaging a store mod; `--dry-run` validates and reports without writing;
+- without `--out`, a zip `Data/<plugin>` is imported as a new `PATCHES` store mod (`--name`, `--plugin-name` configurable); `--enable` enables it last. No deploy or plugin sync is performed automatically.
+
+**Discover:** Fallout 4 has no per-marker console discovery command (only global `tmm`). The generated `.bat` uses the vanilla Papyrus function `ObjectReference.AddToMap(bool)` via `cf`; `prid` targets the marker RefID. It works for vanilla, DLC and statically detected mod-added settlements; dynamic settlements (Conquest) or markers not linked with sufficient confidence need a marker RefID override/runtime helper later. Console is unavailable in Survival without a mod. `AddToMap(true)` reveals/fast-travels the marker but whether it updates the "locations discovered" statistic/XP is not guaranteed; test and back up saves.
+
+**Current limitations / scope:** the scanner resolves the settlement's main cell (marker cell / interior workbench cell). Neighbouring exterior cells that Scrap Everything may also strip are generally restored, not stripped, unless they are the resolved main cell; expanded build areas (All Settlements Extended) and dynamic settlements (Conquest) are not yet expanded automatically. Always review the audit risk warning for dense urban settlements before stripping them. The experimental packed-combine builder (`precombines build`) remains separate and is not required for this feature. Optional mods (Scrap Everything recipes, Wastelander's Janitor Cart automation, Place Everywhere) are auto-detected/reported; ModSmith does not require them for scoping.
+
 ## 8. Command overview
 
 ```sh

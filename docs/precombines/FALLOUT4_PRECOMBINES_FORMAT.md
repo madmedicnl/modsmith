@@ -212,7 +212,7 @@ Step 3b research verified the actual vanilla geometry storage and the first own 
   - `fileNameHash = 0xDDF19A67`, which equals the Bethesda TX/FNV path hash of `Fallout4 - Geometry` (no extension; separators/case-normalized), not the model path;
   - `dataOffset`, a byte offset into `Fallout4 - Geometry.csg`.
   - The `combined[]` records hold `grayscaleToPaletteScale`, a 3x3 rotation, translation, scale and local bounding sphere for each placed reference.
-- In `combined[]`, the 3x3 matrix is stored row-major in the NIF as nifly reads it, but the engine uses the transpose convention: for REFR Euler `(rx, ry, rz)` the standard `R = Rz(rz) * Ry(ry) * Rx(rx)` matches the **transpose** of the stored 3x3 matrix. Translation and uniform scale match the REFR position and `XSCL` directly. The builder therefore applies `world = R * (local * scale) + REFR.position`, which reproduces vanilla geometry position/orientation.
+- In `combined[]`, the 3x3 matrix is stored in the NIF in nifly's row-major read order, but matches the **transpose** of the standard REFR rotation `R = Rz(rz) * Ry(ry) * Rx(rx)` (verified against vanilla `000A529D`, z=+90°, raw matrix `[0,1,0,-1,0,0,0,0,1]`). Translation and uniform scale match the REFR position and `XSCL` directly. The inline builder therefore bakes `world = R^T * (local * scale) + REFR.position` (and rotates normals by `R^T`) so vertices land at the vanilla positions.
 - `Fallout4 - Geometry.csg` format (vanilla ~240 MB):
   - magic `bcsg` (`0x67736362`), `uint32` object slot count, `uint32` chunk count;
   - chunk table: `chunk_count` × `(uint32 compressed_size, uint32 file_offset)`, chunks decompress to 64 KiB (65536-byte) blocks at absolute offsets `chunk_index * 65536 + chunk_offset`;
@@ -236,7 +236,7 @@ Built and verified structurally (not yet visually in the running game at the tim
 
 - `Gluttonydiner`: 29 NIF files, 144 base refs → 245 shapes + 35 skipped marker shapes; 29/29 XCRI hashes covered.
 - `SanctuaryExt`: 26 files; `RedRocketExt`: 45; `RedRocketExt02`: 41; `RedRocketCaveExt`: 37; `RedRocket01`: 17 → 166 files, 3484 shapes, 308 skipped; all 166 generated NIFs load back through nifly and have world-space bounds matching the transformed source geometry.
-- Checked generated bounds against vanilla `combined[]` transforms (e.g. FoothillsShrubLarge01 and TreeCluster01) and they agree after applying the transpose convention above.
+- Earlier bounds-only checks were insufficient: the first builder mistakenly applied `R` instead of `R^T`, moving 51.5% of `00E0D6` and 68.6% of `00E0D7` shapes (e.g. `0012E8F8` offset 746.7 units). After the `R^T` fix single-shape reference centers/bounds match vanilla `combined[]`. World-baked vertices also need `BSTriShape` full-precision (`VF_FULLPREC`): half-precision storage quantized world coordinates at ~15000 units into 8–16 unit steps and produced ~40% degenerate triangles.
 
 Known limitations / next work:
 

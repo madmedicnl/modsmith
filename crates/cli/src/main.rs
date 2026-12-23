@@ -13,7 +13,9 @@ use modsmith_core::nexus::{NexusClient, NexusError, UserValidation};
 use modsmith_core::nxm;
 use modsmith_core::plugins;
 use modsmith_core::precombines;
+use modsmith_core::settlements;
 use modsmith_core::store::Store;
+use modsmith_studio::settlement_patch;
 use modsmith_studio::weights::{self, VertexSelection};
 use modsmith_studio::{assets, materials, menu, menu_repair, morph, plugin, precombine_build, render, slider};
 
@@ -78,6 +80,11 @@ enum Command {
     Precombines {
         #[command(subcommand)]
         command: PrecombinesCommand,
+    },
+    /// Fallout 4 settlements: list, precombine/previs audit, discover bat and CELL override patches
+    Settlements {
+        #[command(subcommand)]
+        command: SettlementsCommand,
     },
     /// Manage profiles
     Profiles {
@@ -1291,6 +1298,92 @@ enum PrecombinesCommand {
 }
 
 #[derive(Subcommand)]
+enum SettlementsCommand {
+    /// List detected Fallout 4 settlement workbenches, map markers and cells (read-only)
+    List {
+        #[arg(long)]
+        profile: String,
+        /// Override the Fallout 4 install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Override the Proton/Wine prefix directory (contains drive_c)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+    },
+    /// Audit settlement CELL overrides and global/mod precombine/previs INI settings (read-only)
+    Audit {
+        #[arg(long)]
+        profile: String,
+        /// Override the Fallout 4 install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Override the Proton/Wine prefix directory (contains drive_c)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+        /// Maximum risk cells shown in human output (0 = all; JSON always contains the full report)
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Write a console .bat into the Fallout 4 game root that reveals a settlement map marker
+    Discover {
+        #[arg(long)]
+        profile: String,
+        /// Settlement key, editor ID or display name (case-insensitive; substring only if unique)
+        settlement: String,
+        /// Allow the revealed marker to fast-travel (AddToMap flag 1)
+        #[arg(long)]
+        fast_travel: bool,
+        /// Print the would-be path and content without writing the .bat
+        #[arg(long)]
+        dry_run: bool,
+        /// Override the Fallout 4 install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Override the Proton/Wine prefix directory (contains drive_c)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+    },
+    /// Build a scoped CELL override patch: strip selected settlement cells and restore non-selected cells missing precombine/previs fields
+    Patch {
+        #[arg(long)]
+        profile: String,
+        /// Settlement key, editor ID or display name (case-insensitive; substring only if unique); repeatable
+        #[arg(long = "settlement", required = true)]
+        settlements: Vec<String>,
+        /// Comma-separated CELL subrecord signatures to strip from selected cells (default: VISI,RVIS,PCMB,XPRI,XCRI); non-selected cells restore these same fields unless --no-restore-others
+        #[arg(long = "delete-fields", value_delimiter = ',', conflicts_with = "mode")]
+        delete_fields: Vec<String>,
+        /// Field preset: all (VISI,RVIS,PCMB,XPRI,XCRI) or previs (VISI,RVIS); restore mirrors the preset unless --no-restore-others
+        #[arg(long, value_parser = ["all", "previs"])]
+        mode: Option<String>,
+        /// Strip only the selected settlements and do not restore non-selected cells missing those fields
+        #[arg(long, visible_alias = "strip-only")]
+        no_restore_others: bool,
+        /// Store mod name for the generated PATCHES mod
+        #[arg(long)]
+        name: Option<String>,
+        /// Output plugin filename when packaging as a store mod (default ModSmith_SettlementCellPatch.esp)
+        #[arg(long)]
+        plugin_name: Option<String>,
+        /// Report what would be written without writing the plugin, mod or profile
+        #[arg(long)]
+        dry_run: bool,
+        /// Enable the generated patch mod last in the profile
+        #[arg(long)]
+        enable: bool,
+        /// Write the plugin to this path instead of packaging a store mod
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Override the Fallout 4 install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Override the Proton/Wine prefix directory (contains drive_c)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum PrecombinesConfigCommand {
     /// Show effective settings (plugin INI overridden by MCM Settings when present)
     Show,
@@ -2414,6 +2507,188 @@ fn resolve_ini_cli_target(
     };
     let (_location, path) = bethesda_ini::resolve_game_ini_path(game, file)?;
     Ok((path, Some(game.to_ascii_lowercase())))
+}
+
+fn studio_error_to_core(error: modsmith_studio::StudioError) -> CoreError {
+    match error {
+        modsmith_studio::StudioError::Invalid(message) => CoreError::Invalid(message),
+        other => CoreError::Other(other.to_string()),
+    }
+}
+
+fn cli_temp_dir(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "modsmith-cli-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ))
+}
+
+fn fo4_game_root_from_data(data_dir: &Path) -> PathBuf {
+    if data_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("data"))
+    {
+        data_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| data_dir.to_path_buf())
+    } else {
+        data_dir.to_path_buf()
+    }
+}
+
+fn confidence_label(confidence: settlements::Confidence) -> &'static str {
+    match confidence {
+        settlements::Confidence::Low => "low",
+        settlements::Confidence::Medium => "medium",
+        settlements::Confidence::High => "high",
+    }
+}
+
+fn plugin_origin_label(origin: settlements::PluginOrigin) -> &'static str {
+    match origin {
+        settlements::PluginOrigin::Vanilla => "vanilla",
+        settlements::PluginOrigin::Dlc => "dlc",
+        settlements::PluginOrigin::Mod => "mod",
+    }
+}
+
+fn risk_label(risk: settlements::RiskLevel) -> &'static str {
+    match risk {
+        settlements::RiskLevel::Low => "low",
+        settlements::RiskLevel::Medium => "medium",
+        settlements::RiskLevel::High => "high",
+    }
+}
+
+fn settlement_label(settlement: &settlements::SettlementInfo) -> String {
+    match settlement.editor_id.as_deref() {
+        Some(editor_id) => format!(
+            "{} [{}] (editor ID {})",
+            settlement.display_name, settlement.key, editor_id
+        ),
+        None => format!("{} [{}]", settlement.display_name, settlement.key),
+    }
+}
+
+fn settlement_cell_label(cell: &settlements::SettlementCellInfo) -> String {
+    let suffix = cell
+        .editor_id
+        .as_deref()
+        .or(cell.full_name.as_deref())
+        .map(|value| format!(" ({value})"))
+        .unwrap_or_default();
+    format!("{}{}", cell.cell_key, suffix)
+}
+
+fn resolve_settlement<'a>(
+    report: &'a settlements::SettlementListReport,
+    selector: &str,
+) -> Result<&'a settlements::SettlementInfo, CoreError> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Invalid(
+            "settlement selector is empty".to_owned(),
+        ));
+    }
+    let exact: Vec<&settlements::SettlementInfo> = report
+        .settlements
+        .iter()
+        .filter(|settlement| {
+            settlement.key.eq_ignore_ascii_case(trimmed)
+                || settlement
+                    .editor_id
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(trimmed))
+                || settlement.display_name.eq_ignore_ascii_case(trimmed)
+        })
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if exact.len() > 1 {
+        let mut labels: Vec<String> = exact
+            .iter()
+            .take(10)
+            .map(|settlement| {
+                format!("{} [{}]", settlement.display_name, settlement.key)
+            })
+            .collect();
+        if exact.len() > 10 {
+            labels.push(format!("... and {} more", exact.len() - 10));
+        }
+        return Err(CoreError::Invalid(format!(
+            "settlement selector '{selector}' matches {} settlements exactly: {}; use a canonical key",
+            exact.len(),
+            labels.join(", ")
+        )));
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let partial: Vec<&settlements::SettlementInfo> = report
+        .settlements
+        .iter()
+        .filter(|settlement| {
+            let fields = [
+                Some(settlement.key.as_str()),
+                settlement.editor_id.as_deref(),
+                Some(settlement.display_name.as_str()),
+                settlement.location_name.as_deref(),
+                settlement.marker_name.as_deref(),
+            ];
+            fields
+                .into_iter()
+                .flatten()
+                .any(|value| value.to_ascii_lowercase().contains(&needle))
+        })
+        .collect();
+    if partial.len() == 1 {
+        return Ok(partial[0]);
+    }
+    if partial.len() > 1 {
+        let mut labels: Vec<String> = partial
+            .iter()
+            .take(10)
+            .map(|settlement| {
+                format!("{} [{}]", settlement.display_name, settlement.key)
+            })
+            .collect();
+        if partial.len() > 10 {
+            labels.push(format!("... and {} more", partial.len() - 10));
+        }
+        return Err(CoreError::Invalid(format!(
+            "settlement selector '{selector}' matches {} settlements (substring match must be unique): {}",
+            partial.len(),
+            labels.join(", ")
+        )));
+    }
+    Err(CoreError::NotFound(format!(
+        "settlement '{selector}' not found in profile '{}' ({} settlement(s) scanned)",
+        report.profile,
+        report.settlements.len()
+    )))
+}
+
+fn validate_patch_plugin_name(name: &str) -> Result<String, CoreError> {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 120
+        || trimmed.starts_with('.')
+        || !lower.ends_with(".esp")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(CoreError::Invalid(format!(
+            "--plugin-name must be a plain .esp filename (got '{name}')"
+        )));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn run(cli: &Cli) -> Result<Output, AppError> {
@@ -3767,6 +4042,728 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     let mut out = json_output(&report)?;
                     out.human = human;
                     Ok(out)
+                }
+            }
+        }
+        Command::Settlements { command } => {
+            let store = Store::open_default()?;
+            match command {
+                SettlementsCommand::List {
+                    profile,
+                    game_path,
+                    prefix_path,
+                } => {
+                    let report = settlements::list_settlements(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                    )?;
+                    let mut human = format!(
+                        "profile '{}' ({}): {} settlement(s); {} plugin(s) in load order ({} scanned); workbench REFRs {} unique / {} occurrences; map markers {} / {}; workshop locations {}",
+                        report.profile,
+                        report.game,
+                        report.settlements.len(),
+                        report.plugins_in_load_order,
+                        report.plugins_scanned,
+                        report.workbench_refs_found,
+                        report.workbench_ref_occurrences,
+                        report.map_markers_found,
+                        report.map_marker_occurrences,
+                        report.workshop_locations_found
+                    );
+                    for settlement in &report.settlements {
+                        let workbench = settlement.workbench_ref_id.as_deref().unwrap_or("-");
+                        let marker = match (
+                            settlement.marker_ref_id.as_deref(),
+                            settlement.marker_name.as_deref(),
+                        ) {
+                            (Some(id), Some(name)) => format!("{id} ({name})"),
+                            (Some(id), None) => id.to_owned(),
+                            (None, Some(name)) => format!("- ({name})"),
+                            (None, None) => "-".to_owned(),
+                        };
+                        let cell = settlement
+                            .cell
+                            .as_ref()
+                            .map(settlement_cell_label)
+                            .unwrap_or_else(|| "-".to_owned());
+                        human.push_str(&format!(
+                            "\n  {} [{}]  source={} ({})  workbench={}  marker={}  cell={}  confidence={}",
+                            settlement.display_name,
+                            settlement.key,
+                            settlement.source_plugin,
+                            plugin_origin_label(settlement.source_origin),
+                            workbench,
+                            marker,
+                            cell,
+                            confidence_label(settlement.confidence)
+                        ));
+                    }
+                    if report.settlements.is_empty() {
+                        human.push_str("\n  (no settlements found)");
+                    }
+                    for warning in &report.warnings {
+                        human.push_str(&format!("\nwarning: {warning}"));
+                    }
+                    for note in &report.notes {
+                        human.push_str(&format!("\nnote: {note}"));
+                    }
+                    let mut output = json_output(&report)?;
+                    output.human = human;
+                    Ok(output)
+                }
+                SettlementsCommand::Audit {
+                    profile,
+                    game_path,
+                    prefix_path,
+                    limit,
+                } => {
+                    let report = settlements::audit(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                    )?;
+                    let high = report
+                        .cells
+                        .iter()
+                        .filter(|cell| cell.risk == settlements::RiskLevel::High)
+                        .count();
+                    let medium = report
+                        .cells
+                        .iter()
+                        .filter(|cell| cell.risk == settlements::RiskLevel::Medium)
+                        .count();
+                    let low = report
+                        .cells
+                        .iter()
+                        .filter(|cell| cell.risk == settlements::RiskLevel::Low)
+                        .count();
+                    let affected_settlements = report
+                        .settlements
+                        .iter()
+                        .filter(|settlement| settlement.cell_affected)
+                        .count();
+                    let mut human = format!(
+                        "settlements audit '{}' ({}): {} plugin(s) in load order, {} scanned; {} CELL(s) with removed precombine/previs fields ({} high, {} medium, {} low risk); {} settlement(s) ({} affected)",
+                        report.profile,
+                        report.game,
+                        report.plugins_in_load_order,
+                        report.plugins_scanned,
+                        report.cells.len(),
+                        high,
+                        medium,
+                        low,
+                        report.settlements.len(),
+                        affected_settlements
+                    );
+                    human.push_str(&format!(
+                        "\n  data: {}  game root: {}  prefix: {}",
+                        report.data_dir,
+                        report.game_root,
+                        report.prefix_dir.as_deref().unwrap_or("(not found)")
+                    ));
+
+                    human.push_str("\nglobal INI findings:");
+                    for file in &report.global_precombine.files {
+                        human.push_str(&format!(
+                            "\n  {}: {}",
+                            file.name,
+                            if file.exists {
+                                file.path.as_deref().unwrap_or("(exists)")
+                            } else {
+                                "(missing)"
+                            }
+                        ));
+                        for setting in &file.relevant_settings {
+                            human.push_str(&format!(
+                                "\n    [{}] {}={}{}",
+                                setting.section,
+                                setting.key,
+                                setting.value,
+                                if setting.disables_precombines {
+                                    " (disables precombines)"
+                                } else {
+                                    ""
+                                }
+                            ));
+                        }
+                        for warning in &file.warnings {
+                            human.push_str(&format!("\n    warning: {warning}"));
+                        }
+                    }
+                    if report.global_precombine.files.is_empty() {
+                        human.push_str("\n  (no global INI locations checked)");
+                    }
+                    if report.global_precombine.disabled_settings.is_empty() {
+                        human.push_str("\n  disabled precombine/previs settings: none");
+                    } else {
+                        human.push_str(&format!(
+                            "\n  disabled precombine/previs settings ({}):",
+                            report.global_precombine.disabled_settings.len()
+                        ));
+                        for setting in &report.global_precombine.disabled_settings {
+                            human.push_str(&format!(
+                                "\n    {} [{}] {}={}",
+                                setting.file, setting.section, setting.key, setting.value
+                            ));
+                        }
+                    }
+                    human.push_str(&format!(
+                        "\nmod INIs: {} scanned, {} finding(s)",
+                        report.global_precombine.mod_inis_scanned,
+                        report.global_precombine.mod_ini_findings.len()
+                    ));
+                    for finding in &report.global_precombine.mod_ini_findings {
+                        human.push_str(&format!(
+                            "\n  {} [{}] {}={} (disables precombines: {})",
+                            finding.path,
+                            finding.section,
+                            finding.key,
+                            finding.value,
+                            finding.disables_precombines
+                        ));
+                    }
+
+                    if report.plugin_cell_audits.is_empty() {
+                        human.push_str("\nplugins with CELL overrides/removals: none");
+                    } else {
+                        human.push_str("\nplugins with CELL overrides/removals:");
+                        for plugin in &report.plugin_cell_audits {
+                            human.push_str(&format!(
+                                "\n  {} (order {}): {} cell record(s), {} override(s); removed VISI={} RVIS={} PCMB={} XPRI={} XCRI={}{}",
+                                plugin.plugin,
+                                plugin.order,
+                                plugin.cell_records,
+                                plugin.cell_overrides,
+                                plugin.removed_fields.visi,
+                                plugin.removed_fields.rvis,
+                                plugin.removed_fields.pcmb,
+                                plugin.removed_fields.xpri,
+                                plugin.removed_fields.xcri,
+                                if plugin.removes_precombine_fields {
+                                    " [removes precombine fields]"
+                                } else {
+                                    ""
+                                }
+                            ));
+                        }
+                    }
+
+                    let limit_value = *limit;
+                    let shown = if limit_value == 0 {
+                        report.cells.len()
+                    } else {
+                        limit_value.min(report.cells.len())
+                    };
+                    human.push_str(&format!(
+                        "\nrisk cells ({} total, showing {}):",
+                        report.cells.len(),
+                        shown
+                    ));
+                    for cell in report.cells.iter().take(shown) {
+                        let name = cell
+                            .full_name
+                            .as_deref()
+                            .or(cell.editor_id.as_deref())
+                            .map(|value| format!(" ({value})"))
+                            .unwrap_or_default();
+                        human.push_str(&format!(
+                            "\n  {} {} [risk={} score={}] winning={} override(s)={} missing=[{}] removed=[{}]{}",
+                            cell.cell_key,
+                            if cell.interior { "interior" } else { "exterior" },
+                            risk_label(cell.risk),
+                            cell.risk_score,
+                            cell.winning_plugin,
+                            cell.override_count,
+                            cell.winning_fields_missing.join(","),
+                            cell.removed_fields.join(","),
+                            name
+                        ));
+                        if !cell.risk_reasons.is_empty() {
+                            human.push_str(&format!(
+                                "\n    reasons: {}",
+                                cell.risk_reasons.join("; ")
+                            ));
+                        }
+                    }
+                    if shown < report.cells.len() {
+                        human.push_str(&format!(
+                            "\n  ... {} more cell(s); use --limit N (0 = all)",
+                            report.cells.len() - shown
+                        ));
+                    }
+
+                    human.push_str(&format!(
+                        "\nsettlement status ({}):",
+                        report.settlements.len()
+                    ));
+                    for settlement in &report.settlements {
+                        let status = if settlement.cell_affected {
+                            "affected"
+                        } else if settlement.cell_key.is_none() {
+                            "no cell"
+                        } else {
+                            "ok"
+                        };
+                        human.push_str(&format!(
+                            "\n  {} [{}] cell={} status={} winning_cell={} precombines={} previs={} risk={} removed=[{}]",
+                            settlement.display_name,
+                            settlement.key,
+                            settlement.cell_key.as_deref().unwrap_or("-"),
+                            status,
+                            settlement.winning_cell_plugin.as_deref().unwrap_or("-"),
+                            settlement
+                                .winning_cell_has_precombines
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "-".to_owned()),
+                            settlement
+                                .winning_cell_has_previs
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "-".to_owned()),
+                            settlement
+                                .cell_risk
+                                .map(risk_label)
+                                .unwrap_or("-"),
+                            settlement.cell_removed_fields.join(",")
+                        ));
+                    }
+                    for warning in &report.warnings {
+                        human.push_str(&format!("\nwarning: {warning}"));
+                    }
+                    for note in &report.notes {
+                        human.push_str(&format!("\nnote: {note}"));
+                    }
+                    let mut output = json_output(&report)?;
+                    output.human = human;
+                    Ok(output)
+                }
+                SettlementsCommand::Discover {
+                    profile,
+                    settlement: selector,
+                    fast_travel,
+                    dry_run,
+                    game_path,
+                    prefix_path,
+                } => {
+                    let report = settlements::list_settlements(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                    )?;
+                    let settlement = resolve_settlement(&report, selector)?;
+                    let install = games::detect_fo4(game_path.as_deref())?
+                        .ok_or_else(|| CoreError::NotFound("Fallout 4 install not found".to_owned()))?;
+                    let data_dir = PathBuf::from(&install.data_dir);
+                    let game_root = fo4_game_root_from_data(&data_dir);
+                    let (path, content) = if *dry_run {
+                        let temp_dir = cli_temp_dir("settlements-discover");
+                        std::fs::create_dir_all(&temp_dir).map_err(CoreError::from)?;
+                        let computed: Result<(PathBuf, String), CoreError> = (|| {
+                            let written =
+                                settlements::write_discover_bat(&temp_dir, settlement, *fast_travel)?;
+                            let content = std::fs::read_to_string(&written)?;
+                            let file_name = written
+                                .file_name()
+                                .map(PathBuf::from)
+                                .unwrap_or_default();
+                            Ok((game_root.join(file_name), content))
+                        })();
+                        let _ = std::fs::remove_dir_all(&temp_dir);
+                        computed?
+                    } else {
+                        let written =
+                            settlements::write_discover_bat(&data_dir, settlement, *fast_travel)?;
+                        let content = std::fs::read_to_string(&written).unwrap_or_default();
+                        (written, content)
+                    };
+                    let human = if *dry_run {
+                        format!(
+                            "settlement: {}\nwould write {} (dry-run)\n{}",
+                            settlement_label(settlement),
+                            path.display(),
+                            content.trim_end()
+                        )
+                    } else {
+                        format!(
+                            "settlement: {}\nwrote {}\n{}",
+                            settlement_label(settlement),
+                            path.display(),
+                            content.trim_end()
+                        )
+                    };
+                    let data = serde_json::json!({
+                        "profile": report.profile,
+                        "settlement": settlement,
+                        "fast_travel": fast_travel,
+                        "dry_run": dry_run,
+                        "path": path.display().to_string(),
+                        "content": content,
+                        "written": !*dry_run,
+                    });
+                    let mut output = json_output(&data)?;
+                    output.human = human;
+                    Ok(output)
+                }
+                SettlementsCommand::Patch {
+                    profile,
+                    settlements: selectors,
+                    delete_fields,
+                    mode,
+                    no_restore_others,
+                    name,
+                    plugin_name,
+                    dry_run,
+                    enable,
+                    out: out_arg,
+                    game_path,
+                    prefix_path,
+                } => {
+                    if *enable && out_arg.is_some() {
+                        return Err(CoreError::Invalid(
+                            "--enable only applies when packaging a store mod; omit --out".to_owned(),
+                        )
+                        .into());
+                    }
+                    let fields: Vec<String> = if !delete_fields.is_empty() {
+                        delete_fields
+                            .iter()
+                            .map(|field| field.trim().to_ascii_uppercase())
+                            .filter(|field| !field.is_empty())
+                            .collect()
+                    } else {
+                        match mode.as_deref().unwrap_or("all") {
+                            "all" => ["VISI", "RVIS", "PCMB", "XPRI", "XCRI"]
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect(),
+                            "previs" => ["VISI", "RVIS"]
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect(),
+                            other => {
+                                return Err(CoreError::Invalid(format!(
+                                    "unknown --mode '{other}' (expected all or previs)"
+                                ))
+                                .into());
+                            }
+                        }
+                    };
+                    let restore_fields: Vec<String> = if *no_restore_others {
+                        Vec::new()
+                    } else {
+                        fields.clone()
+                    };
+                    if fields.is_empty() {
+                        return Err(CoreError::Invalid(
+                            "--delete-fields requires at least one 4-character signature".to_owned(),
+                        )
+                        .into());
+                    }
+                    for field in &fields {
+                        if field.len() != 4
+                            || !field
+                                .bytes()
+                                .all(|byte| (0x20..=0x7E).contains(&byte))
+                        {
+                            return Err(CoreError::Invalid(format!(
+                                "delete field signature '{field}' must be exactly 4 printable ASCII characters"
+                            ))
+                            .into());
+                        }
+                    }
+                    let plugin_file = validate_patch_plugin_name(
+                        plugin_name
+                            .as_deref()
+                            .unwrap_or("ModSmith_SettlementCellPatch.esp"),
+                    )?;
+                    let mod_name = name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("Settlement Cell Patch")
+                        .to_owned();
+
+                    let list = settlements::list_settlements(
+                        &store,
+                        profile,
+                        game_path.as_deref(),
+                        prefix_path.as_deref(),
+                    )?;
+                    let mut selected: Vec<&settlements::SettlementInfo> = Vec::new();
+                    let mut seen_settlements: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for selector in selectors {
+                        let settlement = resolve_settlement(&list, selector)?;
+                        if seen_settlements.insert(settlement.key.to_ascii_lowercase()) {
+                            selected.push(settlement);
+                        }
+                    }
+                    let mut cells: Vec<String> = Vec::new();
+                    let mut seen_cells: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for settlement in &selected {
+                        let cell = settlement.cell.as_ref().ok_or_else(|| {
+                            CoreError::Invalid(format!(
+                                "settlement {} has no CELL record; cannot build a cell override patch",
+                                settlement_label(settlement)
+                            ))
+                        })?;
+                        if seen_cells.insert(cell.cell_key.to_ascii_lowercase()) {
+                            cells.push(cell.cell_key.clone());
+                        }
+                    }
+                    if cells.is_empty() {
+                        return Err(CoreError::Invalid(
+                            "no cells collected from the selected settlements".to_owned(),
+                        )
+                        .into());
+                    }
+                    let mut cells_to_restore: Vec<String> = Vec::new();
+                    if !*no_restore_others {
+                        let audit = settlements::audit(
+                            &store,
+                            profile,
+                            game_path.as_deref(),
+                            prefix_path.as_deref(),
+                        )?;
+                        let strip_keys: std::collections::HashSet<String> = cells
+                            .iter()
+                            .map(|cell| cell.to_ascii_lowercase())
+                            .collect();
+                        let mut seen_restore: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+                        for cell in &audit.cells {
+                            let key_lower = cell.cell_key.to_ascii_lowercase();
+                            if strip_keys.contains(&key_lower) {
+                                continue;
+                            }
+                            let misses_restore_field = cell.winning_fields_missing.iter().any(
+                                |missing| {
+                                    restore_fields.iter().any(|field| {
+                                        field.eq_ignore_ascii_case(missing.trim())
+                                    })
+                                },
+                            );
+                            if misses_restore_field && seen_restore.insert(key_lower) {
+                                cells_to_restore
+                                    .push(cell.cell_key.trim().to_ascii_uppercase());
+                            }
+                        }
+                    }
+
+                    let temp_dir = cli_temp_dir("settlements-patch");
+                    let result = (|| -> Result<(serde_json::Value, String), AppError> {
+                        std::fs::create_dir_all(&temp_dir).map_err(CoreError::from)?;
+                        let write_path = if let Some(out_path) = out_arg {
+                            if !*dry_run
+                                && let Some(parent) = out_path.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                std::fs::create_dir_all(parent).map_err(CoreError::from)?;
+                            }
+                            out_path.clone()
+                        } else {
+                            temp_dir.join(&plugin_file)
+                        };
+                        let actual_write_path = if *dry_run {
+                            temp_dir.join(&plugin_file)
+                        } else {
+                            write_path.clone()
+                        };
+                        let mut report = settlement_patch::write_cell_field_restore_patch_plugin(
+                            profile,
+                            &store,
+                            &cells,
+                            &cells_to_restore,
+                            &fields,
+                            &restore_fields,
+                            &actual_write_path,
+                            Some("ModSmith"),
+                            game_path.as_deref(),
+                        )
+                        .map_err(studio_error_to_core)?;
+                        let mut installed = serde_json::Value::Null;
+                        let mut mod_id: Option<String> = None;
+                        let mut wrote_out: Option<String> = None;
+                        let mut enabled = false;
+                        if *dry_run {
+                            if let Some(out_path) = out_arg {
+                                report.path = out_path.display().to_string();
+                            } else {
+                                report.path = format!("Data/{plugin_file}");
+                            }
+                        } else if let Some(out_path) = out_arg {
+                            wrote_out = Some(out_path.display().to_string());
+                        } else {
+                            report.path = format!("Data/{plugin_file}");
+                            let zip_path = temp_dir.join("settlements-patch.zip");
+                            let file = std::fs::File::create(&zip_path).map_err(CoreError::from)?;
+                            let mut writer = zip::ZipWriter::new(file);
+                            let options = zip::write::SimpleFileOptions::default()
+                                .compression_method(zip::CompressionMethod::Deflated);
+                            writer
+                                .start_file(format!("Data/{plugin_file}"), options)
+                                .map_err(|error| {
+                                    CoreError::Other(format!("zip error: {error}"))
+                                })?;
+                            let mut source = std::fs::File::open(&actual_write_path)
+                                .map_err(CoreError::from)?;
+                            std::io::copy(&mut source, &mut writer).map_err(CoreError::from)?;
+                            writer.finish().map_err(|error| {
+                                CoreError::Other(format!("zip finish error: {error}"))
+                            })?;
+                            let outcome = store.add_archive(&zip_path, Some(&mod_name))?;
+                            let record = store.set_category(&outcome.record.id, Some("PATCHES"))?;
+                            if *enable {
+                                store.enable_mod_last(profile, &record.id)?;
+                                enabled = true;
+                            }
+                            mod_id = Some(record.id.clone());
+                            installed = serde_json::json!({
+                                "mod_id": record.id,
+                                "mod_name": record.name,
+                                "category": record.category,
+                                "plugin": format!("Data/{plugin_file}"),
+                                "enabled_last_in": if enabled { Some(profile.clone()) } else { None },
+                            });
+                        }
+                        let restore_summary = if *no_restore_others {
+                            "restore others disabled (--no-restore-others)".to_owned()
+                        } else {
+                            format!(
+                                "restore {} cell(s) with [{}]",
+                                cells_to_restore.len(),
+                                restore_fields.join(", ")
+                            )
+                        };
+                        let mut human = format!(
+                            "{}settlement patch for profile '{}': {} settlement(s), strip {} cell(s) with [{}], {}",
+                            if *dry_run { "(dry-run) " } else { "" },
+                            profile,
+                            selected.len(),
+                            cells.len(),
+                            fields.join(", "),
+                            restore_summary
+                        );
+                        for settlement in &selected {
+                            human.push_str(&format!(
+                                "\n  settlement: {}",
+                                settlement_label(settlement)
+                            ));
+                        }
+                        human.push_str(&format!("\n  strip cells: {}", cells.join(", ")));
+                        if !cells_to_restore.is_empty() {
+                            human.push_str(&format!(
+                                "\n  restore cells ({}): {}",
+                                cells_to_restore.len(),
+                                cells_to_restore.join(", ")
+                            ));
+                        }
+                        human.push_str(&format!(
+                            "\n  plugin: {} ({} bytes, {} master(s): {})",
+                            report.path,
+                            report.bytes,
+                            report.masters.len(),
+                            report.masters.join(", ")
+                        ));
+                        human.push_str(&format!(
+                            "\n  totals: {} cell(s), {} field(s) deleted, {} field(s) restored",
+                            report.total_cells,
+                            report.total_fields_deleted,
+                            report.total_fields_restored
+                        ));
+                        for cell in &report.cells {
+                            if cell.action == "restore" {
+                                human.push_str(&format!(
+                                    "\n  cell {} from {} [restore]: restored [{}]{}",
+                                    cell.key,
+                                    cell.source_plugin,
+                                    cell.restored_fields.join(", "),
+                                    if cell.unavailable_fields.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(
+                                            "; unavailable [{}]",
+                                            cell.unavailable_fields.join(", ")
+                                        )
+                                    }
+                                ));
+                            } else {
+                                human.push_str(&format!(
+                                    "\n  cell {} from {} [strip]: deleted [{}]{}",
+                                    cell.key,
+                                    cell.source_plugin,
+                                    cell.deleted_fields.join(", "),
+                                    if cell.absent_fields.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("; absent [{}]", cell.absent_fields.join(", "))
+                                    }
+                                ));
+                            }
+                        }
+                        for warning in &report.warnings {
+                            human.push_str(&format!("\nwarning: {warning}"));
+                        }
+                        if let Some(out_path) = &wrote_out {
+                            human.push_str(&format!("\nwrote {out_path}"));
+                        } else if *dry_run {
+                            human.push_str("\nno files written (dry-run)");
+                        }
+                        if let Some(id) = &mod_id {
+                            human.push_str(&format!(
+                                "\ninstalled store mod {} ({}) in PATCHES{}",
+                                id,
+                                mod_name,
+                                if enabled {
+                                    format!(", enabled last in profile '{}'", profile)
+                                } else {
+                                    "; not enabled (pass --enable)".to_owned()
+                                }
+                            ));
+                            human.push_str("\nrun `modsmith deploy --profile <profile>` and `modsmith plugins sync --profile <profile>` (or `modsmith play`) to apply the patch");
+                        } else if *dry_run && out_arg.is_none() {
+                            human.push_str(&format!(
+                                "\nwould package Data/{} as store mod '{}' in PATCHES{}",
+                                plugin_file,
+                                mod_name,
+                                if *enable { ", enabled last" } else { "" }
+                            ));
+                        }
+                        let data = serde_json::json!({
+                            "profile": profile,
+                            "dry_run": dry_run,
+                            "settlements": &selected,
+                            "cells": &cells,
+                            "restore_cells": &cells_to_restore,
+                            "delete_fields": &fields,
+                            "restore_fields": &restore_fields,
+                            "restore_others": !*no_restore_others,
+                            "report": &report,
+                            "out": wrote_out,
+                            "installed": installed,
+                            "mod_id": mod_id,
+                            "would_install": if *dry_run && out_arg.is_none() {
+                                serde_json::json!({
+                                    "mod_name": mod_name,
+                                    "category": "PATCHES",
+                                    "plugin": format!("Data/{plugin_file}"),
+                                    "enable": enable,
+                                })
+                            } else {
+                                serde_json::Value::Null
+                            },
+                        });
+                        Ok((data, human))
+                    })();
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    let (data, human) = result?;
+                    let mut output = json_output(&data)?;
+                    output.human = human;
+                    Ok(output)
                 }
             }
         }

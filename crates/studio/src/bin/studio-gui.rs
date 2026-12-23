@@ -21,6 +21,7 @@ use modsmith_core::nxm;
 use modsmith_core::precombines;
 use modsmith_core::portability::{self, ImportProfileOptions};
 use modsmith_core::records;
+use modsmith_core::settlements;
 use modsmith_core::store::{ModRecord, Profile, Store};
 use modsmith_core::wabbajack;
 use modsmith_core::{deploy, plugins as core_plugins};
@@ -36,6 +37,7 @@ use modsmith_studio::nif::NifFile;
 use modsmith_studio::plugin;
 use modsmith_studio::precombine_build;
 use modsmith_studio::render as studio_render;
+use modsmith_studio::settlement_patch;
 use modsmith_studio::slider;
 use modsmith_studio::weights::WeightEditor;
 use serde::{Deserialize, Serialize};
@@ -65,7 +67,14 @@ const RECORDS_TAB_X: f32 = 306.0;
 const RECORDS_TAB_W: f32 = 82.0;
 const MENUMAKER_TAB_X: f32 = 396.0;
 const MENUMAKER_TAB_W: f32 = 104.0;
-const WORKSPACE_TITLE_X: f32 = 508.0;
+const SETTLEMENTS_TAB_X: f32 = 504.0;
+const SETTLEMENTS_TAB_W: f32 = 108.0;
+const WORKSPACE_TITLE_X: f32 = 620.0;
+const SETTLEMENTS_ROW_H: f32 = 54.0;
+const SETTLEMENTS_HEADER_H: f32 = 34.0;
+const SETTLEMENTS_FOOTER_H: f32 = 56.0;
+const SETTLEMENTS_LIST_HEADER_H: f32 = 26.0;
+const SETTLEMENTS_DEFAULT_FIELDS: [&str; 5] = ["VISI", "RVIS", "PCMB", "XPRI", "XCRI"];
 const MENU_SIDEBAR_W: f32 = 300.0;
 const MENU_PREVIEW_W: f32 = 380.0;
 const MENU_CATALOG_ROW_H: f32 = 46.0;
@@ -1942,7 +1951,7 @@ struct Args {
     /// Settings JSON path (default: $XDG_CONFIG_HOME/modsmith/studio-gui.json)
     #[arg(long)]
     settings: Option<PathBuf>,
-    /// Start workspace: mods (default), studio or materials
+    /// Start workspace: mods (default), studio, materials, records, menu or settlements
     #[arg(long, default_value = "mods")]
     start_workspace: String,
     /// Start with the Mods Collections & Downloads dialog open (screenshot/agent testing)
@@ -3073,6 +3082,7 @@ enum Workspace {
     Materials,
     Records,
     Menu,
+    Settlements,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -6173,6 +6183,185 @@ struct App {
     menu_preview_result: std::sync::Arc<Mutex<Option<MenuPreviewResult>>>,
     menu_preview_cache: HashMap<String, Option<MenuPreviewImage>>,
     menu_preview_resolver: Option<(String, Arc<LazyAssetResolver>)>,
+    settlements_report: Option<settlements::SettlementListReport>,
+    settlements_audit: Option<settlements::SettlementAuditReport>,
+    settlements_result:
+        std::sync::Arc<Mutex<Option<Result<settlements::SettlementListReport, String>>>>,
+    settlements_audit_result:
+        std::sync::Arc<Mutex<Option<Result<settlements::SettlementAuditReport, String>>>>,
+    settlements_profile: Option<String>,
+    settlements_list_loading: bool,
+    settlements_audit_loading: bool,
+    settlements_error: Option<String>,
+    settlements_audit_error: Option<String>,
+    settlements_status: String,
+    settlements_selected: usize,
+    settlements_scroll: usize,
+    settlements_audit_scroll: usize,
+    settlements_audit_max_scroll: std::cell::Cell<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct SettlementsLayout {
+    refresh_button: (f32, f32, f32, f32),
+    list: (f32, f32, f32, f32),
+    detail: (f32, f32, f32, f32),
+    audit: (f32, f32, f32, f32),
+    discover_fast: (f32, f32, f32, f32),
+    discover_only: (f32, f32, f32, f32),
+    patch: (f32, f32, f32, f32),
+    rows: usize,
+    audit_rows: usize,
+}
+
+fn settlements_layout(width: f32, height: f32) -> SettlementsLayout {
+    let margin = 8.0;
+    let content_top = MENU_HEIGHT + SETTLEMENTS_HEADER_H + 4.0;
+    let content_bottom = (height - SETTLEMENTS_FOOTER_H - 6.0).max(content_top + 160.0);
+    let available_w = (width - margin * 2.0).max(240.0);
+    let list_w = (available_w * 0.42)
+        .clamp(290.0, 720.0)
+        .min((available_w - 260.0).max(220.0));
+    let right_x = margin + list_w + margin;
+    let right_w = (width - margin - right_x).max(220.0);
+    let list = (
+        margin,
+        content_top,
+        list_w,
+        (content_bottom - content_top).max(120.0),
+    );
+    let gap = 6.0;
+    let actions_y = (content_bottom - 62.0).max(content_top + 120.0);
+    let half = ((right_w - gap) * 0.5).max(80.0);
+    let discover_fast = (right_x, actions_y, half, 28.0);
+    let discover_only = (
+        right_x + half + gap,
+        actions_y,
+        (right_w - half - gap).max(80.0),
+        28.0,
+    );
+    let patch = (right_x, actions_y + 34.0, right_w, 28.0);
+    let panels_bottom = (actions_y - gap).max(content_top + 90.0);
+    let panels_h = (panels_bottom - content_top).max(80.0);
+    let detail_h = (panels_h * 0.48).clamp(40.0, (panels_h - 50.0).max(40.0));
+    let detail = (right_x, content_top, right_w, detail_h);
+    let audit_y = content_top + detail_h + gap;
+    let audit = (
+        right_x,
+        audit_y,
+        right_w,
+        (panels_bottom - audit_y).max(50.0),
+    );
+    let rows = ((list.3 - SETTLEMENTS_LIST_HEADER_H - 2.0) / SETTLEMENTS_ROW_H)
+        .floor()
+        .max(1.0) as usize;
+    let audit_rows = ((audit.3 - 28.0) / 16.0).floor().max(1.0) as usize;
+    let refresh_button = (width - margin - 104.0, MENU_HEIGHT + 5.0, 104.0, 24.0);
+    SettlementsLayout {
+        refresh_button,
+        list,
+        detail,
+        audit,
+        discover_fast,
+        discover_only,
+        patch,
+        rows,
+        audit_rows,
+    }
+}
+
+fn settlement_confidence_label(confidence: settlements::Confidence) -> &'static str {
+    match confidence {
+        settlements::Confidence::Low => "low",
+        settlements::Confidence::Medium => "medium",
+        settlements::Confidence::High => "high",
+    }
+}
+
+fn settlement_plugin_origin_label(origin: settlements::PluginOrigin) -> &'static str {
+    match origin {
+        settlements::PluginOrigin::Vanilla => "vanilla",
+        settlements::PluginOrigin::Dlc => "dlc",
+        settlements::PluginOrigin::Mod => "mod",
+    }
+}
+
+fn settlement_risk_label(risk: settlements::RiskLevel) -> &'static str {
+    match risk {
+        settlements::RiskLevel::Low => "low",
+        settlements::RiskLevel::Medium => "medium",
+        settlements::RiskLevel::High => "high",
+    }
+}
+
+fn settlement_confidence_color(confidence: settlements::Confidence) -> [f32; 3] {
+    match confidence {
+        settlements::Confidence::Low => [0.94, 0.68, 0.58],
+        settlements::Confidence::Medium => [0.96, 0.86, 0.56],
+        settlements::Confidence::High => [0.62, 0.94, 0.74],
+    }
+}
+
+fn settlement_risk_color(risk: Option<settlements::RiskLevel>) -> [f32; 3] {
+    match risk {
+        Some(settlements::RiskLevel::Low) => [0.76, 0.92, 0.78],
+        Some(settlements::RiskLevel::Medium) => [0.96, 0.86, 0.56],
+        Some(settlements::RiskLevel::High) => [0.98, 0.70, 0.60],
+        None => [0.68, 0.76, 0.84],
+    }
+}
+
+fn settlement_cell_short_label(cell: &settlements::SettlementCellInfo) -> String {
+    cell.editor_id
+        .as_deref()
+        .unwrap_or(cell.cell_key.as_str())
+        .to_owned()
+}
+
+fn settlement_audit_cell_needs_restore(cell: &settlements::CellAudit) -> bool {
+    cell.winning_fields_missing.iter().any(|field| {
+        SETTLEMENTS_DEFAULT_FIELDS
+            .iter()
+            .any(|target| field.eq_ignore_ascii_case(target))
+    })
+}
+
+fn settlements_status_color(text: &str) -> [f32; 3] {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("failed") || lower.contains("refusing") || lower.contains("error") {
+        [1.0, 0.74, 0.66]
+    } else if text.contains("Deploy + Sync Plugins nodig") {
+        [1.0, 0.90, 0.62]
+    } else if lower.starts_with("wrote ")
+        || lower.starts_with("created mod ")
+        || lower.starts_with("loaded ")
+        || lower.starts_with("audit loaded")
+    {
+        [0.82, 0.95, 0.86]
+    } else {
+        [0.84, 0.90, 0.94]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settlements_draw_button(
+    ui: &mut UiBuilder,
+    cursor: (f64, f64),
+    rect: (f32, f32, f32, f32),
+    label: &str,
+    base: [f32; 3],
+    hover: [f32; 3],
+    text_color: [f32; 3],
+    screen: (f32, f32),
+) {
+    let (x, y, w, h) = rect;
+    let cx = cursor.0 as f32;
+    let cy = cursor.1 as f32;
+    let hovered = cx >= x && cx <= x + w && cy >= y && cy <= y + h;
+    ui.rect(x, y, w, h, if hovered { hover } else { base }, screen);
+    ui.rect(x, y, 2.0, h, text_color, screen);
+    let label = ui.fit_text(label, (w - 16.0).max(20.0), 0.86);
+    ui.text(&label, x + 8.0, y + 7.0, 0.86, text_color, screen);
 }
 
 #[derive(Clone, Copy)]
@@ -11315,6 +11504,1525 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn settlements_profile_available(&self) -> bool {
+        self.profiles.is_empty()
+            || self
+                .profiles
+                .iter()
+                .any(|profile| profile.game.eq_ignore_ascii_case("fo4"))
+    }
+
+    fn settlements_profile_name(&self) -> Option<String> {
+        if let Some(profile) = self.profiles.get(self.selected_profile)
+            && profile.game.eq_ignore_ascii_case("fo4")
+        {
+            return Some(profile.name.clone());
+        }
+        self.profiles
+            .iter()
+            .find(|profile| profile.game.eq_ignore_ascii_case("fo4"))
+            .map(|profile| profile.name.clone())
+    }
+
+    fn open_settlements_workspace(&mut self) {
+        self.ensure_profiles_loaded();
+        let Some(profile) = self.settlements_profile_name() else {
+            self.settlements_report = None;
+            self.settlements_audit = None;
+            self.settlements_list_loading = false;
+            self.settlements_audit_loading = false;
+            self.settlements_status =
+                "Settlements needs a Fallout 4 profile (create/select one in Mods)".to_owned();
+            self.mods_status = self.settlements_status.clone();
+            return;
+        };
+        if self
+            .settlements_report
+            .as_ref()
+            .is_some_and(|report| report.profile.eq_ignore_ascii_case(&profile))
+        {
+            return;
+        }
+        self.reload_settlements_for_profile(&profile);
+    }
+
+    fn refresh_settlements(&mut self) {
+        let Some(profile) = self.settlements_profile_name() else {
+            self.settlements_report = None;
+            self.settlements_audit = None;
+            self.settlements_list_loading = false;
+            self.settlements_audit_loading = false;
+            self.settlements_status =
+                "Settlements needs a Fallout 4 profile (create/select one in Mods)".to_owned();
+            return;
+        };
+        self.reload_settlements_for_profile(&profile);
+    }
+
+    fn reload_settlements_for_profile(&mut self, profile: &str) {
+        self.settlements_profile = Some(profile.to_owned());
+        self.settlements_report = None;
+        self.settlements_audit = None;
+        self.settlements_selected = 0;
+        self.settlements_scroll = 0;
+        self.settlements_audit_scroll = 0;
+        self.settlements_audit_max_scroll.set(0);
+        self.settlements_error = None;
+        self.settlements_audit_error = None;
+        self.settlements_list_loading = true;
+        self.settlements_audit_loading = false;
+        self.settlements_status = "Loading settlements...".to_owned();
+        let slot: Arc<Mutex<Option<Result<settlements::SettlementListReport, String>>>> =
+            Arc::new(Mutex::new(None));
+        self.settlements_result = Arc::clone(&slot);
+        self.settlements_audit_result = Arc::new(Mutex::new(None));
+        let profile_name = profile.to_owned();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<settlements::SettlementListReport, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                settlements::list_settlements(&store, &profile_name, None, None)
+                    .map_err(|error| error.to_string())
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+        self.redraw_needed = true;
+    }
+
+    fn start_settlements_audit(&mut self, profile: &str) {
+        self.settlements_audit = None;
+        self.settlements_audit_error = None;
+        self.settlements_audit_scroll = 0;
+        self.settlements_audit_max_scroll.set(0);
+        self.settlements_audit_loading = true;
+        let slot: Arc<Mutex<Option<Result<settlements::SettlementAuditReport, String>>>> =
+            Arc::new(Mutex::new(None));
+        self.settlements_audit_result = Arc::clone(&slot);
+        let profile_name = profile.to_owned();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<settlements::SettlementAuditReport, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                settlements::audit(&store, &profile_name, None, None)
+                    .map_err(|error| error.to_string())
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+    }
+
+    fn poll_settlements_background(&mut self) {
+        let list_result = self
+            .settlements_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(result) = list_result {
+            self.settlements_list_loading = false;
+            match result {
+                Ok(report) => {
+                    if self
+                        .settlements_profile
+                        .as_deref()
+                        .is_some_and(|profile| profile.eq_ignore_ascii_case(&report.profile))
+                    {
+                        let count = report.settlements.len();
+                        let profile = report.profile.clone();
+                        self.settlements_report = Some(report);
+                        self.settlements_error = None;
+                        self.settlements_selected =
+                            self.settlements_selected.min(count.saturating_sub(1));
+                        self.settlements_scroll = 0;
+                        self.settlements_status = format!(
+                            "loaded {} settlement(s) in profile '{}'; loading audit...",
+                            count, profile
+                        );
+                        self.start_settlements_audit(&profile);
+                    }
+                }
+                Err(error) => {
+                    self.settlements_report = None;
+                    self.settlements_audit = None;
+                    self.settlements_audit_loading = false;
+                    self.settlements_error = Some(error.clone());
+                    self.settlements_status = format!("settlements scan failed: {error}");
+                }
+            }
+            self.redraw_needed = true;
+        }
+        let audit_result = self
+            .settlements_audit_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(result) = audit_result {
+            self.settlements_audit_loading = false;
+            match result {
+                Ok(report) => {
+                    if self
+                        .settlements_profile
+                        .as_deref()
+                        .is_some_and(|profile| profile.eq_ignore_ascii_case(&report.profile))
+                    {
+                        let high = report
+                            .cells
+                            .iter()
+                            .filter(|cell| cell.risk == settlements::RiskLevel::High)
+                            .count();
+                        let medium = report
+                            .cells
+                            .iter()
+                            .filter(|cell| cell.risk == settlements::RiskLevel::Medium)
+                            .count();
+                        let low = report
+                            .cells
+                            .iter()
+                            .filter(|cell| cell.risk == settlements::RiskLevel::Low)
+                            .count();
+                        let total = report.cells.len();
+                        self.settlements_audit = Some(report);
+                        self.settlements_audit_error = None;
+                        if self.settlements_status.is_empty()
+                            || self.settlements_status.starts_with("loaded ")
+                            || self.settlements_status.starts_with("Loading ")
+                            || self.settlements_status.starts_with("audit ")
+                        {
+                            self.settlements_status = format!(
+                                "audit loaded: {} risk cell(s) ({} high, {} medium, {} low)",
+                                total, high, medium, low
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.settlements_audit_error = Some(error.clone());
+                    if self.settlements_status.is_empty()
+                        || self.settlements_status.starts_with("loaded ")
+                        || self.settlements_status.starts_with("Loading ")
+                        || self.settlements_status.starts_with("audit ")
+                    {
+                        self.settlements_status = format!("settlement audit failed: {error}");
+                    }
+                }
+            }
+            self.redraw_needed = true;
+        }
+    }
+
+    fn select_settlements_row(&mut self, index: usize, visible: usize) {
+        let len = self
+            .settlements_report
+            .as_ref()
+            .map(|report| report.settlements.len())
+            .unwrap_or(0);
+        if len == 0 {
+            self.settlements_selected = 0;
+            return;
+        }
+        let visible = visible.max(1);
+        let index = index.min(len - 1);
+        self.settlements_selected = index;
+        if index < self.settlements_scroll {
+            self.settlements_scroll = index;
+        } else if index >= self.settlements_scroll + visible {
+            self.settlements_scroll = index + 1 - visible;
+        }
+        let max_scroll = len.saturating_sub(visible);
+        self.settlements_scroll = self.settlements_scroll.min(max_scroll);
+    }
+
+    fn settlements_discover(&mut self, fast_travel: bool) {
+        let Some(report) = self.settlements_report.as_ref() else {
+            self.settlements_status =
+                "discover failed: settlements are not loaded yet (Loading settlements...)"
+                    .to_owned();
+            return;
+        };
+        let data_dir = PathBuf::from(&report.data_dir);
+        let Some(settlement) = report.settlements.get(self.settlements_selected).cloned()
+        else {
+            self.settlements_status = "discover failed: no settlement selected".to_owned();
+            return;
+        };
+        if settlement
+            .marker_ref_id
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            self.settlements_status = format!(
+                "discover failed: settlement '{}' has no known map marker REFR; refusing to write a discover bat",
+                settlement.display_name
+            );
+            return;
+        }
+        match settlements::write_discover_bat(&data_dir, &settlement, fast_travel) {
+            Ok(path) => {
+                self.settlements_status = format!(
+                    "wrote discover bat ({}): {}",
+                    if fast_travel {
+                        "fast travel enabled"
+                    } else {
+                        "discover only, no fast travel"
+                    },
+                    path.display()
+                );
+            }
+            Err(error) => {
+                self.settlements_status =
+                    format!("discover bat failed for '{}': {error}", settlement.display_name);
+            }
+        }
+    }
+
+    fn settlement_patch_plugin_filename(
+        &self,
+        store: &Store,
+        settlement: &settlements::SettlementInfo,
+    ) -> String {
+        let mut slug = String::new();
+        let mut last_sep = false;
+        for ch in settlement.display_name.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                last_sep = false;
+            } else if !last_sep && !slug.is_empty() {
+                slug.push('_');
+                last_sep = true;
+            }
+            if slug.len() >= 32 {
+                break;
+            }
+        }
+        let mut slug = slug.trim_matches('_').to_owned();
+        if slug.is_empty() {
+            slug = settlement
+                .key
+                .rsplit(':')
+                .next()
+                .unwrap_or("cell")
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .collect();
+            if slug.is_empty() {
+                slug = "settlement".to_owned();
+            }
+        }
+        let existing: BTreeSet<String> = store
+            .list_mods()
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|record| {
+                record.files.into_iter().map(|file| {
+                    let path = file.source_path.as_deref().unwrap_or(&file.path);
+                    path.rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(path)
+                        .to_ascii_lowercase()
+                })
+            })
+            .collect();
+        let mut suffix = 1usize;
+        loop {
+            let candidate = if suffix == 1 {
+                format!("ModSmith_Settlement_{slug}.esp")
+            } else {
+                format!("ModSmith_Settlement_{slug}_{suffix}.esp")
+            };
+            if !existing.contains(&candidate.to_ascii_lowercase()) {
+                return candidate;
+            }
+            suffix += 1;
+            if suffix > 9999 {
+                return format!("ModSmith_Settlement_{slug}_patch.esp");
+            }
+        }
+    }
+
+    fn settlements_create_patch(&mut self) {
+        let Some(report) = self.settlements_report.as_ref() else {
+            self.settlements_status =
+                "patch failed: settlements are not loaded yet (Loading settlements...)".to_owned();
+            return;
+        };
+        let profile = report.profile.clone();
+        let Some(settlement) = report.settlements.get(self.settlements_selected).cloned()
+        else {
+            self.settlements_status = "patch failed: no settlement selected".to_owned();
+            return;
+        };
+        let mut cells: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        if let Some(cell) = &settlement.cell
+            && seen.insert(cell.cell_key.to_ascii_lowercase())
+        {
+            cells.push(cell.cell_key.clone());
+        }
+        for cell in &settlement.cells {
+            if seen.insert(cell.cell_key.to_ascii_lowercase()) {
+                cells.push(cell.cell_key.clone());
+            }
+        }
+        if cells.is_empty() {
+            self.settlements_status = format!(
+                "patch failed: settlement '{}' has no CELL record; cannot build a cell override patch",
+                settlement.display_name
+            );
+            return;
+        }
+        let restore_cells = {
+            let Some(audit) = self.settlements_audit.as_ref() else {
+                let message = if self.settlements_audit_loading {
+                    "patch failed: audit is still loading (Loading audit...); wait for the audit to finish before creating the strip/restore patch".to_owned()
+                } else if let Some(error) = &self.settlements_audit_error {
+                    format!(
+                        "patch failed: audit failed ({error}); press Refresh (F5) and wait for the audit before creating the strip/restore patch"
+                    )
+                } else {
+                    "patch failed: settlement audit is not loaded; press Refresh (F5) and wait for the audit before creating the strip/restore patch".to_owned()
+                };
+                self.settlements_status = message;
+                return;
+            };
+            let mut restore_cells: Vec<String> = Vec::new();
+            let mut restore_seen: BTreeSet<String> = BTreeSet::new();
+            for audit_cell in &audit.cells {
+                let key_lower = audit_cell.cell_key.to_ascii_lowercase();
+                if seen.contains(&key_lower) {
+                    continue;
+                }
+                if !settlement_audit_cell_needs_restore(audit_cell) {
+                    continue;
+                }
+                if restore_seen.insert(key_lower) {
+                    restore_cells.push(audit_cell.cell_key.clone());
+                }
+            }
+            restore_cells
+        };
+        let fields: Vec<String> = SETTLEMENTS_DEFAULT_FIELDS
+            .iter()
+            .map(|field| (*field).to_owned())
+            .collect();
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                self.settlements_status = format!("patch failed: cannot open store: {error}");
+                return;
+            }
+        };
+        let plugin_file = self.settlement_patch_plugin_filename(&store, &settlement);
+        let mod_name = format!("ModSmith Settlement Patch {}", settlement.display_name.trim());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "modsmith-gui-settlements-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let result = (|| -> Result<(String, String, settlement_patch::CellOverrideReport), String> {
+            std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+            let plugin_temp = temp_dir.join(&plugin_file);
+            let patch_report = settlement_patch::write_cell_field_restore_patch_plugin(
+                &profile,
+                &store,
+                &cells,
+                &restore_cells,
+                &fields,
+                &fields,
+                &plugin_temp,
+                Some("ModSmith"),
+                None,
+            )
+            .map_err(|error| error.to_string())?;
+            let zip_path = temp_dir.join("settlements-patch.zip");
+            let file = std::fs::File::create(&zip_path).map_err(|error| error.to_string())?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file(format!("Data/{plugin_file}"), options)
+                .map_err(|error| format!("zip error: {error}"))?;
+            let mut source = std::fs::File::open(&plugin_temp).map_err(|error| error.to_string())?;
+            std::io::copy(&mut source, &mut writer).map_err(|error| error.to_string())?;
+            writer
+                .finish()
+                .map_err(|error| format!("zip finish error: {error}"))?;
+            let outcome = store
+                .add_archive(&zip_path, Some(&mod_name))
+                .map_err(|error| error.to_string())?;
+            let record = store
+                .set_category(&outcome.record.id, Some("PATCHES"))
+                .map_err(|error| error.to_string())?;
+            store
+                .enable_mod_last(&profile, &record.id)
+                .map_err(|error| error.to_string())?;
+            Ok((record.id, record.name, patch_report))
+        })();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        match result {
+            Ok((mod_id, record_name, patch_report)) => {
+                let report_strip = patch_report
+                    .cells
+                    .iter()
+                    .filter(|cell| cell.action.eq_ignore_ascii_case("strip"))
+                    .count();
+                let report_restore = patch_report
+                    .cells
+                    .iter()
+                    .filter(|cell| cell.action.eq_ignore_ascii_case("restore"))
+                    .count();
+                let (stripped_cells, restored_cells) = if report_strip + report_restore == 0 {
+                    (cells.len(), restore_cells.len())
+                } else {
+                    (report_strip, report_restore)
+                };
+                let warnings = patch_report.warnings.len();
+                self.refresh_mods();
+                self.settlements_status = format!(
+                    "created mod {} '{}': Data/{} stripped {} cell(s) ({} field(s) deleted), restored {} cell(s) ({} field(s) restored){} ({} bytes); enabled last in '{}'; Deploy + Sync Plugins nodig",
+                    mod_id,
+                    record_name,
+                    plugin_file,
+                    stripped_cells,
+                    patch_report.total_fields_deleted,
+                    restored_cells,
+                    patch_report.total_fields_restored,
+                    if warnings > 0 {
+                        format!("; {warnings} warning(s)")
+                    } else {
+                        String::new()
+                    },
+                    patch_report.bytes,
+                    profile
+                );
+            }
+            Err(error) => {
+                self.settlements_status = format!("patch failed: {error}");
+            }
+        }
+    }
+
+    fn handle_settlements_key(&mut self, key: &Key, width: f32, height: f32) {
+        if self.menu_open {
+            if matches!(key, Key::Named(NamedKey::Escape)) {
+                self.menu_open = false;
+            }
+            return;
+        }
+        let ctrl = self.modifiers.control_key();
+        let alt = self.modifiers.alt_key();
+        if ctrl {
+            let lower = match key {
+                Key::Character(text) => text.to_ascii_lowercase(),
+                _ => String::new(),
+            };
+            match lower.as_str() {
+                "q" => self.request_quit(),
+                "r" => self.refresh_settlements(),
+                "1" => {
+                    self.workspace = Workspace::Mods;
+                    if !self.mods_loaded {
+                        self.refresh_mods();
+                    }
+                }
+                "2" if self.studio_tools_available() => self.workspace = Workspace::Studio,
+                "3" if self.studio_tools_available() => {
+                    self.workspace = Workspace::Materials;
+                    if self.material_dialog.is_none() {
+                        self.open_material_swap_dialog();
+                    }
+                }
+                "4" if self.studio_tools_available() => {
+                    self.workspace = Workspace::Records;
+                    if !self.records_busy && self.records_index.is_none() {
+                        self.start_records_index();
+                    }
+                }
+                "5" if self.studio_tools_available() => {
+                    self.workspace = Workspace::Menu;
+                    self.menu_search_active = false;
+                    self.menu_confirm_delete = None;
+                    self.open_menu_workspace();
+                }
+                _ => {}
+            }
+            return;
+        }
+        let layout = settlements_layout(width, height);
+        let len = self
+            .settlements_report
+            .as_ref()
+            .map(|report| report.settlements.len())
+            .unwrap_or(0);
+        let visible = layout.rows.max(1);
+        let shift = self.modifiers.shift_key();
+        let plain = !ctrl && !alt;
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                self.workspace = Workspace::Mods;
+                if !self.mods_loaded {
+                    self.refresh_mods();
+                }
+            }
+            Key::Named(NamedKey::F5) => self.refresh_settlements(),
+            Key::Named(NamedKey::ArrowUp) if plain && len > 0 => {
+                let target = self.settlements_selected.saturating_sub(1);
+                self.select_settlements_row(target, visible);
+            }
+            Key::Named(NamedKey::ArrowDown) if plain && len > 0 => {
+                let target = (self.settlements_selected + 1).min(len - 1);
+                self.select_settlements_row(target, visible);
+            }
+            Key::Named(NamedKey::PageUp) if plain && len > 0 => {
+                let target = self.settlements_selected.saturating_sub(visible);
+                self.select_settlements_row(target, visible);
+            }
+            Key::Named(NamedKey::PageDown) if plain && len > 0 => {
+                let target = (self.settlements_selected + visible).min(len - 1);
+                self.select_settlements_row(target, visible);
+            }
+            Key::Named(NamedKey::Home) if plain && len > 0 => {
+                self.select_settlements_row(0, visible);
+            }
+            Key::Named(NamedKey::End) if plain && len > 0 => {
+                self.select_settlements_row(len - 1, visible);
+            }
+            Key::Named(NamedKey::Enter) if plain => {
+                if shift {
+                    self.settlements_discover(false);
+                } else {
+                    self.settlements_discover(true);
+                }
+            }
+            Key::Character(text) if plain && text.eq_ignore_ascii_case("p") => {
+                self.settlements_create_patch();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_settlements_click(&mut self, x: f32, y: f32, width: f32, height: f32) {
+        let layout = settlements_layout(width, height);
+        if hit_rect(x, y, layout.refresh_button) {
+            self.refresh_settlements();
+            return;
+        }
+        if hit_rect(x, y, layout.discover_fast) {
+            self.settlements_discover(true);
+            return;
+        }
+        if hit_rect(x, y, layout.discover_only) {
+            self.settlements_discover(false);
+            return;
+        }
+        if hit_rect(x, y, layout.patch) {
+            self.settlements_create_patch();
+            return;
+        }
+        if hit_rect(x, y, layout.list) {
+            let rows_top = layout.list.1 + SETTLEMENTS_LIST_HEADER_H;
+            if y < rows_top {
+                return;
+            }
+            let row = ((y - rows_top) / SETTLEMENTS_ROW_H).floor() as usize;
+            if row >= layout.rows.max(1) {
+                return;
+            }
+            let position = self.settlements_scroll + row;
+            let len = self
+                .settlements_report
+                .as_ref()
+                .map(|report| report.settlements.len())
+                .unwrap_or(0);
+            if position < len {
+                self.settlements_selected = position;
+            }
+        }
+    }
+
+    fn handle_settlements_wheel(
+        &mut self,
+        dy: f32,
+        width: f32,
+        height: f32,
+        x: f32,
+        y: f32,
+    ) {
+        if dy == 0.0 {
+            return;
+        }
+        let layout = settlements_layout(width, height);
+        let in_list = x >= layout.list.0
+            && x <= layout.list.0 + layout.list.2
+            && y >= layout.list.1
+            && y <= layout.list.1 + layout.list.3;
+        if in_list {
+            let len = self
+                .settlements_report
+                .as_ref()
+                .map(|report| report.settlements.len())
+                .unwrap_or(0);
+            let max_scroll = len.saturating_sub(layout.rows.max(1));
+            if dy < 0.0 {
+                self.settlements_scroll = (self.settlements_scroll + 3).min(max_scroll);
+            } else {
+                self.settlements_scroll = self.settlements_scroll.saturating_sub(3);
+            }
+            return;
+        }
+        let in_audit = x >= layout.audit.0
+            && x <= layout.audit.0 + layout.audit.2
+            && y >= layout.audit.1
+            && y <= layout.audit.1 + layout.audit.3;
+        if in_audit {
+            let max_scroll = self.settlements_audit_max_scroll.get();
+            if dy < 0.0 {
+                self.settlements_audit_scroll =
+                    (self.settlements_audit_scroll + 3).min(max_scroll);
+            } else {
+                self.settlements_audit_scroll = self.settlements_audit_scroll.saturating_sub(3);
+            }
+        }
+    }
+
+    fn build_settlements_workspace_ui(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        let width = state.width;
+        let height = state.height;
+        ui.rect(0.0, 0.0, width, height, [0.05, 0.06, 0.08], screen);
+        self.draw_topbar(ui, state, screen, "", "");
+        ui.text(
+            "Settlements",
+            WORKSPACE_TITLE_X,
+            6.0,
+            1.15,
+            [0.90, 0.94, 0.98],
+            screen,
+        );
+        ui.font_scale = 1.42;
+        let layout = settlements_layout(width, height);
+
+        // Header strip with active profile and refresh button.
+        ui.rect(
+            0.0,
+            MENU_HEIGHT,
+            width,
+            SETTLEMENTS_HEADER_H,
+            [0.065, 0.075, 0.10],
+            screen,
+        );
+        ui.rect(
+            0.0,
+            MENU_HEIGHT + SETTLEMENTS_HEADER_H - 1.0,
+            width,
+            1.0,
+            [0.20, 0.24, 0.30],
+            screen,
+        );
+        let profile = self
+            .settlements_profile
+            .clone()
+            .or_else(|| self.settlements_profile_name());
+        let header_text = if self.settlements_list_loading && self.settlements_report.is_none() {
+            match &profile {
+                Some(profile) => {
+                    format!("Settlements · profile '{profile}' · Loading settlements...")
+                }
+                None => "Settlements · Loading settlements...".to_owned(),
+            }
+        } else if let Some(report) = &self.settlements_report {
+            let base = format!(
+                "Settlements · profile '{}' · {} settlement(s) · {} plugin(s) scanned",
+                report.profile,
+                report.settlements.len(),
+                report.plugins_scanned
+            );
+            if self.settlements_audit_loading {
+                format!("{base} · Loading audit...")
+            } else if self.settlements_audit.is_some() {
+                format!("{base} · audit loaded")
+            } else {
+                base
+            }
+        } else if let Some(profile) = profile {
+            format!("Settlements · profile '{profile}'")
+        } else {
+            "Settlements · no Fallout 4 profile (create one in Mods)".to_owned()
+        };
+        let header_width = (layout.refresh_button.0 - 18.0).max(120.0);
+        let header_shown = ui.fit_text(&header_text, header_width, 0.90);
+        ui.text(
+            &header_shown,
+            10.0,
+            MENU_HEIGHT + 8.0,
+            0.90,
+            [0.84, 0.90, 0.96],
+            screen,
+        );
+        settlements_draw_button(
+            ui,
+            (self.cursor.x, self.cursor.y),
+            layout.refresh_button,
+            "Refresh (F5)",
+            [0.14, 0.24, 0.34],
+            [0.20, 0.34, 0.46],
+            [0.86, 0.95, 1.0],
+            screen,
+        );
+
+        // Settlement list panel.
+        let (lx, ly, lw, lh) = layout.list;
+        ui.rect(lx, ly, lw, lh, [0.060, 0.070, 0.092], screen);
+        ui.rect(lx, ly, lw, 1.0, [0.20, 0.24, 0.30], screen);
+        ui.rect(lx + lw - 1.0, ly, 1.0, lh, [0.16, 0.20, 0.25], screen);
+        ui.rect(
+            lx + 1.0,
+            ly + 1.0,
+            lw - 2.0,
+            SETTLEMENTS_LIST_HEADER_H - 1.0,
+            [0.078, 0.092, 0.122],
+            screen,
+        );
+        let list_title = match &self.settlements_report {
+            Some(report) => format!("SETTLEMENTS  ({})", report.settlements.len()),
+            None => "SETTLEMENTS".to_owned(),
+        };
+        let list_title = ui.fit_text(&list_title, lw - 16.0, 0.88);
+        ui.text(
+            &list_title,
+            lx + 8.0,
+            ly + 5.0,
+            0.88,
+            [0.80, 0.88, 0.95],
+            screen,
+        );
+        let rows_top = ly + SETTLEMENTS_LIST_HEADER_H;
+        if self.settlements_report.is_none() {
+            if self.settlements_list_loading {
+                ui.text(
+                    "Loading settlements...",
+                    lx + 10.0,
+                    rows_top + 10.0,
+                    0.98,
+                    [0.82, 0.90, 0.98],
+                    screen,
+                );
+                let note = ui.wrap_text(
+                    "Scanning active plugins for workshop workbenches, map markers and cells in the background.",
+                    (lw - 20.0).max(60.0),
+                    0.80,
+                );
+                for (index, line) in note.iter().take(4).enumerate() {
+                    let y = rows_top + 32.0 + index as f32 * 16.0;
+                    if y + 12.0 > ly + lh - 4.0 {
+                        break;
+                    }
+                    ui.text(line, lx + 10.0, y, 0.80, [0.56, 0.66, 0.76], screen);
+                }
+            } else if let Some(error) = &self.settlements_error {
+                ui.text(
+                    "Settlement scan failed:",
+                    lx + 10.0,
+                    rows_top + 10.0,
+                    0.94,
+                    [1.0, 0.72, 0.66],
+                    screen,
+                );
+                let lines = ui.wrap_text(error, (lw - 20.0).max(60.0), 0.82);
+                for (index, line) in lines.iter().take(8).enumerate() {
+                    let y = rows_top + 30.0 + index as f32 * 16.0;
+                    if y + 12.0 > ly + lh - 4.0 {
+                        break;
+                    }
+                    ui.text(line, lx + 10.0, y, 0.82, [0.96, 0.78, 0.70], screen);
+                }
+            } else {
+                let msg = ui.fit_text(
+                    "No settlements loaded. Press Refresh (F5).",
+                    (lw - 20.0).max(60.0),
+                    0.90,
+                );
+                ui.text(
+                    &msg,
+                    lx + 10.0,
+                    rows_top + 10.0,
+                    0.90,
+                    [0.68, 0.76, 0.84],
+                    screen,
+                );
+            }
+        } else if let Some(report) = &self.settlements_report {
+            if report.settlements.is_empty() {
+                let msg = format!(
+                    "No settlements found in profile '{}'. Press F5 to refresh.",
+                    report.profile
+                );
+                let lines = ui.wrap_text(&msg, (lw - 20.0).max(60.0), 0.90);
+                for (index, line) in lines.iter().take(4).enumerate() {
+                    ui.text(
+                        line,
+                        lx + 10.0,
+                        rows_top + 10.0 + index as f32 * 17.0,
+                        0.90,
+                        [0.74, 0.80, 0.86],
+                        screen,
+                    );
+                }
+            } else {
+                let visible = layout.rows.max(1);
+                let max_scroll = report.settlements.len().saturating_sub(visible);
+                let start = self.settlements_scroll.min(max_scroll);
+                let cursor_x = self.cursor.x as f32;
+                let cursor_y = self.cursor.y as f32;
+                for row in 0..visible {
+                    let position = start + row;
+                    let Some(settlement) = report.settlements.get(position) else {
+                        break;
+                    };
+                    let row_y = rows_top + row as f32 * SETTLEMENTS_ROW_H;
+                    let selected = position == self.settlements_selected;
+                    let hovered = cursor_x >= lx
+                        && cursor_x <= lx + lw
+                        && cursor_y >= row_y
+                        && cursor_y < row_y + SETTLEMENTS_ROW_H - 1.0;
+                    if selected || hovered {
+                        ui.rect(
+                            lx + 2.0,
+                            row_y,
+                            lw - 4.0,
+                            SETTLEMENTS_ROW_H - 1.0,
+                            if selected {
+                                [0.17, 0.24, 0.33]
+                            } else {
+                                [0.095, 0.115, 0.145]
+                            },
+                            screen,
+                        );
+                    }
+                    if selected {
+                        ui.rect(
+                            lx + 2.0,
+                            row_y,
+                            3.0,
+                            SETTLEMENTS_ROW_H - 1.0,
+                            [0.55, 0.80, 0.95],
+                            screen,
+                        );
+                    }
+                    let confidence = format!(
+                        "conf: {}",
+                        settlement_confidence_label(settlement.confidence)
+                    );
+                    let confidence_width = ui.text_width(&confidence, 0.78);
+                    let name_width = (lw - 24.0 - confidence_width - 8.0).max(40.0);
+                    let name = ui.fit_text(&settlement.display_name, name_width, 0.94);
+                    ui.text(
+                        &name,
+                        lx + 10.0,
+                        row_y + 4.0,
+                        0.94,
+                        if selected {
+                            [1.0, 0.94, 0.76]
+                        } else {
+                            [0.90, 0.94, 0.97]
+                        },
+                        screen,
+                    );
+                    ui.text(
+                        &confidence,
+                        lx + lw - 8.0 - confidence_width,
+                        row_y + 7.0,
+                        0.78,
+                        settlement_confidence_color(settlement.confidence),
+                        screen,
+                    );
+                    let cell_label = settlement
+                        .cell
+                        .as_ref()
+                        .map(settlement_cell_short_label)
+                        .unwrap_or_else(|| "-".to_owned());
+                    let line2 = ui.fit_text(
+                        &format!("{} · cell {}", settlement.source_plugin, cell_label),
+                        (lw - 20.0).max(60.0),
+                        0.78,
+                    );
+                    ui.text(
+                        &line2,
+                        lx + 10.0,
+                        row_y + 22.0,
+                        0.78,
+                        [0.62, 0.72, 0.82],
+                        screen,
+                    );
+                    let line3 = ui.fit_text(
+                        &format!(
+                            "workbench {} · marker {}",
+                            settlement.workbench_ref_id.as_deref().unwrap_or("-"),
+                            settlement.marker_ref_id.as_deref().unwrap_or("-")
+                        ),
+                        (lw - 20.0).max(60.0),
+                        0.78,
+                    );
+                    ui.text(
+                        &line3,
+                        lx + 10.0,
+                        row_y + 38.0,
+                        0.78,
+                        [0.70, 0.80, 0.88],
+                        screen,
+                    );
+                }
+            }
+        }
+
+        // Selected settlement detail panel.
+        let selected = self
+            .settlements_report
+            .as_ref()
+            .and_then(|report| report.settlements.get(self.settlements_selected));
+        let mut detail_lines: Vec<(String, [f32; 3])> = Vec::new();
+        if let Some(settlement) = selected {
+            detail_lines.push((settlement.display_name.clone(), [1.0, 0.95, 0.80]));
+            detail_lines.push((
+                format!(
+                    "key: {} · editor ID: {}",
+                    settlement.key,
+                    settlement.editor_id.as_deref().unwrap_or("-")
+                ),
+                [0.80, 0.87, 0.93],
+            ));
+            let mut plugin_line = format!(
+                "plugin: {} ({})",
+                settlement.source_plugin,
+                settlement_plugin_origin_label(settlement.source_origin)
+            );
+            if let Some(defining) = &settlement.defining_plugin
+                && !defining.eq_ignore_ascii_case(&settlement.source_plugin)
+            {
+                plugin_line.push_str(&format!(" · defining: {defining}"));
+            }
+            detail_lines.push((plugin_line, [0.80, 0.87, 0.93]));
+            detail_lines.push((
+                format!(
+                    "confidence: {} · cell source: {} · cell confidence: {}",
+                    settlement_confidence_label(settlement.confidence),
+                    settlement.cell_source.as_deref().unwrap_or("-"),
+                    settlement
+                        .cell_confidence
+                        .map(settlement_confidence_label)
+                        .unwrap_or("-")
+                ),
+                [0.80, 0.87, 0.93],
+            ));
+            detail_lines.push((
+                format!(
+                    "workbench: RefID {} · base {} · base editor {}",
+                    settlement.workbench_ref_id.as_deref().unwrap_or("-"),
+                    settlement.workbench_base_key.as_deref().unwrap_or("-"),
+                    settlement.workbench_base_editor_id.as_deref().unwrap_or("-")
+                ),
+                [0.80, 0.87, 0.93],
+            ));
+            if settlement.workbench_initially_disabled {
+                detail_lines.push((
+                    "workbench: initially disabled flag set".to_owned(),
+                    [0.96, 0.80, 0.58],
+                ));
+            }
+            if let Some(marker_ref) = settlement.marker_ref_id.as_deref() {
+                detail_lines.push((
+                    format!(
+                        "marker: RefID {marker_ref} · name {} · editor {} · key {}",
+                        settlement.marker_name.as_deref().unwrap_or("-"),
+                        settlement.marker_editor_id.as_deref().unwrap_or("-"),
+                        settlement.marker_key.as_deref().unwrap_or("-")
+                    ),
+                    [0.80, 0.87, 0.93],
+                ));
+            } else {
+                detail_lines.push((
+                    "marker: none (discover bat refused)".to_owned(),
+                    [0.98, 0.72, 0.62],
+                ));
+            }
+            match settlement.cell.as_ref() {
+                Some(cell) => {
+                    detail_lines.push((
+                        format!("cell: {}", cell.cell_key),
+                        [0.80, 0.87, 0.93],
+                    ));
+                    let grid = cell
+                        .grid
+                        .map(|grid| format!("[{}, {}]", grid[0], grid[1]))
+                        .unwrap_or_else(|| "-".to_owned());
+                    detail_lines.push((
+                        format!(
+                            "  editor: {} · name: {} · grid: {} · {}",
+                            cell.editor_id.as_deref().unwrap_or("-"),
+                            cell.full_name.as_deref().unwrap_or("-"),
+                            grid,
+                            if cell.interior { "interior" } else { "exterior" }
+                        ),
+                        [0.80, 0.87, 0.93],
+                    ));
+                    if let Some(worldspace) = cell.worldspace_key.as_deref() {
+                        detail_lines.push((
+                            format!(
+                                "  worldspace: {} ({})",
+                                worldspace,
+                                cell.worldspace_editor_id.as_deref().unwrap_or("-")
+                            ),
+                            [0.72, 0.80, 0.88],
+                        ));
+                    }
+                }
+                None => detail_lines.push((
+                    "cell: none (patch refused)".to_owned(),
+                    [0.98, 0.72, 0.62],
+                )),
+            }
+            if !settlement.cells.is_empty() {
+                let keys: Vec<String> = settlement
+                    .cells
+                    .iter()
+                    .map(|cell| cell.cell_key.clone())
+                    .collect();
+                detail_lines.push((
+                    format!("cells ({}): {}", keys.len(), keys.join(", ")),
+                    [0.72, 0.80, 0.88],
+                ));
+            }
+            if !settlement.match_reasons.is_empty() {
+                detail_lines.push((
+                    format!("match: {}", settlement.match_reasons.join("; ")),
+                    [0.68, 0.78, 0.86],
+                ));
+            }
+            if self.settlements_audit_loading && self.settlements_audit.is_none() {
+                detail_lines.push((
+                    "audit: Loading audit...".to_owned(),
+                    [0.70, 0.82, 0.94],
+                ));
+            } else if let Some(error) = &self.settlements_audit_error {
+                detail_lines.push((format!("audit failed: {error}"), [0.98, 0.68, 0.62]));
+            } else if let Some(audit) = &self.settlements_audit {
+                if let Some(entry) = audit
+                    .settlements
+                    .iter()
+                    .find(|entry| entry.key.eq_ignore_ascii_case(&settlement.key))
+                {
+                    let precombines = entry
+                        .winning_cell_has_precombines
+                        .map(|value| if value { "on" } else { "off" })
+                        .unwrap_or("unknown");
+                    let previs = entry
+                        .winning_cell_has_previs
+                        .map(|value| if value { "on" } else { "off" })
+                        .unwrap_or("unknown");
+                    let risk = entry
+                        .cell_risk
+                        .map(settlement_risk_label)
+                        .unwrap_or("-");
+                    let score = entry
+                        .cell_risk_score
+                        .map(|score| format!(" (score {score})"))
+                        .unwrap_or_default();
+                    detail_lines.push((
+                        format!(
+                            "audit: precombines={precombines} · previs={previs} · risk={risk}{score} · affected={}",
+                            if entry.cell_affected { "yes" } else { "no" }
+                        ),
+                        settlement_risk_color(entry.cell_risk),
+                    ));
+                    detail_lines.push((
+                        format!(
+                            "audit cell: winning plugin {} · overrides {} · removed [{}]",
+                            entry.winning_cell_plugin.as_deref().unwrap_or("-"),
+                            entry.cell_override_plugins.len(),
+                            entry.cell_removed_fields.join(",")
+                        ),
+                        [0.80, 0.87, 0.93],
+                    ));
+                    let plugins = if entry.cell_override_plugins.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        entry.cell_override_plugins.join(", ")
+                    };
+                    detail_lines.push((
+                        format!("audit plugins: {plugins}"),
+                        [0.80, 0.87, 0.93],
+                    ));
+                    if !entry.winning_cell_fields_missing.is_empty() {
+                        detail_lines.push((
+                            format!(
+                                "audit missing fields: {}",
+                                entry.winning_cell_fields_missing.join(",")
+                            ),
+                            [0.92, 0.84, 0.66],
+                        ));
+                    }
+                } else {
+                    detail_lines.push((
+                        "audit: no matching settlement entry".to_owned(),
+                        [0.72, 0.78, 0.84],
+                    ));
+                }
+            } else {
+                detail_lines.push(("audit: not loaded".to_owned(), [0.62, 0.70, 0.78]));
+            }
+        } else if self.settlements_list_loading {
+            detail_lines.push((
+                "Loading settlements...".to_owned(),
+                [0.82, 0.90, 0.98],
+            ));
+        } else {
+            detail_lines.push((
+                "Select a settlement in the list to see its details.".to_owned(),
+                [0.68, 0.76, 0.84],
+            ));
+        }
+        let (dx, dy, dw, dh) = layout.detail;
+        ui.rect(dx, dy, dw, dh, [0.065, 0.075, 0.10], screen);
+        ui.rect(dx, dy, dw, 1.0, [0.20, 0.24, 0.30], screen);
+        ui.rect(dx, dy, 1.0, dh, [0.20, 0.24, 0.30], screen);
+        ui.text(
+            "SELECTED SETTLEMENT",
+            dx + 8.0,
+            dy + 5.0,
+            0.88,
+            [0.80, 0.88, 0.95],
+            screen,
+        );
+        ui.rect(
+            dx + 1.0,
+            dy + 22.0,
+            dw - 2.0,
+            1.0,
+            [0.16, 0.20, 0.25],
+            screen,
+        );
+        let detail_x = dx + 10.0;
+        let detail_w = (dw - 20.0).max(60.0);
+        let detail_bottom = dy + dh - 4.0;
+        let mut detail_y = dy + 28.0;
+        let mut first_line = true;
+        'detail: for (line, color) in &detail_lines {
+            let scale = if first_line { 0.94 } else { 0.82 };
+            let step = if first_line { 18.0 } else { 16.0 };
+            for sub in ui.wrap_text(line, detail_w, scale) {
+                if detail_y + 12.0 > detail_bottom {
+                    break 'detail;
+                }
+                ui.text(&sub, detail_x, detail_y, scale, *color, screen);
+                detail_y += step;
+            }
+            first_line = false;
+        }
+
+        // Audit summary panel.
+        let (ax, ay, aw, ah) = layout.audit;
+        ui.rect(ax, ay, aw, ah, [0.065, 0.075, 0.10], screen);
+        ui.rect(ax, ay, aw, 1.0, [0.20, 0.24, 0.30], screen);
+        ui.rect(ax, ay, 1.0, ah, [0.20, 0.24, 0.30], screen);
+        ui.text(
+            "AUDIT SUMMARY",
+            ax + 8.0,
+            ay + 5.0,
+            0.88,
+            [0.80, 0.88, 0.95],
+            screen,
+        );
+        ui.rect(
+            ax + 1.0,
+            ay + 22.0,
+            aw - 2.0,
+            1.0,
+            [0.16, 0.20, 0.25],
+            screen,
+        );
+        let mut audit_lines: Vec<(String, [f32; 3])> = Vec::new();
+        if self.settlements_audit_loading && self.settlements_audit.is_none() {
+            audit_lines.push((
+                "Loading audit...".to_owned(),
+                [0.82, 0.90, 0.98],
+            ));
+        } else if let Some(error) = &self.settlements_audit_error {
+            audit_lines.push((format!("Audit failed: {error}"), [0.98, 0.68, 0.62]));
+        } else if let Some(audit) = &self.settlements_audit {
+            let disabled = &audit.global_precombine.disabled_settings;
+            if disabled.is_empty() {
+                audit_lines.push((
+                    "Global INI: no disabled precombine/previs settings".to_owned(),
+                    [0.76, 0.90, 0.82],
+                ));
+            } else {
+                audit_lines.push((
+                    format!(
+                        "Global INI: {} disabled precombine/previs setting(s)",
+                        disabled.len()
+                    ),
+                    [0.98, 0.80, 0.56],
+                ));
+                for setting in disabled {
+                    audit_lines.push((
+                        format!(
+                            "  {} [{}] {}={}",
+                            setting.file, setting.section, setting.key, setting.value
+                        ),
+                        [0.96, 0.82, 0.62],
+                    ));
+                }
+            }
+            let findings = &audit.global_precombine.mod_ini_findings;
+            audit_lines.push((
+                format!(
+                    "Mod INIs: {} scanned · {} finding(s)",
+                    audit.global_precombine.mod_inis_scanned,
+                    findings.len()
+                ),
+                if findings.is_empty() {
+                    [0.76, 0.86, 0.92]
+                } else {
+                    [0.98, 0.80, 0.56]
+                },
+            ));
+            for finding in findings {
+                let flag = if finding.disables_precombines {
+                    " [disables precombines]"
+                } else {
+                    ""
+                };
+                audit_lines.push((
+                    format!(
+                        "  {} [{}] {}={}{flag}",
+                        finding.path, finding.section, finding.key, finding.value
+                    ),
+                    if finding.disables_precombines {
+                        [0.98, 0.72, 0.58]
+                    } else {
+                        [0.84, 0.88, 0.92]
+                    },
+                ));
+            }
+            let high = audit
+                .cells
+                .iter()
+                .filter(|cell| cell.risk == settlements::RiskLevel::High)
+                .count();
+            let medium = audit
+                .cells
+                .iter()
+                .filter(|cell| cell.risk == settlements::RiskLevel::Medium)
+                .count();
+            let low = audit
+                .cells
+                .iter()
+                .filter(|cell| cell.risk == settlements::RiskLevel::Low)
+                .count();
+            let affected = audit
+                .settlements
+                .iter()
+                .filter(|settlement| settlement.cell_affected)
+                .count();
+            audit_lines.push((
+                format!(
+                    "Risk cells: {} total · {} high · {} medium · {} low",
+                    audit.cells.len(),
+                    high,
+                    medium,
+                    low
+                ),
+                if high > 0 {
+                    [0.99, 0.72, 0.62]
+                } else if medium > 0 {
+                    [0.96, 0.84, 0.60]
+                } else {
+                    [0.76, 0.90, 0.82]
+                },
+            ));
+            audit_lines.push((
+                format!(
+                    "Settlements: {} · affected: {} · plugins scanned: {}",
+                    audit.settlements.len(),
+                    affected,
+                    audit.plugins_scanned
+                ),
+                [0.80, 0.87, 0.93],
+            ));
+            let restore_candidates = audit
+                .cells
+                .iter()
+                .filter(|cell| settlement_audit_cell_needs_restore(cell))
+                .count();
+            audit_lines.push((
+                format!(
+                    "Restore scope: {} audit cell(s) with missing precombine/previs fields",
+                    restore_candidates
+                ),
+                if restore_candidates > 0 {
+                    [0.96, 0.84, 0.60]
+                } else {
+                    [0.76, 0.86, 0.92]
+                },
+            ));
+            let mut warnings: Vec<String> = Vec::new();
+            for warning in &audit.global_precombine.warnings {
+                if !warnings.contains(warning) {
+                    warnings.push(warning.clone());
+                }
+            }
+            for warning in &audit.warnings {
+                if !warnings.contains(warning) {
+                    warnings.push(warning.clone());
+                }
+            }
+            if warnings.is_empty() {
+                audit_lines.push(("Warnings: none".to_owned(), [0.76, 0.90, 0.82]));
+            } else {
+                audit_lines.push((
+                    format!("Warnings ({}):", warnings.len()),
+                    [0.98, 0.80, 0.56],
+                ));
+                for warning in warnings {
+                    audit_lines.push((format!("  {warning}"), [0.96, 0.82, 0.62]));
+                }
+            }
+        } else if self.settlements_report.is_none() && self.settlements_list_loading {
+            audit_lines.push((
+                "Audit starts after the settlement scan finishes.".to_owned(),
+                [0.68, 0.76, 0.84],
+            ));
+        } else {
+            audit_lines.push((
+                "Audit not loaded. Press Refresh (F5).".to_owned(),
+                [0.68, 0.76, 0.84],
+            ));
+        }
+        let mut wrapped_audit: Vec<(String, [f32; 3])> = Vec::new();
+        for (line, color) in &audit_lines {
+            for sub in ui.wrap_text(line, (aw - 20.0).max(60.0), 0.80) {
+                wrapped_audit.push((sub, *color));
+            }
+        }
+        let audit_rows = layout.audit_rows.max(1);
+        let max_scroll = wrapped_audit.len().saturating_sub(audit_rows);
+        self.settlements_audit_max_scroll.set(max_scroll);
+        let start = self.settlements_audit_scroll.min(max_scroll);
+        let mut audit_y = ay + 28.0;
+        let audit_bottom = ay + ah - 4.0;
+        let mut audit_drawn = 0usize;
+        for (line, color) in wrapped_audit.iter().skip(start).take(audit_rows) {
+            if audit_y + 12.0 > audit_bottom {
+                break;
+            }
+            ui.text(line, ax + 10.0, audit_y, 0.80, *color, screen);
+            audit_y += 16.0;
+            audit_drawn += 1;
+        }
+        if wrapped_audit.len() > audit_rows {
+            let scroll_note = format!(
+                "{}-{}/{}  wheel",
+                start + 1,
+                (start + audit_drawn).min(wrapped_audit.len()),
+                wrapped_audit.len()
+            );
+            let scroll_note = ui.fit_text(&scroll_note, (aw - 16.0).max(60.0), 0.72);
+            let note_width = ui.text_width(&scroll_note, 0.72);
+            ui.text(
+                &scroll_note,
+                ax + aw - note_width - 8.0,
+                ay + 8.0,
+                0.72,
+                [0.58, 0.68, 0.78],
+                screen,
+            );
+        }
+
+        // Action buttons.
+        settlements_draw_button(
+            ui,
+            (self.cursor.x, self.cursor.y),
+            layout.discover_fast,
+            "Discover + fast travel (Enter)",
+            [0.13, 0.25, 0.21],
+            [0.16, 0.34, 0.28],
+            [0.82, 0.97, 0.88],
+            screen,
+        );
+        settlements_draw_button(
+            ui,
+            (self.cursor.x, self.cursor.y),
+            layout.discover_only,
+            "Discover only (Shift+Enter)",
+            [0.14, 0.23, 0.30],
+            [0.20, 0.32, 0.42],
+            [0.86, 0.94, 1.0],
+            screen,
+        );
+        settlements_draw_button(
+            ui,
+            (self.cursor.x, self.cursor.y),
+            layout.patch,
+            "Create scoped patch (P) · strip selected + restore audit cells · PATCHES mod, enabled last",
+            [0.16, 0.27, 0.38],
+            [0.24, 0.38, 0.52],
+            [0.88, 0.96, 1.0],
+            screen,
+        );
+
+        // Footer status + key hints.
+        let footer_y = height - SETTLEMENTS_FOOTER_H;
+        ui.rect(
+            0.0,
+            footer_y,
+            width,
+            SETTLEMENTS_FOOTER_H,
+            [0.075, 0.085, 0.11],
+            screen,
+        );
+        ui.rect(
+            0.0,
+            footer_y,
+            width,
+            1.0,
+            [0.22, 0.26, 0.32],
+            screen,
+        );
+        let status_text = if self.settlements_status.is_empty() {
+            "Loading settlements...".to_owned()
+        } else {
+            self.settlements_status.clone()
+        };
+        let status_color = settlements_status_color(&status_text);
+        let status_width = (width - 20.0).max(80.0);
+        let mut status_lines = ui.wrap_text(&status_text, status_width, 0.82);
+        if status_lines.len() > 2 {
+            status_lines.truncate(2);
+            let tail = format!("{}...", status_lines[1]);
+            status_lines[1] = ui.fit_text(&tail, status_width, 0.82);
+        }
+        for (index, line) in status_lines.iter().enumerate() {
+            let line = ui.fit_text(line, status_width, 0.82);
+            ui.text(
+                &line,
+                10.0,
+                footer_y + 6.0 + index as f32 * 14.0,
+                0.82,
+                status_color,
+                screen,
+            );
+        }
+        let hint = "Up/Down: select · Enter: discover + fast travel · Shift+Enter: discover only · P: strip/restore patch · F5: refresh · Esc: Mods";
+        let hint = ui.fit_text(hint, status_width, 0.76);
+        ui.text(&hint, 10.0, height - 19.0, 0.76, [0.62, 0.72, 0.82], screen);
     }
 
     fn build_menu_workspace_ui(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
@@ -19633,7 +21341,11 @@ impl App {
     /// Hide Studio and Materials for profiles whose engine is not Fallout 4
     /// (Cyberpunk 2077, Starfield). Returns true when the workspace changed.
     fn enforce_workspace_for_profile(&mut self) -> bool {
-        if self.studio_tools_available() || self.workspace == Workspace::Mods {
+        if self.studio_tools_available()
+            || self.workspace == Workspace::Mods
+            || (self.workspace == Workspace::Settlements
+                && self.settlements_profile_available())
+        {
             return false;
         }
         self.workspace = Workspace::Mods;
@@ -19653,7 +21365,7 @@ impl App {
                     .to_owned();
         } else {
             self.mods_status = format!(
-                "Studio, Materials, Records and MenuMaker are only available for Fallout 4 profiles (selected profile is '{game}')"
+                "Studio, Materials, Records, MenuMaker and Settlements are only available for Fallout 4 profiles (selected profile is '{game}')"
             );
         }
         true
@@ -24232,6 +25944,14 @@ impl App {
                 self.workspace == Workspace::Menu,
             ));
         }
+        if self.settlements_profile_available() {
+            tabs.push((
+                "Settlements",
+                SETTLEMENTS_TAB_X,
+                SETTLEMENTS_TAB_W,
+                self.workspace == Workspace::Settlements,
+            ));
+        }
         for (label, x, width, active) in tabs {
             ui.rect(
                 x,
@@ -24307,6 +26027,16 @@ impl App {
                 ui.text(
                     "F5: refresh · N: new menu",
                     state.width - 210.0,
+                    6.0,
+                    1.05,
+                    [0.58, 0.68, 0.74],
+                    screen,
+                );
+            }
+            Workspace::Settlements => {
+                ui.text(
+                    "F5: refresh · Enter: discover",
+                    state.width - 230.0,
                     6.0,
                     1.05,
                     [0.58, 0.68, 0.74],
@@ -27235,6 +28965,12 @@ impl App {
         }
         if self.workspace == Workspace::Menu {
             self.build_menu_workspace_ui(&mut ui, state, screen);
+            self.build_common_dialogs(&mut ui, state, screen);
+            self.draw_dialog_close_button(&mut ui, state, screen);
+            return ui.vertices;
+        }
+        if self.workspace == Workspace::Settlements {
+            self.build_settlements_workspace_ui(&mut ui, state, screen);
             self.build_common_dialogs(&mut ui, state, screen);
             self.draw_dialog_close_button(&mut ui, state, screen);
             return ui.vertices;
@@ -30507,6 +32243,8 @@ impl App {
                 .precombines_dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.audit_running)
+            || self.settlements_list_loading
+            || self.settlements_audit_loading
     }
 }
 
@@ -30707,6 +32445,7 @@ impl ApplicationHandler for App {
         self.poll_mod_update_result();
         self.poll_records_result();
         self.poll_menu_background();
+        self.poll_settlements_background();
         self.poll_asset_merge_result();
         self.poll_batch_result();
         self.poll_precombines_audit();
@@ -31088,6 +32827,13 @@ impl App {
                                 self.menu_search_active = false;
                                 self.menu_confirm_delete = None;
                                 self.open_menu_workspace();
+                            } else if self.settlements_profile_available()
+                                && (SETTLEMENTS_TAB_X..SETTLEMENTS_TAB_X + SETTLEMENTS_TAB_W)
+                                    .contains(&x)
+                            {
+                                self.menu_open = false;
+                                self.workspace = Workspace::Settlements;
+                                self.open_settlements_workspace();
                             } else if (MODS_TAB_X..MODS_TAB_X + MODS_TAB_W).contains(&x) {
                                 self.workspace = Workspace::Mods;
                                 if !self.mods_loaded {
@@ -31127,6 +32873,12 @@ impl App {
                     if self.workspace == Workspace::Menu {
                         if button == MouseButton::Left {
                             self.handle_menu_click(x, y, state);
+                        }
+                        return;
+                    }
+                    if self.workspace == Workspace::Settlements {
+                        if button == MouseButton::Left {
+                            self.handle_settlements_click(x, y, state.width, state.height);
                         }
                         return;
                     }
@@ -31797,6 +33549,16 @@ impl App {
                     }
                     return;
                 }
+                if self.workspace == Workspace::Settlements {
+                    self.handle_settlements_wheel(
+                        dy,
+                        state.width,
+                        state.height,
+                        self.cursor.x as f32,
+                        self.cursor.y as f32,
+                    );
+                    return;
+                }
                 if self.workspace == Workspace::Mods {
                     if self.mods_confirm.is_some() {
                         return;
@@ -31952,6 +33714,10 @@ impl App {
                 }
                 if self.workspace == Workspace::Menu {
                     self.handle_menu_key(&key, state.height);
+                    return;
+                }
+                if self.workspace == Workspace::Settlements {
+                    self.handle_settlements_key(&key, state.width, state.height);
                     return;
                 }
                 if self.workspace == Workspace::Materials {
@@ -33669,9 +35435,10 @@ fn main() {
         "materials" => Workspace::Materials,
         "records" => Workspace::Records,
         "menu" | "menus" | "menumaker" => Workspace::Menu,
+        "settlements" | "settlement" => Workspace::Settlements,
         other => {
             eprintln!(
-                "invalid --start-workspace '{other}' (use mods, studio, materials, records or menu)"
+                "invalid --start-workspace '{other}' (use mods, studio, materials, records, menu or settlements)"
             );
             std::process::exit(2);
         }
@@ -34046,6 +35813,20 @@ fn main() {
         menu_preview_result: std::sync::Arc::new(Mutex::new(None)),
         menu_preview_cache: HashMap::new(),
         menu_preview_resolver: None,
+        settlements_report: None,
+        settlements_audit: None,
+        settlements_result: std::sync::Arc::new(Mutex::new(None)),
+        settlements_audit_result: std::sync::Arc::new(Mutex::new(None)),
+        settlements_profile: None,
+        settlements_list_loading: false,
+        settlements_audit_loading: false,
+        settlements_error: None,
+        settlements_audit_error: None,
+        settlements_status: String::new(),
+        settlements_selected: 0,
+        settlements_scroll: 0,
+        settlements_audit_scroll: 0,
+        settlements_audit_max_scroll: std::cell::Cell::new(0),
     };
     if app.prerequisites_open {
         app.open_prerequisites_dialog();
@@ -34073,6 +35854,9 @@ fn main() {
         } else if app.workspace == Workspace::Menu {
             app.refresh_mods();
             app.open_menu_workspace();
+        } else if app.workspace == Workspace::Settlements {
+            app.refresh_mods();
+            app.open_settlements_workspace();
         }
     }
     if app.args.open_collections {
@@ -34110,6 +35894,50 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settlements_layout_stays_inside_window() {
+        for (width, height) in [
+            (1920.0, 1080.0),
+            (1280.0, 800.0),
+            (1180.0, 720.0),
+            (1024.0, 600.0),
+            (640.0, 480.0),
+        ] {
+            let layout = settlements_layout(width, height);
+            assert!(layout.rows >= 1);
+            assert!(layout.audit_rows >= 1);
+            for rect in [
+                layout.refresh_button,
+                layout.list,
+                layout.detail,
+                layout.audit,
+                layout.discover_fast,
+                layout.discover_only,
+                layout.patch,
+            ] {
+                assert!(rect.0 >= 0.0 && rect.1 >= 0.0);
+                assert!(rect.0 + rect.2 <= width + 0.01);
+                assert!(rect.1 + rect.3 <= height + 0.01);
+            }
+            assert!(layout.detail.1 + layout.detail.3 <= layout.audit.1 + 0.01);
+            assert!(layout.audit.1 + layout.audit.3 <= layout.discover_fast.1 + 0.01);
+            assert!(layout.patch.1 + layout.patch.3 <= height - SETTLEMENTS_FOOTER_H + 0.01);
+            assert!(layout.refresh_button.0 >= 0.0);
+        }
+    }
+
+    #[test]
+    fn settlement_restore_detection_uses_target_fields_case_insensitively() {
+        let mut cell = settlements::CellAudit::default();
+        assert!(!settlement_audit_cell_needs_restore(&cell));
+        cell.winning_fields_missing = vec!["visi".to_owned()];
+        assert!(settlement_audit_cell_needs_restore(&cell));
+        cell.winning_fields_missing = vec!["XXXX".to_owned()];
+        assert!(!settlement_audit_cell_needs_restore(&cell));
+        cell.winning_fields_missing = vec!["DATA".to_owned(), "PCMB".to_owned()];
+        assert!(settlement_audit_cell_needs_restore(&cell));
+    }
 
     #[test]
     fn play_button_visual_greys_out_during_background_jobs() {

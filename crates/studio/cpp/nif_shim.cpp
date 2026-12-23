@@ -577,6 +577,11 @@ int ms_nif_build_inline_precombine(const char* out_path,
 				ms_set_error(err, err_len, "CloneShape failed");
 				return -3;
 			}
+			if (auto* destBs = dynamic_cast<BSTriShape*>(destShape)) {
+				// World-baked vertices have large coordinates; full precision is required
+				// to avoid half-float quantization (degenerate triangles / misplaced walls).
+				destBs->SetFullPrecision(true);
+			}
 			destShape->SetTransformToParent(MatTransform());
 			destShape->collisionRef.Clear();
 			if (auto* skinInst = destShape->SkinInstanceRef()) {
