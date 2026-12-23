@@ -1888,11 +1888,12 @@ fn visible_menu_actions_for_game(game: Option<&str>) -> Vec<MenuAction> {
     about = "ModSmith Studio: native Wayland slider preview (BodySlide-compatible)"
 )]
 struct Args {
-    /// BodySlide data directory (contains SliderSets/ and ShapeData/)
+    /// Optional BodySlide data directory (contains SliderSets/ and ShapeData/); omit to open ModSmith without a Studio project
     #[arg(long)]
-    dir: PathBuf,
+    dir: Option<PathBuf>,
+    /// Optional BodySlide set to open in Studio; requires --dir
     #[arg(long)]
-    set: String,
+    set: Option<String>,
     #[arg(long)]
     preset: Option<String>,
     /// Slider value in percent, e.g. --value Breasts=40 (repeatable)
@@ -21765,7 +21766,7 @@ impl App {
     fn new_empty_outfit(&mut self, state: &mut WindowState) {
         let project_dir = self.new_outfit_project_dir();
         self.project_dir = project_dir;
-        self.args.dir = self.project_dir.clone();
+        self.args.dir = Some(self.project_dir.clone());
         self.session = MorphSession::empty(&self.project_dir, "New Outfit");
         self.preset_index = None;
         let resolver = self.texture_resolver(&self.project_dir);
@@ -23342,7 +23343,7 @@ impl App {
         };
         self.session = new_session;
         self.project_dir = dir.clone();
-        self.args.dir = dir;
+        self.args.dir = Some(dir);
         self.presets = new_presets;
         self.textures = new_textures;
         self.shape_textures = new_shape_textures;
@@ -33264,7 +33265,7 @@ impl App {
                                 set: set.name.clone(),
                                 values,
                             };
-                            let path = slider::preset_save_path(&self.args.dir, &preset.name);
+                            let path = slider::preset_save_path(&self.project_dir, &preset.name);
                             match slider::write_presets_file(&path, std::slice::from_ref(&preset)) {
                                 Ok(()) => {
                                     self.status = format!(
@@ -33273,7 +33274,7 @@ impl App {
                                         preset.values.len(),
                                         path.display()
                                     );
-                                    self.presets = slider::load_presets(&self.args.dir);
+                                    self.presets = slider::load_presets(&self.project_dir);
                                 }
                                 Err(error) => {
                                     self.status = format!("preset save failed: {error}");
@@ -33575,17 +33576,34 @@ fn load_textures_from_nif(
 
 fn main() {
     let args = Args::parse();
-    let dir = args.dir.clone();
-    let sets = slider::load_slider_sets(&dir).expect("load slider sets");
-    let set = sets
-        .values()
-        .find(|s| s.name.eq_ignore_ascii_case(&args.set))
-        .unwrap_or_else(|| {
-            eprintln!("slider set '{}' not found in {}", args.set, dir.display());
+    let studio_project_requested = args.dir.is_some() && args.set.is_some();
+    let dir = args
+        .dir
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let set = if studio_project_requested {
+        let sets = slider::load_slider_sets(&dir).unwrap_or_else(|error| {
+            eprintln!("cannot load BodySlide sets from {}: {error}", dir.display());
             std::process::exit(3);
-        })
-        .clone();
-    let mut presets = slider::load_presets(&dir);
+        });
+        let set_name = args.set.as_deref().unwrap_or_default();
+        Some(
+            sets.values()
+                .find(|s| s.name.eq_ignore_ascii_case(set_name))
+                .unwrap_or_else(|| {
+                    eprintln!("slider set '{}' not found in {}", set_name, dir.display());
+                    std::process::exit(3);
+                })
+                .clone(),
+        )
+    } else {
+        None
+    };
+    let mut presets = if studio_project_requested {
+        slider::load_presets(&dir)
+    } else {
+        Vec::new()
+    };
     if let Some(mannequin_dir) = args.mannequin_dir.as_deref()
         && mannequin_dir != dir
     {
@@ -33675,8 +33693,14 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut session = MorphSession::load(&dir, &set).expect("load source NIF/OSD");
-    apply_setup(&mut session, &presets, args.preset.as_deref(), &values);
+    let mut session = if let Some(set) = &set {
+        MorphSession::load(&dir, set).expect("load source NIF/OSD")
+    } else {
+        MorphSession::empty(&dir, "New Outfit")
+    };
+    if studio_project_requested {
+        apply_setup(&mut session, &presets, args.preset.as_deref(), &values);
+    }
     if start_mode == Mode::Edit {
         session.set_zap_removal(false);
     }
@@ -33743,13 +33767,15 @@ fn main() {
     // Preview textures: search explicit dirs/BA2s plus ancestors of the
     // BodySlide dir (a mod's Textures/ folder often sits above Tools/BodySlide).
     let mut texture_search_dirs = args.texture_dirs.clone();
-    let mut ancestor = dir.clone();
-    for _ in 0..4 {
-        texture_search_dirs.push(ancestor.clone());
-        let Some(parent) = ancestor.parent() else {
-            break;
-        };
-        ancestor = parent.to_path_buf();
+    if args.dir.is_some() {
+        let mut ancestor = dir.clone();
+        for _ in 0..4 {
+            texture_search_dirs.push(ancestor.clone());
+            let Some(parent) = ancestor.parent() else {
+                break;
+            };
+            ancestor = parent.to_path_buf();
+        }
     }
     let resolver = match AssetResolver::new(&texture_search_dirs, &args.texture_ba2s) {
         Ok(resolver) => Some(resolver),
@@ -33793,7 +33819,10 @@ fn main() {
     let paint_shape = args
         .paint_shape
         .clone()
-        .or_else(|| set.shapes.first().map(|s| s.name.clone()))
+        .or_else(|| {
+            set.as_ref()
+                .and_then(|set| set.shapes.first().map(|s| s.name.clone()))
+        })
         .unwrap_or_default();
     let editor = match WeightEditor::open(session.source_nif(), &paint_shape) {
         Ok(editor) => Some(editor),

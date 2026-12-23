@@ -2,6 +2,16 @@
 
 This manual describes what you do after the initial installation: adding mods, making choices, deploying, syncing plugins and starting the game. Everything can be done with the CLI; `--json` gives machine-readable output for agents.
 
+## Linux install and starter (before section 0)
+
+Recommended one-command install (no root; x86_64 Linux):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/madmedicnl/modsmith/master/install.sh | bash
+```
+
+This installs the AppImage under `~/.local/share/ModSmith/ModSmith.AppImage` and creates `~/.local/bin/modsmith-gui` (self-contained launcher script; this is the file to add under **Steam → Games → Add a Non-Steam Game... → Browse**), `~/.local/bin/modsmith-steam` (same starter), `~/.local/bin/modsmith` (CLI wrapper) and `~/.local/share/applications/modsmith.desktop` (app menu + `nxm://` handler). The starter falls back to `APPIMAGE_EXTRACT_AND_RUN=1` when `libfuse2` is missing. For a manual AppImage download, just run `chmod +x ModSmith-*-x86_64.AppImage` and `./ModSmith-*-x86_64.AppImage`; `--dir` and `--set` are optional and only open a BodySlide Studio project immediately. If `~/.local/bin` is not in `PATH`, add it to `~/.profile` and log in again. In Linux file dialogs press **Ctrl+H** to show hidden dot-folders (`.steam`) or **Ctrl+L** to type a path directly.
+
 ## 0. First run: install F4SE, REDmod and SFSE
 
 ModSmith does not install external script extenders or DLC; they are separate downloads. The first time the GUI starts it opens **Before you mod: game prerequisites** and reports the status for every detected game (one-time modal; close with **Continue**, `Enter`, `Esc` or `X`). You can reopen the same check at any time via **File → Settings... → Game prerequisites: F4SE / REDmod / SFSE (Enter)** or run `modsmith games prerequisites` (add `--json` for automation). A game that is not detected shows `[NOT DETECTED]`; set its path in the Settings Games dialog first.
