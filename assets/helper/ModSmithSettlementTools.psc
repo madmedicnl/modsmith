@@ -1,5 +1,8 @@
 Scriptname ModSmithSettlementTools
 
+; Live state values stored back into the MCM dropdown:
+; 0 = Undiscovered, 1 = Discovered only, 2 = Discovered + fast travel.
+; Dropdown action value 3 = Fast travel off (after applying, status snaps to 1).
 Function Discover(int aiMarkerFormId, bool abAllowFastTravel) global
     ObjectReference marker = Game.GetForm(aiMarkerFormId) as ObjectReference
     if marker == None
@@ -30,9 +33,27 @@ Function ToggleFastTravel(int aiMarkerFormId) global
     endif
 EndFunction
 
-; Dropdown state from ModSmith Settlement Tools MCM:
-; 0 = Default (no change), 1 = Discovered only, 2 = Discovered + fast travel,
-; 3 = Fast travel off.
+Int Function LiveState(ObjectReference marker) global
+    if marker == None || !marker.IsMapMarkerVisible()
+        return 0
+    elseif marker.CanFastTravelToMarker()
+        return 2
+    else
+        return 1
+    endif
+EndFunction
+
+String Function SettingIdFor(int aiMarkerFormId) global
+    return "iState_" + aiMarkerFormId + ":Settlements"
+EndFunction
+
+Function SyncSetting(ObjectReference marker, int aiMarkerFormId) global
+    MCM.SetModSettingInt("ModSmithSettlementTools", SettingIdFor(aiMarkerFormId), LiveState(marker))
+EndFunction
+
+; Dropdown action from ModSmith Settlement Tools MCM:
+; 0 = no change (cannot reset discovery), 1 = Discovered only,
+; 2 = Discovered + fast travel, 3 = Fast travel off.
 Function SetSettlementState(int aiMarkerFormId, int aiState) global
     ObjectReference marker = Game.GetForm(aiMarkerFormId) as ObjectReference
     if marker == None
@@ -40,7 +61,7 @@ Function SetSettlementState(int aiMarkerFormId, int aiState) global
         Return
     endif
     if aiState == 0
-        Debug.Notification("ModSmith: no change")
+        Debug.Notification("ModSmith: no change; undiscovered cannot be restored")
     elseif aiState == 1
         marker.Enable(false)
         marker.AddToMap(false)
@@ -55,4 +76,6 @@ Function SetSettlementState(int aiMarkerFormId, int aiState) global
     else
         Debug.Notification("ModSmith: unknown settlement state")
     endif
+    SyncSetting(marker, aiMarkerFormId)
+    MCM.RefreshMenu()
 EndFunction

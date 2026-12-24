@@ -1,9 +1,11 @@
 //! Optional in-game helper mod for revealing settlement map markers.
 //!
-//! The helper is a normal Fallout 4 MCM mod: an empty `ModSmithSettlementTools.esp`
-//! (so the profile and MCM can detect it), a compiled vanilla-Papyrus script, and
-//! a generated `MCM/Config/ModSmithSettlementTools/config.json`. The config lists
-//! map markers from ModSmith's active settlement scan; each button calls a global
+//! The helper is a normal Fallout 4 MCM mod: a generated
+//! `ModSmithSettlementTools.esp` (with a start-game-enabled quest whose VMAD
+//! carries the marker FormID array), two compiled Papyrus scripts, and a
+//! generated `MCM/Config/ModSmithSettlementTools/config.json` plus defaults
+//! `settings.ini`. The config lists map markers from ModSmith's active
+//! settlement scan; each dropdown shows live marker state and calls a global
 //! Papyrus function using `ObjectReference.AddToMap` / `EnableFastTravel`.
 //!
 //! Nothing is installed or enabled unless the user explicitly runs the helper
@@ -31,10 +33,16 @@ pub const HELPER_MCM_NAME: &str = "ModSmithSettlementTools";
 
 const HELPER_ESP_PATH: &str = "ModSmithSettlementTools.esp";
 const HELPER_PEX_PATH: &str = "Scripts/ModSmithSettlementTools.pex";
+const HELPER_STATUS_PEX_PATH: &str = "Scripts/ModSmithSettlementStatus.pex";
+const HELPER_STATUS_SCRIPT: &str = "ModSmithSettlementStatus";
 const HELPER_CONFIG_PATH: &str =
     "MCM/Config/ModSmithSettlementTools/config.json";
+const HELPER_SETTINGS_PATH: &str =
+    "MCM/Config/ModSmithSettlementTools/settings.ini";
 
 const HELPER_PEX: &[u8] = include_bytes!("../../../assets/helper/ModSmithSettlementTools.pex");
+const HELPER_STATUS_PEX: &[u8] =
+    include_bytes!("../../../assets/helper/ModSmithSettlementStatus.pex");
 
 /// Read-only status of the helper mod for a profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,9 +207,9 @@ fn signed_marker_id(hex: &str) -> Option<i32> {
 }
 
 
-fn build_mcm_config(
+fn collect_marker_entries(
     report: &settlements::SettlementListReport,
-) -> (Vec<u8>, usize, Vec<String>, Vec<String>) {
+) -> (Vec<(String, i32)>, Vec<String>, Vec<String>) {
     let mut marker_entries: Vec<(String, i32)> = Vec::new();
     let mut skipped_without_marker = Vec::new();
     let mut skipped_disabled_workbenches = Vec::new();
@@ -226,7 +234,18 @@ fn build_mcm_config(
         };
         marker_entries.push((settlement.display_name.clone(), marker));
     }
+    (marker_entries, skipped_without_marker, skipped_disabled_workbenches)
+}
 
+fn setting_id_for(marker: i32) -> String {
+    format!("iState_{marker}:Settlements")
+}
+
+fn build_mcm_config(
+    marker_entries: &[(String, i32)],
+    skipped_without_marker: usize,
+    skipped_disabled_workbenches: usize,
+) -> Vec<u8> {
     let intro = json!([
         {
             "type": "section",
@@ -235,17 +254,17 @@ fn build_mcm_config(
         {
             "type": "text",
             "html": false,
-            "text": "This optional helper menu lists settlement map markers detected by ModSmith for the active Fallout 4 profile. The list is generated when ModSmith installs or updates the helper; rerun the install/update action after changing your load order. No markers are changed until you select a different state in a dropdown below."
+            "text": "This optional helper menu lists settlement map markers detected by ModSmith for the active Fallout 4 profile. The list is generated when ModSmith installs or updates the helper; rerun the install/update action after changing your load order. The dropdowns show live marker state, refreshed when the pause menu or MCM opens."
         },
         {
             "type": "text",
             "html": false,
-            "text": format!("Settlements with a map marker: {}. Without a marker (not listed): {}.", marker_entries.len(), skipped_without_marker.len())
+            "text": format!("Settlements with a map marker: {}. Without a marker (not listed): {}. Initially disabled template workbenches skipped: {}.", marker_entries.len(), skipped_without_marker, skipped_disabled_workbenches)
         },
         {
             "type": "text",
             "html": false,
-            "text": "Each row shows the state MCM last applied for that settlement (Default / no change until you choose something). It is stored in MCM settings, not read live from your save. Default / no change does not reset discovery. Discovered only calls AddToMap(false); Discovered + fast travel calls AddToMap(true); Fast travel off calls EnableFastTravel(false). Fallout 4 has no Papyrus function to return a marker to undiscovered. Save before testing."
+            "text": "Live state: Undiscovered / Discovered only / Discovered + fast travel. Choose a different option to change it: Discovered only calls AddToMap(false); Discovered + fast travel calls AddToMap(true); Fast travel off calls EnableFastTravel(false) and keeps the marker discovered. Undiscovered is status only: Fallout 4 cannot return a marker to undiscovered. The helper refreshes status when you open the pause menu or the MCM page. Save before testing."
         }
     ]);
 
@@ -260,22 +279,22 @@ fn build_mcm_config(
         })];
         for (name, marker) in chunk {
             let unsigned_marker = *marker as u32;
-            let setting_id = format!("iState_{unsigned_marker:08X}:Settlements");
+            let setting_id = setting_id_for(*marker);
             content.push(json!({
                 "id": setting_id,
                 "type": "dropdown",
                 "text": name,
                 "help": format!(
-                    "{} (RefID {:08X}). The dropdown shows the last state applied by MCM, not a live save read. Default / no change does nothing and cannot reset discovery; Discovered only = AddToMap(false); Discovered + fast travel = AddToMap(true); Fast travel off = EnableFastTravel(false).",
+                    "{} (RefID {:08X}). Live state shown: Undiscovered / Discovered only / Discovered + fast travel. Choose Discovered only = AddToMap(false); Discovered + fast travel = AddToMap(true); Fast travel off = EnableFastTravel(false), which keeps it discovered. Undiscovered cannot be restored.",
                     name, unsigned_marker
                 ),
                 "valueOptions": {
                     "sourceType": "ModSettingInt",
                     "options": [
-                        "Default / no change",
+                        "Undiscovered",
                         "Discovered only",
                         "Discovered + fast travel",
-                        "Fast travel off"
+                        "Fast travel off (keep discovered)"
                     ]
                 },
                 "action": {
@@ -304,33 +323,99 @@ fn build_mcm_config(
         "content": intro,
         "pages": pages,
     });
-    let bytes = serde_json::to_vec_pretty(&config).unwrap_or_default();
-    (
-        bytes,
-        marker_entries.len(),
-        skipped_without_marker,
-        skipped_disabled_workbenches,
-    )
+    serde_json::to_vec_pretty(&config).unwrap_or_default()
 }
 
-fn empty_helper_plugin_bytes() -> Vec<u8> {
+fn build_default_settings_ini(marker_entries: &[(String, i32)]) -> Vec<u8> {
+    let mut out = String::from("[Settlements]\r\n");
+    for (_, marker) in marker_entries {
+        out.push_str(&format!("iState_{marker}=0\r\n"));
+    }
+    out.into_bytes()
+}
+
+fn subrecord(sig: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + payload.len());
+    out.extend_from_slice(sig);
+    out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn helper_record(sig: &[u8; 4], form_id: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + data.len());
+    out.extend_from_slice(sig);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+    out.extend_from_slice(&form_id.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // timestamp
+    out.extend_from_slice(&0u16.to_le_bytes()); // version control
+    out.extend_from_slice(&131u16.to_le_bytes()); // Fallout 4 internal version
+    out.extend_from_slice(&0u16.to_le_bytes()); // unknown
+    out.extend_from_slice(data);
+    out
+}
+
+fn helper_group(label: &[u8; 4], content: &[u8]) -> Vec<u8> {
+    let size = 24usize + content.len();
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(b"GRUP");
+    out.extend_from_slice(&(size as u32).to_le_bytes());
+    out.extend_from_slice(label);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 8]);
+    out.extend_from_slice(content);
+    out
+}
+
+/// Build the helper plugin: TES4 header + a start-game-enabled quest whose
+/// script refreshes live map-marker states in MCM settings on pause/MCM open.
+fn helper_plugin_bytes(marker_entries: &[(String, i32)]) -> Vec<u8> {
     let mut body = Vec::new();
     let mut hedr = [0u8; 12];
     hedr[0..4].copy_from_slice(&1.0f32.to_le_bytes());
     hedr[4..8].copy_from_slice(&0u32.to_le_bytes());
     hedr[8..12].copy_from_slice(&0x800u32.to_le_bytes());
-    body.extend_from_slice(b"HEDR");
-    body.extend_from_slice(&(hedr.len() as u16).to_le_bytes());
-    body.extend_from_slice(&hedr);
-    let master = b"Fallout4.esm\0";
-    body.extend_from_slice(b"MAST");
-    body.extend_from_slice(&(master.len() as u16).to_le_bytes());
-    body.extend_from_slice(master);
-    body.extend_from_slice(b"DATA");
-    body.extend_from_slice(&8u16.to_le_bytes());
-    body.extend_from_slice(&[0u8; 8]);
+    body.extend_from_slice(&subrecord(b"HEDR", &hedr));
+    body.extend_from_slice(&subrecord(b"MAST", b"Fallout4.esm\0"));
+    body.extend_from_slice(&subrecord(b"DATA", &[0u8; 8]));
 
-    let mut out = Vec::with_capacity(24 + body.len());
+    // VMAD object format 2, version 6: one script with Int[] MarkerIds auto property.
+    let mut vmad = Vec::new();
+    vmad.extend_from_slice(&6u16.to_le_bytes());
+    vmad.extend_from_slice(&2u16.to_le_bytes());
+    vmad.extend_from_slice(&1u16.to_le_bytes());
+    vmad.extend_from_slice(&(HELPER_STATUS_SCRIPT.len() as u16).to_le_bytes());
+    vmad.extend_from_slice(HELPER_STATUS_SCRIPT.as_bytes());
+    vmad.push(0u8); // script status/flags (default)
+    vmad.extend_from_slice(&1u16.to_le_bytes()); // property count
+    let prop_name = b"MarkerIds";
+    vmad.extend_from_slice(&(prop_name.len() as u16).to_le_bytes());
+    vmad.extend_from_slice(prop_name);
+    vmad.push(13u8); // int array
+    vmad.push(1u8); // property status/flags
+    vmad.extend_from_slice(&(marker_entries.len() as u32).to_le_bytes());
+    for (_, marker) in marker_entries {
+        vmad.extend_from_slice(&marker.to_le_bytes());
+    }
+
+    let mut quest_data = Vec::new();
+    quest_data.extend_from_slice(&subrecord(b"EDID", b"ModSmithSettlementStatus\0"));
+    quest_data.extend_from_slice(&subrecord(b"VMAD", &vmad));
+    // DNAM copied from a working start-game-enabled helper quest layout:
+    // flags 0x0111 (start game enabled), priority 0x63.
+    quest_data.extend_from_slice(&subrecord(
+        b"DNAM",
+        &[0x11, 0x01, 0x63, 0xd5, 0, 0, 0, 0, 0, 0, 0, 0],
+    ));
+    quest_data.extend_from_slice(&subrecord(b"NEXT", &[]));
+    quest_data.extend_from_slice(&subrecord(b"ANAM", &[0, 0, 0, 0]));
+
+    // Own record index = number of masters (1) => raw FormID high byte 01.
+    let quest = helper_record(b"QUST", 0x0100_0E00, &quest_data);
+    let quest_group = helper_group(b"QUST", &quest);
+
+    let mut out = Vec::with_capacity(24 + body.len() + quest_group.len());
     out.extend_from_slice(b"TES4");
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // flags: regular ESP
@@ -340,11 +425,14 @@ fn empty_helper_plugin_bytes() -> Vec<u8> {
     out.extend_from_slice(&131u16.to_le_bytes()); // internal version
     out.extend_from_slice(&0u16.to_le_bytes()); // unknown
     out.extend_from_slice(&body);
+    out.extend_from_slice(&quest_group);
     out
 }
 
 fn build_helper_zip(
+    plugin: &[u8],
     config: &[u8],
+    settings_ini: &[u8],
     zip_path: &Path,
 ) -> Result<()> {
     let file = File::create(zip_path)?;
@@ -352,9 +440,11 @@ fn build_helper_zip(
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     for (path, bytes) in [
-        (HELPER_ESP_PATH, empty_helper_plugin_bytes()),
+        (HELPER_ESP_PATH, plugin.to_vec()),
         (HELPER_PEX_PATH, HELPER_PEX.to_vec()),
+        (HELPER_STATUS_PEX_PATH, HELPER_STATUS_PEX.to_vec()),
         (HELPER_CONFIG_PATH, config.to_vec()),
+        (HELPER_SETTINGS_PATH, settings_ini.to_vec()),
     ] {
         writer
             .start_file(format!("Data/{path}"), options)
@@ -379,8 +469,16 @@ pub fn install(
     prefix_path: Option<&Path>,
 ) -> Result<HelperInstallReport> {
     let report = settlements::list_settlements(store, profile, game_path, prefix_path)?;
-    let (config, marker_count, skipped_without_marker, skipped_disabled_workbenches) =
-        build_mcm_config(&report);
+    let (marker_entries, skipped_without_marker, skipped_disabled_workbenches) =
+        collect_marker_entries(&report);
+    let marker_count = marker_entries.len();
+    let config = build_mcm_config(
+        &marker_entries,
+        skipped_without_marker.len(),
+        skipped_disabled_workbenches.len(),
+    );
+    let plugin_bytes = helper_plugin_bytes(&marker_entries);
+    let settings_ini = build_default_settings_ini(&marker_entries);
     let pages = marker_count.div_ceil(15);
     let mut warnings = Vec::new();
     if !status(store, profile)?.mcm_detected {
@@ -414,9 +512,11 @@ pub fn install(
     let updated = if let Some(record) = existing {
         updated_existing = true;
         let _ = store.set_category(&record.id, Some("PATCHES"))?;
-        store.write_mod_file(&record.id, HELPER_ESP_PATH, &empty_helper_plugin_bytes())?;
+        store.write_mod_file(&record.id, HELPER_ESP_PATH, &plugin_bytes)?;
         store.write_mod_file(&record.id, HELPER_PEX_PATH, HELPER_PEX)?;
-        store.write_mod_file(&record.id, HELPER_CONFIG_PATH, &config)?
+        store.write_mod_file(&record.id, HELPER_STATUS_PEX_PATH, HELPER_STATUS_PEX)?;
+        store.write_mod_file(&record.id, HELPER_CONFIG_PATH, &config)?;
+        store.write_mod_file(&record.id, HELPER_SETTINGS_PATH, &settings_ini)?
     } else {
         let temp_dir = std::env::temp_dir().join(format!(
             "modsmith-settlement-helper-{}-{}",
@@ -429,7 +529,7 @@ pub fn install(
         std::fs::create_dir_all(&temp_dir)?;
         let zip_path = temp_dir.join("modsmith-settlement-tools.zip");
         let result = (|| -> Result<ModRecord> {
-            build_helper_zip(&config, &zip_path)?;
+            build_helper_zip(&plugin_bytes, &config, &settings_ini, &zip_path)?;
             let outcome = store.add_archive(&zip_path, Some(HELPER_MOD_NAME))?;
             let mut record = store.set_category(&outcome.record.id, Some("PATCHES"))?;
             record = store.set_mod_game(&record.id, "fo4")?;
@@ -477,7 +577,13 @@ pub fn disable(store: &Store, profile: &str) -> Result<HelperStatus> {
 
 /// Generate a helper config preview without touching the store (used by tests).
 pub fn preview_config(report: &settlements::SettlementListReport) -> Result<Value> {
-    let (bytes, _, _, _) = build_mcm_config(report);
+    let (entries, skipped_without_marker, skipped_disabled_workbenches) =
+        collect_marker_entries(report);
+    let bytes = build_mcm_config(
+        &entries,
+        skipped_without_marker.len(),
+        skipped_disabled_workbenches.len(),
+    );
     serde_json::from_slice(&bytes).map_err(Error::from)
 }
 
@@ -542,10 +648,11 @@ mod tests {
             ("Modded", Some("FE123456")),
             ("NoMarker", None),
         ]);
-        let (bytes, markers, skipped, skipped_disabled) = build_mcm_config(&report);
-        assert_eq!(markers, 2);
+        let (entries, skipped, skipped_disabled) = collect_marker_entries(&report);
+        assert_eq!(entries.len(), 2);
         assert_eq!(skipped.len(), 1);
         assert!(skipped_disabled.is_empty());
+        let bytes = build_mcm_config(&entries, skipped.len(), skipped_disabled.len());
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["modName"], "ModSmithSettlementTools");
         assert_eq!(value["pluginRequirements"][0], "ModSmithSettlementTools.esp");
@@ -556,14 +663,17 @@ mod tests {
             .iter()
             .find(|item| item["type"] == "dropdown" && item["text"] == "Sanctuary")
             .expect("Sanctuary dropdown");
-        assert_eq!(sanctuary["id"], "iState_00072A48:Settlements");
+        assert_eq!(sanctuary["id"], format!("iState_{}:Settlements", signed_marker_id("00072A48").unwrap()));
         assert_eq!(
             sanctuary["valueOptions"]["sourceType"],
             "ModSettingInt"
         );
         let options = sanctuary["valueOptions"]["options"].as_array().unwrap();
         assert_eq!(options.len(), 4);
-        assert_eq!(options[0], "Default / no change");
+        assert_eq!(options[0], "Undiscovered");
+        assert_eq!(options[1], "Discovered only");
+        assert_eq!(options[2], "Discovered + fast travel");
+        assert_eq!(options[3], "Fast travel off (keep discovered)");
         assert_eq!(
             sanctuary["action"]["function"],
             "SetSettlementState"
@@ -592,29 +702,41 @@ mod tests {
             ("Proto Slot", Some("0100D804")),
         ]);
         report.settlements[1].workbench_initially_disabled = true;
-        let (bytes, markers, skipped, skipped_disabled) = build_mcm_config(&report);
-        assert_eq!(markers, 1);
+        let (entries, skipped, skipped_disabled) = collect_marker_entries(&report);
+        assert_eq!(entries.len(), 1);
         assert!(skipped.is_empty());
         assert_eq!(skipped_disabled.len(), 1);
         assert!(skipped_disabled[0].contains("Proto Slot"));
+        let bytes = build_mcm_config(&entries, skipped.len(), skipped_disabled.len());
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(!value.to_string().contains("Proto Slot"));
         assert!(value.to_string().contains("Real Settlement"));
     }
 
     #[test]
-    fn empty_plugin_header_is_well_formed() {
-        let plugin = empty_helper_plugin_bytes();
+    fn default_settings_registers_every_dropdown_id() {
+        let entries = vec![
+            ("Sanctuary".to_owned(), 0x0007_2A48i32),
+            ("High ID".to_owned(), -123_456i32),
+        ];
+        let ini = String::from_utf8(build_default_settings_ini(&entries)).unwrap();
+        assert!(ini.starts_with("[Settlements]\r\n"));
+        assert!(ini.contains("iState_469576=0\r\n"));
+        assert!(ini.contains("iState_-123456=0\r\n"));
+    }
+
+    #[test]
+    fn helper_plugin_contains_status_quest_and_marker_vmad() {
+        let entries = vec![("Sanctuary".to_owned(), 0x0007_2A48i32)];
+        let plugin = helper_plugin_bytes(&entries);
         let size = u32::from_le_bytes(plugin[4..8].try_into().unwrap()) as usize;
-        assert_eq!(plugin.len(), 24 + size);
-        assert_eq!(
-            u32::from_le_bytes(plugin[24 + size - 4..24 + size].try_into().unwrap()),
-            0
-        );
+        assert!(plugin.len() > 24 + size);
+        assert_eq!(&plugin[24 + size..24 + size + 4], b"GRUP");
+        assert_eq!(&plugin[24 + size + 8..24 + size + 12], b"QUST");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ModSmithSettlementTools.esp");
         std::fs::write(&path, &plugin).unwrap();
         let ids = modsmith_core::records::plugin_record_form_ids(&path).unwrap();
-        assert!(ids.is_empty());
+        assert!(ids.iter().any(|id| (id & 0x00FF_FFFF) == 0x000E00));
     }
 }

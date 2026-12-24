@@ -52,7 +52,7 @@ This tests **ModSmith Settlement Tools**, the optional in-game helper (`ModSmith
    - Installed, disabled: `... installed, disabled | Enable + update (H)`
    - Installed and enabled: `... installed & enabled (N markers) | Update MCM list (H)`
 3. Press **`H`** or click that row. Wait for the status to report installed/updated, marker count and page count.
-   - Expected: a normal PATCHES mod named **ModSmith Settlement Tools** is created/updated and enabled last in the profile. It contains `ModSmithSettlementTools.esp`, `Scripts/ModSmithSettlementTools.pex`, and `MCM/Config/ModSmithSettlementTools/config.json`.
+   - Expected: a normal PATCHES mod named **ModSmith Settlement Tools** is created/updated and enabled last in the profile. It contains `ModSmithSettlementTools.esp`, `Scripts/ModSmithSettlementTools.pex`, `Scripts/ModSmithSettlementStatus.pex`, `MCM/Config/ModSmithSettlementTools/config.json`, and `MCM/Config/ModSmithSettlementTools/settings.ini`.
    - Expected: the audit summary helper line shows `Helper mod: installed + enabled | N marker(s) | MCM ready` when MCM is detected and enabled. If MCM is not detected it still lets you install, but warns; the console `.bat` fallback (Discover buttons) still works without the helper.
 4. **Deploy + Sync Plugins**, then **restart Fallout 4** through F4SE.
 5. In game, open the **MCM** (pause menu → Mod Configuration), select **ModSmith Settlement Tools**.
@@ -66,11 +66,11 @@ Expected on the reference profile (59 detected markers):
 - **4 pages** of **15 settlements each**: `Settlements 1-15`, `Settlements 16-30`, `Settlements 31-45`, `Settlements 46-59` (last page has 14 rows). On your profile the page count follows the marker count shown in the helper status; every full page has 15 rows.
 - **Each settlement is one compact row:** settlement name as the label, with a single state dropdown on the same row. There should not be a separate section header per settlement, nor two dropdowns per settlement.
 - Each dropdown offers exactly these four options, in this order:
-  1. `Default / no change`
+  1. `Undiscovered`
   2. `Discovered only`
   3. `Discovered + fast travel`
-  4. `Fast travel off`
-- Initially every dropdown reads `Default / no change`.
+  4. `Fast travel off (keep discovered)`
+- On opening the MCM/pause menu, the dropdowns show **live state** from the current save: markers never found show `Undiscovered`; discovered markers with fast travel available show `Discovered + fast travel`; discovered markers with fast travel disabled show `Discovered only`. They must not all show `Fast travel off`.
 - Hovering/expanding help shows the settlement name and 8-hex-digit RefID.
 - Settlements without a linked map marker are not listed; the intro count reports how many were skipped.
 
@@ -84,15 +84,16 @@ Selecting a different option applies immediately via `SetSettlementState(markerF
 
 | Dropdown selection | Exact expected in-game behaviour | Expected notification | Papyrus log expectation |
 |---|---|---|---|
-| `Default / no change` | Does nothing to the marker. It **cannot reset discovery**: if the marker is already discovered (by walking, a previous option, or an earlier save), it stays discovered. | `ModSmith: no change` | No helper error |
-| `Discovered only` | Calls `Enable(false)` then `AddToMap(false)`. The marker appears on the world map as discovered, but fast travel to it is **not** enabled. | `ModSmith: discovered only (no fast travel)` | No helper error |
-| `Discovered + fast travel` | Calls `Enable(false)` then `AddToMap(true)`. The marker appears on the world map and fast travel to it works (normal game restrictions still apply, e.g. enemies nearby or Survival rules). | `ModSmith: discovered + fast travel` | No helper error |
-| `Fast travel off` | Calls `EnableFastTravel(false)`. If the marker was already visible it stays visible but fast travel to it is disabled. On an undiscovered marker it does **not** reveal it — only fast travel is turned off. | `ModSmith: fast travel disabled` | No helper error |
+| `Undiscovered` | Live status only; selecting it does nothing and cannot reset discovery. The row refreshes back to the real state. | `ModSmith: no change; undiscovered cannot be restored` | No helper error |
+| `Discovered only` | Calls `Enable(false)` then `AddToMap(false)`. The marker appears on the world map as discovered, but fast travel to it is **not** enabled. Row then shows `Discovered only`. | `ModSmith: discovered only (no fast travel)` | No helper error |
+| `Discovered + fast travel` | Calls `Enable(false)` then `AddToMap(true)`. The marker appears on the world map and fast travel to it works (normal game restrictions still apply, e.g. enemies nearby or Survival rules). Row then shows `Discovered + fast travel`. | `ModSmith: discovered + fast travel` | No helper error |
+| `Fast travel off (keep discovered)` | Calls `EnableFastTravel(false)`. If the marker was visible it stays visible but fast travel is disabled; the row then shows `Discovered only`. On an undiscovered marker it does not reveal it (row stays `Undiscovered`). | `ModSmith: fast travel disabled` | No helper error |
 
 Additional expected behaviour:
 
-- **Dropdown value is stored MCM state, not a live save read.** After you pick `Discovered only`, the row keeps showing `Discovered only` — including after closing/reopening MCM — even if you later load an earlier save where the marker is undiscovered again. Conversely, a marker you discovered by walking around can still show `Default / no change`. That is expected; report only if the *game action* does not match what you selected.
-- Picking `Default / no change` after another option returns the dropdown to `Default / no change` and fires the "no change" notification, but the marker remains discovered. This is expected, not a bug.
+- **Live refresh must work both directions.** A marker you discover by walking/exploration must show `Discovered + fast travel` (or `Discovered only` if fast travel is off) the next time you open the pause menu/MCM, without using ModSmith. After loading an earlier save where a marker is undiscovered, it must show `Undiscovered` again. If dropdowns do not change after opening the pause menu, or all rows show the same option, report that as a failure (check `Papyrus.log` for `ModSmithSettlementStatus` errors).
+- Selecting `Discovered only`, `Discovered + fast travel` or `Fast travel off` must update that row immediately after the action (`MCM.RefreshMenu`) even while the menu stays open.
+- Opening the MCM as the very first thing after game load should already show correct statuses (the quest refreshes on init, load and pause-menu open).
 - **Every row on every page** works the same way (spot-check at least one row on each of the four pages, and verify navigation to pages 2–4 works).
 - The MCM list is static: adding/removing settlement mods or changing the profile requires pressing `H` again in ModSmith, then Deploy + Sync Plugins and a game restart.
 
