@@ -996,6 +996,87 @@ impl Store {
 
     /// Re-run FOMOD selection for an already imported FOMOD mod and rebuild its
     /// deployed file tree. Without choices, default options are applied.
+    /// Completely re-extract an archive over an existing store mod while
+    /// keeping its mod ID, display name, profile memberships, category and
+    /// deploy root. Used for Nexus updates and full reinstalls. On failure the
+    /// previous store directory is restored. The caller must deploy afterwards
+    /// to update game files.
+    pub fn replace_mod_from_archive(
+        &self,
+        mod_id: &str,
+        archive_path: &Path,
+        nexus: Option<NexusRef>,
+        fomod_choices: Option<&serde_json::Value>,
+    ) -> Result<ModRecord> {
+        validate_mod_id(mod_id)?;
+        let existing = self.load_mod(mod_id)?;
+        let target_dir = self.mods_dir().join(mod_id);
+        if !target_dir.is_dir() {
+            return Err(Error::NotFound(format!(
+                "store mod directory not found: {}",
+                target_dir.display()
+            )));
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let temp_root = self.tmp_dir().join(format!(
+            "replace-{mod_id}-{}-{stamp}",
+            std::process::id()
+        ));
+        let backup_dir = self.mods_dir().join(format!(
+            ".backup-{mod_id}-{}-{stamp}",
+            std::process::id()
+        ));
+        let result = (|| -> Result<ModRecord> {
+            let staged_store = Store::open(&temp_root)?;
+            let fresh = staged_store
+                .add_archive_full_opts(
+                    archive_path,
+                    Some(&existing.name),
+                    nexus.clone(),
+                    fomod_choices,
+                    true,
+                )?
+                .record;
+            let staged_dir = staged_store.mods_dir().join(&fresh.id);
+            if !staged_dir.is_dir() {
+                return Err(Error::NotFound(format!(
+                    "staged mod directory not found: {}",
+                    staged_dir.display()
+                )));
+            }
+            let mut updated = fresh.clone();
+            updated.id = existing.id.clone();
+            updated.name = existing.name.clone();
+            updated.added_at = existing.added_at;
+            updated.category = existing.category.clone();
+            updated.deploy_root = existing.deploy_root.clone();
+            updated.game = existing.game.clone().or(fresh.game.clone());
+            updated.nexus_category = existing
+                .nexus_category
+                .clone()
+                .or(fresh.nexus_category.clone());
+            updated.nexus = nexus.or(existing.nexus.clone());
+
+            std::fs::rename(&target_dir, &backup_dir)?;
+            if let Err(error) = std::fs::rename(&staged_dir, &target_dir) {
+                let _ = std::fs::rename(&backup_dir, &target_dir);
+                return Err(error.into());
+            }
+            if let Err(error) = write_json_atomic(&self.mod_meta_path(mod_id), &updated) {
+                let _ = std::fs::remove_dir_all(&target_dir);
+                let _ = std::fs::rename(&backup_dir, &target_dir);
+                return Err(error);
+            }
+            let _ = std::fs::remove_dir_all(&backup_dir);
+            Ok(updated)
+        })();
+        let _ = std::fs::remove_dir_all(&temp_root);
+        result
+    }
+
     pub fn configure_fomod(
         &self,
         mod_id: &str,
@@ -2254,5 +2335,77 @@ mod game_scope_tests {
         assert_eq!(canonical_game("cp2077"), Some("cp2077"));
         assert_eq!(canonical_game("Cyberpunk 2077"), Some("cp2077"));
         assert_eq!(canonical_game("unknown"), None);
+    }
+}
+
+#[cfg(test)]
+mod replace_mod_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn zip_with(path: &Path, file_name: &str, contents: &[u8]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file(file_name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(contents).unwrap();
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn replace_mod_from_archive_preserves_identity_and_reextracts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let first = tmp.path().join("first.zip");
+        let second = tmp.path().join("second.zip");
+        zip_with(&first, "Meshes/Old.nif", b"old");
+        zip_with(&second, "Meshes/New.nif", b"new");
+        let record = store.add_archive(&first, Some("My Mod")).unwrap().record;
+        let id = record.id.clone();
+        store.set_category(&id, Some("VISUALS")).unwrap();
+        store.create_profile("p", "fo4").unwrap();
+        store.enable_mod("p", &id).unwrap();
+        let replaced = store
+            .replace_mod_from_archive(
+                &id,
+                &second,
+                Some(NexusRef {
+                    game: "fo4".to_owned(),
+                    mod_id: 42,
+                    file_id: 99,
+                    file_name: Some("second.zip".to_owned()),
+                    collection: None,
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(replaced.id, id);
+        assert_eq!(replaced.name, "My Mod");
+        assert_eq!(replaced.category.as_deref(), Some("VISUALS"));
+        assert_eq!(replaced.nexus.as_ref().unwrap().file_id, 99);
+        assert_eq!(
+            std::fs::read(store.mod_root(&id).join("Meshes/New.nif")).unwrap(),
+            b"new"
+        );
+        assert!(!store.mod_root(&id).join("Meshes/Old.nif").exists());
+        assert!(store.load_profile("p").unwrap().mods.contains(&id));
+    }
+
+    #[test]
+    fn replace_mod_from_archive_rejects_missing_archive_without_losing_mod() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let first = tmp.path().join("first.zip");
+        zip_with(&first, "Meshes/Old.nif", b"old");
+        let id = store.add_archive(&first, Some("My Mod")).unwrap().record.id;
+        let result = store.replace_mod_from_archive(
+            &id,
+            &tmp.path().join("missing.zip"),
+            None,
+            None,
+        );
+        assert!(result.is_err());
+        assert!(store.mod_root(&id).join("Meshes/Old.nif").is_file());
     }
 }

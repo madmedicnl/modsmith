@@ -22,7 +22,7 @@ use modsmith_core::precombines;
 use modsmith_core::portability::{self, ImportProfileOptions};
 use modsmith_core::records;
 use modsmith_core::settlements;
-use modsmith_core::store::{ModRecord, Profile, Store};
+use modsmith_core::store::{ModRecord, NexusRef, Profile, Store};
 use modsmith_core::wabbajack;
 use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::{self, AssetMergeReport, AssetResolver, LazyAssetResolver};
@@ -3090,6 +3090,7 @@ enum Workspace {
 enum ModsConfirm {
     Purge,
     RemoveMod(String),
+    ReinstallMod(String),
     DeleteProfile(String),
     ExportProfileOverwrite(PathBuf),
     ImportProfileOverwrite(PathBuf),
@@ -3152,6 +3153,28 @@ enum ModsRow {
         enabled: bool,
         load_number: Option<usize>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModContextAction {
+    Rename,
+    Toggle,
+    Category,
+    MoveEarlier,
+    MoveLater,
+    Fomod,
+    UpdateNexus,
+    ReinstallNexus,
+    CheckUpdate,
+    OpenNexus,
+    Remove,
+    MergeAssets,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModNexusJob {
+    Update,
+    Reinstall,
 }
 
 struct ModContextMenu {
@@ -4008,6 +4031,22 @@ fn collection_slug_from_input(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn fomod_choices_from_applied(
+    fomod: Option<&modsmith_core::fomod::FomodApplied>,
+) -> Option<serde_json::Value> {
+    let fomod = fomod?;
+    if fomod.selected.is_empty() {
+        return None;
+    }
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for choice in &fomod.selected {
+        map.entry(format!("{}/{}", choice.step, choice.group))
+            .or_default()
+            .push(choice.option.clone());
+    }
+    Some(serde_json::json!(map))
 }
 
 fn format_download_progress(progress: &download::DownloadProgress) -> String {
@@ -6243,6 +6282,7 @@ struct App {
     nexus_progress: std::sync::Arc<Mutex<Option<NexusProgressInfo>>>,
     mod_update_busy: bool,
     mod_update_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
+    mod_update_progress: std::sync::Arc<Mutex<Option<String>>>,
     records_index: Option<records::RecordsIndex>,
     records_busy: bool,
     records_result: std::sync::Arc<Mutex<Option<Result<records::RecordsIndex, String>>>>,
@@ -7049,6 +7089,9 @@ impl App {
             "    if deleted NAVM records exist, a warning confirmation appears: Y/Enter deletes them + cleans, S cleans without NAVM, Esc/N cancels.".to_owned(),
             "    (source untouched; cleaned copy becomes a PATCHES mod with the same filename; C also works in B browse mode).".to_owned(),
             "    Shift+C cleans provably-unused masters (remaps known fields + verifies every byte; falls back to trailing-only/report).".to_owned(),
+            "    right-click a Nexus-linked mod > Update from Nexus downloads the latest MAIN file and replaces the installed mod;".to_owned(),
+            "    right-click a Nexus-linked mod > Reinstall (full reinstall) re-extracts the installed Nexus archive from scratch (confirmation first);".to_owned(),
+            "      both preserve the mod ID/name/category/profile and FOMOD choices when possible; run Deploy + Sync Plugins afterwards;".to_owned(),
             "    right-click > Check Nexus update compares the installed Nexus file with the latest primary file (API key needed);".to_owned(),
             "    right-click > Open Nexus page opens the mod page in the browser for instructions (no API key needed).".to_owned(),
             "  Mods workspace only — list font: Ctrl + / Ctrl - (1px steps), Ctrl+0 resets to 14px".to_owned(),
@@ -9436,16 +9479,39 @@ impl App {
         };
     }
 
+    fn mod_context_actions(&self, mod_id: &str) -> Vec<ModContextAction> {
+        let has_nexus = self
+            .mods
+            .iter()
+            .find(|record| record.id == mod_id)
+            .is_some_and(|record| record.nexus.is_some());
+        let mut actions = vec![
+            ModContextAction::Rename,
+            ModContextAction::Toggle,
+            ModContextAction::Category,
+            ModContextAction::MoveEarlier,
+            ModContextAction::MoveLater,
+            ModContextAction::Fomod,
+        ];
+        if has_nexus {
+            actions.push(ModContextAction::UpdateNexus);
+            actions.push(ModContextAction::ReinstallNexus);
+        }
+        actions.push(ModContextAction::CheckUpdate);
+        actions.push(ModContextAction::OpenNexus);
+        actions.push(ModContextAction::Remove);
+        if self.mods_game().eq_ignore_ascii_case("fo4") {
+            actions.push(ModContextAction::MergeAssets);
+        }
+        actions
+    }
+
     fn mod_context_main_origin(&self, state_width: f32, state_height: f32) -> Option<(f32, f32)> {
         let context = self.mod_context.as_ref()?;
         let x = context
             .x
             .clamp(4.0, (state_width - MOD_CONTEXT_W - 4.0).max(4.0));
-        let action_count = if self.mods_game().eq_ignore_ascii_case("fo4") {
-            10.0
-        } else {
-            9.0
-        };
+        let action_count = self.mod_context_actions(&context.mod_id).len() as f32;
         let height = (action_count + 1.0) * MOD_CONTEXT_ITEM_H + 8.0;
         let y = context.y.clamp(4.0, (state_height - height - 4.0).max(4.0));
         Some((x, y))
@@ -9561,73 +9627,83 @@ impl App {
         let mod_id = context.mod_id.clone();
         let submenu = context.category_submenu;
         if let Some((mx, my)) = self.mod_context_main_origin(state_width, state_height) {
-            let action_count = if self.mods_game().eq_ignore_ascii_case("fo4") {
-                10.0
-            } else {
-                9.0
-            };
-            let height = (action_count + 1.0) * MOD_CONTEXT_ITEM_H + 8.0;
+            let actions = self.mod_context_actions(&mod_id);
+            let height = (actions.len() as f32 + 1.0) * MOD_CONTEXT_ITEM_H + 8.0;
             if x >= mx && x <= mx + MOD_CONTEXT_W && y >= my && y <= my + height {
                 let row = ((y - my - 4.0) / MOD_CONTEXT_ITEM_H).floor() as isize;
-                match row {
-                    1 => {
-                        self.mod_context = None;
-                        let current = self
-                            .mods
-                            .iter()
-                            .find(|record| record.id == mod_id)
-                            .map(|record| record.name.clone())
-                            .unwrap_or_default();
-                        self.rename_mod_for = Some(mod_id);
-                        self.prompt = Some(Prompt {
-                            title: "Rename mod".to_owned(),
-                            hint: "Display title in the mod list; Enter saves the new name"
-                                .to_owned(),
-                            value: current,
-                            action: PromptAction::RenameMod,
-                            secret: false,
-                        });
-                        self.mods_status =
-                            "rename mod: type a recognizable title and press Enter".to_owned();
-                    }
-                    2 => {
-                        self.mod_context = None;
-                        self.toggle_mod(&mod_id);
-                    }
-                    3 => {
-                        if let Some(context) = &mut self.mod_context {
-                            context.category_submenu = true;
+                let action = if row > 0 {
+                    actions.get((row - 1) as usize).copied()
+                } else {
+                    None
+                };
+                if let Some(action) = action {
+                    match action {
+                        ModContextAction::Rename => {
+                            self.mod_context = None;
+                            let current = self
+                                .mods
+                                .iter()
+                                .find(|record| record.id == mod_id)
+                                .map(|record| record.name.clone())
+                                .unwrap_or_default();
+                            self.rename_mod_for = Some(mod_id);
+                            self.prompt = Some(Prompt {
+                                title: "Rename mod".to_owned(),
+                                hint: "Display title in the mod list; Enter saves the new name"
+                                    .to_owned(),
+                                value: current,
+                                action: PromptAction::RenameMod,
+                                secret: false,
+                            });
+                            self.mods_status =
+                                "rename mod: type a recognizable title and press Enter".to_owned();
+                        }
+                        ModContextAction::Toggle => {
+                            self.mod_context = None;
+                            self.toggle_mod(&mod_id);
+                        }
+                        ModContextAction::Category => {
+                            if let Some(context) = &mut self.mod_context {
+                                context.category_submenu = true;
+                            }
+                        }
+                        ModContextAction::MoveEarlier => {
+                            self.mod_context = None;
+                            self.move_mod_in_display_order(&mod_id, -1);
+                        }
+                        ModContextAction::MoveLater => {
+                            self.mod_context = None;
+                            self.move_mod_in_display_order(&mod_id, 1);
+                        }
+                        ModContextAction::Fomod => {
+                            self.mod_context = None;
+                            self.open_fomod_dialog(&mod_id);
+                        }
+                        ModContextAction::UpdateNexus => {
+                            self.mod_context = None;
+                            self.start_mod_nexus_job(&mod_id, ModNexusJob::Update);
+                        }
+                        ModContextAction::ReinstallNexus => {
+                            self.mod_context = None;
+                            self.mods_confirm = Some(ModsConfirm::ReinstallMod(mod_id));
+                        }
+                        ModContextAction::CheckUpdate => {
+                            self.mod_context = None;
+                            self.check_mod_update(&mod_id);
+                        }
+                        ModContextAction::OpenNexus => {
+                            self.mod_context = None;
+                            self.open_mod_nexus_page(&mod_id);
+                        }
+                        ModContextAction::Remove => {
+                            self.mod_context = None;
+                            self.mods_confirm = Some(ModsConfirm::RemoveMod(mod_id));
+                        }
+                        ModContextAction::MergeAssets => {
+                            self.mod_context = None;
+                            self.open_asset_merge_dialog(Some(&mod_id));
                         }
                     }
-                    4 => {
-                        self.mod_context = None;
-                        self.move_mod_in_display_order(&mod_id, -1);
-                    }
-                    5 => {
-                        self.mod_context = None;
-                        self.move_mod_in_display_order(&mod_id, 1);
-                    }
-                    6 => {
-                        self.mod_context = None;
-                        self.open_fomod_dialog(&mod_id);
-                    }
-                    7 => {
-                        self.mod_context = None;
-                        self.check_mod_update(&mod_id);
-                    }
-                    8 => {
-                        self.mod_context = None;
-                        self.open_mod_nexus_page(&mod_id);
-                    }
-                    9 => {
-                        self.mod_context = None;
-                        self.mods_confirm = Some(ModsConfirm::RemoveMod(mod_id));
-                    }
-                    10 => {
-                        self.mod_context = None;
-                        self.open_asset_merge_dialog(Some(&mod_id));
-                    }
-                    _ => {}
                 }
                 return true;
             }
@@ -9828,6 +9904,14 @@ impl App {
     }
 
     fn poll_mod_update_result(&mut self) {
+        if let Some(progress) = self
+            .mod_update_progress
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            self.mods_status = progress;
+        }
         let result = self
             .mod_update_result
             .lock()
@@ -9835,10 +9919,14 @@ impl App {
             .and_then(|mut slot| slot.take());
         if let Some(result) = result {
             self.mod_update_busy = false;
+            if let Ok(mut guard) = self.mod_update_progress.lock() {
+                *guard = None;
+            }
             self.mods_status = match result {
                 Ok(message) => message,
-                Err(error) => format!("Nexus update check failed: {error}"),
+                Err(error) => format!("Nexus action failed: {error}"),
             };
+            self.refresh_mods();
         }
     }
 
@@ -9907,6 +9995,195 @@ impl App {
                         "'{}' is up to date with Nexus (file {}{})",
                         display_name, latest_id, version
                     ))
+                }
+            })();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+    }
+
+    fn start_mod_nexus_job(&mut self, mod_id: &str, job: ModNexusJob) {
+        let Some(record) = self.mods.iter().find(|record| record.id == mod_id).cloned() else {
+            self.mods_status = format!("mod '{mod_id}' not found");
+            return;
+        };
+        let Some(nexus_ref) = record.nexus.clone() else {
+            self.mods_status = format!(
+                "'{}' has no Nexus ID; cannot use Nexus update/reinstall",
+                record.name
+            );
+            return;
+        };
+        if self.mod_update_busy {
+            self.mods_status = "Nexus action already running...".to_owned();
+            return;
+        }
+        if job == ModNexusJob::Update && nexus::read_api_key().is_err() {
+            self.mods_status =
+                "Nexus API key not set (File > Settings > Nexus API key); cannot update"
+                    .to_owned();
+            return;
+        }
+        self.mod_update_busy = true;
+        if let Ok(mut guard) = self.mod_update_progress.lock() {
+            *guard = None;
+        }
+        let initial_status = match job {
+            ModNexusJob::Update => format!("checking Nexus update for '{}'...", record.name),
+            ModNexusJob::Reinstall => {
+                format!("reinstalling '{}' (full reinstall)...", record.name)
+            }
+        };
+        self.mods_status = initial_status;
+        let slot = self.mod_update_result.clone();
+        let progress_slot = self.mod_update_progress.clone();
+        let display_name = record.name.clone();
+        let existing_fomod = record.fomod.clone();
+        let record_source = record.source.clone();
+        let record_sha256 = record.archive_sha256.clone();
+        let target_mod_id = mod_id.to_owned();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let store = Store::open_default().map_err(|error| error.to_string())?;
+                let fomod_choices = fomod_choices_from_applied(existing_fomod.as_ref());
+                match job {
+                    ModNexusJob::Update => {
+                        let client = NexusClient::from_config().map_err(|error| error.to_string())?;
+                        let status = client
+                            .mod_update_status(&nexus_ref.game, nexus_ref.mod_id, nexus_ref.file_id)
+                            .map_err(|error| error.to_string())?;
+                        if !status.update_available {
+                            let latest_id = status.latest_file_id.unwrap_or(status.installed_file_id);
+                            let version = status
+                                .latest_version
+                                .as_deref()
+                                .map(|version| format!(" v{version}"))
+                                .unwrap_or_default();
+                            return Ok(format!(
+                                "'{}' is already up to date with Nexus (file {}{})",
+                                display_name, latest_id, version
+                            ));
+                        }
+                        let latest_file_id = status.latest_file_id.ok_or_else(|| {
+                            "Nexus did not report the latest file ID".to_owned()
+                        })?;
+                        let domain = modsmith_core::games::nexus_domain(&nexus_ref.game)
+                            .ok_or_else(|| {
+                                format!("unsupported Nexus game '{}'", nexus_ref.game)
+                            })?
+                            .to_owned();
+                        let download = download::download_mod_file_with_progress(
+                            &store,
+                            &client,
+                            &domain,
+                            nexus_ref.mod_id,
+                            latest_file_id,
+                            None,
+                            None,
+                            |progress| {
+                                if let Ok(mut guard) = progress_slot.lock() {
+                                    *guard = Some(format_download_progress(&progress));
+                                }
+                            },
+                        )
+                        .map_err(|error| error.to_string())?;
+                        let next_nexus = NexusRef {
+                            game: nexus_ref.game.clone(),
+                            mod_id: nexus_ref.mod_id,
+                            file_id: latest_file_id,
+                            file_name: Some(download.file_name.clone()),
+                            collection: nexus_ref.collection.clone(),
+                        };
+                        if let Ok(mut guard) = progress_slot.lock() {
+                            *guard = Some(format!(
+                                "Installing update {} (replacing store mod files)...",
+                                download.file_name
+                            ));
+                        }
+                        store
+                            .replace_mod_from_archive(
+                                &target_mod_id,
+                                std::path::Path::new(&download.path),
+                                Some(next_nexus),
+                                fomod_choices.as_ref(),
+                            )
+                            .map_err(|error| error.to_string())?;
+                        let version = status
+                            .latest_version
+                            .as_deref()
+                            .map(|version| format!(" v{version}"))
+                            .unwrap_or_default();
+                        Ok(format!(
+                            "updated '{}' to Nexus file {} ({}{}); run Deploy + Sync Plugins to apply",
+                            display_name, latest_file_id, download.file_name, version
+                        ))
+                    }
+                    ModNexusJob::Reinstall => {
+                        let source_path = std::path::PathBuf::from(&record_source);
+                        let cached_ok = source_path.is_file()
+                            && modsmith_core::hash::sha256_file(&source_path)
+                                .map(|sha| sha == record_sha256)
+                                .unwrap_or(false);
+                        let (archive_path, file_name) = if cached_ok {
+                            let name = source_path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "cached archive".to_owned());
+                            (source_path, name)
+                        } else {
+                            let client = NexusClient::from_config()
+                                .map_err(|error| error.to_string())?;
+                            let domain = modsmith_core::games::nexus_domain(&nexus_ref.game)
+                                .ok_or_else(|| {
+                                    format!("unsupported Nexus game '{}'", nexus_ref.game)
+                                })?
+                                .to_owned();
+                            if let Ok(mut guard) = progress_slot.lock() {
+                                *guard = Some(format!(
+                                    "Reinstalling '{}': downloading Nexus file {}...",
+                                    display_name, nexus_ref.file_id
+                                ));
+                            }
+                            let download = download::download_mod_file_with_progress(
+                                &store,
+                                &client,
+                                &domain,
+                                nexus_ref.mod_id,
+                                nexus_ref.file_id,
+                                None,
+                                None,
+                                |progress| {
+                                    if let Ok(mut guard) = progress_slot.lock() {
+                                        *guard = Some(format_download_progress(&progress));
+                                    }
+                                },
+                            )
+                            .map_err(|error| error.to_string())?;
+                            (
+                                std::path::PathBuf::from(&download.path),
+                                download.file_name.clone(),
+                            )
+                        };
+                        if let Ok(mut guard) = progress_slot.lock() {
+                            *guard = Some(format!(
+                                "Reinstalling '{}' ({}) from scratch...",
+                                display_name, file_name
+                            ));
+                        }
+                        store
+                            .replace_mod_from_archive(
+                                &target_mod_id,
+                                &archive_path,
+                                Some(nexus_ref.clone()),
+                                fomod_choices.as_ref(),
+                            )
+                            .map_err(|error| error.to_string())?;
+                        Ok(format!(
+                            "reinstalled '{}' (full reinstall from {}); run Deploy + Sync Plugins to apply",
+                            display_name, file_name
+                        ))
+                    }
                 }
             })();
             if let Ok(mut guard) = slot.lock() {
@@ -27218,9 +27495,8 @@ impl App {
                     .get(self.selected_profile)
                     .is_some_and(|profile| profile.mods.iter().any(|id| id == &mod_id));
                 if let Some((mx, my)) = self.mod_context_main_origin(state.width, state.height) {
-                    let merge_assets_available = self.mods_game().eq_ignore_ascii_case("fo4");
-                    let action_count = if merge_assets_available { 10.0 } else { 9.0 };
-                    let menu_height = (action_count + 1.0) * MOD_CONTEXT_ITEM_H + 8.0;
+                    let actions = self.mod_context_actions(&mod_id);
+                    let menu_height = (actions.len() as f32 + 1.0) * MOD_CONTEXT_ITEM_H + 8.0;
                     ui.rect(
                         mx,
                         my,
@@ -27238,28 +27514,33 @@ impl App {
                         .and_then(|fomod| fomod.config.as_ref())
                         .is_some();
                     let has_nexus = record.nexus.is_some();
-                    let actions = [
-                        "Rename mod...",
-                        if enabled { "Disable mod" } else { "Enable mod" },
-                        "Set category...  >",
-                        "Move earlier in load order",
-                        "Move later in load order",
-                        "Configure FOMOD...",
-                        if has_nexus {
-                            "Check Nexus update"
-                        } else {
-                            "Check Nexus update (no Nexus ID)"
-                        },
-                        if has_nexus {
-                            "Open Nexus page"
-                        } else {
-                            "Open Nexus page (no Nexus ID)"
-                        },
-                        "Remove mod from store...",
-                        "Merge assets...",
-                    ];
-                    let action_limit = if merge_assets_available { 10 } else { 9 };
-                    for (offset, label) in actions.iter().take(action_limit).enumerate() {
+                    for (offset, action) in actions.iter().enumerate() {
+                        let (label, color) = match action {
+                            ModContextAction::Rename => ("Rename mod...", [0.78, 0.92, 0.98]),
+                            ModContextAction::Toggle => (
+                                if enabled { "Disable mod" } else { "Enable mod" },
+                                [0.92, 0.94, 0.96],
+                            ),
+                            ModContextAction::Category => ("Set category...  >", [0.92, 0.94, 0.96]),
+                            ModContextAction::MoveEarlier => ("Move earlier in load order", [0.92, 0.94, 0.96]),
+                            ModContextAction::MoveLater => ("Move later in load order", [0.92, 0.94, 0.96]),
+                            ModContextAction::Fomod => (
+                                "Configure FOMOD...",
+                                if fomod_available { [0.92, 0.94, 0.96] } else { [0.45, 0.50, 0.55] },
+                            ),
+                            ModContextAction::UpdateNexus => ("Update from Nexus", [0.72, 0.94, 0.78]),
+                            ModContextAction::ReinstallNexus => ("Reinstall (full reinstall)", [0.98, 0.84, 0.58]),
+                            ModContextAction::CheckUpdate => (
+                                if has_nexus { "Check Nexus update" } else { "Check Nexus update (no Nexus ID)" },
+                                if has_nexus { [0.92, 0.94, 0.96] } else { [0.45, 0.50, 0.55] },
+                            ),
+                            ModContextAction::OpenNexus => (
+                                if has_nexus { "Open Nexus page" } else { "Open Nexus page (no Nexus ID)" },
+                                if has_nexus { [0.92, 0.94, 0.96] } else { [0.45, 0.50, 0.55] },
+                            ),
+                            ModContextAction::Remove => ("Remove mod from store...", [0.96, 0.80, 0.76]),
+                            ModContextAction::MergeAssets => ("Merge assets...", [0.78, 0.94, 0.86]),
+                        };
                         let row_y = my + 4.0 + (offset + 1) as f32 * MOD_CONTEXT_ITEM_H;
                         let hovered = (self.cursor.x as f32) >= mx
                             && (self.cursor.x as f32) <= mx + MOD_CONTEXT_W
@@ -27275,19 +27556,6 @@ impl App {
                                 screen,
                             );
                         }
-                        let color = if (offset == 5 && !fomod_available)
-                            || ((offset == 6 || offset == 7) && !has_nexus)
-                        {
-                            [0.45, 0.50, 0.55]
-                        } else if offset == 8 {
-                            [0.96, 0.80, 0.76]
-                        } else if offset == 9 {
-                            [0.78, 0.94, 0.86]
-                        } else if offset == 0 {
-                            [0.78, 0.92, 0.98]
-                        } else {
-                            [0.92, 0.94, 0.96]
-                        };
                         ui.text(label, mx + 12.0, row_y + 5.0, 1.0, color, screen);
                     }
                     if context.category_submenu
@@ -27382,6 +27650,11 @@ impl App {
                     "Remove mod from the store?".to_owned(),
                     format!("Deletes {mod_id} from the store; must be disabled and undeployed."),
                     "ENTER / Y = REMOVE       ESC / N = CANCEL",
+                ),
+                ModsConfirm::ReinstallMod(_) => (
+                    "Reinstall mod from Nexus?".to_owned(),
+                    "Re-extracts the installed Nexus archive from scratch; current mod files are replaced (FOMOD choices are reused when possible). Deploy afterwards.".to_owned(),
+                    "ENTER / Y = REINSTALL    ESC / N = CANCEL",
                 ),
                 ModsConfirm::DeleteProfile(name) => (
                     "Delete profile?".to_owned(),
@@ -35107,6 +35380,9 @@ impl App {
                                 ModsConfirm::RemoveMod(mod_id) => {
                                     self.remove_mod_confirmed(&mod_id)
                                 }
+                                ModsConfirm::ReinstallMod(mod_id) => {
+                                    self.start_mod_nexus_job(&mod_id, ModNexusJob::Reinstall);
+                                }
                                 ModsConfirm::DeleteProfile(name) => {
                                     self.delete_profile_confirmed(&name)
                                 }
@@ -36230,6 +36506,7 @@ fn main() {
         nexus_progress: std::sync::Arc::new(Mutex::new(None)),
         mod_update_busy: false,
         mod_update_result: std::sync::Arc::new(Mutex::new(None)),
+        mod_update_progress: std::sync::Arc::new(Mutex::new(None)),
         records_index: None,
         records_busy: false,
         records_result: std::sync::Arc::new(Mutex::new(None)),
