@@ -187,6 +187,23 @@ Check each item in the **Settlements** workspace (and note anything clipped, con
 
 ---
 
+## 4b. Optional Test D — All Settlements Extended / Conquest
+
+All Settlements Extended 2.0.2 and Conquest 1.3 are installed in the ModSmith store (category `WORLD CHANGES`) but are **not enabled** in the active `fallout4` profile unless you enable them yourself. They are optional and never required by ModSmith.
+
+If you want to validate the extension-cell support:
+
+1. In Mods enable **All Settlements Extended**, then **Deploy + Sync Plugins** and restart Fallout 4. (Back up saves first; ASE changes settlement build borders.)
+2. Open **Settlements**. Select Sanctuary or Abernathy Farm and check the detail panel:
+   - expected: `cells (N): main + M extension(s) ...` with cell sources such as `[linked-ref]` or `[xlcn]`, and shared cells marked `[shared]`.
+   - On a base plugin + ASE 2.0.2 test scan Sanctuary resolved 15 cells (main + extension), Abernathy Farm 8, Castle 14, Spectacle Island 39; see `docs/SETTLEMENTS_ASE_CONQUEST_NOTES.md`; exact counts depend on your full load order and other settlement expanders.
+   - The persistent holding cell must never appear in the cell list.
+3. Check the audit detail shows `audited X of N` and `affected A of X` counts; create a Sanctuary patch with `P`, confirm the status reports multiple cells stripped (not just 1), then Deploy + Sync Plugins and test scrapping inside the extended Sanctuary build area (and shared cells with Red Rocket) on a backed-up save outside the cell.
+4. Rollback as in Test B.
+
+Optional Conquest check (not required; dedicated Conquest support is deferred):
+- Enabling Conquest should add a scanner note about initially-disabled template workbenches, and the helper MCM should **not** list its 10 disabled prototype map markers in "Settlements with a map marker". Report any Conquest prototype marker that appears in the MCM list.
+
 ## 5. What evidence to send back
 
 For every finding (and at least one pass record per test), include:
