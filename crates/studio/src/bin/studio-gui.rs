@@ -3090,7 +3090,7 @@ enum Workspace {
 enum ModsConfirm {
     Purge,
     RemoveMod(String),
-    ReinstallMod(String),
+    ReinstallMod { mod_id: String, has_fomod: bool },
     DeleteProfile(String),
     ExportProfileOverwrite(PathBuf),
     ImportProfileOverwrite(PathBuf),
@@ -3175,6 +3175,12 @@ enum ModContextAction {
 enum ModNexusJob {
     Update,
     Reinstall,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReinstallFomodMode {
+    Keep,
+    Rerun,
 }
 
 struct ModContextMenu {
@@ -6283,6 +6289,7 @@ struct App {
     mod_update_busy: bool,
     mod_update_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
     mod_update_progress: std::sync::Arc<Mutex<Option<String>>>,
+    pending_fomod_reopen: Option<String>,
     records_index: Option<records::RecordsIndex>,
     records_busy: bool,
     records_result: std::sync::Arc<Mutex<Option<Result<records::RecordsIndex, String>>>>,
@@ -9681,11 +9688,18 @@ impl App {
                         }
                         ModContextAction::UpdateNexus => {
                             self.mod_context = None;
-                            self.start_mod_nexus_job(&mod_id, ModNexusJob::Update);
+                            self.start_mod_nexus_job(&mod_id, ModNexusJob::Update, ReinstallFomodMode::Keep);
                         }
                         ModContextAction::ReinstallNexus => {
                             self.mod_context = None;
-                            self.mods_confirm = Some(ModsConfirm::ReinstallMod(mod_id));
+                            let has_fomod = self
+                                .mods
+                                .iter()
+                                .find(|record| record.id == mod_id)
+                                .and_then(|record| record.fomod.as_ref())
+                                .is_some_and(|fomod| fomod.config.is_some());
+                            self.mods_confirm =
+                                Some(ModsConfirm::ReinstallMod { mod_id, has_fomod });
                         }
                         ModContextAction::CheckUpdate => {
                             self.mod_context = None;
@@ -9922,11 +9936,23 @@ impl App {
             if let Ok(mut guard) = self.mod_update_progress.lock() {
                 *guard = None;
             }
+            let succeeded = result.is_ok();
             self.mods_status = match result {
                 Ok(message) => message,
                 Err(error) => format!("Nexus action failed: {error}"),
             };
             self.refresh_mods();
+            if succeeded {
+                if let Some(mod_id) = self.pending_fomod_reopen.take() {
+                    self.open_fomod_dialog(&mod_id);
+                    if self.fomod_dialog.is_some() {
+                        self.mods_status =
+                            "reinstalled; FOMOD installer open: choose options and press Enter to apply, then Deploy".to_owned();
+                    }
+                }
+            } else {
+                self.pending_fomod_reopen = None;
+            }
         }
     }
 
@@ -10003,7 +10029,12 @@ impl App {
         });
     }
 
-    fn start_mod_nexus_job(&mut self, mod_id: &str, job: ModNexusJob) {
+    fn start_mod_nexus_job(
+        &mut self,
+        mod_id: &str,
+        job: ModNexusJob,
+        reinstall_fomod: ReinstallFomodMode,
+    ) {
         let Some(record) = self.mods.iter().find(|record| record.id == mod_id).cloned() else {
             self.mods_status = format!("mod '{mod_id}' not found");
             return;
@@ -10043,10 +10074,21 @@ impl App {
         let record_source = record.source.clone();
         let record_sha256 = record.archive_sha256.clone();
         let target_mod_id = mod_id.to_owned();
+        if job == ModNexusJob::Reinstall && reinstall_fomod == ReinstallFomodMode::Rerun {
+            self.pending_fomod_reopen = Some(target_mod_id.clone());
+        } else {
+            self.pending_fomod_reopen = None;
+        }
         std::thread::spawn(move || {
             let result = (|| -> Result<String, String> {
                 let store = Store::open_default().map_err(|error| error.to_string())?;
-                let fomod_choices = fomod_choices_from_applied(existing_fomod.as_ref());
+                let fomod_choices = if job == ModNexusJob::Reinstall
+                    && reinstall_fomod == ReinstallFomodMode::Rerun
+                {
+                    None
+                } else {
+                    fomod_choices_from_applied(existing_fomod.as_ref())
+                };
                 match job {
                     ModNexusJob::Update => {
                         let client = NexusClient::from_config().map_err(|error| error.to_string())?;
@@ -27651,10 +27693,18 @@ impl App {
                     format!("Deletes {mod_id} from the store; must be disabled and undeployed."),
                     "ENTER / Y = REMOVE       ESC / N = CANCEL",
                 ),
-                ModsConfirm::ReinstallMod(_) => (
+                ModsConfirm::ReinstallMod { has_fomod, .. } => (
                     "Reinstall mod from Nexus?".to_owned(),
-                    "Re-extracts the installed Nexus archive from scratch; current mod files are replaced (FOMOD choices are reused when possible). Deploy afterwards.".to_owned(),
-                    "ENTER / Y = REINSTALL    ESC / N = CANCEL",
+                    if *has_fomod {
+                        "Fresh reinstall. Keep the old FOMOD choices, or re-run the FOMOD installer.".to_owned()
+                    } else {
+                        "Fresh reinstall from Nexus; current mod files are replaced from the archive.".to_owned()
+                    },
+                    if *has_fomod {
+                        "ENTER/K = KEEP FOMOD   R = RE-RUN FOMOD   ESC/N = CANCEL"
+                    } else {
+                        "ENTER / Y = REINSTALL    ESC / N = CANCEL"
+                    },
                 ),
                 ModsConfirm::DeleteProfile(name) => (
                     "Delete profile?".to_owned(),
@@ -35373,15 +35423,32 @@ impl App {
                         if matches!(&key, Key::Named(NamedKey::Escape)) || key_is(&key, "n") {
                             self.mods_confirm = None;
                             self.mods_status = "action cancelled".to_owned();
-                        } else if matches!(&key, Key::Named(NamedKey::Enter)) || key_is(&key, "y") {
+                        } else if let ModsConfirm::ReinstallMod { mod_id, has_fomod } = &confirm
+                            && *has_fomod
+                            && key_is(&key, "r")
+                        {
+                            self.mods_confirm = None;
+                            self.start_mod_nexus_job(
+                                mod_id,
+                                ModNexusJob::Reinstall,
+                                ReinstallFomodMode::Rerun,
+                            );
+                        } else if matches!(&key, Key::Named(NamedKey::Enter))
+                            || key_is(&key, "y")
+                            || key_is(&key, "k")
+                        {
                             self.mods_confirm = None;
                             match confirm {
                                 ModsConfirm::Purge => self.purge_profile(),
                                 ModsConfirm::RemoveMod(mod_id) => {
                                     self.remove_mod_confirmed(&mod_id)
                                 }
-                                ModsConfirm::ReinstallMod(mod_id) => {
-                                    self.start_mod_nexus_job(&mod_id, ModNexusJob::Reinstall);
+                                ModsConfirm::ReinstallMod { mod_id, .. } => {
+                                    self.start_mod_nexus_job(
+                                        &mod_id,
+                                        ModNexusJob::Reinstall,
+                                        ReinstallFomodMode::Keep,
+                                    );
                                 }
                                 ModsConfirm::DeleteProfile(name) => {
                                     self.delete_profile_confirmed(&name)
@@ -36507,6 +36574,7 @@ fn main() {
         mod_update_busy: false,
         mod_update_result: std::sync::Arc::new(Mutex::new(None)),
         mod_update_progress: std::sync::Arc::new(Mutex::new(None)),
+        pending_fomod_reopen: None,
         records_index: None,
         records_busy: false,
         records_result: std::sync::Arc::new(Mutex::new(None)),

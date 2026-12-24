@@ -69,7 +69,7 @@ The installer does not need root. It downloads the latest beta AppImage to `~/.l
 The starter automatically falls back to `APPIMAGE_EXTRACT_AND_RUN=1` when `libfuse2` is missing. To install a specific release or customize paths:
 
 ```sh
-MODSMITH_VERSION=1.6.4-beta bash install.sh
+MODSMITH_VERSION=1.6.5-beta bash install.sh
 MODSMITH_INSTALL_DIR="$HOME/Applications" MODSMITH_BIN_DIR="$HOME/.local/bin" bash install.sh
 ```
 
@@ -80,13 +80,13 @@ If `~/.local/bin` is not in your `PATH`, the installer prints the line to add to
 Grab the latest **x86_64 AppImage** from [GitHub Releases](https://github.com/madmedicnl/modsmith/releases/latest).
 
 ```sh
-chmod +x ModSmith-1.6.4-beta-x86_64.AppImage
-./ModSmith-1.6.4-beta-x86_64.AppImage
+chmod +x ModSmith-1.6.5-beta-x86_64.AppImage
+./ModSmith-1.6.5-beta-x86_64.AppImage
 ```
 
 - Launch the full **Mods / Studio / Materials / Records / MenuMaker** GUI by default (Starfield profiles show Mods + Collections only). **No `--dir` or `--set` is required**; those are optional and only open a BodySlide Studio project immediately.
-- Run the headless CLI from the same AppImage: `./ModSmith-1.6.4-beta-x86_64.AppImage --cli --json games detect` (or `--cli --help`).
-- If your desktop has no FUSE 2 runtime (`libfuse2`), run with `APPIMAGE_EXTRACT_AND_RUN=1 ./ModSmith-1.6.4-beta-x86_64.AppImage` (or use `--appimage-extract-and-run`). The starter created by `install.sh` checks this automatically.
+- Run the headless CLI from the same AppImage: `./ModSmith-1.6.5-beta-x86_64.AppImage --cli --json games detect` (or `--cli --help`).
+- If your desktop has no FUSE 2 runtime (`libfuse2`), run with `APPIMAGE_EXTRACT_AND_RUN=1 ./ModSmith-1.6.5-beta-x86_64.AppImage` (or use `--appimage-extract-and-run`). The starter created by `install.sh` checks this automatically.
 - The AppImage bundles the non-glibc runtime libraries used by the binaries and is built on Debian 12 bookworm (glibc 2.36). A Vulkan-capable driver is required for the Studio and Materials 3D previews.
 - Linux file pickers hide dot-folders such as `.steam` by default: press **Ctrl+H** to show hidden files, or press **Ctrl+L** and type a path directly (for example `~/.local/share/Steam/steamapps/common/Fallout 4`). Steam installations normally live under `~/.local/share/Steam` or `~/.steam/steam`; Proton prefixes live under `steamapps/compatdata/377160/pfx/drive_c/...`.
 
@@ -118,7 +118,7 @@ chmod +x ModSmith-1.6.4-beta-x86_64.AppImage
 - **Native Rust/wgpu Studio:** reads BodySlide `.osp`/`.xml` slider sets, `.osd` shape data, presets and `.tri` files directly — no Outfit Studio, Wine, or Windows dependency for editing/building.
 - **Sliders & preview:** slider list with live 3D preview, presets (including mod/game preset XML import and save), GenWeights big/small variants, zaps, texture loading from loose files and BA2 archives, camera orbit/pan/zoom and optional mannequin body with automatic game/body preset selection.
 - **Edit & weight tools:** sculpt tools (select, move, inflate, deflate, smooth, lasso, brush, flatten, pinch, vertex delete), conform/project tools, and interactive weight painting with heatmap plus CLI weight copy/paint.
-- **Nexus mod actions in the Mods context menu:** for mods with a Nexus ID, right-click offers **Update from Nexus** (check the latest MAIN Nexus file, download it with progress and replace the installed store mod) and **Reinstall (full reinstall)** (confirmation; re-extracts the installed Nexus archive from scratch, using the cached source archive when valid or redownloading). Both preserve the mod ID, display name, category, profile membership and FOMOD choices where possible; run Deploy + Sync Plugins afterwards. Existing **Check Nexus update** and **Open Nexus page** remain available.
+- **Nexus mod actions in the Mods context menu:** for mods with a Nexus ID, right-click offers **Update from Nexus** (check the latest MAIN Nexus file, download it with progress and replace the installed store mod) and **Reinstall (full reinstall)** (confirmation; for FOMOD mods choose **Enter/K = keep old FOMOD choices** or **R = re-run the FOMOD installer**; re-extracts the installed Nexus archive from scratch, using the cached source archive when valid or redownloading). Both preserve the mod ID, display name, category, profile membership and FOMOD choices where possible; run Deploy + Sync Plugins afterwards. Existing **Check Nexus update** and **Open Nexus page** remain available.
 - **Merge mod assets:** GUI: in Mods right-click any mod → **Merge assets...** to multi-select source mods in override order (Space toggles selection, numbered `[1]`/`[2]`), filter/edit the new mod name, optionally enable it last in the selected FO4 profile, and run the merge in the background with a detailed result/warnings dialog. CLI: `modsmith mods merge-assets --name "Merged Assets" --mod <id-or-title> [--mod ...] [--profile <profile>] [--enable] [--dry-run]`. Both combine loose scripts/facegen/meshes/textures and extract FO4 BA2 contents into loose Data assets in a new `PATCHES` store mod, skipping plugin files and preserving source order (later mod wins); source mods stay untouched.
 - **Build mods:** **Build Mod** and **Batch Build** generate NIF + TRI (+ `_0` small-weight sibling) outputs, optional first-person NIF (automatically morphed from the preset or copied), optional textures bundled, ready-to-deploy store mods, and optional craftable clothing plugin (`ARMO`/`ARMA`/`COBJ`/`KYWD` at the chemistry station). Batch Build defaults to one winner per conflicting output (`first`) and refuses to package/enable a filtered or excluded subset, so outfits cannot silently be skipped; `--allow-partial` is only for deliberate debugging subsets.
 - **Mashups & conversion:** combine shapes from multiple BodySlide sets into a standalone project; convert a body preset from `CBBE Body` to **CBBE Body Physics**, **CBBE 3BBB Body** or **TWB 3BBB Body** — with slider aliasing, invert conversion, missing-OSD warnings and optional outfit conforming.
@@ -148,15 +148,15 @@ chmod +x ModSmith-1.6.4-beta-x86_64.AppImage
 
 ```sh
 # Put the AppImage somewhere convenient and make a CLI symlink/wrapper if desired:
-./ModSmith-1.6.4-beta-x86_64.AppImage --cli --json games detect
+./ModSmith-1.6.5-beta-x86_64.AppImage --cli --json games detect
 
 # Mod management example (Fallout 4)
-./ModSmith-1.6.4-beta-x86_64.AppImage --cli --json games add fo4 --path "$HOME/.local/share/Steam/steamapps/common/Fallout 4"
-./ModSmith-1.6.4-beta-x86_64.AppImage --cli --json mods add /path/to/mod.zip --name "My Mod"
-./ModSmith-1.6.4-beta-x86_64.AppImage --cli --json profiles create main --game fo4
-./ModSmith-1.6.4-beta-x86_64.AppImage --cli --json profiles enable main <mod-id>
-./ModSmith-1.6.4-beta-x86_64.AppImage --cli --json deploy --profile main
-./ModSmith-1.6.4-beta-x86_64.AppImage --cli --json play --profile main
+./ModSmith-1.6.5-beta-x86_64.AppImage --cli --json games add fo4 --path "$HOME/.local/share/Steam/steamapps/common/Fallout 4"
+./ModSmith-1.6.5-beta-x86_64.AppImage --cli --json mods add /path/to/mod.zip --name "My Mod"
+./ModSmith-1.6.5-beta-x86_64.AppImage --cli --json profiles create main --game fo4
+./ModSmith-1.6.5-beta-x86_64.AppImage --cli --json profiles enable main <mod-id>
+./ModSmith-1.6.5-beta-x86_64.AppImage --cli --json deploy --profile main
+./ModSmith-1.6.5-beta-x86_64.AppImage --cli --json play --profile main
 ```
 
 For GUI usage and every command/flag, see the [manual](docs/MANUAL.md). The live data store defaults to `~/.local/share/modsmith`; configuration and the optional Nexus API key live under `~/.config/modsmith`.
@@ -181,7 +181,7 @@ ModSmith can transfer a complete Fallout 4 profile from your PC to a Steam Deck 
    Review the imported profile and load order, then continue below.
 2. On your PC, open **ModSmith → Mods**, select your Fallout 4 profile and click **Export...**. ModSmith creates a single self-contained `<profile>-modsmith.zip` containing all enabled mods, load order, categories, Nexus references, FOMOD choices and collection metadata.
 3. Copy that `.zip` to the Steam Deck (USB drive, SD card or network).
-4. On the Deck, switch to **Desktop Mode**, make the ModSmith AppImage executable and run it. If FUSE/AppImage support is unavailable, start it with `APPIMAGE_EXTRACT_AND_RUN=1 ./ModSmith-1.6.4-beta-x86_64.AppImage`.
+4. On the Deck, switch to **Desktop Mode**, make the ModSmith AppImage executable and run it. If FUSE/AppImage support is unavailable, start it with `APPIMAGE_EXTRACT_AND_RUN=1 ./ModSmith-1.6.5-beta-x86_64.AppImage`.
 5. In ModSmith → **Mods**, click **Import...**, choose the zip and confirm. Select the imported profile and check the Fallout 4 install path in **Settings** if needed.
 6. Click **Deploy** and then **Sync Plugins** (Fallout 4). Launch Fallout 4 through Steam.
 
