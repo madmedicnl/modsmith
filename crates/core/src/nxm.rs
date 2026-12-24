@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::collections;
-use crate::download::{NxmCredentials, download_mod_file, map_nexus_error};
+use crate::download::{NxmCredentials, download_mod_file_with_progress, map_nexus_error};
 use crate::error::{Error, Result};
 use crate::error::Error as CoreError;
 use crate::games;
@@ -91,6 +91,18 @@ pub fn handle_nxm(
     url: &str,
     profile_name: Option<&str>,
 ) -> Result<serde_json::Value> {
+    handle_nxm_with_progress(store, url, profile_name, |_| {})
+}
+
+pub fn handle_nxm_with_progress<P>(
+    store: &Store,
+    url: &str,
+    profile_name: Option<&str>,
+    mut progress: P,
+) -> Result<serde_json::Value>
+where
+    P: FnMut(crate::download::DownloadProgress),
+{
     let target = parse_nxm(url)?;
     let target_json = serde_json::to_value(&target).map_err(CoreError::from)?;
     let client = NexusClient::from_config().map_err(map_nexus_error)?;
@@ -122,7 +134,7 @@ pub fn handle_nxm(
                 }),
                 _ => None,
             };
-            let download = download_mod_file(
+            let download = download_mod_file_with_progress(
                 store,
                 &client,
                 &domain,
@@ -130,7 +142,14 @@ pub fn handle_nxm(
                 file_id,
                 credentials.as_ref(),
                 None,
+                &mut progress,
             )?;
+            progress(crate::download::DownloadProgress {
+                phase: format!("Installing archive {}", download.file_name),
+                file_name: Some(download.file_name.clone()),
+                downloaded: download.bytes,
+                total: Some(download.bytes),
+            });
             let mut record = store.add_archive_with_source(
                 std::path::Path::new(&download.path),
                 None,

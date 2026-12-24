@@ -60,6 +60,14 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadProgress {
+    pub phase: String,
+    pub file_name: Option<String>,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
 /// Download a pinned Nexus mod file into `<data>/downloads/<domain>/<mod_id>/<file>`.
 /// Reuses an existing verified file. Returns the download details.
 pub fn download_mod_file(
@@ -71,6 +79,39 @@ pub fn download_mod_file(
     credentials: Option<&NxmCredentials>,
     expected_md5: Option<&str>,
 ) -> Result<ModDownload> {
+    download_mod_file_with_progress(
+        store,
+        client,
+        domain,
+        mod_id,
+        file_id,
+        credentials,
+        expected_md5,
+        |_| {},
+    )
+}
+
+/// Same as [`download_mod_file`], reporting phase and byte progress to `progress`.
+#[allow(clippy::too_many_arguments)]
+pub fn download_mod_file_with_progress<P>(
+    store: &Store,
+    client: &NexusClient,
+    domain: &str,
+    mod_id: u64,
+    file_id: u64,
+    credentials: Option<&NxmCredentials>,
+    expected_md5: Option<&str>,
+    mut progress: P,
+) -> Result<ModDownload>
+where
+    P: FnMut(DownloadProgress),
+{
+    progress(DownloadProgress {
+        phase: "Resolving Nexus file info".to_owned(),
+        file_name: None,
+        downloaded: 0,
+        total: None,
+    });
     let info = client
         .file_info(domain, mod_id, file_id)
         .map_err(map_nexus_error)?;
@@ -99,8 +140,22 @@ pub fn download_mod_file(
     };
 
     let reused = matches_existing(&dest);
+    if reused {
+        progress(DownloadProgress {
+            phase: format!("Using verified cached download {file_name}"),
+            file_name: Some(file_name.clone()),
+            downloaded: std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0),
+            total: std::fs::metadata(&dest).map(|m| m.len()).ok(),
+        });
+    }
     if !reused {
         std::fs::create_dir_all(&dir)?;
+        progress(DownloadProgress {
+            phase: format!("Requesting download link for {file_name}"),
+            file_name: Some(file_name.clone()),
+            downloaded: 0,
+            total: None,
+        });
         let links = client
             .download_links(
                 domain,
@@ -117,8 +172,21 @@ pub fn download_mod_file(
             }
             let tmp = dir.join(format!("{file_name}.download"));
             let _ = std::fs::remove_file(&tmp);
-            match client.download_to_file(&link.uri, &tmp) {
+            match client.download_to_file_with_progress(&link.uri, &tmp, |downloaded, total| {
+                progress(DownloadProgress {
+                    phase: format!("Downloading {file_name}"),
+                    file_name: Some(file_name.clone()),
+                    downloaded,
+                    total,
+                })
+            }) {
                 Ok(()) => {
+                    progress(DownloadProgress {
+                        phase: format!("Verifying {file_name}"),
+                        file_name: Some(file_name.clone()),
+                        downloaded: std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0),
+                        total: std::fs::metadata(&tmp).ok().map(|m| m.len()),
+                    });
                     if let Some(want) = &expected_md5 {
                         let got = md5_file(&tmp)?;
                         if got != *want {

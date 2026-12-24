@@ -129,6 +129,10 @@ The helper never edits Steam's files while Steam is running and never changes ga
    - Also writes `UserDownloadedContent.txt`: DLC lines are preserved, Creation Club lines are present with `*` as long as the CC mod is deployed, and the remaining plugins reflect `Plugins.txt`. Backup: `UserDownloadedContent.txt.modsmith.bak`.
 8. **Play** via the F4SE launch option. After a change in the game (e.g. the in-game Mod menu that rewrites `Plugins.txt`), simply run `deploy` and `plugins sync` again. For Starfield profiles `plugins sync` does the same for `AppData/Local/Starfield/Plugins.txt` (`*Plugin.esp` lines, unmanaged lines/comments preserved, same backup and state tracking; no `UserDownloadedContent.txt` step), and `play` syncs Starfield plugins before launching.
 
+**Manual archive import:** in the Mods workspace choose **Add Mod**; type or paste the archive path, click **Browse...** (or press **Tab** in the path prompt) to choose a `.zip`/`.7z`/`.rar` via the native file picker (zenity, kdialog or yad), then press **Enter**. Cancelling the picker leaves the current value unchanged.
+
+**Nexus `nxm://` links and downloads:** opening an `nxm://` mod link shows the Nexus dialog and starts the download for the selected profile; the dialog shows live phase text, byte/percent progress and a progress bar (resolving file info, requesting link, downloading, verifying, installing archive). The same progress appears in the status bar. Collection links use the collection installer.
+
 ## 4. Creation Club and Bethesda.net downloads
 
 Both are now regular ModSmith mods, so you enable/disable them via the profile:

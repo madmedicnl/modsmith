@@ -3517,6 +3517,13 @@ struct NexusDownloadDialog {
     selected: usize,
     scroll: usize,
     message: String,
+    progress: Option<f32>,
+}
+
+#[derive(Clone)]
+struct NexusProgressInfo {
+    message: String,
+    fraction: Option<f32>,
 }
 
 enum NexusUiResult {
@@ -4001,6 +4008,24 @@ fn collection_slug_from_input(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn format_download_progress(progress: &download::DownloadProgress) -> String {
+    let mut text = progress.phase.clone();
+    if progress.phase.starts_with("Downloading") {
+        if let Some(total) = progress.total.filter(|total| *total > 0) {
+            let percent = ((progress.downloaded as f64 / total as f64) * 100.0).floor() as u64;
+            text.push_str(&format!(
+                ": {} / {} ({}%)",
+                format_bytes(progress.downloaded),
+                format_bytes(total),
+                percent.min(100)
+            ));
+        } else if progress.downloaded > 0 {
+            text.push_str(&format!(": {}", format_bytes(progress.downloaded)));
+        }
+    }
+    text
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -5372,6 +5397,86 @@ fn parse_window_size(raw: &str) -> Option<(f64, f64)> {
     }
 }
 
+fn pick_file_dialog(
+    title: &str,
+    initial: &str,
+    filter_label: &str,
+    patterns: &str,
+) -> Result<Option<PathBuf>, String> {
+    let initial_path = expand_path(initial);
+    let start_dir = if initial_path.is_file() {
+        initial_path.parent().map(Path::to_path_buf)
+    } else if initial_path.is_dir() {
+        Some(initial_path)
+    } else {
+        initial_path
+            .parent()
+            .filter(|parent| parent.is_dir())
+            .map(Path::to_path_buf)
+    }
+    .or_else(|| std::env::var("HOME").ok().map(|home| PathBuf::from(home).join("Downloads")))
+    .unwrap_or_else(|| PathBuf::from("."));
+    let start_text = start_dir.display().to_string();
+    let mut errors = Vec::new();
+    // GTK/Cinnamon/XFCE/Steam Deck-friendly native dialogs via standard tools.
+    let zenity_filter = format!("{filter_label} | {patterns}");
+    let candidates: Vec<(&str, Vec<String>)> = vec![
+        (
+            "zenity",
+            vec![
+                "--file-selection".to_owned(),
+                format!("--title={title}"),
+                format!("--filename={start_text}/"),
+                format!("--file-filter={zenity_filter}"),
+            ],
+        ),
+        (
+            "kdialog",
+            vec![
+                "--title".to_owned(),
+                title.to_owned(),
+                "--getopenfilename".to_owned(),
+                start_text.clone(),
+                format!("{patterns} | {filter_label}"),
+            ],
+        ),
+        (
+            "yad",
+            vec![
+                "--file-selection".to_owned(),
+                format!("--title={title}"),
+                format!("--filename={start_text}/"),
+                format!("--file-filter={zenity_filter}"),
+            ],
+        ),
+    ];
+    for (program, args) in candidates {
+        match std::process::Command::new(program).args(&args).output() {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                if !text.is_empty() {
+                    return Ok(Some(PathBuf::from(text)));
+                }
+            }
+            Ok(output) => {
+                // zenity/kdialog use exit 1 for "Cancel"; do not fall through to error.
+                if output.status.code() == Some(1) {
+                    return Ok(None);
+                }
+                errors.push(format!("{program}: exit {}", output.status));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                errors.push(format!("{program}: not installed"));
+            }
+            Err(error) => errors.push(format!("{program}: {error}")),
+        }
+    }
+    Err(format!(
+        "no graphical file picker available ({}); type the archive path manually",
+        errors.join(", ")
+    ))
+}
+
 fn expand_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("~/")
@@ -6135,6 +6240,7 @@ struct App {
     nexus_dialog: Option<NexusDownloadDialog>,
     nexus_busy: bool,
     nexus_result: std::sync::Arc<Mutex<Option<Result<NexusUiResult, String>>>>,
+    nexus_progress: std::sync::Arc<Mutex<Option<NexusProgressInfo>>>,
     mod_update_busy: bool,
     mod_update_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
     records_index: Option<records::RecordsIndex>,
@@ -9601,6 +9707,7 @@ impl App {
             selected: 0,
             scroll: 0,
             message,
+            progress: None,
         });
         self.mods_status =
             "Nexus download: nxm:// link or mod page URL; Fetch lists files; Enter downloads"
@@ -9665,6 +9772,18 @@ impl App {
     }
 
     fn poll_nexus_result(&mut self) {
+        let progress = self
+            .nexus_progress
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(progress) = progress {
+            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                dialog.message = progress.message.clone();
+                dialog.progress = progress.fraction;
+            }
+            self.mods_status = progress.message;
+        }
         let result = self
             .nexus_result
             .lock()
@@ -9674,6 +9793,9 @@ impl App {
             return;
         };
         self.nexus_busy = false;
+        if let Ok(mut guard) = self.nexus_progress.lock() {
+            *guard = None;
+        }
         match result {
             Ok(NexusUiResult::Files(files)) => {
                 let count = files.len();
@@ -17221,14 +17343,35 @@ impl App {
         let message = format!("downloading via Nexus for profile '{profile_name}'...");
         if let Some(dialog) = self.nexus_dialog.as_mut() {
             dialog.message = message.clone();
+            dialog.progress = None;
+        }
+        if let Ok(mut guard) = self.nexus_progress.lock() {
+            *guard = None;
         }
         self.mods_status = message;
         let slot = self.nexus_result.clone();
+        let progress_slot = self.nexus_progress.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<String, String> {
                 let store = Store::open_default().map_err(|error| error.to_string())?;
-                let value = nxm::handle_nxm(&store, &url, Some(&profile_name))
-                    .map_err(|error| error.to_string())?;
+                let value = nxm::handle_nxm_with_progress(
+                    &store,
+                    &url,
+                    Some(&profile_name),
+                    |progress| {
+                        let message = format_download_progress(&progress);
+                        let fraction = progress
+                            .total
+                            .filter(|total| *total > 0)
+                            .map(|total| {
+                                (progress.downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                            });
+                        if let Ok(mut guard) = progress_slot.lock() {
+                            *guard = Some(NexusProgressInfo { message, fraction });
+                        }
+                    },
+                )
+                .map_err(|error| error.to_string())?;
                 if let Some(collection) = value.get("collection") {
                     let name = collection["name"].as_str().unwrap_or("collection");
                     let revision = collection["revision"].as_u64().unwrap_or(0);
@@ -24745,6 +24888,37 @@ impl App {
         };
     }
 
+    fn browse_prompt_archive(&mut self) {
+        let Some(prompt) = self.prompt.as_ref() else {
+            return;
+        };
+        if !matches!(prompt.action, PromptAction::InstallMod) {
+            return;
+        }
+        let initial = prompt.value.clone();
+        match pick_file_dialog(
+            "Select mod archive",
+            &initial,
+            "Mod archives",
+            "*.zip *.7z *.rar *.tar.gz *.tgz",
+        ) {
+            Ok(Some(path)) => {
+                if let Some(prompt) = self.prompt.as_mut() {
+                    prompt.value = path.display().to_string();
+                    prompt.hint = "Path to .zip / .7z / .rar (FOMOD defaults are applied automatically); Enter installs, Tab browses again".to_owned();
+                }
+                self.mods_status = format!("selected archive: {}", path.display());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(prompt) = self.prompt.as_mut() {
+                    prompt.hint = format!("Browse failed: {error}");
+                }
+                self.mods_status = format!("browse failed: {error}");
+            }
+        }
+    }
+
     fn handle_prompt_key(&mut self, key: &Key, state: &mut WindowState) {
         match key {
             Key::Named(NamedKey::Escape) => {
@@ -24754,6 +24928,15 @@ impl App {
                 self.status = "cancelled".to_owned();
             }
             Key::Named(NamedKey::Enter) => self.execute_prompt(state),
+            Key::Named(NamedKey::Tab) => {
+                if self
+                    .prompt
+                    .as_ref()
+                    .is_some_and(|prompt| matches!(prompt.action, PromptAction::InstallMod))
+                {
+                    self.browse_prompt_archive();
+                }
+            }
             Key::Named(NamedKey::Backspace) => {
                 if let Some(prompt) = &mut self.prompt {
                     prompt.value.pop();
@@ -28264,6 +28447,20 @@ impl App {
                 [0.66, 0.78, 0.86]
             };
             ui.text(&info, x + 16.0, y + height - 64.0, 0.95, info_color, screen);
+            if let Some(fraction) = dialog.progress {
+                let bar_x = x + 16.0;
+                let bar_y = y + height - 42.0;
+                let bar_w = width - 32.0;
+                ui.rect(bar_x, bar_y, bar_w, 6.0, [0.06, 0.08, 0.11], screen);
+                ui.rect(
+                    bar_x,
+                    bar_y,
+                    (bar_w * fraction.clamp(0.0, 1.0)).max(1.0),
+                    6.0,
+                    [0.25, 0.62, 0.42],
+                    screen,
+                );
+            }
             let (bx, by, bw, bh) = layout.fetch;
             ui.rect(bx, by, bw, bh, [0.14, 0.24, 0.30], screen);
             ui.text(
@@ -30205,21 +30402,32 @@ impl App {
                 (((width - 32.0) / (1.4 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
             let title: String = prompt.title.chars().take(title_chars).collect();
             ui.text(&title, x + 16.0, y + 12.0, 1.4, [0.96, 0.96, 0.96], screen);
+            let has_browse = matches!(prompt.action, PromptAction::InstallMod);
+            let input_width = if has_browse {
+                (width - 32.0 - 108.0).max(120.0)
+            } else {
+                width - 32.0
+            };
             ui.rect(
                 x + 16.0,
                 y + 40.0,
-                width - 32.0,
+                input_width,
                 30.0,
                 [0.05, 0.06, 0.08],
                 screen,
             );
+            if has_browse {
+                let bx = x + width - 16.0 - 100.0;
+                ui.rect(bx, y + 40.0, 100.0, 30.0, [0.14, 0.24, 0.30], screen);
+                ui.text("Browse...", bx + 14.0, y + 48.0, 1.0, [0.80, 0.93, 0.98], screen);
+            }
             let mut text_value = if prompt.secret {
                 "*".repeat(prompt.value.chars().count())
             } else {
                 prompt.value.clone()
             };
             let value_chars =
-                (((width - 44.0) / (1.3 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
+                (((input_width - 12.0) / (1.3 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
             if text_value.chars().count() > value_chars {
                 text_value = text_value
                     .chars()
@@ -30245,7 +30453,11 @@ impl App {
             let hint: String = prompt.hint.chars().take(hint_chars).collect();
             ui.text(&hint, x + 16.0, y + 82.0, 1.0, [0.68, 0.74, 0.80], screen);
             ui.text(
-                "ENTER OK   ESC CANCEL   BACKSPACE",
+                if matches!(prompt.action, PromptAction::InstallMod) {
+                    "ENTER OK   TAB/BROWSE... SELECT FILE   ESC CANCEL   BACKSPACE"
+                } else {
+                    "ENTER OK   ESC CANCEL   BACKSPACE"
+                },
                 x + 16.0,
                 y + 102.0,
                 0.95,
@@ -32991,6 +33203,26 @@ impl App {
                         return;
                     }
                     if self.prompt.is_some() {
+                        if button == MouseButton::Left
+                            && self.prompt.as_ref().is_some_and(|prompt| {
+                                matches!(prompt.action, PromptAction::InstallMod)
+                            })
+                        {
+                            let panel_width = (state.width - 80.0)
+                                .clamp(360.0, 720.0)
+                                .min((state.width - 12.0).max(260.0));
+                            let panel_x = (state.width - panel_width) * 0.5;
+                            let panel_y = (state.height * 0.30).max(MENU_HEIGHT + 40.0);
+                            let browse_rect = (
+                                panel_x + panel_width - 16.0 - 100.0,
+                                panel_y + 40.0,
+                                100.0,
+                                30.0,
+                            );
+                            if hit_rect(x, y, browse_rect) {
+                                self.browse_prompt_archive();
+                            }
+                        }
                         return;
                     }
                     if self.ini_dialog.is_some() {
@@ -33262,7 +33494,7 @@ impl App {
                                         };
                                         self.prompt = Some(Prompt {
                                             title: "Install mod archive".to_owned(),
-                                            hint: "Path to .zip / .7z / .rar (FOMOD defaults are applied automatically)".to_owned(),
+                                            hint: "Path to .zip / .7z / .rar (FOMOD defaults are applied automatically); Tab or Browse... picks a file".to_owned(),
                                             value: default,
                                             action: PromptAction::InstallMod,
                                             secret: false,
@@ -35995,6 +36227,7 @@ fn main() {
         nexus_dialog: None,
         nexus_busy: false,
         nexus_result: std::sync::Arc::new(Mutex::new(None)),
+        nexus_progress: std::sync::Arc::new(Mutex::new(None)),
         mod_update_busy: false,
         mod_update_result: std::sync::Arc::new(Mutex::new(None)),
         records_index: None,

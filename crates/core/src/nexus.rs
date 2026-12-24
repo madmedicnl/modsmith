@@ -670,6 +670,20 @@ impl NexusClient {
 
     /// Stream an HTTP URL to `dest` via a temporary `.part` file.
     pub fn download_to_file(&self, url: &str, dest: &Path) -> Result<(), NexusError> {
+        self.download_to_file_with_progress(url, dest, |_, _| {})
+    }
+
+    /// Stream an HTTP URL to `dest` via a temporary `.part` file while reporting
+    /// `(downloaded_bytes, total_bytes)` at a throttled interval.
+    pub fn download_to_file_with_progress<F>(
+        &self,
+        url: &str,
+        dest: &Path,
+        mut progress: F,
+    ) -> Result<(), NexusError>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -686,11 +700,28 @@ impl NexusClient {
                 body,
             });
         }
+        let total = response.content_length();
         let mut file = std::fs::File::create(&part)?;
-        std::io::copy(&mut response, &mut file)?;
-        use std::io::Write;
+        use std::io::{Read, Write};
+        let mut downloaded = 0u64;
+        let mut last_report = std::time::Instant::now();
+        progress(0, total);
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = response.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buffer[..read])?;
+            downloaded += read as u64;
+            if last_report.elapsed() >= std::time::Duration::from_millis(150) {
+                progress(downloaded, total);
+                last_report = std::time::Instant::now();
+            }
+        }
         file.flush()?;
         drop(file);
+        progress(downloaded, total);
         std::fs::rename(&part, dest)?;
         Ok(())
     }
