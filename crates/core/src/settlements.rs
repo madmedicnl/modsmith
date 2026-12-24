@@ -44,6 +44,18 @@ const KEYWORD_WORKSHOP_SETTLEMENT_KEY: &str = "Fallout4.esm:083C9A";
 const KEYWORD_WORKSHOP_KEY: &str = "Fallout4.esm:0234F1";
 const KEYWORD_SETTLEMENT_KEY: &str = "Fallout4.esm:022611";
 const COMMONWEALTH_WORLD_KEY: &str = "Fallout4.esm:00003C";
+/// Base-game workshop link keywords used by All Settlements Extended and
+/// vanilla workshop links to attach buildable primitives/borders to a workbench.
+const WORKSHOP_LINK_KEYWORDS: [&str; 8] = [
+    "Fallout4.esm:054BA6", // WorkshopItemKeyword
+    "Fallout4.esm:054BA8", // WorkshopInternalPowersItem
+    "Fallout4.esm:0B91E6", // WorkshopLinkedPrimitive
+    "Fallout4.esm:1A0DD8", // WorkshopLinkedBuildAreaEdge
+    "Fallout4.esm:22B5A7", // WorkshopLinkSandbox
+    "Fallout4.esm:02E006", // RELinkMarker
+    "Fallout4.esm:02A198", // WorkshopLinkSpawn
+    "Fallout4.esm:038C0B", // WorkshopLinkCenter
+];
 
 const FIELD_VISI: u8 = 1 << 0;
 const FIELD_RVIS: u8 = 1 << 1;
@@ -163,6 +175,13 @@ pub struct SettlementCellInfo {
     pub worldspace_key: Option<String>,
     pub worldspace_editor_id: Option<String>,
     pub interior: bool,
+    /// How this cell was associated with the settlement: `main`, `xlcn`
+    /// (CELL.XLCN), or `linked-ref` (REFR.XLKR to the workbench).
+    #[serde(default)]
+    pub source: Option<String>,
+    /// True when the cell is associated with more than one settlement.
+    #[serde(default)]
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,6 +371,15 @@ pub struct SettlementAudit {
     pub cell_removed_fields: Vec<String>,
     pub cell_risk: Option<RiskLevel>,
     pub cell_risk_score: Option<u32>,
+    /// Number of resolved settlement cells (main + extensions).
+    #[serde(default)]
+    pub cell_count: usize,
+    /// Number of those cells present in the CELL audit.
+    #[serde(default)]
+    pub audited_cell_count: usize,
+    /// Number of audited settlement cells with removed precombine/previs fields.
+    #[serde(default)]
+    pub affected_cell_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -701,6 +729,8 @@ fn make_settlement_cell_info(
         worldspace_key: world_key,
         worldspace_editor_id: world_editor_id,
         interior: meta.map(|meta| meta.interior).unwrap_or(fallback_interior),
+        source: None,
+        shared: false,
     }
 }
 
@@ -1758,6 +1788,7 @@ struct CellMeta {
     full_name: Option<String>,
     grid: Option<[i32; 2]>,
     world_key: Option<String>,
+    location_key: Option<String>,
     interior: bool,
 }
 
@@ -1778,8 +1809,20 @@ impl CellMeta {
         if !other.interior {
             self.interior = false;
         }
+        // XLCN belongs to the winning CELL record; an override that omits it
+        // must not keep a stale location from an earlier provider.
+        self.location_key = other.location_key.clone();
         self.plugin = other.plugin.clone();
     }
+}
+
+/// Winning REFR link/location metadata used to associate extension cells with
+/// a workbench (All Settlements Extended and similar settlement expanders).
+#[derive(Debug, Clone, Default)]
+struct RefMeta {
+    cell_key: Option<String>,
+    location_key: Option<String>,
+    links: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1820,6 +1863,7 @@ struct SettlementScan {
     marker_candidates: HashMap<String, RefCandidate>,
     locations: HashMap<String, LocationInfo>,
     cells: HashMap<String, CellMeta>,
+    refs: HashMap<String, RefMeta>,
     worlds: HashMap<String, WorldInfo>,
     workshop_bases: HashMap<String, WorkshopBase>,
     workbench_occurrences: usize,
@@ -1934,6 +1978,7 @@ fn scan_settlements_inner(
     let mut marker_candidates: HashMap<String, RefCandidate> = HashMap::new();
     let mut locations: HashMap<String, LocationInfo> = HashMap::new();
     let mut cells: HashMap<String, CellMeta> = HashMap::new();
+    let mut refs: HashMap<String, RefMeta> = HashMap::new();
     let mut worlds: HashMap<String, WorldInfo> = HashMap::new();
     let mut workbench_occurrences = 0usize;
     let mut marker_occurrences = 0usize;
@@ -1977,6 +2022,7 @@ fn scan_settlements_inner(
                     let mut edid = None;
                     let mut full_payload = None;
                     let mut grid = None;
+                    let mut xlcn_raw = None;
                     walk_subrecords(view, |sub_sig, payload| {
                         if sub_sig == b"EDID" && edid.is_none() {
                             let value = cstr(payload);
@@ -1985,6 +2031,11 @@ fn scan_settlements_inner(
                             }
                         } else if sub_sig == b"FULL" && full_payload.is_none() {
                             full_payload = Some(payload.to_vec());
+                        } else if sub_sig == b"XLCN"
+                            && xlcn_raw.is_none()
+                            && payload.len() >= 4
+                        {
+                            xlcn_raw = u32_at(payload, 0);
                         } else if sub_sig == b"XCLC"
                             && grid.is_none()
                             && payload.len() >= 8
@@ -1999,12 +2050,15 @@ fn scan_settlements_inner(
                     let key = canonical_key(&plugin.name, &plugin.masters, raw_form_id);
                     let world_key =
                         world_ctx.map(|raw| canonical_key(&plugin.name, &plugin.masters, raw));
+                    let location_key = xlcn_raw
+                        .map(|raw| canonical_key(&plugin.name, &plugin.masters, raw));
                     let meta = CellMeta {
                         plugin: plugin.name.clone(),
                         editor_id: edid,
                         full_name,
                         grid,
                         world_key,
+                        location_key,
                         interior: world_ctx.is_none(),
                     };
                     match cells.get_mut(&key) {
@@ -2067,6 +2121,8 @@ fn scan_settlements_inner(
                     let mut has_xmrk = false;
                     let mut marker_flags = None;
                     let mut position = None;
+                    let mut xlrl_raw = None;
+                    let mut xlkr_raw: Vec<(u32, u32)> = Vec::new();
                     walk_subrecords(view, |sub_sig, payload| {
                         if sub_sig == b"EDID" && edid.is_none() {
                             let value = cstr(payload);
@@ -2086,6 +2142,14 @@ fn scan_settlements_inner(
                             marker_flags = Some(payload[0]);
                         } else if sub_sig == b"DATA" && position.is_none() {
                             position = parse_position(payload);
+                        } else if sub_sig == b"XLRL" && xlrl_raw.is_none() && payload.len() >= 4 {
+                            xlrl_raw = u32_at(payload, 0);
+                        } else if sub_sig == b"XLKR"
+                            && payload.len() >= 8
+                            && let (Some(keyword), Some(target)) =
+                                (u32_at(payload, 0), u32_at(payload, 4))
+                        {
+                            xlkr_raw.push((keyword, target));
                         }
                     });
                     let base_key =
@@ -2100,6 +2164,21 @@ fn scan_settlements_inner(
                         cell_ctx.map(|raw| canonical_key(&plugin.name, &plugin.masters, raw));
                     let world_key =
                         world_ctx.map(|raw| canonical_key(&plugin.name, &plugin.masters, raw));
+                    let ref_meta = RefMeta {
+                        cell_key: cell_key.clone(),
+                        location_key: xlrl_raw
+                            .map(|raw| canonical_key(&plugin.name, &plugin.masters, raw)),
+                        links: xlkr_raw
+                            .into_iter()
+                            .map(|(keyword, target)| {
+                                (
+                                    canonical_key(&plugin.name, &plugin.masters, keyword),
+                                    canonical_key(&plugin.name, &plugin.masters, target),
+                                )
+                            })
+                            .collect(),
+                    };
+                    refs.insert(key.clone(), ref_meta);
 
                     let mut workshop_reasons = Vec::new();
                     let base_is_workshop = base_key
@@ -2266,6 +2345,7 @@ fn scan_settlements_inner(
         marker_candidates,
         locations,
         cells,
+        refs,
         worlds,
         workshop_bases,
         workbench_occurrences,
@@ -2475,6 +2555,117 @@ type BuiltSettlements = (
     Vec<String>,
 );
 
+fn is_workshop_link_keyword(key: &str) -> bool {
+    WORKSHOP_LINK_KEYWORDS.iter().any(|known| key_eq(known, key))
+}
+
+/// Infer the settlement LCTN used by refs linked to a workbench (for example
+/// All Settlements Extended buildable primitives/borders carrying XLRL).
+fn infer_linked_location_key(
+    workbench_key: &str,
+    refs: &HashMap<String, RefMeta>,
+    locations: &HashMap<String, LocationInfo>,
+) -> Option<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for meta in refs.values() {
+        let linked = meta.links.iter().any(|(keyword, target)| {
+            key_eq(target, workbench_key) && is_workshop_link_keyword(keyword)
+        });
+        if !linked {
+            continue;
+        }
+        let Some(location_key) = meta.location_key.as_deref() else {
+            continue;
+        };
+        let Some(existing) = locations
+            .keys()
+            .find(|key| key_eq(key, location_key))
+            .cloned()
+        else {
+            continue;
+        };
+        *counts.entry(existing).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by(|left, right| left.1.cmp(&right.1).then_with(|| right.0.cmp(&left.0)))
+        .map(|(key, _)| key)
+}
+
+fn build_settlement_cells(
+    workbench: &RefCandidate,
+    main_cell: Option<&SettlementCellInfo>,
+    settlement_location_key: Option<&str>,
+    cells: &HashMap<String, CellMeta>,
+    worlds: &HashMap<String, WorldInfo>,
+    refs: &HashMap<String, RefMeta>,
+) -> Vec<SettlementCellInfo> {
+    let mut chosen: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(main) = main_cell {
+        chosen.insert(main.cell_key.clone(), "main".to_owned());
+    }
+    let mut excluded: HashSet<String> = HashSet::new();
+    if let Some(cell_key) = workbench.cell_key.as_deref() {
+        excluded.insert(cell_key.to_ascii_lowercase());
+    }
+    let add = |cell_key: String, source: &str, chosen: &mut BTreeMap<String, String>| {
+        if excluded.contains(&cell_key.to_ascii_lowercase()) {
+            return;
+        }
+        let Some(meta) = cells.get(&cell_key) else {
+            return;
+        };
+        if meta.interior {
+            return;
+        }
+        let replace = match chosen.get(&cell_key).map(String::as_str) {
+            None => true,
+            Some("main") => false,
+            Some(existing) => source == "linked-ref" && existing == "xlcn",
+        };
+        if replace {
+            chosen.insert(cell_key, source.to_owned());
+        }
+    };
+    if let Some(location_key) = settlement_location_key {
+        for (cell_key, meta) in cells {
+            if meta
+                .location_key
+                .as_deref()
+                .is_some_and(|candidate| key_eq(candidate, location_key))
+            {
+                add(cell_key.clone(), "xlcn", &mut chosen);
+            }
+        }
+    }
+    for meta in refs.values() {
+        let linked = meta.links.iter().any(|(keyword, target)| {
+            key_eq(target, &workbench.key) && is_workshop_link_keyword(keyword)
+        });
+        if !linked {
+            continue;
+        }
+        if let Some(cell_key) = &meta.cell_key {
+            add(cell_key.clone(), "linked-ref", &mut chosen);
+        }
+    }
+    let mut out: Vec<SettlementCellInfo> = Vec::with_capacity(chosen.len());
+    for (cell_key, source) in chosen {
+        let mut info = make_settlement_cell_info(&cell_key, cells, worlds, None, false);
+        info.source = Some(source);
+        out.push(info);
+    }
+    // Main cell first, remaining cells deterministic by cell key.
+    out.sort_by(|left, right| {
+        let left_main = left.source.as_deref() == Some("main");
+        let right_main = right.source.as_deref() == Some("main");
+        right_main
+            .cmp(&left_main)
+            .then_with(|| left.cell_key.cmp(&right.cell_key))
+    });
+    out
+}
+
 fn build_settlements(scan: SettlementScan, plugins: &[ActivePlugin]) -> BuiltSettlements {
     let resolver = FormIdResolver::new(plugins);
     let SettlementScan {
@@ -2482,9 +2673,10 @@ fn build_settlements(scan: SettlementScan, plugins: &[ActivePlugin]) -> BuiltSet
         marker_candidates,
         locations,
         cells,
+        refs,
         worlds,
         workshop_bases,
-        warnings,
+        mut warnings,
         notes: scan_notes,
         ..
     } = scan;
@@ -2492,7 +2684,21 @@ fn build_settlements(scan: SettlementScan, plugins: &[ActivePlugin]) -> BuiltSet
     let mut settlements: Vec<SettlementInfo> = Vec::new();
 
     for workbench in workbench_candidates.values() {
-        let location = match_location(workbench, &locations);
+        let name_location = match_location(workbench, &locations);
+        let linked_location = infer_linked_location_key(&workbench.key, &refs, &locations);
+        if let (Some(name), Some(linked)) = (name_location, linked_location.as_deref())
+            && !key_eq(&name.key, linked)
+        {
+            warnings.push(format!(
+                "workbench '{}' location conflict: name match {} vs linked buildable refs {} (using name match)",
+                workbench.key, name.key, linked
+            ));
+        }
+        let location = name_location.or_else(|| {
+            linked_location
+                .as_deref()
+                .and_then(|key| locations.get(key))
+        });
         let marker_link = link_marker(workbench, location, &marker_candidates);
         let mut reasons = workbench.detection_reasons.clone();
         let mut confidence = if marker_link.is_some() {
@@ -2571,7 +2777,14 @@ fn build_settlements(scan: SettlementScan, plugins: &[ActivePlugin]) -> BuiltSet
             .or_else(|| marker.and_then(|marker| marker.edid.clone()));
         let (cell, cell_source, cell_confidence) =
             resolve_settlement_cell(Some(workbench), marker, &cells, &worlds);
-        let cells_list: Vec<SettlementCellInfo> = cell.clone().into_iter().collect();
+        let cells_list = build_settlement_cells(
+            workbench,
+            cell.as_ref(),
+            location.map(|loc| loc.key.as_str()),
+            &cells,
+            &worlds,
+            &refs,
+        );
         let workbench_base_info = workbench
             .base_key
             .as_deref()
@@ -2774,6 +2987,29 @@ fn build_settlements(scan: SettlementScan, plugins: &[ActivePlugin]) -> BuiltSet
             .cmp(&right.display_name.to_ascii_lowercase())
             .then_with(|| left.key.cmp(&right.key))
     });
+    let mut cell_usage: BTreeMap<String, usize> = BTreeMap::new();
+    for settlement in &deduped {
+        for cell in &settlement.cells {
+            *cell_usage.entry(cell.cell_key.clone()).or_default() += 1;
+        }
+    }
+    for settlement in &mut deduped {
+        for cell in &mut settlement.cells {
+            cell.shared = cell_usage.get(&cell.cell_key).copied().unwrap_or(0) > 1;
+        }
+    }
+    let multi_cell = deduped
+        .iter()
+        .filter(|settlement| settlement.cells.len() > 1)
+        .count();
+    let total_cells: usize = deduped.iter().map(|settlement| settlement.cells.len()).sum();
+    let shared_cells: usize = cell_usage.values().filter(|count| **count > 1).count();
+    if multi_cell > 0 || total_cells > deduped.len() {
+        notes.push(format!(
+            "resolved {total_cells} settlement cell association(s) across {} settlement(s): {multi_cell} with extension cells, {shared_cells} shared cell(s)",
+            deduped.len()
+        ));
+    }
     let mut cell_sources: BTreeMap<String, usize> = BTreeMap::new();
     for settlement in &deduped {
         *cell_sources
@@ -2794,10 +3030,27 @@ fn build_settlements(scan: SettlementScan, plugins: &[ActivePlugin]) -> BuiltSet
         notes.push(format!(
             "settlement main-cell resolution sources: {summary}"
         ));
-        notes.push(
-            "SettlementInfo.cells currently contains only the resolved main cell: Fallout 4 plugin data does not provide a reliable complete list of surrounding settlement cells"
-                .to_owned(),
-        );
+        let mut extension_sources: BTreeMap<String, usize> = BTreeMap::new();
+        for settlement in &deduped {
+            for cell in &settlement.cells {
+                if cell.source.as_deref() == Some("main") {
+                    continue;
+                }
+                *extension_sources
+                    .entry(cell.source.clone().unwrap_or_else(|| "unknown".to_owned()))
+                    .or_default() += 1;
+            }
+        }
+        if !extension_sources.is_empty() {
+            let summary = extension_sources
+                .iter()
+                .map(|(source, count)| format!("{source}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            notes.push(format!(
+                "settlement extension cell association sources: {summary} (CELL.XLCN + REFR.XLKR to workbench; XPRM geometry fallback not applied)"
+            ));
+        }
     }
     let no_marker = deduped
         .iter()
@@ -2807,6 +3060,16 @@ fn build_settlements(scan: SettlementScan, plugins: &[ActivePlugin]) -> BuiltSet
         notes.push(format!(
             "{no_marker} settlement entr{} without a linked map marker (marker-RefID is None; low confidence)",
             if no_marker == 1 { "y" } else { "ies" }
+        ));
+    }
+    let initially_disabled = deduped
+        .iter()
+        .filter(|settlement| settlement.workbench_initially_disabled)
+        .count();
+    if initially_disabled > 0 {
+        notes.push(format!(
+            "{initially_disabled} settlement entr{} with an initially disabled workbench (template/prototype or dynamic settlement framework; not a guaranteed live settlement)",
+            if initially_disabled == 1 { "y" } else { "ies" }
         ));
     }
     if workbench_candidates.is_empty() {
@@ -3546,12 +3809,58 @@ fn audit_global_precombines(
     out
 }
 
+fn settlement_audit_state_risk(state: &AuditCellState) -> (RiskLevel, u32) {
+    let winning_has_precombines = state.winning_mask & PRECOMBINE_MESH_FIELDS != 0;
+    let winning_has_previs = state.winning_mask & PREVIS_FIELDS != 0;
+    let base_has_precombines = state.first_mask & PRECOMBINE_MESH_FIELDS != 0;
+    let base_has_previs = state.first_mask & PREVIS_FIELDS != 0;
+    let effective_xcri = state.winning_xcri.as_ref().or(state.first_xcri.as_ref());
+    let refs = effective_xcri.map(|xcri| xcri.refs).unwrap_or(0);
+    let hashes = effective_xcri.map(|xcri| xcri.hashes).unwrap_or(0);
+    let pairs = effective_xcri.map(|xcri| xcri.pairs).unwrap_or(0);
+    let override_count = state.override_plugins.len();
+    let urban = is_urban_cell(
+        state.editor_id.as_deref(),
+        state.full_name.as_deref(),
+        state.grid,
+        state.world_key.as_deref(),
+    );
+    let removed_count = state.removed_union.count_ones() as usize;
+    let (risk_score, risk, _) = evaluate_cell_risk(
+        base_has_precombines,
+        base_has_previs,
+        winning_has_precombines,
+        winning_has_previs,
+        state.first_xcri.is_some(),
+        state.winning_xcri.is_some(),
+        refs,
+        hashes,
+        pairs,
+        urban,
+        override_count,
+        removed_count,
+    );
+    (risk, risk_score)
+}
+
 fn build_settlement_audits(
     settlements: &[SettlementInfo],
     cell_scan: &CellAuditScan,
 ) -> Vec<SettlementAudit> {
     let mut out = Vec::with_capacity(settlements.len());
     for settlement in settlements {
+        let mut cell_keys: Vec<String> = settlement
+            .cells
+            .iter()
+            .map(|cell| cell.cell_key.clone())
+            .collect();
+        if let Some(main) = &settlement.cell
+            && !cell_keys
+                .iter()
+                .any(|key| key.eq_ignore_ascii_case(&main.cell_key))
+        {
+            cell_keys.insert(0, main.cell_key.clone());
+        }
         let cell_key = settlement.cell.as_ref().map(|cell| cell.cell_key.clone());
         let state = cell_key
             .as_deref()
@@ -3577,50 +3886,49 @@ fn build_settlement_audits(
             cells: settlement.cells.clone(),
             cell_source: settlement.cell_source.clone(),
             cell_confidence: settlement.cell_confidence,
+            cell_count: cell_keys.len(),
             ..SettlementAudit::default()
         };
+        let mut audited_count = 0usize;
+        let mut affected_count = 0usize;
+        let mut removed_union = 0u8;
+        let mut plugins: BTreeSet<String> = BTreeSet::new();
+        let mut worst_risk: Option<RiskLevel> = None;
+        let mut worst_score = 0u32;
+        for key in &cell_keys {
+            let Some(cell_state) = cell_scan.states.get(key) else {
+                continue;
+            };
+            audited_count += 1;
+            if cell_state.removed_union != 0 {
+                affected_count += 1;
+            }
+            removed_union |= cell_state.removed_union;
+            plugins.extend(cell_state.override_plugins.iter().cloned());
+            let (risk, score) = settlement_audit_state_risk(cell_state);
+            if worst_risk.is_none_or(|current| {
+                risk > current || (risk == current && score > worst_score)
+            }) {
+                worst_risk = Some(risk);
+                worst_score = score;
+            }
+        }
+        audit.audited_cell_count = audited_count;
+        audit.affected_cell_count = affected_count;
+        audit.cell_affected = affected_count > 0;
+        audit.cell_removed_fields = field_names(removed_union);
+        audit.cell_override_plugins = plugins.into_iter().collect();
+        audit.cell_risk = worst_risk;
+        audit.cell_risk_score = worst_risk.map(|_| worst_score);
         if let Some(state) = state {
             let winning_has_precombines = state.winning_mask & PRECOMBINE_MESH_FIELDS != 0;
             let winning_has_previs = state.winning_mask & PREVIS_FIELDS != 0;
-            let base_has_precombines = state.first_mask & PRECOMBINE_MESH_FIELDS != 0;
-            let base_has_previs = state.first_mask & PREVIS_FIELDS != 0;
-            let effective_xcri = state.winning_xcri.as_ref().or(state.first_xcri.as_ref());
-            let refs = effective_xcri.map(|xcri| xcri.refs).unwrap_or(0);
-            let hashes = effective_xcri.map(|xcri| xcri.hashes).unwrap_or(0);
-            let pairs = effective_xcri.map(|xcri| xcri.pairs).unwrap_or(0);
-            let override_count = state.override_plugins.len();
-            let urban = is_urban_cell(
-                state.editor_id.as_deref(),
-                state.full_name.as_deref(),
-                state.grid,
-                state.world_key.as_deref(),
-            );
-            let removed_count = state.removed_union.count_ones() as usize;
-            let (risk_score, risk, _reasons) = evaluate_cell_risk(
-                base_has_precombines,
-                base_has_previs,
-                winning_has_precombines,
-                winning_has_previs,
-                state.first_xcri.is_some(),
-                state.winning_xcri.is_some(),
-                refs,
-                hashes,
-                pairs,
-                urban,
-                override_count,
-                removed_count,
-            );
             audit.winning_cell_plugin = Some(state.winning_plugin.clone());
             audit.winning_cell_fields_present = field_names(state.winning_mask);
             audit.winning_cell_fields_missing = missing_field_names(state.winning_mask);
             audit.winning_cell_has_precombines = Some(winning_has_precombines);
             audit.winning_cell_has_previs = Some(winning_has_previs);
             audit.winning_cell_xcri = state.winning_xcri.clone();
-            audit.cell_override_plugins = state.override_plugins.clone();
-            audit.cell_affected = state.removed_union != 0;
-            audit.cell_removed_fields = field_names(state.removed_union);
-            audit.cell_risk = Some(risk);
-            audit.cell_risk_score = Some(risk_score);
         }
         out.push(audit);
     }
@@ -4129,6 +4437,161 @@ mod tests {
             assert_eq!(settlement.cells[0].cell_key, "Fallout4.esm:00DD60");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    fn extension_fixture() -> Vec<u8> {
+        let mut bases = record(
+            b"CONT",
+            0x000C_1AEB,
+            0,
+            &sub(b"EDID", &zstring("WorkshopWorkbench")),
+        );
+        bases.extend(record(
+            b"STAT",
+            0x0000_0010,
+            0,
+            &sub(b"EDID", &zstring("MapMarker")),
+        ));
+        let holding_cell = record(
+            b"CELL",
+            0x0000_18AA2,
+            0,
+            &sub(b"XCLC", &xclc([0, 0])),
+        );
+        let workbench = record(
+            b"REFR",
+            0x0000_0200,
+            0,
+            &refr_data(
+                "SanctuaryWorkshopREF",
+                0x000C_1AEB,
+                Some([-79047.0, 89586.0, 7846.0]),
+                None,
+                false,
+            ),
+        );
+        let holding_refs = group_u32(0x0000_18AA2, 8, &workbench);
+
+        let main_cell = record(
+            b"CELL",
+            0x0000_DD60,
+            0,
+            &[
+                sub(b"EDID", &zstring("SanctuaryExt")),
+                sub(b"XCLC", &xclc([-20, 21])),
+                sub(b"XLCN", &0x0000_0300u32.to_le_bytes()),
+            ]
+            .concat(),
+        );
+        let marker = record(
+            b"REFR",
+            0x0000_0201,
+            0,
+            &refr_data(
+                "SanctuaryMapMarker",
+                0x0000_0010,
+                Some([-80768.0, 88174.0, 8199.0]),
+                Some("Sanctuary Test"),
+                true,
+            ),
+        );
+        let marker_group = group_u32(0x0000_DD60, 8, &marker);
+
+        let xlcn_cell = record(
+            b"CELL",
+            0x0000_E000,
+            0,
+            &[
+                sub(b"EDID", &zstring("SanctuaryExtraXlcn")),
+                sub(b"XCLC", &xclc([-21, 21])),
+                sub(b"XLCN", &0x0000_0300u32.to_le_bytes()),
+            ]
+            .concat(),
+        );
+
+        let linked_cell = record(
+            b"CELL",
+            0x0000_E001,
+            0,
+            &[
+                sub(b"EDID", &zstring("SanctuaryExtraLinked")),
+                sub(b"XCLC", &xclc([-19, 21])),
+            ]
+            .concat(),
+        );
+        let mut linked_ref_data = refr_data(
+            "SanctuaryLinkedPrimitive",
+            0x0000_000F,
+            Some([-79047.0, 89586.0, 7846.0]),
+            None,
+            false,
+        );
+        let mut xlkr = Vec::new();
+        xlkr.extend_from_slice(&0x0005_4BA6u32.to_le_bytes());
+        xlkr.extend_from_slice(&0x0000_0200u32.to_le_bytes());
+        linked_ref_data.extend(sub(b"XLKR", &xlkr));
+        let linked_ref = record(b"REFR", 0x0000_0500, 0, &linked_ref_data);
+        let linked_group = group_u32(0x0000_E001, 8, &linked_ref);
+
+        let mut kwda = Vec::new();
+        kwda.extend_from_slice(&0x0008_3C9Au32.to_le_bytes());
+        kwda.extend_from_slice(&0x0002_34F1u32.to_le_bytes());
+        let lctn = record(
+            b"LCTN",
+            0x0000_0300,
+            0,
+            &[
+                sub(b"EDID", &zstring("SanctuaryLocation")),
+                sub(b"FULL", &zstring("Sanctuary Test")),
+                sub(b"KWDA", &kwda),
+            ]
+            .concat(),
+        );
+
+        let mut world_content = record(
+            b"WRLD",
+            0x0000_003C,
+            0,
+            &sub(b"EDID", &zstring("Commonwealth")),
+        );
+        world_content.extend(holding_cell);
+        world_content.extend(holding_refs);
+        world_content.extend(main_cell);
+        world_content.extend(marker_group);
+        world_content.extend(xlcn_cell);
+        world_content.extend(linked_cell);
+        world_content.extend(linked_group);
+
+        let mut bytes = plugin_header(&[], 0);
+        bytes.extend(group(*b"CONT", 0, &bases));
+        bytes.extend(group(*b"WRLD", 0, &group_u32(0x0000_003C, 1, &world_content)));
+        bytes.extend(group(*b"LCTN", 0, &lctn));
+        bytes
+    }
+
+    #[test]
+    fn extension_cells_join_xlcn_and_linked_refs_without_holding_cell() {
+        let (dir, plugins) = scan_from_plugins(
+            "extensions",
+            &[("Fallout4.esm", extension_fixture())],
+        );
+        let scan = scan_settlements_inner(&dir.join("Data"), &plugins, Vec::new());
+        let (settlements, _, _, _, warnings, notes) = build_settlements(scan, &plugins);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(settlements.len(), 1);
+        let settlement = &settlements[0];
+        let keys: Vec<(&str, Option<&str>)> = settlement
+            .cells
+            .iter()
+            .map(|cell| (cell.cell_key.as_str(), cell.source.as_deref()))
+            .collect();
+        assert_eq!(keys.len(), 3, "cells: {keys:?}");
+        assert!(keys.contains(&("Fallout4.esm:00DD60", Some("main"))));
+        assert!(keys.contains(&("Fallout4.esm:00E000", Some("xlcn"))));
+        assert!(keys.contains(&("Fallout4.esm:00E001", Some("linked-ref"))));
+        assert!(!keys.iter().any(|(key, _)| key.contains("18AA2")));
+        assert!(notes.iter().any(|note| note.contains("extension cell")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -12727,13 +12727,42 @@ impl App {
                 )),
             }
             if !settlement.cells.is_empty() {
-                let keys: Vec<String> = settlement
+                let extensions: Vec<&settlements::SettlementCellInfo> = settlement
                     .cells
                     .iter()
-                    .map(|cell| cell.cell_key.clone())
+                    .filter(|cell| cell.source.as_deref() != Some("main"))
                     .collect();
+                let shared = settlement.cells.iter().filter(|cell| cell.shared).count();
+                let mut keys: Vec<String> = extensions
+                    .iter()
+                    .take(6)
+                    .map(|cell| {
+                        let mut label = cell.cell_key.clone();
+                        if let Some(source) = cell.source.as_deref() {
+                            label.push_str(&format!(" [{source}]"));
+                        }
+                        if cell.shared {
+                            label.push_str(" [shared]");
+                        }
+                        label
+                    })
+                    .collect();
+                if extensions.len() > 6 {
+                    keys.push(format!("+{} more", extensions.len() - 6));
+                }
+                let suffix = if keys.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | extension: {}", keys.join(", "))
+                };
                 detail_lines.push((
-                    format!("cells ({}): {}", keys.len(), keys.join(", ")),
+                    format!(
+                        "cells ({}): main + {} extension(s){} | {} shared",
+                        settlement.cells.len(),
+                        extensions.len(),
+                        suffix,
+                        shared
+                    ),
                     [0.72, 0.80, 0.88],
                 ));
             }
@@ -12774,7 +12803,9 @@ impl App {
                         .unwrap_or_default();
                     detail_lines.push((
                         format!(
-                            "audit: precombines={precombines} | previs={previs} | risk={risk}{score} | affected={}",
+                            "audit: main-cell precombines={precombines} | previs={previs} | risk={risk}{score} | affected cells {} of {} audited ({})",
+                            entry.affected_cell_count,
+                            entry.audited_cell_count,
                             if entry.cell_affected { "yes" } else { "no" }
                         ),
                         settlement_risk_color(entry.cell_risk),

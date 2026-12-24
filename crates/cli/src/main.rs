@@ -4126,7 +4126,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             .map(settlement_cell_label)
                             .unwrap_or_else(|| "-".to_owned());
                         human.push_str(&format!(
-                            "\n  {} [{}]  source={} ({})  workbench={}  marker={}  cell={}  confidence={}",
+                            "\n  {} [{}]  source={} ({})  workbench={}  marker={}  cell={}  cells={}  confidence={}",
                             settlement.display_name,
                             settlement.key,
                             settlement.source_plugin,
@@ -4134,6 +4134,7 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             workbench,
                             marker,
                             cell,
+                            settlement.cells.len().max(1),
                             confidence_label(settlement.confidence)
                         ));
                     }
@@ -4345,10 +4346,13 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                             "ok"
                         };
                         human.push_str(&format!(
-                            "\n  {} [{}] cell={} status={} winning_cell={} precombines={} previs={} risk={} removed=[{}]",
+                            "\n  {} [{}] cell={} cells={} audited={} affected={} status={} winning_cell={} precombines={} previs={} risk={} removed=[{}]",
                             settlement.display_name,
                             settlement.key,
                             settlement.cell_key.as_deref().unwrap_or("-"),
+                            settlement.cell_count,
+                            settlement.audited_cell_count,
+                            settlement.affected_cell_count,
                             status,
                             settlement.winning_cell_plugin.as_deref().unwrap_or("-"),
                             settlement
@@ -4519,6 +4523,12 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                                 report.skipped_without_marker.len()
                             ));
                         }
+                        if !report.skipped_disabled_workbenches.is_empty() {
+                            human.push_str(&format!(
+                                "\n  skipped {} initially disabled/template workbench settlement(s)",
+                                report.skipped_disabled_workbenches.len()
+                            ));
+                        }
                         for warning in &report.warnings {
                             human.push_str(&format!("\nwarning: {warning}"));
                         }
@@ -4642,14 +4652,19 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     let mut seen_cells: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
                     for settlement in &selected {
-                        let cell = settlement.cell.as_ref().ok_or_else(|| {
-                            CoreError::Invalid(format!(
+                        let mut collected = false;
+                        for cell in settlement.cell.iter().chain(settlement.cells.iter()) {
+                            if seen_cells.insert(cell.cell_key.to_ascii_lowercase()) {
+                                cells.push(cell.cell_key.clone());
+                            }
+                            collected = true;
+                        }
+                        if !collected {
+                            return Err(CoreError::Invalid(format!(
                                 "settlement {} has no CELL record; cannot build a cell override patch",
                                 settlement_label(settlement)
                             ))
-                        })?;
-                        if seen_cells.insert(cell.cell_key.to_ascii_lowercase()) {
-                            cells.push(cell.cell_key.clone());
+                            .into());
                         }
                     }
                     if cells.is_empty() {

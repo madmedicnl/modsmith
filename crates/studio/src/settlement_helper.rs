@@ -64,6 +64,8 @@ pub struct HelperInstallReport {
     pub marker_count: usize,
     pub settlement_count: usize,
     pub skipped_without_marker: Vec<String>,
+    #[serde(default)]
+    pub skipped_disabled_workbenches: Vec<String>,
     pub pages: usize,
     pub config_bytes: usize,
     pub warnings: Vec<String>,
@@ -197,10 +199,20 @@ fn signed_marker_id(hex: &str) -> Option<i32> {
 }
 
 
-fn build_mcm_config(report: &settlements::SettlementListReport) -> (Vec<u8>, usize, Vec<String>) {
+fn build_mcm_config(
+    report: &settlements::SettlementListReport,
+) -> (Vec<u8>, usize, Vec<String>, Vec<String>) {
     let mut marker_entries: Vec<(String, i32)> = Vec::new();
     let mut skipped_without_marker = Vec::new();
+    let mut skipped_disabled_workbenches = Vec::new();
     for settlement in &report.settlements {
+        if settlement.workbench_initially_disabled {
+            skipped_disabled_workbenches.push(format!(
+                "{} (initially disabled workbench/template)",
+                settlement.display_name
+            ));
+            continue;
+        }
         let Some(marker) = settlement
             .marker_ref_id
             .as_deref()
@@ -293,7 +305,12 @@ fn build_mcm_config(report: &settlements::SettlementListReport) -> (Vec<u8>, usi
         "pages": pages,
     });
     let bytes = serde_json::to_vec_pretty(&config).unwrap_or_default();
-    (bytes, marker_entries.len(), skipped_without_marker)
+    (
+        bytes,
+        marker_entries.len(),
+        skipped_without_marker,
+        skipped_disabled_workbenches,
+    )
 }
 
 fn empty_helper_plugin_bytes() -> Vec<u8> {
@@ -362,13 +379,9 @@ pub fn install(
     prefix_path: Option<&Path>,
 ) -> Result<HelperInstallReport> {
     let report = settlements::list_settlements(store, profile, game_path, prefix_path)?;
-    let (config, marker_count, skipped_without_marker) = build_mcm_config(&report);
-    let pages = report
-        .settlements
-        .iter()
-        .filter(|settlement| settlement.marker_ref_id.is_some())
-        .count()
-        .div_ceil(15);
+    let (config, marker_count, skipped_without_marker, skipped_disabled_workbenches) =
+        build_mcm_config(&report);
+    let pages = marker_count.div_ceil(15);
     let mut warnings = Vec::new();
     if !status(store, profile)?.mcm_detected {
         warnings.push(
@@ -388,6 +401,7 @@ pub fn install(
             marker_count,
             settlement_count: report.settlements.len(),
             skipped_without_marker,
+            skipped_disabled_workbenches,
             pages,
             config_bytes: config.len(),
             warnings,
@@ -444,6 +458,7 @@ pub fn install(
         marker_count,
         settlement_count: report.settlements.len(),
         skipped_without_marker,
+        skipped_disabled_workbenches,
         pages,
         config_bytes: config.len(),
         warnings,
@@ -462,7 +477,7 @@ pub fn disable(store: &Store, profile: &str) -> Result<HelperStatus> {
 
 /// Generate a helper config preview without touching the store (used by tests).
 pub fn preview_config(report: &settlements::SettlementListReport) -> Result<Value> {
-    let (bytes, _, _) = build_mcm_config(report);
+    let (bytes, _, _, _) = build_mcm_config(report);
     serde_json::from_slice(&bytes).map_err(Error::from)
 }
 
@@ -527,9 +542,10 @@ mod tests {
             ("Modded", Some("FE123456")),
             ("NoMarker", None),
         ]);
-        let (bytes, markers, skipped) = build_mcm_config(&report);
+        let (bytes, markers, skipped, skipped_disabled) = build_mcm_config(&report);
         assert_eq!(markers, 2);
         assert_eq!(skipped.len(), 1);
+        assert!(skipped_disabled.is_empty());
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["modName"], "ModSmithSettlementTools");
         assert_eq!(value["pluginRequirements"][0], "ModSmithSettlementTools.esp");
@@ -567,6 +583,23 @@ mod tests {
         assert!(value["content"].as_array().unwrap().iter().any(|item| {
             item["type"] == "text" && item["text"].as_str().unwrap().contains("Without a marker")
         }));
+    }
+
+    #[test]
+    fn skips_initially_disabled_template_workbench_markers() {
+        let mut report = report_with(&[
+            ("Real Settlement", Some("00072A48")),
+            ("Proto Slot", Some("0100D804")),
+        ]);
+        report.settlements[1].workbench_initially_disabled = true;
+        let (bytes, markers, skipped, skipped_disabled) = build_mcm_config(&report);
+        assert_eq!(markers, 1);
+        assert!(skipped.is_empty());
+        assert_eq!(skipped_disabled.len(), 1);
+        assert!(skipped_disabled[0].contains("Proto Slot"));
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(!value.to_string().contains("Proto Slot"));
+        assert!(value.to_string().contains("Real Settlement"));
     }
 
     #[test]
