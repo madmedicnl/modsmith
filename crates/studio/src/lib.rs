@@ -4,6 +4,7 @@ pub mod convert;
 pub mod dds;
 pub mod font;
 pub mod import;
+pub mod itemsort;
 pub mod mashup;
 pub mod materials;
 pub mod menu;

@@ -15,6 +15,7 @@ use modsmith_core::plugins;
 use modsmith_core::precombines;
 use modsmith_core::settlements;
 use modsmith_core::store::Store;
+use modsmith_studio::itemsort;
 use modsmith_studio::settlement_helper;
 use modsmith_studio::settlement_patch;
 use modsmith_studio::weights::{self, VertexSelection};
@@ -154,6 +155,12 @@ enum Command {
     Plugins {
         #[command(subcommand)]
         command: PluginsCommand,
+    },
+    /// Native Fallout 4 Item Sorter: FIS2 [Tag] patch generator
+    #[command(name = "itemsort")]
+    Itemsort {
+        #[command(subcommand)]
+        command: ItemsortCommand,
     },
     /// Native BodySlide/Outfit Studio core (Wayland/wgpu, no X11)
     Studio {
@@ -865,6 +872,62 @@ enum PluginsCommand {
         /// Maximum number of conflicts returned in JSON/human output (0 = all)
         #[arg(long, default_value_t = 100)]
         limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum ItemsortCommand {
+    /// Build (and by default install) a Fallout 4 FIS2 [Tag] item sorter patch for a profile.
+    ///
+    /// Scans the active load order (last provider wins per canonical FormID),
+    /// tags ALCH/AMMO/ARMO/BOOK/KEYM/MISC/NOTE/WEAP records in FULL with a
+    /// FIS2 [Tag] prefix, removes INRD from tagged WEAP/ARMO records, and
+    /// writes one uncompressed ESP. Unless --dry-run is given, the plugin is
+    /// installed as a store mod in PATCHES (default name "ModSmith Item Sorter").
+    ///
+    /// User rules JSON (optional; --rules <file>, otherwise
+    /// <store>/state/itemsort_rules.json or ~/.local/share/modsmith/itemsort_rules.json):
+    ///   {"rules":[{"record_types":["WEAP"],"edid_contains":["katana"],
+    ///              "name_contains":["katana"],"keywords_any":["WeaponTypeMelee"],
+    ///              "any_contains":["katana","wakizashi"],"tag":"Sword"}]}
+    /// All specified fields are AND; arrays are OR; edid/name/keyword matches
+    /// are case-insensitive substrings; any_contains matches EDID, FULL name or
+    /// resolved keyword EDIDs. Rules run before built-in heuristics
+    /// and first match wins. tag must be a known FIS2 tag (see `itemsort tags`).
+    ///
+    /// Limitations: INRD is removed but INNR records/subrecords are not
+    /// rewritten; heuristics are approximate; light-plugin (ESL) winners are
+    /// skipped; no in-game test. This command does not deploy automatically.
+    Build {
+        #[arg(long)]
+        profile: String,
+        /// Analyze and validate in a temporary directory; do not install or modify the profile
+        #[arg(long)]
+        dry_run: bool,
+        /// Optional user rules JSON file
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Install as a PATCHES store mod; optional value sets the display name (default ModSmith Item Sorter)
+        #[arg(long, num_args = 0..=1, default_missing_value = "ModSmith Item Sorter", value_name = "NAME")]
+        install_mod: Option<String>,
+        /// Build and validate only; do not install a store mod (unless --dry-run)
+        #[arg(long)]
+        no_install: bool,
+        /// Enable the installed patch mod last in the profile
+        #[arg(long)]
+        enable: bool,
+        /// Override the Fallout 4 install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
+        /// Override the Proton/Wine prefix directory (contains drive_c)
+        #[arg(long)]
+        prefix_path: Option<PathBuf>,
+    },
+    /// List supported FIS2 tag names (built-in plus installed FIS XML if found)
+    Tags {
+        /// Override the Fallout 4 install directory (or its Data directory)
+        #[arg(long)]
+        game_path: Option<PathBuf>,
     },
 }
 
@@ -4081,6 +4144,144 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     Ok(out)
                 }
             }
+        }
+        Command::Itemsort { command } => match command {
+                ItemsortCommand::Tags { game_path } => {
+                    let list =
+                        itemsort::supported_tags(game_path.as_deref()).map_err(studio_error_to_core)?;
+                    let mut human = format!(
+                        "{} FIS2 tag(s) available (source: {})",
+                        list.count, list.source
+                    );
+                    if !list.tags.is_empty() {
+                        human.push('\n');
+                        human.push_str(&list.tags.join(", "));
+                    }
+                    for warning in &list.warnings {
+                        human.push_str(&format!("\nwarning: {warning}"));
+                    }
+                    let mut out = json_output(&list)?;
+                    out.human = human;
+                    Ok(out)
+                }
+                ItemsortCommand::Build {
+                    profile,
+                    dry_run,
+                    rules,
+                    install_mod,
+                    no_install,
+                    enable,
+                    game_path,
+                    prefix_path,
+                } => {
+                    let store = Store::open_default()?;
+                    let options = itemsort::ItemSortOptions {
+                        dry_run: *dry_run,
+                        rules_path: rules.clone(),
+                        install_mod: !*dry_run && !*no_install,
+                        enable_in_profile: *enable,
+                        output_name: install_mod.clone(),
+                        game_path: game_path.clone(),
+                        prefix_path: prefix_path.clone(),
+                    };
+                    let report = itemsort::sort_profile(&store, profile, &options)
+                        .map_err(studio_error_to_core)?;
+                    let skipped_total: usize = report.skipped.values().sum();
+                    let mut human = format!(
+                        "{}item sorter for profile '{}': {} record(s) scanned, {} item record(s), {} unique item(s); {} tagged, {} skipped; masters: {}",
+                        if report.dry_run { "(dry-run) " } else { "" },
+                        report.profile,
+                        report.records_scanned,
+                        report.item_records_scanned,
+                        report.unique_items,
+                        report.items_tagged,
+                        skipped_total,
+                        if report.masters.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            report.masters.join(", ")
+                        }
+                    );
+                    if !report.tags.is_empty() {
+                        let tags = report
+                            .tags
+                            .iter()
+                            .map(|(tag, count)| format!("{tag}={count}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        human.push_str(&format!("\ntags: {tags}"));
+                    }
+                    if !report.skipped.is_empty() {
+                        let skipped = report
+                            .skipped
+                            .iter()
+                            .map(|(reason, count)| format!("{reason}={count}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        human.push_str(&format!("\nskipped: {skipped}"));
+                    }
+                    if report.innr_removed > 0 {
+                        human.push_str(&format!(
+                            "\nINRD removed from {} WEAP/ARMO record(s) (INNR records are not rewritten)",
+                            report.innr_removed
+                        ));
+                    }
+                    if let Some(source) = &report.rules_source {
+                        human.push_str(&format!("\nrules: {source}"));
+                    }
+                    human.push_str(&format!("\nFIS2 tags source: {}", report.fis_tags_source));
+                    for warning in &report.warnings {
+                        human.push_str(&format!("\nwarning: {warning}"));
+                    }
+                    for example in report.unmatched_examples.iter().take(20) {
+                        human.push_str(&format!(
+                            "\n  skipped {} {} {} [{}]",
+                            example.signature,
+                            example.key,
+                            example.editor_id.as_deref().unwrap_or("-"),
+                            example.reason
+                        ));
+                    }
+                    if report.unmatched_examples.len() > 20 {
+                        human.push_str(&format!(
+                            "\n  ... {} more skipped example(s) in JSON report",
+                            report.unmatched_examples.len() - 20
+                        ));
+                    }
+                    if let Some(plugin_name) = &report.output_plugin {
+                        if report.dry_run {
+                            human.push_str(&format!(
+                                "\nwould package Data/{plugin_name} ({} byte(s)) as store mod '{}' in PATCHES{}; no files written (dry-run)",
+                                report.output_bytes,
+                                report.mod_name.as_deref().unwrap_or(itemsort::DEFAULT_MOD_NAME),
+                                if *enable { ", enabled last" } else { "" }
+                            ));
+                        } else if let (Some(mod_id), Some(mod_name)) = (&report.mod_id, &report.mod_name) {
+                            human.push_str(&format!(
+                                "\nwrote Data/{plugin_name} ({} byte(s)); installed store mod {} ({}) in PATCHES{}",
+                                report.output_bytes,
+                                mod_id,
+                                mod_name,
+                                if report.enabled {
+                                    format!(", enabled last in profile '{}'", report.profile)
+                                } else {
+                                    "; not enabled (pass --enable)".to_owned()
+                                }
+                            ));
+                            human.push_str("\nrun `modsmith deploy --profile <profile>` and `modsmith plugins sync --profile <profile>` (or `modsmith play`) to apply the patch");
+                        } else {
+                            human.push_str(&format!(
+                                "\nwrote Data/{plugin_name} ({} byte(s)); not installed (--no-install)",
+                                report.output_bytes
+                            ));
+                        }
+                    } else if report.items_tagged == 0 {
+                        human.push_str("\nno plugin written");
+                    }
+                    let mut out = json_output(&report)?;
+                    out.human = human;
+                    Ok(out)
+                }
         }
         Command::Settlements { command } => {
             let store = Store::open_default()?;

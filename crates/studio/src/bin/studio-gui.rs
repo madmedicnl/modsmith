@@ -28,6 +28,7 @@ use modsmith_core::{deploy, plugins as core_plugins};
 use modsmith_studio::assets::{self, AssetMergeReport, AssetResolver, LazyAssetResolver};
 use modsmith_studio::dds;
 use modsmith_studio::font::{BASE_PX, FontAtlas};
+use modsmith_studio::itemsort;
 use modsmith_studio::materials;
 use modsmith_studio::menu as studio_menu;
 use modsmith_studio::menu_repair as studio_menu_repair;
@@ -178,6 +179,69 @@ fn menu_repair_option_fits(width: f32, height: f32) -> bool {
         && apply.0 + apply.2 <= x + w
         && apply.1 + apply.3 <= y + h
         && main.1 > y + 60.0
+}
+
+fn item_sorter_dialog_layout(width: f32, height: f32) -> DialogRect {
+    let w = (width - 70.0)
+        .clamp(540.0, 760.0)
+        .min((width - 12.0).max(300.0));
+    let h = (height - 60.0)
+        .clamp(460.0, 580.0)
+        .min((height - 12.0).max(320.0));
+    ((width - w) * 0.5, (height - h) * 0.5, w, h)
+}
+
+fn item_sorter_dialog_rects(
+    width: f32,
+    height: f32,
+) -> (
+    DialogRect,
+    DialogRect,
+    DialogRect,
+    DialogRect,
+    DialogRect,
+) {
+    let (x, y, w, h) = item_sorter_dialog_layout(width, height);
+    let gap = 12.0;
+    let toggle_w = ((w - 36.0 - gap) / 2.0).max(100.0);
+    let toggle_y = y + 88.0;
+    let dry = (x + 18.0, toggle_y, toggle_w, 32.0);
+    let enable = (x + 18.0 + toggle_w + gap, toggle_y, toggle_w, 32.0);
+    let button_y = y + h - 48.0;
+    let close_w = 82.0;
+    let run_w = 118.0;
+    let add_w = (w - 36.0 - close_w - run_w - gap * 2.0).clamp(130.0, 230.0);
+    let add_rule = (x + 18.0, button_y, add_w, 32.0);
+    let close = (x + w - 18.0 - close_w, button_y, close_w, 32.0);
+    let run = (close.0 - gap - run_w, button_y, run_w, 32.0);
+    (dry, enable, add_rule, run, close)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ItemSorterHit {
+    DryRun,
+    Enable,
+    AddRule,
+    Run,
+    Close,
+    None,
+}
+
+fn item_sorter_dialog_hit(x: f32, y: f32, width: f32, height: f32) -> ItemSorterHit {
+    let (dry, enable, add_rule, run, close) = item_sorter_dialog_rects(width, height);
+    if hit_rect(x, y, dry) {
+        ItemSorterHit::DryRun
+    } else if hit_rect(x, y, enable) {
+        ItemSorterHit::Enable
+    } else if hit_rect(x, y, add_rule) {
+        ItemSorterHit::AddRule
+    } else if hit_rect(x, y, run) {
+        ItemSorterHit::Run
+    } else if hit_rect(x, y, close) {
+        ItemSorterHit::Close
+    } else {
+        ItemSorterHit::None
+    }
 }
 
 fn override_dialog_layout(width: f32, height: f32) -> (f32, f32, f32, f32) {
@@ -2114,6 +2178,7 @@ enum PromptAction {
     IniEditValue,
     IniAddKey,
     SetIniFolder,
+    ItemSorterAddRule,
 }
 
 struct Prompt {
@@ -3143,6 +3208,18 @@ struct MenuRepairDialog {
     message: String,
 }
 
+struct ItemSorterDialog {
+    profile_name: String,
+    dry_run: bool,
+    enable: bool,
+    report: Option<itemsort::ItemSortReport>,
+    rules_count: usize,
+    rules_path: String,
+    message: String,
+    scroll: usize,
+    scroll_max: std::cell::Cell<usize>,
+}
+
 enum ModsRow {
     Header {
         category: String,
@@ -3188,6 +3265,141 @@ struct ModContextMenu {
     x: f32,
     y: f32,
     category_submenu: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModsToolbarAction {
+    Refresh,
+    Deploy,
+    Purge,
+    SyncPlugins,
+    AddMod,
+    NewProfile,
+    ToggleView,
+    Collections,
+    Nexus,
+    Materials,
+    ItemSorter,
+    Export,
+    Import,
+    MenuRepair,
+}
+
+impl ModsToolbarAction {
+    fn label(self, grouped_by_category: bool) -> &'static str {
+        match self {
+            ModsToolbarAction::Refresh => "Refresh",
+            ModsToolbarAction::Deploy => "Deploy",
+            ModsToolbarAction::Purge => "Purge",
+            ModsToolbarAction::SyncPlugins => "Sync Plugins",
+            ModsToolbarAction::AddMod => "Add Mod...",
+            ModsToolbarAction::NewProfile => "New Profile...",
+            ModsToolbarAction::ToggleView => {
+                if grouped_by_category {
+                    "View: Load Order"
+                } else {
+                    "View: Category"
+                }
+            }
+            ModsToolbarAction::Collections => "Collections...",
+            ModsToolbarAction::Nexus => "Nexus...",
+            ModsToolbarAction::Materials => "Materials...",
+            ModsToolbarAction::ItemSorter => "Item Sorter...",
+            ModsToolbarAction::Export => "Export...",
+            ModsToolbarAction::Import => "Import...",
+            ModsToolbarAction::MenuRepair => "MenuRepair...",
+        }
+    }
+}
+
+const MODS_PRIMARY_BUTTON_COUNT: usize = 5;
+const MODS_MORE_MENU_WIDTH: f32 = 240.0;
+const MODS_MORE_HEADER_H: f32 = 22.0;
+const MODS_MORE_GROUP_GAP: f32 = 7.0;
+const MODS_MORE_PAD_Y: f32 = 6.0;
+
+fn mods_primary_button_rects(
+    state_width: f32,
+    main_x: f32,
+) -> Vec<(usize, f32, f32, f32, f32)> {
+    let available = (state_width - main_x - 16.0).max(80.0);
+    let gap = 6.0f32;
+    let button_width = ((available - gap * (MODS_PRIMARY_BUTTON_COUNT - 1) as f32)
+        / MODS_PRIMARY_BUTTON_COUNT as f32)
+        .clamp(1.0, 118.0);
+    (0..MODS_PRIMARY_BUTTON_COUNT)
+        .map(|index| {
+            let x = main_x + 16.0 + index as f32 * (button_width + gap);
+            (index, x, MODS_TOOLBAR_Y, button_width, MODS_BUTTON_H)
+        })
+        .collect()
+}
+
+fn mods_more_groups(is_fo4: bool) -> Vec<Vec<ModsToolbarAction>> {
+    let mut tools = vec![
+        ModsToolbarAction::Nexus,
+        ModsToolbarAction::Materials,
+    ];
+    if is_fo4 {
+        tools.push(ModsToolbarAction::ItemSorter);
+    }
+    tools.extend([
+        ModsToolbarAction::Export,
+        ModsToolbarAction::Import,
+    ]);
+    if is_fo4 {
+        tools.push(ModsToolbarAction::MenuRepair);
+    }
+    vec![
+        vec![ModsToolbarAction::Purge],
+        vec![
+            ModsToolbarAction::NewProfile,
+            ModsToolbarAction::ToggleView,
+            ModsToolbarAction::Collections,
+        ],
+        tools,
+    ]
+}
+
+type ModsMoreItemRect = (ModsToolbarAction, (f32, f32, f32, f32));
+type ModsMoreMenuLayout = ((f32, f32, f32, f32), Vec<ModsMoreItemRect>);
+
+fn mods_more_layout(
+    state_width: f32,
+    state_height: f32,
+    more_button: (f32, f32, f32, f32),
+    groups: &[Vec<ModsToolbarAction>],
+) -> ModsMoreMenuLayout {
+    let (bx, by, bw, bh) = more_button;
+    let item_count: usize = groups.iter().map(Vec::len).sum();
+    let group_count = groups.len();
+    let height = MODS_MORE_PAD_Y * 2.0
+        + MODS_MORE_HEADER_H
+        + item_count as f32 * MOD_CONTEXT_ITEM_H
+        + group_count.saturating_sub(1) as f32 * MODS_MORE_GROUP_GAP;
+    let width = MODS_MORE_MENU_WIDTH.min((state_width - 8.0).max(80.0));
+    let x = (bx + bw - width).clamp(4.0, (state_width - width - 4.0).max(4.0));
+    let y = (by + bh + 4.0).clamp(4.0, (state_height - height - 4.0).max(4.0));
+    let mut items = Vec::with_capacity(item_count);
+    let mut row_y = y + MODS_MORE_PAD_Y + MODS_MORE_HEADER_H;
+    for (group_index, group) in groups.iter().enumerate() {
+        if group_index > 0 {
+            row_y += MODS_MORE_GROUP_GAP;
+        }
+        for action in group {
+            items.push((
+                *action,
+                (
+                    x + 2.0,
+                    row_y,
+                    (width - 4.0).max(1.0),
+                    MOD_CONTEXT_ITEM_H,
+                ),
+            ));
+            row_y += MOD_CONTEXT_ITEM_H;
+        }
+    }
+    ((x, y, width, height), items)
 }
 
 #[derive(Clone)]
@@ -6545,7 +6757,9 @@ struct App {
     mods_loaded: bool,
     mod_order_edges: Vec<(String, String)>,
     mods_confirm: Option<ModsConfirm>,
+    mods_more_open: bool,
     menu_repair_dialog: Option<MenuRepairDialog>,
+    item_sorter_dialog: Option<ItemSorterDialog>,
     mods_sidebar_pinned: bool,
     mods_sidebar_peek: bool,
     studio_sidebar_pinned: bool,
@@ -8273,6 +8487,7 @@ impl App {
     /// user which Studio outfit or Fallout 4 mod they want to work on.
     fn open_material_swap_dialog(&mut self) -> bool {
         self.menu_open = false;
+        self.mods_more_open = false;
         self.settings_open = false;
         self.ensure_profiles_loaded();
         if !self.studio_tools_available() {
@@ -9756,6 +9971,96 @@ impl App {
         true
     }
 
+    fn trigger_mods_toolbar_action(&mut self, action: ModsToolbarAction) {
+        self.mods_more_open = false;
+        match action {
+            ModsToolbarAction::Refresh => self.refresh_mods(),
+            ModsToolbarAction::Deploy => self.deploy_profile(),
+            ModsToolbarAction::Purge => self.mods_confirm = Some(ModsConfirm::Purge),
+            ModsToolbarAction::SyncPlugins => self.sync_plugins_profile(),
+            ModsToolbarAction::AddMod => {
+                let default = if let Ok(home) = std::env::var("HOME") {
+                    format!("{home}/Downloads/")
+                } else {
+                    String::new()
+                };
+                self.prompt = Some(Prompt {
+                    title: "Install mod archive".to_owned(),
+                    hint: "Path to .zip / .7z / .rar (FOMOD defaults are applied automatically); Tab or Browse... picks a file".to_owned(),
+                    value: default,
+                    action: PromptAction::InstallMod,
+                    secret: false,
+                });
+                self.menu_open = false;
+            }
+            ModsToolbarAction::NewProfile => {
+                self.prompt = Some(Prompt {
+                    title: "Create profile".to_owned(),
+                    hint: "Format: <name> [game]  (game defaults to fo4; e.g. 'mymods fo4')".to_owned(),
+                    value: "newprofile fo4".to_owned(),
+                    action: PromptAction::NewProfile,
+                    secret: false,
+                });
+                self.menu_open = false;
+            }
+            ModsToolbarAction::ToggleView => {
+                self.settings.mods_group_by_category = !self.settings.mods_group_by_category;
+                self.save_settings();
+                self.mod_scroll = 0;
+                self.mods_status = if self.settings.mods_group_by_category {
+                    "view: mods grouped by category".to_owned()
+                } else {
+                    "view: mods sorted by load order".to_owned()
+                };
+            }
+            ModsToolbarAction::Collections => self.open_collections_dialog(),
+            ModsToolbarAction::Nexus => self.open_nexus_dialog(),
+            ModsToolbarAction::Materials => {
+                self.open_material_swap_dialog();
+            }
+            ModsToolbarAction::Export => self.open_export_profile_prompt(),
+            ModsToolbarAction::Import => self.open_import_profile_prompt(),
+            ModsToolbarAction::ItemSorter => self.open_item_sorter_dialog(),
+            ModsToolbarAction::MenuRepair => self.open_menu_repair_dialog(),
+        }
+    }
+
+    fn handle_mods_more_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        state_width: f32,
+        state_height: f32,
+    ) -> bool {
+        if !self.mods_more_open || self.workspace != Workspace::Mods {
+            return false;
+        }
+        if self
+            .mods_button_rects(state_width)
+            .into_iter()
+            .find(|(index, _, _, _, _)| *index == MODS_PRIMARY_BUTTON_COUNT - 1)
+            .is_some_and(|(_, bx, by, bw, bh)| hit_rect(x, y, (bx, by, bw, bh)))
+        {
+            self.mods_more_open = false;
+            return true;
+        }
+        if let Some(((mx, my, mw, mh), items)) =
+            self.mods_more_layout_for(state_width, state_height)
+            && hit_rect(x, y, (mx, my, mw, mh))
+        {
+            if let Some((action, _)) = items
+                .into_iter()
+                .find(|(_, rect)| hit_rect(x, y, *rect))
+            {
+                self.mods_more_open = false;
+                self.trigger_mods_toolbar_action(action);
+            }
+            return true;
+        }
+        self.mods_more_open = false;
+        true
+    }
+
     fn delete_profile_confirmed(&mut self, profile_name: &str) {
         let result = (|| -> Result<String, String> {
             let store = Store::open_default().map_err(|e| e.to_string())?;
@@ -10088,6 +10393,7 @@ impl App {
     fn open_nexus_dialog(&mut self) {
         self.workspace = Workspace::Mods;
         self.menu_open = false;
+        self.mods_more_open = false;
         let message = if self.nexus_key_set {
             "paste an nxm:// link or a Nexus mod page URL and press Enter/Fetch".to_owned()
         } else {
@@ -18323,6 +18629,7 @@ impl App {
     fn open_collections_dialog(&mut self) {
         self.workspace = Workspace::Mods;
         self.menu_open = false;
+        self.mods_more_open = false;
         self.collections_open = true;
         self.collections_delete_confirm = None;
         self.collection_tools_dialog = None;
@@ -21538,8 +21845,511 @@ impl App {
         });
     }
 
+    fn item_sorter_refresh_rules(&self) -> (String, usize, String) {
+        match Store::open_default() {
+            Ok(store) => {
+                let path = itemsort::user_rules_path(&store).display().to_string();
+                match itemsort::read_user_rules(&store) {
+                    Ok(rules) => (path, rules.len(), String::new()),
+                    Err(error) => (path, 0, format!("Rules file error: {error}")),
+                }
+            }
+            Err(error) => (String::new(), 0, format!("Store error: {error}")),
+        }
+    }
+
+    fn open_item_sorter_dialog(&mut self) {
+        self.menu_open = false;
+        self.mods_more_open = false;
+        self.profile_context = None;
+        self.mod_context = None;
+        self.mods_confirm = None;
+        self.ensure_profiles_loaded();
+        if !self.mods_game().eq_ignore_ascii_case("fo4") {
+            let game = self.mods_game().to_owned();
+            self.mods_status = format!(
+                "Item Sorter is only available for Fallout 4 profiles (selected profile is '{game}')"
+            );
+            return;
+        }
+        let Some(profile_name) = self.mods_profile_name() else {
+            self.mods_status = "Item Sorter needs a Fallout 4 profile".to_owned();
+            return;
+        };
+        let (rules_path, rules_count, rules_error) = self.item_sorter_refresh_rules();
+        let message = if rules_error.is_empty() {
+            "Ready. Enter = build patch and enable last; A = add keyword rule; D = dry run; E = toggle enable."
+                .to_owned()
+        } else {
+            rules_error
+        };
+        self.item_sorter_dialog = Some(ItemSorterDialog {
+            profile_name,
+            dry_run: false,
+            enable: true,
+            report: None,
+            rules_count,
+            rules_path,
+            message,
+            scroll: 0,
+            scroll_max: std::cell::Cell::new(0),
+        });
+        self.mods_status = "Item Sorter: configure options and press Run/Enter".to_owned();
+    }
+
+    fn open_item_sorter_add_rule_prompt(&mut self) {
+        self.prompt = Some(Prompt {
+            title: "Item Sorter keyword rule".to_owned(),
+            hint: "Format: RECORDS | WORDS | TAG  (e.g. WEAP | katana, wakizashi | Sword); words match EDID, name or keywords".to_owned(),
+            value: "WEAP | katana | Sword".to_owned(),
+            action: PromptAction::ItemSorterAddRule,
+            secret: false,
+        });
+    }
+
+    fn apply_item_sorter_add_rule(&mut self, value: &str) {
+        let parts: Vec<&str> = value.split('|').map(str::trim).collect();
+        if parts.len() != 3 {
+            let message = "Invalid rule: expected RECORDS | WORDS | TAG, e.g. WEAP | katana, wakizashi | Sword".to_owned();
+            if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                dialog.message = message.clone();
+            }
+            self.mods_status = message;
+            return;
+        }
+        let record_types: Vec<String> = parts[0]
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| item.to_ascii_uppercase())
+            .collect();
+        let words: Vec<String> = parts[1]
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let tag = parts[2].trim().to_owned();
+        if record_types.is_empty() || words.is_empty() || tag.is_empty() {
+            let message = "Invalid rule: RECORDS, WORDS and TAG must all be filled".to_owned();
+            if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                dialog.message = message.clone();
+            }
+            self.mods_status = message;
+            return;
+        }
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                let message = format!("Item Sorter rule failed: {error}");
+                if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                    dialog.message = message.clone();
+                }
+                self.mods_status = message;
+                return;
+            }
+        };
+        let rule = itemsort::ItemSortRule {
+            record_types,
+            any_contains: words,
+            tag,
+            ..Default::default()
+        };
+        match itemsort::add_user_rule(&store, rule) {
+            Ok((path, count)) => {
+                let message = format!(
+                    "Added keyword rule to {} ({} user rule(s) total)",
+                    path.display(),
+                    count
+                );
+                if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                    dialog.rules_path = path.display().to_string();
+                    dialog.rules_count = count;
+                    dialog.message = message.clone();
+                    dialog.scroll = 0;
+                }
+                self.mods_status = message;
+            }
+            Err(error) => {
+                let message = format!("Item Sorter rule failed: {error}");
+                if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                    dialog.message = message.clone();
+                }
+                self.mods_status = message;
+            }
+        }
+    }
+
+    fn toggle_item_sorter_dry_run(&mut self) {
+        if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+            dialog.dry_run = !dialog.dry_run;
+            dialog.message = format!(
+                "Dry run {}: {}",
+                if dialog.dry_run { "ON (analyze only)" } else { "off" },
+                if dialog.dry_run {
+                    "nothing is installed or deployed"
+                } else {
+                    "patch will be installed, enabled and deployed"
+                }
+            );
+        }
+    }
+
+    fn toggle_item_sorter_enable(&mut self) {
+        if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+            dialog.enable = !dialog.enable;
+            dialog.message = format!(
+                "Enable patch last: {}",
+                if dialog.enable { "ON" } else { "off" }
+            );
+        }
+    }
+
+    fn run_item_sorter_from_dialog(&mut self) {
+        let Some((profile_name, dry_run, enable)) = self.item_sorter_dialog.as_ref().map(|dialog| {
+            (dialog.profile_name.clone(), dialog.dry_run, dialog.enable)
+        }) else {
+            return;
+        };
+        if self.mods_job.is_some() {
+            let message = "a mods operation is running in the background; wait for it to finish".to_owned();
+            if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                dialog.message = message.clone();
+            }
+            self.mods_status = message;
+            return;
+        }
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                let message = format!("Item Sorter failed: {error}");
+                if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                    dialog.message = message.clone();
+                }
+                self.mods_status = message;
+                return;
+            }
+        };
+        let options = itemsort::ItemSortOptions {
+            dry_run,
+            rules_path: None,
+            install_mod: !dry_run,
+            enable_in_profile: enable && !dry_run,
+            output_name: Some(itemsort::DEFAULT_MOD_NAME.to_owned()),
+            game_path: None,
+            prefix_path: None,
+        };
+        match itemsort::sort_profile(&store, &profile_name, &options) {
+            Ok(report) => {
+                let message = if report.dry_run {
+                    format!(
+                        "Item Sorter dry run: {} records scanned, {} item(s) tagged ({} unique, {} INRD removed), plugin {} ({} bytes); nothing written",
+                        report.records_scanned,
+                        report.items_tagged,
+                        report.unique_items,
+                        report.innr_removed,
+                        report.output_plugin.as_deref().unwrap_or("-"),
+                        report.output_bytes
+                    )
+                } else {
+                    format!(
+                        "Item Sorter: built '{}' ({}): {} item(s) tagged, {} INRD removed, plugin {} ({} bytes){}; auto-deploying + syncing plugins",
+                        report.mod_name.as_deref().unwrap_or(itemsort::DEFAULT_MOD_NAME),
+                        report.mod_id.as_deref().unwrap_or("-"),
+                        report.items_tagged,
+                        report.innr_removed,
+                        report.output_plugin.as_deref().unwrap_or("-"),
+                        report.output_bytes,
+                        if report.enabled { ", enabled last" } else { "" }
+                    )
+                };
+                let deploy_needed = !dry_run && report.mod_id.is_some();
+                if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                    dialog.report = Some(report);
+                    dialog.message = message.clone();
+                    dialog.scroll = 0;
+                }
+                self.mods_status = message.clone();
+                if deploy_needed {
+                    self.refresh_mods();
+                    self.deploy_and_sync_after_fomod(&profile_name, &message);
+                }
+            }
+            Err(error) => {
+                let message = format!("Item Sorter failed: {error}");
+                if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                    dialog.message = message.clone();
+                    dialog.report = None;
+                }
+                self.mods_status = message;
+            }
+        }
+    }
+
+    fn handle_item_sorter_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) {
+        match item_sorter_dialog_hit(x, y, state_width, state_height) {
+            ItemSorterHit::DryRun => self.toggle_item_sorter_dry_run(),
+            ItemSorterHit::Enable => self.toggle_item_sorter_enable(),
+            ItemSorterHit::AddRule => self.open_item_sorter_add_rule_prompt(),
+            ItemSorterHit::Run => self.run_item_sorter_from_dialog(),
+            ItemSorterHit::Close => {
+                self.item_sorter_dialog = None;
+                self.mods_status = "Item Sorter closed".to_owned();
+            }
+            ItemSorterHit::None => {}
+        }
+    }
+
+    fn handle_item_sorter_key(&mut self, key: &Key) {
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                self.item_sorter_dialog = None;
+                self.mods_status = "Item Sorter closed".to_owned();
+            }
+            Key::Named(NamedKey::Enter) => self.run_item_sorter_from_dialog(),
+            Key::Character(ch) if ch.eq_ignore_ascii_case("d") => self.toggle_item_sorter_dry_run(),
+            Key::Character(ch) if ch.eq_ignore_ascii_case("e") => self.toggle_item_sorter_enable(),
+            Key::Character(ch) if ch.eq_ignore_ascii_case("a") => {
+                self.open_item_sorter_add_rule_prompt();
+            }
+            Key::Named(NamedKey::PageUp) => {
+                if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                    dialog.scroll = dialog.scroll.saturating_sub(5);
+                }
+            }
+            Key::Named(NamedKey::PageDown) => {
+                if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                    dialog.scroll = (dialog.scroll + 5).min(dialog.scroll_max.get());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_item_sorter_dialog(
+        &self,
+        ui: &mut UiBuilder,
+        state: &WindowState,
+        screen: (f32, f32),
+    ) {
+        let Some(dialog) = &self.item_sorter_dialog else {
+            return;
+        };
+        let (x, y, w, h) = item_sorter_dialog_layout(state.width, state.height);
+        let (dry_rect, enable_rect, add_rect, run_rect, close_rect) =
+            item_sorter_dialog_rects(state.width, state.height);
+        ui.rect(
+            0.0,
+            0.0,
+            state.width,
+            state.height,
+            [0.025, 0.03, 0.045],
+            screen,
+        );
+        ui.rect(x, y, w, h, [0.10, 0.12, 0.16], screen);
+        ui.rect(x, y, w, 2.0, [0.35, 0.42, 0.50], screen);
+        let title = ui.fit_text(
+            &format!("Item Sorter - profile '{}'", dialog.profile_name),
+            w - 84.0,
+            1.35,
+        );
+        ui.text(&title, x + 16.0, y + 10.0, 1.35, [0.96, 0.98, 0.96], screen);
+        let subtitle = ui.fit_text(
+            "Builds a FallUI FIS2 [Tag] patch from the active load order (no external tools).",
+            w - 32.0,
+            0.90,
+        );
+        ui.text(&subtitle, x + 16.0, y + 36.0, 0.90, [0.78, 0.86, 0.90], screen);
+        let rules_line = if dialog.rules_path.is_empty() {
+            format!("Rules: (store unavailable) | {} user rule(s)", dialog.rules_count)
+        } else {
+            format!(
+                "Rules: {} | {} user rule(s)   [A] add keyword rule",
+                dialog.rules_path, dialog.rules_count
+            )
+        };
+        let rules_line = ui.fit_text(&rules_line, w - 32.0, 0.78);
+        ui.text(&rules_line, x + 16.0, y + 58.0, 0.78, [0.64, 0.74, 0.82], screen);
+
+        // Toggles
+        for (rect, label, on) in [
+            (dry_rect, "Dry run (analyze only; write nothing)", dialog.dry_run),
+            (enable_rect, "Enable patch last in profile", dialog.enable),
+        ] {
+            let (rx, ry, rw, rh) = rect;
+            ui.rect(rx, ry, rw, rh, [0.14, 0.18, 0.24], screen);
+            let marker = if on { "[x]" } else { "[ ]" };
+            let text = ui.fit_text(&format!("{marker} {label}"), rw - 12.0, 0.86);
+            ui.text(
+                &text,
+                rx + 8.0,
+                ry + 9.0,
+                0.86,
+                if on { [0.78, 0.96, 0.84] } else { [0.78, 0.84, 0.88] },
+                screen,
+            );
+        }
+
+        // Report / help area
+        let area_x = x + 16.0;
+        let area_y = y + 130.0;
+        let area_w = w - 32.0;
+        let area_h = (h - 130.0 - 92.0).max(60.0);
+        ui.rect(area_x, area_y, area_w, area_h, [0.075, 0.095, 0.13], screen);
+        let mut lines: Vec<(String, [f32; 3])> = Vec::new();
+        if let Some(report) = &dialog.report {
+            let verb = if report.dry_run { "dry run" } else { "built" };
+            lines.push((
+                format!(
+                    "{verb}: {} records scanned | {} item records | {} unique items | {} tagged",
+                    report.records_scanned,
+                    report.item_records_scanned,
+                    report.unique_items,
+                    report.items_tagged
+                ),
+                [0.88, 0.94, 0.98],
+            ));
+            lines.push((
+                format!(
+                    "plugin: {} ({:.1} KB) | masters: {} | INRD removed: {} | mod: {} ({}) | enabled: {}",
+                    report.output_plugin.as_deref().unwrap_or("-"),
+                    report.output_bytes as f64 / 1024.0,
+                    report.masters.len(),
+                    report.innr_removed,
+                    report.mod_name.as_deref().unwrap_or("-"),
+                    report.mod_id.as_deref().unwrap_or("-"),
+                    report.enabled
+                ),
+                [0.82, 0.90, 0.94],
+            ));
+            let tags: Vec<String> = report
+                .tags
+                .iter()
+                .map(|(tag, count)| format!("{tag}: {count}"))
+                .collect();
+            lines.push((format!("Tags: {}", tags.join(", ")), [0.84, 0.94, 0.88]));
+            if !report.skipped.is_empty() {
+                let skipped: Vec<String> = report
+                    .skipped
+                    .iter()
+                    .map(|(reason, count)| format!("{reason}: {count}"))
+                    .collect();
+                lines.push((format!("Skipped: {}", skipped.join(", ")), [0.92, 0.84, 0.70]));
+            }
+            for warning in report.warnings.iter().take(4) {
+                lines.push((format!("Warning: {warning}"), [0.96, 0.74, 0.56]));
+            }
+            for limitation in report.limitations.iter().take(4) {
+                lines.push((format!("Limit: {limitation}"), [0.66, 0.72, 0.78]));
+            }
+            if !report.unmatched_examples.is_empty() {
+                lines.push((
+                    format!("Examples ({} shown):", report.unmatched_examples.len()),
+                    [0.72, 0.80, 0.86],
+                ));
+                for example in report.unmatched_examples.iter().take(8) {
+                    lines.push((
+                        format!(
+                            "  {} {} - {} [{}]",
+                            example.signature,
+                            example.editor_id.as_deref().unwrap_or(&example.key),
+                            example.reason,
+                            example.name.as_deref().unwrap_or("")
+                        ),
+                        [0.62, 0.68, 0.74],
+                    ));
+                }
+            }
+        } else {
+            lines.push((
+                "Enter/Run: build, install 'ModSmith Item Sorter' (PATCHES) and deploy + sync plugins.".to_owned(),
+                [0.88, 0.94, 0.98],
+            ));
+            lines.push((
+                "D: toggle dry run. E: toggle enable last. A: add a custom keyword rule (stored in the rules file above)."
+                    .to_owned(),
+                [0.80, 0.88, 0.92],
+            ));
+            lines.push((
+                "Custom rule format in the dialog: RECORDS | WORDS | TAG, e.g. WEAP | katana, wakizashi | Sword."
+                    .to_owned(),
+                [0.80, 0.88, 0.92],
+            ));
+            lines.push((
+                "WORDS match case-insensitively against EDID, FULL name and keywords. Rules run before built-in heuristics."
+                    .to_owned(),
+                [0.72, 0.80, 0.86],
+            ));
+            lines.push((
+                "MVP note: INRD is removed from tagged WEAP/ARMO (INNR rules are not rewritten yet)."
+                    .to_owned(),
+                [0.90, 0.76, 0.58],
+            ));
+        }
+        let mut wrapped: Vec<(String, [f32; 3])> = Vec::new();
+        for (line, color) in lines {
+            for part in ui.wrap_text(&line, area_w - 20.0, 0.84) {
+                wrapped.push((part, color));
+            }
+        }
+        let line_h = 16.5;
+        let max_lines = (((area_h - 16.0) / line_h).floor().max(1.0)) as usize;
+        let max_scroll = wrapped.len().saturating_sub(max_lines);
+        dialog.scroll_max.set(max_scroll);
+        let start = dialog.scroll.min(max_scroll);
+        for (index, (line, color)) in wrapped
+            .iter()
+            .skip(start)
+            .take(max_lines)
+            .enumerate()
+        {
+            let fitted = ui.fit_text(line, area_w - 20.0, 0.84);
+            ui.text(
+                &fitted,
+                area_x + 10.0,
+                area_y + 8.0 + index as f32 * line_h,
+                0.84,
+                *color,
+                screen,
+            );
+        }
+        if max_scroll > 0 {
+            let note = format!("lines {}-{} of {} (PageUp/PageDown)", start + 1, (start + max_lines).min(wrapped.len()), wrapped.len());
+            ui.text(&note, area_x + area_w - 190.0, area_y + area_h - 16.0, 0.72, [0.58, 0.68, 0.76], screen);
+        }
+
+        let message = ui.fit_text(&dialog.message, w - 32.0, 0.84);
+        ui.text(
+            &message,
+            x + 16.0,
+            y + h - 68.0,
+            0.84,
+            [0.86, 0.90, 0.94],
+            screen,
+        );
+        // Buttons
+        let (ax, ay, aw, ah) = add_rect;
+        ui.rect(ax, ay, aw, ah, [0.14, 0.18, 0.24], screen);
+        ui.text("Add keyword rule...", ax + 10.0, ay + 8.0, 0.86, [0.86, 0.92, 0.96], screen);
+        let (rx, ry, rw, rh) = run_rect;
+        ui.rect(
+            rx,
+            ry,
+            rw,
+            rh,
+            if dialog.dry_run { [0.18, 0.22, 0.30] } else { [0.14, 0.30, 0.22] },
+            screen,
+        );
+        let run_label = if dialog.dry_run { "Dry run" } else { "Run" };
+        ui.text(run_label, rx + 16.0, ry + 8.0, 0.92, [0.86, 0.96, 0.90], screen);
+        let (cx, cy, cw, ch) = close_rect;
+        ui.rect(cx, cy, cw, ch, [0.16, 0.19, 0.24], screen);
+        ui.text("Close", cx + 16.0, cy + 8.0, 0.90, [0.88, 0.92, 0.96], screen);
+    }
+
     fn open_menu_repair_dialog(&mut self) {
         self.menu_open = false;
+        self.mods_more_open = false;
         self.profile_context = None;
         self.mod_context = None;
         self.mods_confirm = None;
@@ -22343,6 +23153,7 @@ impl App {
     }
 
     fn remember_selected_profile(&mut self) {
+        self.mods_more_open = false;
         if let Some(name) = self.mods_profile_name()
             && self.settings.last_profile.as_deref() != Some(name.as_str())
         {
@@ -22724,6 +23535,7 @@ impl App {
             secret: false,
         });
         self.menu_open = false;
+        self.mods_more_open = false;
     }
 
     fn open_import_profile_prompt(&mut self) {
@@ -22740,6 +23552,7 @@ impl App {
             secret: false,
         });
         self.menu_open = false;
+        self.mods_more_open = false;
     }
 
     fn export_profile_to(&mut self, path: &Path, overwrite: bool) {
@@ -25845,6 +26658,9 @@ impl App {
                     Err(error) => self.status = format!("save game paths failed: {error}"),
                 }
             }
+            PromptAction::ItemSorterAddRule => {
+                self.apply_item_sorter_add_rule(&value);
+            }
             PromptAction::SetNexusKey => {
                 if value.is_empty() {
                     match nexus::clear_api_key() {
@@ -26265,44 +27081,34 @@ impl App {
         self.status.clear();
     }
 
-    fn mods_toolbar_button_count(&self) -> usize {
-        if self.mods_game().eq_ignore_ascii_case("fo4") {
-            13
-        } else {
-            12
-        }
-    }
-
     fn mods_button_rects(&self, state_width: f32) -> Vec<(usize, f32, f32, f32, f32)> {
-        let main_x = self.mods_sidebar_width();
-        let available = (state_width - main_x - 16.0).max(80.0);
-        let gap = 6.0f32;
-        let min_width = 86.0f32;
-        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 10);
-        let button_width = ((available - gap * (cols - 1) as f32) / cols as f32).min(118.0);
-        let mut rects = Vec::new();
-        for index in 0..self.mods_toolbar_button_count() {
-            let row = index / cols;
-            let col = index % cols;
-            let x = main_x + 16.0 + col as f32 * (button_width + gap);
-            let y = MODS_TOOLBAR_Y + row as f32 * (MODS_BUTTON_H + 4.0);
-            rects.push((index, x, y, button_width, MODS_BUTTON_H));
-        }
-        rects
+        mods_primary_button_rects(state_width, self.mods_sidebar_width())
     }
 
-    fn mods_toolbar_rows(&self, state_width: f32) -> usize {
-        let main_x = self.mods_sidebar_width();
-        let available = (state_width - main_x - 16.0).max(80.0);
-        let gap = 6.0f32;
-        let min_width = 86.0f32;
-        let cols = (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 10);
-        self.mods_toolbar_button_count().div_ceil(cols)
+    fn mods_more_groups(&self) -> Vec<Vec<ModsToolbarAction>> {
+        mods_more_groups(self.mods_game().eq_ignore_ascii_case("fo4"))
     }
 
-    fn mods_list_top(&self, state_width: f32) -> f32 {
-        let rows = self.mods_toolbar_rows(state_width);
-        MODS_TOOLBAR_Y + rows as f32 * MODS_BUTTON_H + rows.saturating_sub(1) as f32 * 4.0 + 10.0
+    fn mods_more_layout_for(
+        &self,
+        state_width: f32,
+        state_height: f32,
+    ) -> Option<ModsMoreMenuLayout> {
+        let more = self
+            .mods_button_rects(state_width)
+            .into_iter()
+            .find(|(index, _, _, _, _)| *index == MODS_PRIMARY_BUTTON_COUNT - 1)?;
+        let groups = self.mods_more_groups();
+        Some(mods_more_layout(
+            state_width,
+            state_height,
+            (more.1, more.2, more.3, more.4),
+            &groups,
+        ))
+    }
+
+    fn mods_list_top(&self, _state_width: f32) -> f32 {
+        MODS_TOOLBAR_Y + MODS_BUTTON_H + 10.0
     }
 
     fn mods_sidebar_expanded(&self) -> bool {
@@ -27256,6 +28062,87 @@ impl App {
         }
     }
 
+    fn draw_mods_more_menu(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
+        if !self.mods_more_open || self.workspace != Workspace::Mods {
+            return;
+        }
+        let Some(((mx, my, mw, mh), items)) =
+            self.mods_more_layout_for(state.width, state.height)
+        else {
+            return;
+        };
+        let groups = self.mods_more_groups();
+        let collection_warning_count = self.collection_warning_lines().len();
+        let studio_available = self.studio_tools_available();
+        ui.rect(mx, my, mw, mh, [0.10, 0.12, 0.16], screen);
+        ui.rect(mx, my, mw, 1.0, [0.34, 0.40, 0.48], screen);
+        ui.rect(
+            mx,
+            my + mh - 1.0,
+            mw,
+            1.0,
+            [0.24, 0.28, 0.34],
+            screen,
+        );
+        ui.text(
+            "More actions",
+            mx + 12.0,
+            my + 5.0,
+            0.95,
+            [1.0, 0.88, 0.60],
+            screen,
+        );
+        let mut row_y = my + MODS_MORE_PAD_Y + MODS_MORE_HEADER_H;
+        for (group_index, group) in groups.iter().enumerate() {
+            if group_index > 0 {
+                ui.rect(
+                    mx + 10.0,
+                    row_y + MODS_MORE_GROUP_GAP * 0.5,
+                    (mw - 20.0).max(1.0),
+                    1.0,
+                    [0.26, 0.31, 0.38],
+                    screen,
+                );
+                row_y += MODS_MORE_GROUP_GAP;
+            }
+            row_y += group.len() as f32 * MOD_CONTEXT_ITEM_H;
+        }
+        for (action, (rx, ry, rw, rh)) in items {
+            let disabled = action == ModsToolbarAction::Materials && !studio_available;
+            let warning =
+                action == ModsToolbarAction::Collections && collection_warning_count > 0;
+            let hovered = (self.cursor.x as f32) >= rx
+                && (self.cursor.x as f32) <= rx + rw
+                && (self.cursor.y as f32) >= ry
+                && (self.cursor.y as f32) <= ry + rh;
+            if hovered {
+                ui.rect(
+                    rx,
+                    ry,
+                    rw,
+                    rh - 1.0,
+                    if disabled {
+                        [0.15, 0.17, 0.20]
+                    } else {
+                        [0.20, 0.26, 0.34]
+                    },
+                    screen,
+                );
+            }
+            let label = action.label(self.settings.mods_group_by_category);
+            let color = if disabled {
+                [0.45, 0.50, 0.55]
+            } else if warning {
+                [1.0, 0.86, 0.55]
+            } else if action == ModsToolbarAction::MenuRepair {
+                [0.82, 0.95, 0.88]
+            } else {
+                [0.92, 0.94, 0.96]
+            };
+            ui.text(label, rx + 10.0, ry + 5.0, 1.0, color, screen);
+        }
+    }
+
     fn build_mods_ui(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
         ui.rect(
             0.0,
@@ -27510,63 +28397,49 @@ impl App {
                 screen,
             );
         }
-        let buttons = [
-            "Refresh",
-            "Deploy",
-            "Purge",
-            "Sync Plugins",
-            "Add Mod...",
-            "New Profile...",
-            if self.settings.mods_group_by_category {
-                "View: Load Order"
-            } else {
-                "View: Category"
-            },
-            "Collections...",
-            "Nexus...",
-            "Materials...",
-            "Export...",
-            "Import...",
-            "MenuRepair...",
-        ];
         let collection_warning_count = self.collection_warning_lines().len();
-        let studio_available = self.studio_tools_available();
+        let primary_actions = [
+            ModsToolbarAction::Refresh,
+            ModsToolbarAction::Deploy,
+            ModsToolbarAction::SyncPlugins,
+            ModsToolbarAction::AddMod,
+        ];
         for (index, x, y, width, height) in self.mods_button_rects(state.width) {
-            let warning_button = index == 7 && collection_warning_count > 0;
-            let disabled_tool = index == 9 && !studio_available;
-            ui.rect(
-                x,
-                y,
-                width,
-                height,
-                if disabled_tool {
-                    [0.095, 0.105, 0.125]
-                } else if warning_button {
-                    [0.30, 0.20, 0.08]
+            let is_more = index == MODS_PRIMARY_BUTTON_COUNT - 1;
+            let hovered = (self.cursor.x as f32) >= x
+                && (self.cursor.x as f32) <= x + width
+                && (self.cursor.y as f32) >= y
+                && (self.cursor.y as f32) <= y + height;
+            let background = if is_more {
+                if self.mods_more_open {
+                    [0.20, 0.28, 0.36]
+                } else if hovered {
+                    [0.17, 0.24, 0.32]
                 } else {
                     [0.14, 0.19, 0.25]
-                },
-                screen,
-            );
-            let raw = buttons[index];
-            let short = match index {
-                3 if width < 100.0 => "Sync",
-                4 if width < 100.0 => "Add Mod",
-                5 if width < 100.0 => "New Prof",
-                6 if width < 110.0 => {
-                    if self.settings.mods_group_by_category {
-                        "Load Order"
-                    } else {
-                        "Category"
-                    }
                 }
-                7 if warning_button && width < 110.0 => "Coll [!]",
-                7 if width < 110.0 => "Collections",
-                8 if width < 100.0 => "Nexus",
-                9 if width < 110.0 => "Materials",
-                10 if width < 100.0 => "Export",
-                11 if width < 100.0 => "Import",
-                12 if width < 112.0 => "Repair",
+            } else {
+                [0.14, 0.19, 0.25]
+            };
+            ui.rect(x, y, width, height, background, screen);
+            if is_more && collection_warning_count > 0 {
+                ui.rect(
+                    x + width - 8.0,
+                    y + 4.0,
+                    4.0,
+                    4.0,
+                    [1.0, 0.72, 0.24],
+                    screen,
+                );
+            }
+            let raw = primary_actions
+                .get(index)
+                .map(|action| action.label(self.settings.mods_group_by_category))
+                .unwrap_or("More...");
+            let short = match index {
+                2 if width < 100.0 => "Sync",
+                3 if width < 100.0 => "Add Mod",
+                4 if width < 72.0 => "More",
                 _ => raw,
             };
             let max_chars = (((width - 10.0) / 6.5).floor() as usize).max(3);
@@ -27577,12 +28450,8 @@ impl App {
                 x + 7.0,
                 y + 5.0,
                 scale,
-                if disabled_tool {
-                    [0.40, 0.44, 0.48]
-                } else if warning_button {
-                    [1.0, 0.86, 0.55]
-                } else if index == 12 {
-                    [0.82, 0.95, 0.88]
+                if is_more && self.mods_more_open {
+                    [1.0, 0.98, 0.90]
                 } else {
                     [0.90, 0.94, 0.97]
                 },
@@ -28109,6 +28978,7 @@ impl App {
             }
         }
         self.draw_menu_popup(ui, state, screen);
+        self.draw_mods_more_menu(ui, state, screen);
         ui.font_scale = DIALOG_FONT_SCALE;
         if let Some(confirm) = self.mods_confirm.as_ref() {
             ui.rect(
@@ -31219,6 +32089,9 @@ impl App {
         if self.menu_repair_dialog.is_some() {
             self.draw_menu_repair_dialog(ui, state, screen);
         }
+        if self.item_sorter_dialog.is_some() {
+            self.draw_item_sorter_dialog(ui, state, screen);
+        }
         if self.ini_dialog.is_some() {
             self.draw_ini_editor_dialog(ui, state, screen);
         }
@@ -33258,6 +34131,9 @@ impl App {
         if self.menu_repair_dialog.is_some() {
             return Some(menu_repair_dialog_layout(width, height));
         }
+        if self.item_sorter_dialog.is_some() {
+            return Some(item_sorter_dialog_layout(width, height));
+        }
         if self.mods_confirm.is_some() {
             let w = (width - 100.0)
                 .clamp(380.0, 560.0)
@@ -33463,6 +34339,11 @@ impl App {
         if self.menu_repair_dialog.is_some() {
             self.menu_repair_dialog = None;
             self.mods_status = "MenuRepair cancelled".to_owned();
+            return;
+        }
+        if self.item_sorter_dialog.is_some() {
+            self.item_sorter_dialog = None;
+            self.mods_status = "Item Sorter closed".to_owned();
             return;
         }
         if self.mods_confirm.is_some() {
@@ -34155,6 +35036,12 @@ impl App {
                         }
                         return;
                     }
+                    if self.item_sorter_dialog.is_some() {
+                        if button == MouseButton::Left && self.prompt.is_none() {
+                            self.handle_item_sorter_click(x, y, state.width, state.height);
+                        }
+                        return;
+                    }
                     if self.asset_merge_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_asset_merge_click(x, y, state.width, state.height);
@@ -34260,6 +35147,7 @@ impl App {
                     }
                     if button == MouseButton::Left {
                         if y < MENU_HEIGHT {
+                            self.mods_more_open = false;
                             if x <= FILE_BUTTON_WIDTH {
                                 self.menu_open = !self.menu_open;
                             } else if self.studio_tools_available()
@@ -34349,6 +35237,14 @@ impl App {
                     if self.workspace == Workspace::Materials {
                         if button == MouseButton::Left {
                             self.handle_material_dialog_click(x, y, state);
+                        }
+                        return;
+                    }
+                    if self.workspace == Workspace::Mods && self.mods_more_open {
+                        if button == MouseButton::Left {
+                            self.handle_mods_more_click(x, y, state.width, state.height);
+                        } else {
+                            self.mods_more_open = false;
                         }
                         return;
                     }
@@ -34477,6 +35373,7 @@ impl App {
                                         self.selected_profile = index;
                                         self.selected_mod = None;
                                         self.mod_scroll = 0;
+                                        self.mods_more_open = false;
                                         self.remember_selected_profile();
                                         self.refresh_mod_order_edges();
                                     }
@@ -34489,54 +35386,24 @@ impl App {
                                 })
                             {
                                 match button.0 {
-                                    0 => self.refresh_mods(),
-                                    1 => self.deploy_profile(),
-                                    2 => self.mods_confirm = Some(ModsConfirm::Purge),
-                                    3 => self.sync_plugins_profile(),
+                                    0 => self.trigger_mods_toolbar_action(
+                                        ModsToolbarAction::Refresh,
+                                    ),
+                                    1 => self.trigger_mods_toolbar_action(
+                                        ModsToolbarAction::Deploy,
+                                    ),
+                                    2 => self.trigger_mods_toolbar_action(
+                                        ModsToolbarAction::SyncPlugins,
+                                    ),
+                                    3 => self.trigger_mods_toolbar_action(
+                                        ModsToolbarAction::AddMod,
+                                    ),
                                     4 => {
-                                        let default = if let Ok(home) = std::env::var("HOME") {
-                                            format!("{home}/Downloads/")
-                                        } else {
-                                            String::new()
-                                        };
-                                        self.prompt = Some(Prompt {
-                                            title: "Install mod archive".to_owned(),
-                                            hint: "Path to .zip / .7z / .rar (FOMOD defaults are applied automatically); Tab or Browse... picks a file".to_owned(),
-                                            value: default,
-                                            action: PromptAction::InstallMod,
-                                            secret: false,
-                                        });
+                                        self.mods_more_open = true;
+                                        self.profile_context = None;
+                                        self.mod_context = None;
                                         self.menu_open = false;
                                     }
-                                    5 => {
-                                        self.prompt = Some(Prompt {
-                                            title: "Create profile".to_owned(),
-                                            hint: "Format: <name> [game]  (game defaults to fo4; e.g. 'mymods fo4')".to_owned(),
-                                            value: "newprofile fo4".to_owned(),
-                                            action: PromptAction::NewProfile,
-                                            secret: false,
-                                        });
-                                        self.menu_open = false;
-                                    }
-                                    6 => {
-                                        self.settings.mods_group_by_category =
-                                            !self.settings.mods_group_by_category;
-                                        self.save_settings();
-                                        self.mod_scroll = 0;
-                                        self.mods_status = if self.settings.mods_group_by_category {
-                                            "view: mods grouped by category".to_owned()
-                                        } else {
-                                            "view: mods sorted by load order".to_owned()
-                                        };
-                                    }
-                                    7 => self.open_collections_dialog(),
-                                    8 => self.open_nexus_dialog(),
-                                    9 => {
-                                        self.open_material_swap_dialog();
-                                    }
-                                    10 => self.open_export_profile_prompt(),
-                                    11 => self.open_import_profile_prompt(),
-                                    12 => self.open_menu_repair_dialog(),
                                     _ => {}
                                 }
                             } else if y >= self.mods_list_top(state.width) {
@@ -34818,6 +35685,17 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
+                if self.item_sorter_dialog.is_some() && self.prompt.is_none() {
+                    if let Some(dialog) = self.item_sorter_dialog.as_mut() {
+                        let max_scroll = dialog.scroll_max.get();
+                        if dy < 0.0 {
+                            dialog.scroll = (dialog.scroll + 3).min(max_scroll);
+                        } else if dy > 0.0 {
+                            dialog.scroll = dialog.scroll.saturating_sub(3);
+                        }
+                    }
+                    return;
+                }
                 if self.prerequisites_open
                     || self.precombines_dialog.is_some()
                     || self.layout_dialog.is_some()
@@ -35147,6 +36025,10 @@ impl App {
                 }
                 if self.prompt.is_some() {
                     self.handle_prompt_key(&key, state);
+                    return;
+                }
+                if self.item_sorter_dialog.is_some() {
+                    self.handle_item_sorter_key(&key);
                     return;
                 }
                 if self.ini_dialog.is_some() {
@@ -36008,6 +36890,7 @@ impl App {
                 if self.workspace == Workspace::Mods && self.mod_search_active {
                     match &key {
                         Key::Named(NamedKey::Escape) => {
+                            self.mods_more_open = false;
                             self.clear_mod_search();
                         }
                         Key::Named(NamedKey::Enter) => self.jump_to_first_search_match(state),
@@ -36034,6 +36917,9 @@ impl App {
                 }
                 let plain_keys = !self.modifiers.control_key() && !self.modifiers.alt_key();
                 if self.modifiers.control_key() {
+                    if self.workspace == Workspace::Mods {
+                        self.mods_more_open = false;
+                    }
                     let lower = match &key {
                         Key::Character(text) => text.to_ascii_lowercase(),
                         _ => String::new(),
@@ -36182,7 +37068,9 @@ impl App {
                     }
                     match &key {
                         Key::Named(NamedKey::Escape) => {
-                            if self.mod_drag.is_some() {
+                            if self.mods_more_open {
+                                self.mods_more_open = false;
+                            } else if self.mod_drag.is_some() {
                                 self.mod_drag = None;
                                 self.mods_status = "mod drag cancelled".to_owned();
                             } else if !self.mod_search.is_empty() {
@@ -36194,8 +37082,12 @@ impl App {
                                 self.request_quit();
                             }
                         }
-                        Key::Named(NamedKey::F5) => self.refresh_mods(),
+                        Key::Named(NamedKey::F5) => {
+                            self.mods_more_open = false;
+                            self.refresh_mods();
+                        }
                         Key::Named(NamedKey::F1) => {
+                            self.mods_more_open = false;
                             if self.studio_tools_available() {
                                 self.workspace = Workspace::Studio;
                             }
@@ -36203,6 +37095,7 @@ impl App {
                             self.controls_scroll = 0;
                         }
                         Key::Named(NamedKey::Tab) if self.studio_tools_available() => {
+                            self.mods_more_open = false;
                             self.workspace = Workspace::Studio;
                         }
                         Key::Character(ch) if ch.eq_ignore_ascii_case("q") => self.request_quit(),
@@ -37232,7 +38125,9 @@ fn main() {
         mods_loaded: false,
         mod_order_edges: Vec::new(),
         mods_confirm: None,
+        mods_more_open: false,
         menu_repair_dialog: None,
+        item_sorter_dialog: None,
         mods_sidebar_pinned: true,
         mods_sidebar_peek: false,
         studio_sidebar_pinned: true,
@@ -38297,6 +39192,95 @@ mod tests {
         assert_eq!(cycle_dialog_profile("cp2077", &names, 1), "");
         assert_eq!(cycle_dialog_profile("", &names, -1), "cp2077");
         assert_eq!(cycle_dialog_profile("unknown", &names, 1), "fallout4");
+    }
+
+    #[test]
+    fn mods_toolbar_primary_actions_fit_one_row_and_more_menu_opens_inside_window() {
+        for (width, height) in [
+            (1024.0, 600.0),
+            (800.0, 480.0),
+            (640.0, 480.0),
+            (1280.0, 800.0),
+        ] {
+            for sidebar in [SIDEBAR_COLLAPSED_W, MODS_PANEL_WIDTH] {
+                let rects = mods_primary_button_rects(width, sidebar);
+                assert_eq!(rects.len(), MODS_PRIMARY_BUTTON_COUNT);
+                let y = rects[0].2;
+                for pair in rects.windows(2) {
+                    assert_eq!(pair[0].2, y);
+                    assert_eq!(pair[1].2, y);
+                    assert!(pair[0].1 + pair[0].3 <= pair[1].1 + 0.01);
+                }
+                let more = rects[MODS_PRIMARY_BUTTON_COUNT - 1];
+                assert!(more.1 + more.3 <= width + 0.01);
+                let groups = mods_more_groups(true);
+                let ((mx, my, mw, mh), items) = mods_more_layout(
+                    width,
+                    height,
+                    (more.1, more.2, more.3, more.4),
+                    &groups,
+                );
+                assert!(mx >= 0.0 && my >= 0.0);
+                assert!(mx + mw <= width + 0.01);
+                assert!(
+                    my + mh <= height + 0.01,
+                    "More menu overflow at {width}x{height} (sidebar {sidebar})"
+                );
+                assert_eq!(items.len(), 10);
+                let labels: Vec<&str> = items
+                    .iter()
+                    .map(|(action, _)| action.label(false))
+                    .collect();
+                assert_eq!(
+                    labels,
+                    vec![
+                        "Purge",
+                        "New Profile...",
+                        "View: Category",
+                        "Collections...",
+                        "Nexus...",
+                        "Materials...",
+                        "Item Sorter...",
+                        "Export...",
+                        "Import...",
+                        "MenuRepair...",
+                    ]
+                );
+                for (_, rect) in &items {
+                    assert!(rect.0 >= mx && rect.0 + rect.2 <= mx + mw + 0.01);
+                    assert!(rect.1 >= my && rect.1 + rect.3 <= my + mh + 0.01);
+                }
+            }
+        }
+        let non_fo4: Vec<ModsToolbarAction> =
+            mods_more_groups(false).into_iter().flatten().collect();
+        assert_eq!(non_fo4.len(), 8);
+        assert!(!non_fo4.contains(&ModsToolbarAction::MenuRepair));
+        assert_eq!(
+            ModsToolbarAction::ToggleView.label(true),
+            "View: Load Order"
+        );
+    }
+
+    #[test]
+    fn item_sorter_dialog_buttons_fit_supported_window_sizes() {
+        for (width, height) in [(1024.0, 600.0), (800.0, 480.0), (640.0, 480.0), (1280.0, 800.0)] {
+            let (x, y, w, h) = item_sorter_dialog_layout(width, height);
+            assert!(x >= 0.0 && y >= 0.0 && x + w <= width + 0.01 && y + h <= height + 0.01);
+            let (dry, enable, add, run, close) = item_sorter_dialog_rects(width, height);
+            for rect in [dry, enable, add, run, close] {
+                assert!(rect.0 >= x + 4.0 && rect.1 >= y + 4.0);
+                assert!(rect.0 + rect.2 <= x + w - 4.0 + 0.01);
+                assert!(rect.1 + rect.3 <= y + h - 4.0 + 0.01);
+            }
+            assert!(dry.0 + dry.2 <= enable.0 + 0.01);
+            assert!(add.0 + add.2 <= run.0 + 0.01);
+            assert!(run.0 + run.2 <= close.0 + 0.01);
+            assert_eq!(item_sorter_dialog_hit(run.0 + 2.0, run.1 + 2.0, width, height), ItemSorterHit::Run);
+            assert_eq!(item_sorter_dialog_hit(close.0 + 2.0, close.1 + 2.0, width, height), ItemSorterHit::Close);
+            assert_eq!(item_sorter_dialog_hit(x + 2.0, y + 2.0, width, height), ItemSorterHit::None);
+            assert!(h >= 320.0);
+        }
     }
 
     #[test]

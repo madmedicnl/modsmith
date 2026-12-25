@@ -176,10 +176,76 @@ fn cstr(bytes: &[u8]) -> String {
     decode_bethesda_string(&bytes[..end])
 }
 
-fn decode_bethesda_string(bytes: &[u8]) -> String {
-    // Fallout 4 strings are usually UTF-8/ASCII; cp1252 bytes are preserved
-    // lossily for display without failing the index.
-    String::from_utf8_lossy(bytes).trim().to_owned()
+/// Decode a Fallout 4 zstring payload without its terminating NUL.
+/// Valid UTF-8 is kept as-is, otherwise the bytes are decoded as Windows-1252 so
+/// names with curly quotes or other cp1252 punctuation round-trip cleanly.
+pub fn decode_bethesda_string(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.trim().to_owned(),
+        Err(_) => {
+            let decoded: String = bytes.iter().map(|byte| win1252_char(*byte)).collect();
+            decoded.trim().to_owned()
+        }
+    }
+}
+
+/// Encode a Fallout 4 string (without the terminating NUL) as Windows-1252.
+/// Returns the offending character when it cannot be represented.
+pub fn encode_bethesda_string(value: &str) -> std::result::Result<Vec<u8>, char> {
+    value
+        .chars()
+        .map(|ch| win1252_byte(ch).ok_or(ch))
+        .collect()
+}
+
+const WIN1252_EXTRA: [(u8, char); 27] = [
+    (0x80, '\u{20AC}'),
+    (0x82, '\u{201A}'),
+    (0x83, '\u{0192}'),
+    (0x84, '\u{201E}'),
+    (0x85, '\u{2026}'),
+    (0x86, '\u{2020}'),
+    (0x87, '\u{2021}'),
+    (0x88, '\u{02C6}'),
+    (0x89, '\u{2030}'),
+    (0x8A, '\u{0160}'),
+    (0x8B, '\u{2039}'),
+    (0x8C, '\u{0152}'),
+    (0x8E, '\u{017D}'),
+    (0x91, '\u{2018}'),
+    (0x92, '\u{2019}'),
+    (0x93, '\u{201C}'),
+    (0x94, '\u{201D}'),
+    (0x95, '\u{2022}'),
+    (0x96, '\u{2013}'),
+    (0x97, '\u{2014}'),
+    (0x98, '\u{02DC}'),
+    (0x99, '\u{2122}'),
+    (0x9A, '\u{0161}'),
+    (0x9B, '\u{203A}'),
+    (0x9C, '\u{0153}'),
+    (0x9E, '\u{017E}'),
+    (0x9F, '\u{0178}'),
+];
+
+fn win1252_char(byte: u8) -> char {
+    WIN1252_EXTRA
+        .iter()
+        .find(|(value, _)| *value == byte)
+        .map(|(_, ch)| *ch)
+        .unwrap_or_else(|| char::from(byte))
+}
+
+fn win1252_byte(ch: char) -> Option<u8> {
+    match ch {
+        '\u{0000}'..='\u{007F}' => Some(ch as u8),
+        '\u{0080}'..='\u{009F}' => Some(ch as u8),
+        '\u{00A0}'..='\u{00FF}' => Some(ch as u8),
+        _ => WIN1252_EXTRA
+            .iter()
+            .find(|(_, extra)| *extra == ch)
+            .map(|(byte, _)| *byte),
+    }
 }
 
 fn parse_header(bytes: &[u8]) -> Result<HeaderInfo> {
@@ -1759,4 +1825,20 @@ mod tests {
         assert!(records[1].offset > records[0].offset);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn bethesda_strings_roundtrip_utf8_and_cp1252() {
+        assert_eq!(decode_bethesda_string(b"  Plain Name  "), "Plain Name");
+        assert_eq!(
+            decode_bethesda_string(b"Vault-Tec\x92s Caf\xe9"),
+            "Vault-Tec\u{2019}s Caf\u{e9}"
+        );
+        let encoded = encode_bethesda_string("Vault-Tec\u{2019}s Caf\u{e9}").unwrap();
+        assert_eq!(encoded, b"Vault-Tec\x92s Caf\xe9");
+        assert_eq!(
+            decode_bethesda_string(&encoded),
+            "Vault-Tec\u{2019}s Caf\u{e9}"
+        );
+        assert!(encode_bethesda_string("\u{4E2D}").is_err());
+    }
+
 }
