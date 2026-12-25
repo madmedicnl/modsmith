@@ -72,7 +72,6 @@ const MENU_HEADER_SCALE: f32 = 1.10;
 /// Absolute minimum GUI text size in logical pixels. UiBuilder clamps every
 /// drawn glyph and text width calculation to at least this size.
 const MIN_FONT_PX: f32 = 12.0;
-const WORKSPACE_TITLE_X: f32 = 620.0;
 const SETTLEMENTS_ROW_H: f32 = 54.0;
 const SETTLEMENTS_HEADER_H: f32 = 34.0;
 const SETTLEMENTS_FOOTER_H: f32 = 56.0;
@@ -90,6 +89,10 @@ const RECORDS_PLUGIN_ROW_H: f32 = 20.0;
 const RECORDS_LIST_HEADER_Y: f32 = 84.0;
 const RECORDS_LIST_TOP: f32 = 106.0;
 const RECORDS_ROW_H: f32 = 22.0;
+
+fn workspace_title_x(width: f32) -> f32 {
+    (width - 355.0).clamp(305.0, 620.0)
+}
 
 fn navmesh_confirm_layout(width: f32, height: f32) -> (f32, f32, f32, f32) {
     let w = (width - 80.0)
@@ -4264,6 +4267,57 @@ fn field_clear_hit(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
     hit_rect(x, y, field_clear_rect(rect))
 }
 
+/// Two clickable buttons at the bottom of a confirmation panel.
+type ConfirmButtonRects = ((f32, f32, f32, f32), (f32, f32, f32, f32));
+
+fn confirm_button_rects(x: f32, y: f32, width: f32, height: f32) -> ConfirmButtonRects {
+    let bw = 132.0f32.min((width - 44.0) * 0.5);
+    let bh = 28.0;
+    let by = y + height - bh - 10.0;
+    let confirm = (x + width - 16.0 - bw, by, bw, bh);
+    let cancel = (confirm.0 - 12.0 - bw, by, bw, bh);
+    (cancel, confirm)
+}
+
+fn draw_confirm_buttons(
+    ui: &mut UiBuilder,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    screen: (f32, f32),
+    hover: (f32, f32),
+) {
+    let (cancel, confirm) = confirm_button_rects(x, y, width, height);
+    for (rect, label, base, text) in [
+        (cancel, "CANCEL", [0.18, 0.21, 0.26], [0.90, 0.93, 0.96]),
+        (confirm, "CONFIRM", [0.16, 0.36, 0.24], [0.86, 0.98, 0.88]),
+    ] {
+        let hov = hit_rect(hover.0, hover.1, rect);
+        ui.rect(
+            rect.0,
+            rect.1,
+            rect.2,
+            rect.3,
+            if hov {
+                [base[0] + 0.08, base[1] + 0.08, base[2] + 0.08]
+            } else {
+                base
+            },
+            screen,
+        );
+        let tw = ui.text_width(label, 0.95);
+        ui.text(
+            label,
+            rect.0 + ((rect.2 - tw) * 0.5).max(4.0),
+            rect.1 + 6.0,
+            0.95,
+            text,
+            screen,
+        );
+    }
+}
+
 fn read_clipboard_text() -> Result<String, String> {
     let candidates: [(&str, &[&str]); 3] = [
         ("wl-paste", &["--no-newline"]),
@@ -7727,6 +7781,237 @@ impl App {
         ]
     }
 
+    fn execute_mods_confirm(&mut self, confirm: ModsConfirm) {
+        match confirm {
+            ModsConfirm::Purge => self.purge_profile(),
+            ModsConfirm::RemoveMod(mod_id) => self.remove_mod_confirmed(&mod_id),
+            ModsConfirm::ReinstallMod { mod_id, .. } => {
+                self.start_mod_nexus_job(&mod_id, ModNexusJob::Reinstall, ReinstallFomodMode::Keep);
+            }
+            ModsConfirm::DeleteProfile(name) => self.delete_profile_confirmed(&name),
+            ModsConfirm::ExportProfileOverwrite(path) => {
+                self.export_profile_to(&path, true);
+            }
+            ModsConfirm::ImportProfileOverwrite(path) => {
+                self.import_profile_from(&path, true);
+            }
+            ModsConfirm::ImportMo2Overwrite { instance, profile } => {
+                self.import_mo2_from(&instance, profile.as_deref(), true);
+            }
+            ModsConfirm::ImportVortexOverwrite { state, profile } => {
+                self.import_vortex_from(&state, profile.as_deref(), true);
+            }
+            ModsConfirm::ImportWabbajackOverwrite { path } => {
+                self.import_wabbajack_from(&path, true);
+            }
+        }
+    }
+
+    fn settings_activate_selected(&mut self) {
+                if self.settings_selected < ACTION_COUNT {
+                    self.capturing_binding = Some(self.settings_selected);
+                } else if self.settings_selected == ACTION_COUNT + 5 {
+                    self.settings.confirm_on_quit = !self.settings.confirm_on_quit;
+                    self.save_settings();
+                } else if self.settings_selected == ACTION_COUNT + 7 {
+                    self.settings.mods_group_by_category =
+                        !self.settings.mods_group_by_category;
+                    self.save_settings();
+                } else if self.settings_selected == ACTION_COUNT + 6 {
+                    self.settings_open = false;
+                    self.prompt = Some(Prompt {
+                        title: "Nexus API key".to_owned(),
+                        hint: "Type/paste key: Enter saves & validates; empty Enter removes key; Esc cancels".to_owned(),
+                        value: String::new(),
+                        action: PromptAction::SetNexusKey,
+                        secret: true,
+                    });
+                } else if self.settings_selected == ACTION_COUNT + 8 {
+                    self.settings_open = false;
+                    self.prompt = Some(Prompt {
+                        title: "Fallout 4 install path".to_owned(),
+                        hint: "Install dir or Data dir; Enter saves, empty Enter = auto-detect, Esc cancels".to_owned(),
+                        value: self.game_paths.fo4_game_path.clone().unwrap_or_default(),
+                        action: PromptAction::SetFo4GamePath,
+                        secret: false,
+                    });
+                } else if self.settings_selected == ACTION_COUNT + 9 {
+                    self.settings_open = false;
+                    self.prompt = Some(Prompt {
+                        title: "Fallout 4 Proton/Wine prefix path".to_owned(),
+                        hint: "Prefix dir containing drive_c (for Plugins.txt/INI); Enter saves, empty = auto, Esc cancels".to_owned(),
+                        value: self.game_paths.fo4_prefix_path.clone().unwrap_or_default(),
+                        action: PromptAction::SetFo4PrefixPath,
+                        secret: false,
+                    });
+                } else if self.settings_selected == ACTION_COUNT + 10 {
+                    self.settings_open = false;
+                    self.prompt = Some(Prompt {
+                        title: "Fallout 4 launch command (optional)".to_owned(),
+                        hint: "Command via sh -c when Play is pressed; empty = Steam default; Esc cancels".to_owned(),
+                        value: self.game_paths.fo4_launch_command.clone().unwrap_or_default(),
+                        action: PromptAction::SetFo4LaunchCommand,
+                        secret: false,
+                    });
+                } else if self.settings_selected == ACTION_COUNT + 11 {
+                    self.save_settings();
+                    self.settings_open = false;
+                    self.open_games_dialog();
+                } else if self.settings_selected == ACTION_COUNT + 12 {
+                    self.settings.loot_sort = !self.settings.loot_sort;
+                    self.save_settings();
+                } else if self.settings_selected == ACTION_COUNT + 13 {
+                    self.apply_steam_launch_options_from_settings();
+                } else if self.settings_selected == ACTION_COUNT + 14 {
+                    self.settings_open = false;
+                    self.save_settings();
+                    self.open_prerequisites_dialog();
+                } else if self.settings_selected == ACTION_COUNT + 15 {
+                    self.settings_open = false;
+                    self.save_settings();
+                    self.open_precombines_dialog();
+                }
+    }
+
+    fn handle_settings_click(&mut self, x: f32, y: f32, state: &WindowState) {
+        if self.capturing_binding.is_some() {
+            return;
+        }
+        let width = (state.width - 80.0)
+            .clamp(420.0, 720.0)
+            .min((state.width - 12.0).max(280.0));
+        let height = (state.height - 60.0)
+            .clamp(320.0, 580.0)
+            .min((state.height - 12.0).max(240.0));
+        let px = (state.width - width) * 0.5;
+        let py = (state.height - height) * 0.5;
+        if x < px || x > px + width || y < py || y > py + height {
+            return;
+        }
+        let row_height = 22.0f32;
+        let max_rows = ((height - 68.0) / row_height).floor().max(1.0) as usize;
+        let start_row = if self.settings_selected >= max_rows {
+            self.settings_selected + 1 - max_rows
+        } else {
+            0
+        };
+        if y >= py + 54.0 {
+            let row = ((y - (py + 56.0)) / row_height).floor();
+            if row >= 0.0 {
+                let index = start_row + row as usize;
+                if (row as usize) < max_rows && index < Settings::row_count() {
+                    self.settings_selected = index;
+                    self.settings_activate_selected();
+                }
+            }
+        }
+    }
+
+    fn handle_convert_dialog_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
+        let width = (state.width - 70.0)
+            .clamp(480.0, 880.0)
+            .min((state.width - 12.0).max(300.0));
+        let height = (state.height - 40.0)
+            .clamp(400.0, 430.0)
+            .min((state.height - 12.0).max(300.0));
+        let px = ((state.width - width) * 0.5).max(0.0);
+        let py = ((state.height - height) * 0.5).max(0.0);
+        if x < px || x > px + width || y < py || y > py + height {
+            return;
+        }
+        let row_start = py + 114.0;
+        let row_height = ((height - 148.0) / CONVERT_FIELD_COUNT as f32).clamp(22.0, 28.0);
+        let row = ((y - row_start) / row_height).floor();
+        if row < 0.0 || row as usize >= CONVERT_FIELD_COUNT {
+            return;
+        }
+        let index = row as usize;
+        let mut refresh = false;
+        let mut run = false;
+        let mut cancel = false;
+        let target_dir_for_cycle = self
+            .convert_dialog
+            .as_ref()
+            .map(|dialog| dialog.target_dir.clone())
+            .unwrap_or_default();
+        let candidates: Vec<String> = self
+            .discover_convert_target_sets(&target_dir_for_cycle)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        if let Some(dialog) = self.convert_dialog.as_mut() {
+            dialog.selected = index;
+            match index {
+                0 => refresh = true,
+                1 => {
+                    let current = candidates
+                        .iter()
+                        .position(|name| name.eq_ignore_ascii_case(&dialog.target_set));
+                    let next = match current {
+                        Some(i) => (i + 1) % candidates.len().max(1),
+                        None => 0,
+                    };
+                    if let Some(name) = candidates.get(next) {
+                        dialog.target_set = name.clone();
+                    }
+                    refresh = true;
+                }
+                2 => dialog.mode = (dialog.mode + 1) % 2,
+                6 => dialog.bundle_textures = !dialog.bundle_textures,
+                7 => run = true,
+                8 => cancel = true,
+                _ => {}
+            }
+        }
+        if refresh {
+            self.refresh_convert_dialog_preview();
+        }
+        if cancel {
+            self.convert_dialog = None;
+            self.status = "convert cancelled".to_owned();
+        } else if run {
+            self.execute_convert_dialog(state);
+        }
+    }
+
+    fn handle_build_dialog_click(&mut self, x: f32, y: f32, state: &WindowState) {
+        let width = (state.width - 90.0)
+            .clamp(440.0, 760.0)
+            .min((state.width - 12.0).max(300.0));
+        let height = (state.height - 60.0)
+            .clamp(340.0, 400.0)
+            .min((state.height - 12.0).max(280.0));
+        let px = (state.width - width) * 0.5;
+        let py = (state.height - height) * 0.5;
+        if x < px || x > px + width || y < py || y > py + height {
+            return;
+        }
+        let row_start = py + 58.0;
+        let row_height = 32.0f32;
+        let row = ((y - row_start) / row_height).floor();
+        if row < 0.0 || row as usize >= BUILD_FIELD_COUNT {
+            return;
+        }
+        let index = row as usize;
+        let mut run = false;
+        let mut cancel = false;
+        if let Some(dialog) = self.build_dialog.as_mut() {
+            dialog.selected = index;
+            match index {
+                4 => dialog.bundle_textures = !dialog.bundle_textures,
+                5 => run = true,
+                6 => cancel = true,
+                _ => {}
+            }
+        }
+        if cancel {
+            self.build_dialog = None;
+            self.status = "build cancelled".to_owned();
+        } else if run {
+            self.execute_build_dialog();
+        }
+    }
+
     fn request_quit(&mut self) {
         self.menu_open = false;
         if self.settings.confirm_on_quit {
@@ -8902,6 +9187,20 @@ impl App {
         let mut selected_slot = 0usize;
         if let Some(dialog) = self.material_dialog.as_mut() {
             selected_slot = dialog.selected_slot;
+            if dialog
+                .slots
+                .get(selected_slot)
+                .is_some_and(|slot| slot.replacement == Some(library_index))
+            {
+                if let Some(slot) = dialog.slots.get_mut(selected_slot) {
+                    slot.replacement = None;
+                    slot.replacement_preview = None;
+                }
+                dialog.message = "material assignment removed".to_owned();
+                self.material_preview_revision =
+                    self.material_preview_revision.wrapping_add(1).max(1);
+                return;
+            }
             let Some(entry) = dialog.library.get(library_index).cloned() else {
                 return;
             };
@@ -12351,6 +12650,19 @@ impl App {
 
     fn handle_menu_click(&mut self, x: f32, y: f32, state: &WindowState) {
         if self.menu_confirm_delete.is_some() {
+            let width = (state.width - 100.0)
+                .clamp(360.0, 560.0)
+                .min((state.width - 12.0).max(280.0));
+            let height = 146.0;
+            let px = (state.width - width) * 0.5;
+            let py = (state.height - height) * 0.5;
+            let (cancel, confirm) = confirm_button_rects(px, py, width, height);
+            if hit_rect(x, y, cancel) {
+                self.menu_confirm_delete = None;
+                self.menu_status = "delete cancelled".to_owned();
+            } else if hit_rect(x, y, confirm) {
+                self.confirm_menu_delete();
+            }
             return;
         }
         let layout = menu_workspace_layout(state.width, state.height);
@@ -13526,7 +13838,7 @@ impl App {
         self.draw_topbar(ui, state, screen, "", "");
         ui.text(
             "Settlements",
-            WORKSPACE_TITLE_X,
+            workspace_title_x(state.width),
             6.0,
             1.15,
             [0.90, 0.94, 0.98],
@@ -14456,7 +14768,7 @@ impl App {
         self.draw_topbar(ui, state, screen, "F5: refresh | N: new menu", "");
         ui.text(
             "Workshop Menus",
-            WORKSPACE_TITLE_X,
+            workspace_title_x(state.width),
             6.0,
             1.15,
             [0.90, 0.94, 0.98],
@@ -15046,6 +15358,15 @@ impl App {
                 0.95,
             );
             ui.text(&hint, x + 16.0, y + 96.0, 0.95, [0.86, 0.92, 0.96], screen);
+            draw_confirm_buttons(
+                ui,
+                x,
+                y,
+                width,
+                height,
+                screen,
+                (self.cursor.x as f32, self.cursor.y as f32),
+            );
         }
     }
 
@@ -15068,7 +15389,7 @@ impl App {
         let height = state.height;
         ui.text(
             "Records & Conflicts",
-            WORKSPACE_TITLE_X,
+            workspace_title_x(state.width),
             6.0,
             1.15,
             [0.90, 0.94, 0.98],
@@ -19327,7 +19648,26 @@ impl App {
     }
 
     fn handle_collections_click(&mut self, x: f32, y: f32, state_width: f32, state_height: f32) {
-        if self.collections_delete_confirm.is_some() {
+        if let Some(path) = self.collections_delete_confirm.clone() {
+            let width = (state_width - 110.0)
+                .clamp(360.0, 520.0)
+                .min((state_width - 12.0).max(280.0));
+            let height = 130.0;
+            let px = (state_width - width) * 0.5;
+            let py = (state_height - height) * 0.5;
+            let (cancel, confirm) = confirm_button_rects(px, py, width, height);
+            if hit_rect(x, y, cancel) {
+                self.collections_delete_confirm = None;
+                self.collections_message = "delete cancelled".to_owned();
+            } else if hit_rect(x, y, confirm) {
+                self.collections_delete_confirm = None;
+                if self.collections_busy {
+                    self.collections_message =
+                        "cannot delete while collection install is running".to_owned();
+                } else {
+                    self.delete_download_confirmed(&path);
+                }
+            }
             return;
         }
         let layout = collections_layout(
@@ -28478,7 +28818,7 @@ impl App {
         self.draw_topbar(ui, state, screen, mods_hint, "");
         ui.text(
             "Mods & Profiles",
-            WORKSPACE_TITLE_X,
+            workspace_title_x(state.width),
             6.0,
             1.25,
             [0.85, 0.90, 0.94],
@@ -29412,6 +29752,15 @@ impl App {
                 [0.85, 0.90, 0.95],
                 screen,
             );
+            draw_confirm_buttons(
+                ui,
+                x,
+                y,
+                width,
+                height,
+                screen,
+                (self.cursor.x as f32, self.cursor.y as f32),
+            );
         }
         if self.collections_open {
             let layout = collections_layout(
@@ -29864,6 +30213,15 @@ impl App {
                     1.05,
                     [0.85, 0.90, 0.95],
                     screen,
+                );
+                draw_confirm_buttons(
+                    ui,
+                    cx,
+                    cy,
+                    confirm_width,
+                    confirm_height,
+                    screen,
+                    (self.cursor.x as f32, self.cursor.y as f32),
                 );
             }
         }
@@ -30896,7 +31254,7 @@ impl App {
         self.draw_topbar(ui, state, screen, "Pick slot + material", "");
         ui.text(
             "Materials",
-            WORKSPACE_TITLE_X,
+            workspace_title_x(state.width),
             6.0,
             1.25,
             [0.85, 0.90, 0.94],
@@ -31097,7 +31455,7 @@ impl App {
             screen,
         );
         let subtitle = if dialog.message.is_empty() {
-            "Click a slot (1), then click a material (2) to assign + preview. Tab/arrows navigate; Enter assigns; E = existing ARMO override; Esc or CLOSE exits without applying; Apply installs a new mod."
+            "Click a slot (1), then a material (2) to assign + preview; click the same material again to unassign. E = existing ARMO override; Esc/CLOSE exits; Apply installs."
                 .to_owned()
         } else {
             dialog.message.clone()
@@ -32707,7 +33065,7 @@ impl App {
             let hint_chars =
                 (((width - 32.0) / (0.95 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
             let hint: String =
-                "UP/DOWN SELECT   ENTER REBIND KEY   LEFT/RIGHT ADJUST VALUE   ESC CLOSE/SAVE"
+                "CLICK/UP/DOWN SELECT   ENTER/CLICK ACTIVATES   LEFT/RIGHT ADJUSTS VALUE   ESC CLOSE/SAVE"
                     .chars()
                     .take(hint_chars)
                     .collect();
@@ -33214,7 +33572,7 @@ impl App {
                 .take(text_chars(width - 32.0, 1.4))
                 .collect();
             ui.text(&title, x + 16.0, y + 10.0, 1.4, [0.96, 0.96, 0.96], screen);
-            let hint: String = "UP/DOWN field  |  TYPE edit  |  LEFT/RIGHT cycles set/mode/profile  |  ENTER refresh/next/convert  |  F5 refresh sets  |  ESC cancel"
+            let hint: String = "CLICK/UP/DOWN field  |  TYPE edits text  |  LEFT/RIGHT cycles set/mode/profile  |  click CONVERT/CANCEL  |  ESC cancel"
                 .chars()
                 .take(text_chars(width - 32.0, 0.90))
                 .collect();
@@ -33502,7 +33860,7 @@ impl App {
             ui.text(&title, x + 16.0, y + 12.0, 1.4, [0.96, 0.96, 0.96], screen);
             let hint_chars =
                 (((width - 32.0) / (0.92 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(12);
-            let hint: String = "UP/DOWN FIELD   TYPE EDIT   ENTER NEXT/TOGGLE/BUILD   LEFT/RIGHT PROFILE   ESC CANCEL"
+            let hint: String = "CLICK/UP/DOWN FIELD   TYPE EDITS TEXT   CLICK/ENTER TOGGLE or BUILD   LEFT/RIGHT PROFILE   ESC CANCEL"
                 .chars()
                 .take(hint_chars)
                 .collect();
@@ -34198,6 +34556,15 @@ impl App {
                 .take(note_chars)
                 .collect();
             ui.text(&note, x + 16.0, y + 118.0, 0.95, [0.55, 0.62, 0.68], screen);
+            draw_confirm_buttons(
+                ui,
+                x,
+                y,
+                width,
+                height,
+                screen,
+                (self.cursor.x as f32, self.cursor.y as f32),
+            );
         }
         if self.precombines_dialog.is_some() {
             self.draw_precombines_dialog(ui, state, screen);
@@ -35482,6 +35849,53 @@ impl App {
                     if self.override_dialog.is_some() {
                         if button == MouseButton::Left {
                             self.handle_override_click(x, y, state);
+                        }
+                        return;
+                    }
+                    if button == MouseButton::Left && self.convert_dialog.is_some() {
+                        self.handle_convert_dialog_click(x, y, state);
+                        return;
+                    }
+                    if button == MouseButton::Left && self.build_dialog.is_some() {
+                        self.handle_build_dialog_click(x, y, state);
+                        return;
+                    }
+                    if button == MouseButton::Left && self.settings_open {
+                        self.handle_settings_click(x, y, state);
+                        return;
+                    }
+                    if button == MouseButton::Left && self.confirm_quit_open {
+                        let width = (state.width - 100.0)
+                            .clamp(380.0, 560.0)
+                            .min((state.width - 12.0).max(280.0));
+                        let height = 150.0;
+                        let x = (state.width - width) * 0.5;
+                        let y = (state.height - height) * 0.5;
+                        let (cancel, confirm) = confirm_button_rects(x, y, width, height);
+                        if hit_rect(x, y, cancel) {
+                            self.confirm_quit_open = false;
+                            self.status = "quit cancelled".to_owned();
+                        } else if hit_rect(x, y, confirm) {
+                            event_loop.exit();
+                        }
+                        return;
+                    }
+                    if button == MouseButton::Left
+                        && let Some(confirm) = self.mods_confirm.clone()
+                    {
+                        let width = (state.width - 100.0)
+                            .clamp(380.0, 560.0)
+                            .min((state.width - 12.0).max(280.0));
+                        let height = 140.0;
+                        let x = (state.width - width) * 0.5;
+                        let y = (state.height - height) * 0.5;
+                        let (cancel, confirm_rect) = confirm_button_rects(x, y, width, height);
+                        if hit_rect(x, y, cancel) {
+                            self.mods_confirm = None;
+                            self.mods_status = "action cancelled".to_owned();
+                        } else if hit_rect(x, y, confirm_rect) {
+                            self.mods_confirm = None;
+                            self.execute_mods_confirm(confirm);
                         }
                         return;
                     }
@@ -37380,37 +37794,7 @@ impl App {
                             || key_is(&key, "k")
                         {
                             self.mods_confirm = None;
-                            match confirm {
-                                ModsConfirm::Purge => self.purge_profile(),
-                                ModsConfirm::RemoveMod(mod_id) => {
-                                    self.remove_mod_confirmed(&mod_id)
-                                }
-                                ModsConfirm::ReinstallMod { mod_id, .. } => {
-                                    self.start_mod_nexus_job(
-                                        &mod_id,
-                                        ModNexusJob::Reinstall,
-                                        ReinstallFomodMode::Keep,
-                                    );
-                                }
-                                ModsConfirm::DeleteProfile(name) => {
-                                    self.delete_profile_confirmed(&name)
-                                }
-                                ModsConfirm::ExportProfileOverwrite(path) => {
-                                    self.export_profile_to(&path, true);
-                                }
-                                ModsConfirm::ImportProfileOverwrite(path) => {
-                                    self.import_profile_from(&path, true);
-                                }
-                                ModsConfirm::ImportMo2Overwrite { instance, profile } => {
-                                    self.import_mo2_from(&instance, profile.as_deref(), true);
-                                }
-                                ModsConfirm::ImportVortexOverwrite { state, profile } => {
-                                    self.import_vortex_from(&state, profile.as_deref(), true);
-                                }
-                                ModsConfirm::ImportWabbajackOverwrite { path } => {
-                                    self.import_wabbajack_from(&path, true);
-                                }
-                            }
+                            self.execute_mods_confirm(confirm);
                         }
                         return;
                     }
