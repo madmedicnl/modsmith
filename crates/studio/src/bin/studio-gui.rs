@@ -63,14 +63,12 @@ const MODS_TAB_X: f32 = 76.0;
 const MODS_TAB_W: f32 = 58.0;
 const STUDIO_TAB_X: f32 = 138.0;
 const STUDIO_TAB_W: f32 = 64.0;
-const MATERIALS_TAB_X: f32 = 206.0;
-const MATERIALS_TAB_W: f32 = 96.0;
-const RECORDS_TAB_X: f32 = 306.0;
-const RECORDS_TAB_W: f32 = 82.0;
-const MENUMAKER_TAB_X: f32 = 396.0;
-const MENUMAKER_TAB_W: f32 = 104.0;
-const SETTLEMENTS_TAB_X: f32 = 504.0;
-const SETTLEMENTS_TAB_W: f32 = 108.0;
+const TOOLS_TAB_X: f32 = 206.0;
+const TOOLS_TAB_W: f32 = 92.0;
+const TOOLS_MENU_WIDTH: f32 = 240.0;
+const TOOLS_MENU_ITEM_H: f32 = 30.0;
+const MENU_TEXT_SCALE: f32 = 1.18;
+const MENU_HEADER_SCALE: f32 = 1.10;
 const WORKSPACE_TITLE_X: f32 = 620.0;
 const SETTLEMENTS_ROW_H: f32 = 54.0;
 const SETTLEMENTS_HEADER_H: f32 = 34.0;
@@ -3313,8 +3311,9 @@ impl ModsToolbarAction {
 }
 
 const MODS_PRIMARY_BUTTON_COUNT: usize = 5;
-const MODS_MORE_MENU_WIDTH: f32 = 240.0;
-const MODS_MORE_HEADER_H: f32 = 22.0;
+const MODS_MORE_MENU_WIDTH: f32 = 280.0;
+const MODS_MORE_HEADER_H: f32 = 26.0;
+const MODS_MORE_ITEM_H: f32 = 30.0;
 const MODS_MORE_GROUP_GAP: f32 = 7.0;
 const MODS_MORE_PAD_Y: f32 = 6.0;
 
@@ -3375,7 +3374,7 @@ fn mods_more_layout(
     let group_count = groups.len();
     let height = MODS_MORE_PAD_Y * 2.0
         + MODS_MORE_HEADER_H
-        + item_count as f32 * MOD_CONTEXT_ITEM_H
+        + item_count as f32 * MODS_MORE_ITEM_H
         + group_count.saturating_sub(1) as f32 * MODS_MORE_GROUP_GAP;
     let width = MODS_MORE_MENU_WIDTH.min((state_width - 8.0).max(80.0));
     let x = (bx + bw - width).clamp(4.0, (state_width - width - 4.0).max(4.0));
@@ -3393,13 +3392,56 @@ fn mods_more_layout(
                     x + 2.0,
                     row_y,
                     (width - 4.0).max(1.0),
-                    MOD_CONTEXT_ITEM_H,
+                    MODS_MORE_ITEM_H,
                 ),
             ));
-            row_y += MOD_CONTEXT_ITEM_H;
+            row_y += MODS_MORE_ITEM_H;
         }
     }
     ((x, y, width, height), items)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ToolsMenuAction {
+    Materials,
+    Records,
+    MenuMaker,
+    Settlements,
+}
+
+impl ToolsMenuAction {
+    fn label(self) -> &'static str {
+        match self {
+            ToolsMenuAction::Materials => "Materials",
+            ToolsMenuAction::Records => "Records",
+            ToolsMenuAction::MenuMaker => "MenuMaker",
+            ToolsMenuAction::Settlements => "Settlements",
+        }
+    }
+}
+
+type ToolsMenuLayout = (
+    (f32, f32, f32, f32),
+    Vec<(ToolsMenuAction, (f32, f32, f32, f32))>,
+);
+
+fn tools_menu_layout(
+    state_width: f32,
+    state_height: f32,
+    items: &[ToolsMenuAction],
+) -> ToolsMenuLayout {
+    let width = TOOLS_MENU_WIDTH.min((state_width - TOOLS_TAB_X - 4.0).max(120.0));
+    let pad = 4.0;
+    let height = pad * 2.0 + items.len() as f32 * TOOLS_MENU_ITEM_H;
+    let x = TOOLS_TAB_X.min((state_width - width - 4.0).max(4.0));
+    let y = MENU_HEIGHT;
+    let mut rects = Vec::with_capacity(items.len());
+    for (index, action) in items.iter().enumerate() {
+        let ry = y + pad + index as f32 * TOOLS_MENU_ITEM_H;
+        rects.push((*action, (x + 2.0, ry, (width - 4.0).max(1.0), TOOLS_MENU_ITEM_H)));
+    }
+    let _ = state_height;
+    ((x, y, width, height), rects)
 }
 
 #[derive(Clone)]
@@ -6704,6 +6746,7 @@ struct App {
     edit_dirty: bool,
     project_dir: PathBuf,
     menu_open: bool,
+    tools_menu_open: bool,
     prompt: Option<Prompt>,
     modifiers: winit::keyboard::ModifiersState,
     quit_requested: bool,
@@ -8487,6 +8530,7 @@ impl App {
     /// user which Studio outfit or Fallout 4 mod they want to work on.
     fn open_material_swap_dialog(&mut self) -> bool {
         self.menu_open = false;
+        self.tools_menu_open = false;
         self.mods_more_open = false;
         self.settings_open = false;
         self.ensure_profiles_loaded();
@@ -27884,31 +27928,18 @@ impl App {
                 STUDIO_TAB_W,
                 self.workspace == Workspace::Studio,
             ));
-            tabs.push((
-                "Materials",
-                MATERIALS_TAB_X,
-                MATERIALS_TAB_W,
-                self.workspace == Workspace::Materials,
-            ));
-            tabs.push((
-                "Records",
-                RECORDS_TAB_X,
-                RECORDS_TAB_W,
-                self.workspace == Workspace::Records,
-            ));
-            tabs.push((
-                "MenuMaker",
-                MENUMAKER_TAB_X,
-                MENUMAKER_TAB_W,
-                self.workspace == Workspace::Menu,
-            ));
         }
-        if self.settlements_profile_available() {
+        let tools_items = self.tools_menu_items();
+        let in_tools_workspace = matches!(
+            self.workspace,
+            Workspace::Materials | Workspace::Records | Workspace::Menu | Workspace::Settlements
+        );
+        if !tools_items.is_empty() {
             tabs.push((
-                "Settlements",
-                SETTLEMENTS_TAB_X,
-                SETTLEMENTS_TAB_W,
-                self.workspace == Workspace::Settlements,
+                "Tools",
+                TOOLS_TAB_X,
+                TOOLS_TAB_W,
+                in_tools_workspace || self.tools_menu_open,
             ));
         }
         for (label, x, width, active) in tabs {
@@ -27936,6 +27967,24 @@ impl App {
                 },
                 screen,
             );
+        }
+        if !tools_items.is_empty() {
+            let color = if self.tools_menu_open || in_tools_workspace {
+                [1.0, 0.94, 0.72]
+            } else {
+                [0.70, 0.76, 0.82]
+            };
+            let cx = TOOLS_TAB_X + TOOLS_TAB_W - 17.0;
+            for i in 0..3 {
+                ui.rect(
+                    cx + i as f32 * 2.0,
+                    11.0 + i as f32 * 2.0,
+                    7.0 - i as f32 * 2.0,
+                    2.0,
+                    color,
+                    screen,
+                );
+            }
         }
         match self.workspace {
             Workspace::Mods => {
@@ -28062,6 +28111,115 @@ impl App {
         }
     }
 
+    fn tools_menu_items(&self) -> Vec<ToolsMenuAction> {
+        let mut items = Vec::new();
+        if self.studio_tools_available() {
+            items.extend([
+                ToolsMenuAction::Materials,
+                ToolsMenuAction::Records,
+                ToolsMenuAction::MenuMaker,
+            ]);
+        }
+        if self.settlements_profile_available() {
+            items.push(ToolsMenuAction::Settlements);
+        }
+        items
+    }
+
+    fn trigger_tools_menu_action(&mut self, action: ToolsMenuAction) {
+        self.tools_menu_open = false;
+        self.menu_open = false;
+        self.mods_more_open = false;
+        match action {
+            ToolsMenuAction::Materials => {
+                if self.workspace != Workspace::Materials {
+                    self.open_material_swap_dialog();
+                }
+            }
+            ToolsMenuAction::Records => {
+                self.workspace = Workspace::Records;
+                self.records_search_active = false;
+                if !self.records_busy && self.records_index.is_none() {
+                    self.start_records_index();
+                }
+            }
+            ToolsMenuAction::MenuMaker => {
+                self.workspace = Workspace::Menu;
+                self.menu_search_active = false;
+                self.menu_confirm_delete = None;
+                self.open_menu_workspace();
+            }
+            ToolsMenuAction::Settlements => {
+                self.workspace = Workspace::Settlements;
+                self.open_settlements_workspace();
+            }
+        }
+    }
+
+    fn tools_menu_action_at(&self, x: f32, y: f32, state_width: f32, state_height: f32) -> Option<ToolsMenuAction> {
+        if !self.tools_menu_open {
+            return None;
+        }
+        let items = self.tools_menu_items();
+        let (_, rects) = tools_menu_layout(state_width, state_height, &items);
+        rects
+            .into_iter()
+            .find(|(_, rect)| hit_rect(x, y, *rect))
+            .map(|(action, _)| action)
+    }
+
+    fn draw_tools_menu(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
+        if !self.tools_menu_open {
+            return;
+        }
+        let items = self.tools_menu_items();
+        if items.is_empty() {
+            return;
+        }
+        let ((mx, my, mw, mh), rects) =
+            tools_menu_layout(state.width, state.height, &items);
+        let previous_scale = ui.font_scale;
+        ui.font_scale = 1.0;
+        ui.rect(mx, my, mw, mh, [0.10, 0.12, 0.16], screen);
+        ui.rect(mx, my, mw, 1.0, [0.34, 0.40, 0.48], screen);
+        ui.rect(mx, my + mh - 1.0, mw, 1.0, [0.24, 0.28, 0.34], screen);
+        ui.rect(mx + mw - 1.0, my, 1.0, mh, [0.24, 0.28, 0.34], screen);
+        for (action, (rx, ry, rw, rh)) in rects {
+            let active = matches!(
+                (action, self.workspace),
+                (ToolsMenuAction::Materials, Workspace::Materials)
+                    | (ToolsMenuAction::Records, Workspace::Records)
+                    | (ToolsMenuAction::MenuMaker, Workspace::Menu)
+                    | (ToolsMenuAction::Settlements, Workspace::Settlements)
+            );
+            let hovered = (self.cursor.x as f32) >= rx
+                && (self.cursor.x as f32) <= rx + rw
+                && (self.cursor.y as f32) >= ry
+                && (self.cursor.y as f32) <= ry + rh;
+            if hovered {
+                ui.rect(rx, ry, rw, rh - 1.0, [0.20, 0.26, 0.34], screen);
+            } else if active {
+                ui.rect(rx, ry, rw, rh - 1.0, [0.13, 0.18, 0.23], screen);
+            }
+            if active {
+                ui.rect(rx, ry + 4.0, 3.0, rh - 9.0, [1.0, 0.86, 0.55], screen);
+            }
+            ui.text(
+                action.label(),
+                rx + 12.0,
+                ry + 7.0,
+                MENU_TEXT_SCALE,
+                if active {
+                    [1.0, 0.94, 0.72]
+                } else {
+                    [0.90, 0.94, 0.97]
+                },
+                screen,
+            );
+        }
+        ui.font_scale = previous_scale;
+    }
+
     fn draw_mods_more_menu(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
         if !self.mods_more_open || self.workspace != Workspace::Mods {
             return;
@@ -28074,6 +28232,8 @@ impl App {
         let groups = self.mods_more_groups();
         let collection_warning_count = self.collection_warning_lines().len();
         let studio_available = self.studio_tools_available();
+        let previous_scale = ui.font_scale;
+        ui.font_scale = 1.0;
         ui.rect(mx, my, mw, mh, [0.10, 0.12, 0.16], screen);
         ui.rect(mx, my, mw, 1.0, [0.34, 0.40, 0.48], screen);
         ui.rect(
@@ -28087,8 +28247,8 @@ impl App {
         ui.text(
             "More actions",
             mx + 12.0,
-            my + 5.0,
-            0.95,
+            my + 6.0,
+            MENU_HEADER_SCALE,
             [1.0, 0.88, 0.60],
             screen,
         );
@@ -28105,7 +28265,7 @@ impl App {
                 );
                 row_y += MODS_MORE_GROUP_GAP;
             }
-            row_y += group.len() as f32 * MOD_CONTEXT_ITEM_H;
+            row_y += group.len() as f32 * MODS_MORE_ITEM_H;
         }
         for (action, (rx, ry, rw, rh)) in items {
             let disabled = action == ModsToolbarAction::Materials && !studio_available;
@@ -28139,8 +28299,9 @@ impl App {
             } else {
                 [0.92, 0.94, 0.96]
             };
-            ui.text(label, rx + 10.0, ry + 5.0, 1.0, color, screen);
+            ui.text(label, rx + 10.0, ry + 7.0, MENU_TEXT_SCALE, color, screen);
         }
+        ui.font_scale = previous_scale;
     }
 
     fn build_mods_ui(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
@@ -32082,6 +32243,7 @@ impl App {
     }
 
     fn build_common_dialogs(&self, ui: &mut UiBuilder, state: &WindowState, screen: (f32, f32)) {
+        self.draw_tools_menu(ui, state, screen);
         ui.font_scale = DIALOG_FONT_SCALE;
         if self.asset_merge_dialog.is_some() {
             self.draw_asset_merge_dialog(ui, state, screen);
@@ -35148,6 +35310,9 @@ impl App {
                     if button == MouseButton::Left {
                         if y < MENU_HEIGHT {
                             self.mods_more_open = false;
+                            let tools_available = !self.tools_menu_items().is_empty();
+                            let tools_was_open = self.tools_menu_open;
+                            self.tools_menu_open = false;
                             if x <= FILE_BUTTON_WIDTH {
                                 self.menu_open = !self.menu_open;
                             } else if self.studio_tools_available()
@@ -35155,37 +35320,11 @@ impl App {
                             {
                                 self.workspace = Workspace::Studio;
                                 self.menu_open = false;
-                            } else if self.studio_tools_available()
-                                && (MATERIALS_TAB_X..MATERIALS_TAB_X + MATERIALS_TAB_W).contains(&x)
+                            } else if tools_available
+                                && (TOOLS_TAB_X..TOOLS_TAB_X + TOOLS_TAB_W).contains(&x)
                             {
                                 self.menu_open = false;
-                                if self.workspace != Workspace::Materials {
-                                    self.open_material_swap_dialog();
-                                }
-                            } else if self.studio_tools_available()
-                                && (RECORDS_TAB_X..RECORDS_TAB_X + RECORDS_TAB_W).contains(&x)
-                            {
-                                self.menu_open = false;
-                                self.workspace = Workspace::Records;
-                                self.records_search_active = false;
-                                if !self.records_busy && self.records_index.is_none() {
-                                    self.start_records_index();
-                                }
-                            } else if self.studio_tools_available()
-                                && (MENUMAKER_TAB_X..MENUMAKER_TAB_X + MENUMAKER_TAB_W).contains(&x)
-                            {
-                                self.menu_open = false;
-                                self.workspace = Workspace::Menu;
-                                self.menu_search_active = false;
-                                self.menu_confirm_delete = None;
-                                self.open_menu_workspace();
-                            } else if self.settlements_profile_available()
-                                && (SETTLEMENTS_TAB_X..SETTLEMENTS_TAB_X + SETTLEMENTS_TAB_W)
-                                    .contains(&x)
-                            {
-                                self.menu_open = false;
-                                self.workspace = Workspace::Settlements;
-                                self.open_settlements_workspace();
+                                self.tools_menu_open = !tools_was_open;
                             } else if (MODS_TAB_X..MODS_TAB_X + MODS_TAB_W).contains(&x) {
                                 self.workspace = Workspace::Mods;
                                 if !self.mods_loaded {
@@ -35201,6 +35340,16 @@ impl App {
                             }
                             return;
                         }
+                        if self.tools_menu_open {
+                            if let Some(action) =
+                                self.tools_menu_action_at(x, y, state.width, state.height)
+                            {
+                                self.trigger_tools_menu_action(action);
+                            } else {
+                                self.tools_menu_open = false;
+                            }
+                            return;
+                        }
                         if self.menu_open {
                             let item = ((y - MENU_HEIGHT) / MENU_ITEM_HEIGHT).floor() as usize;
                             let actions = self.visible_menu_actions();
@@ -35213,8 +35362,11 @@ impl App {
                             }
                             return;
                         }
-                    } else if self.menu_open {
-                        self.menu_open = false;
+                    } else {
+                        if self.menu_open {
+                            self.menu_open = false;
+                        }
+                        self.tools_menu_open = false;
                     }
                     if self.workspace == Workspace::Records {
                         if button == MouseButton::Left {
@@ -36076,6 +36228,12 @@ impl App {
                         _ => {}
                     }
                     return;
+                }
+                if self.tools_menu_open {
+                    self.tools_menu_open = false;
+                    if matches!(&key, Key::Named(NamedKey::Escape)) {
+                        return;
+                    }
                 }
                 if self.workspace == Workspace::Records {
                     self.handle_records_key(&key, state.height);
@@ -38073,6 +38231,7 @@ fn main() {
         edit_dirty: false,
         project_dir: dir_for_app,
         menu_open: false,
+        tools_menu_open: false,
         prompt: None,
         modifiers: winit::keyboard::ModifiersState::empty(),
         quit_requested: false,
@@ -39260,6 +39419,31 @@ mod tests {
             ModsToolbarAction::ToggleView.label(true),
             "View: Load Order"
         );
+    }
+
+    #[test]
+    fn tools_menu_fits_and_menu_text_is_at_least_12_px() {
+        const {
+            assert!(MENU_TEXT_SCALE * 12.0 >= 12.0);
+            assert!(MENU_HEADER_SCALE * 12.0 >= 12.0);
+        }
+        let items = [
+            ToolsMenuAction::Materials,
+            ToolsMenuAction::Records,
+            ToolsMenuAction::MenuMaker,
+            ToolsMenuAction::Settlements,
+        ];
+        for (width, height) in [(640.0, 480.0), (1024.0, 600.0), (1280.0, 800.0)] {
+            let ((mx, my, mw, mh), rects) = tools_menu_layout(width, height, &items);
+            assert!(mx >= 0.0 && my >= 0.0 && mx + mw <= width + 0.01 && my + mh <= height + 0.01);
+            assert_eq!(rects.len(), items.len());
+            for (index, (action, rect)) in rects.iter().enumerate() {
+                assert_eq!(*action, items[index]);
+                assert!(rect.0 >= mx && rect.0 + rect.2 <= mx + mw + 0.01);
+                assert!(rect.1 >= my && rect.1 + rect.3 <= my + mh + 0.01);
+                assert!(rect.3 >= 28.0);
+            }
+        }
     }
 
     #[test]
