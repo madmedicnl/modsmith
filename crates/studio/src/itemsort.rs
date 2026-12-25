@@ -47,9 +47,11 @@
 //! a known FIS2 tag name.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
 
 use modsmith_core::games;
@@ -283,7 +285,7 @@ pub fn sort_profile(
     warnings.extend(tags.warnings.iter().cloned());
     let (rules, rules_source) = load_rules(store, options.rules_path.as_deref(), &tags)?;
 
-    let build = build_sorted_plugin(&sources, &rules, &tags, DEFAULT_PLUGIN_NAME)?;
+    let build = build_sorted_plugin(&sources, &rules, &tags, DEFAULT_PLUGIN_NAME, &data_dir)?;
     warnings.extend(build.warnings.iter().cloned());
 
     let mod_name = options
@@ -360,13 +362,39 @@ pub fn sort_profile(
             .finish()
             .map_err(|error| StudioError::Io(format!("zip finish error: {error}")))?;
 
-        let outcome = store
-            .add_archive(&zip_path, Some(&mod_name))
-            .map_err(|error| StudioError::Invalid(error.to_string()))?;
-        let record = store
-            .set_category(&outcome.record.id, Some("PATCHES"))
-            .map_err(|error| StudioError::Invalid(error.to_string()))?;
-        let mut enabled = false;
+        // Rebuilding the sorter must update the existing store mod instead
+        // of creating a new content-addressed duplicate on every run.
+        let existing = store
+            .list_mods()
+            .map_err(|error| StudioError::Invalid(error.to_string()))?
+            .into_iter()
+            .find(|record| {
+                record.name.eq_ignore_ascii_case(&mod_name)
+                    && record.files.iter().any(|file| {
+                        file.path
+                            .replace('\\', "/")
+                            .to_ascii_lowercase()
+                            .ends_with(&DEFAULT_PLUGIN_NAME.to_ascii_lowercase())
+                    })
+            });
+        let record = if let Some(existing) = existing {
+            store
+                .replace_mod_from_archive(&existing.id, &zip_path, None, None)
+                .map_err(|error| StudioError::Invalid(error.to_string()))?
+        } else {
+            let outcome = store
+                .add_archive(&zip_path, Some(&mod_name))
+                .map_err(|error| StudioError::Invalid(error.to_string()))?;
+            store
+                .set_category(&outcome.record.id, Some("PATCHES"))
+                .map_err(|error| StudioError::Invalid(error.to_string()))?
+        };
+        let mut enabled = store
+            .load_profile(profile)
+            .map_err(|error| StudioError::Invalid(error.to_string()))?
+            .mods
+            .iter()
+            .any(|id| id == &record.id);
         if options.enable_in_profile {
             store
                 .enable_mod_last(profile, &record.id)
@@ -838,6 +866,7 @@ struct ActiveSource {
     order: usize,
     masters: Vec<String>,
     is_light: bool,
+    localized: bool,
 }
 
 fn is_plugin_filename(name: &str) -> bool {
@@ -938,6 +967,7 @@ fn resolve_active_sources(
                     order: sources.len(),
                     masters: header.masters,
                     is_light: header.is_light || esl_extension,
+                    localized: header.flags & 0x80 != 0,
                     path,
                 });
             }
@@ -1097,7 +1127,9 @@ fn build_sorted_plugin(
     rules: &[ItemSortRule],
     tags: &FisTags,
     output_plugin: &str,
+    data_dir: &Path,
 ) -> Result<BuiltPlugin, StudioError> {
+    let mut localized = LocalizedStrings::new(data_dir);
     let mut warnings = Vec::new();
     let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
     let mut unmatched_examples = Vec::new();
@@ -1248,12 +1280,30 @@ fn build_sorted_plugin(
             }
         };
         let editor_id = raw_field_text(&raw, "EDID").or_else(|| winner.editor_id.clone());
-        let full_raw = raw
+        let full_field = raw
             .fields
             .iter()
-            .find(|field| field.signature == "FULL")
-            .map(|field| field_text(&field.data))
-            .unwrap_or_default();
+            .find(|field| field.signature == "FULL");
+        let full_raw = match full_field {
+            Some(field) => match localized.resolve(&source.name, source.localized, &field.data) {
+                Some(text) => text,
+                None => {
+                    skip_winner(
+                        &mut skipped,
+                        &mut unmatched_examples,
+                        winner,
+                        if source.localized && field.data.len() == 4 {
+                            "localized_string_missing"
+                        } else {
+                            "full_name_not_encodable"
+                        },
+                        editor_id.as_deref(),
+                    );
+                    continue;
+                }
+            },
+            None => String::new(),
+        };
         if full_raw.trim().is_empty() {
             skip_winner(
                 &mut skipped,
@@ -1380,6 +1430,7 @@ fn build_sorted_plugin(
     }
 
     if candidates.is_empty() {
+        warnings.extend(localized.warnings.iter().cloned());
         return Ok(BuiltPlugin {
             bytes: Vec::new(),
             records_scanned,
@@ -1531,6 +1582,7 @@ fn build_sorted_plugin(
     }
 
     if items_tagged == 0 {
+        warnings.extend(localized.warnings.iter().cloned());
         return Ok(BuiltPlugin {
             bytes: Vec::new(),
             records_scanned,
@@ -1550,6 +1602,7 @@ fn build_sorted_plugin(
         records.sort_by_key(|record| record.raw_form_id);
     }
     let bytes = encode_output_plugin(&plan.masters, &output_by_signature)?;
+    warnings.extend(localized.warnings.iter().cloned());
     Ok(BuiltPlugin {
         bytes,
         records_scanned,
@@ -1563,6 +1616,247 @@ fn build_sorted_plugin(
         unmatched_examples,
         masters: plan.masters,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Fallout 4 localized string tables
+// ---------------------------------------------------------------------------
+
+struct LocalizedStrings {
+    data_dir: PathBuf,
+    cache: HashMap<String, Option<HashMap<u32, String>>>,
+    warnings: Vec<String>,
+}
+
+impl LocalizedStrings {
+    fn new(data_dir: &Path) -> Self {
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            cache: HashMap::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn resolve(&mut self, plugin_name: &str, localized: bool, payload: &[u8]) -> Option<String> {
+        if localized && payload.len() == 4 {
+            let id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let table = self.table_for(plugin_name);
+            return table.and_then(|table| table.get(&id)).cloned().filter(|value| !value.is_empty());
+        }
+        let text = field_text(payload);
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    fn table_for(&mut self, plugin_name: &str) -> Option<&HashMap<u32, String>> {
+        let key = plugin_name.to_ascii_lowercase();
+        if !self.cache.contains_key(&key) {
+            let table = self.load_table(plugin_name);
+            self.cache.insert(key.clone(), table);
+        }
+        self.cache.get(&key).and_then(|value| value.as_ref())
+    }
+
+    fn load_table(&mut self, plugin_name: &str) -> Option<HashMap<u32, String>> {
+        let stem = Path::new(plugin_name).file_stem()?.to_str()?.to_owned();
+        // Fallout 4's English vanilla string tables are stored in the
+        // Interface/Startup archives in the Steam install on this machine.
+        // Loose language overrides (e.g. a mod-supplied <Plugin>_en.STRINGS)
+        // take precedence when the folder exists.
+        let file_name = format!("{stem}_en.STRINGS");
+        if let Some(strings_dir) = loc_find_ci_path_components(&self.data_dir, &["Strings"])
+            && let Some(path) = loc_find_ci_file(&strings_dir, &file_name)
+        {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    if let Some(table) = loc_parse_string_table(&bytes) {
+                        return Some(table);
+                    }
+                    self.warnings.push(format!(
+                        "could not parse Fallout 4 string table {}",
+                        path.display()
+                    ));
+                }
+                Err(error) => self.warnings.push(format!(
+                    "could not read Fallout 4 string table {}: {error}",
+                    path.display()
+                )),
+            }
+        }
+        let target = format!("strings/{file_name}").to_ascii_lowercase();
+        let ba2_names: Vec<String> = if stem.eq_ignore_ascii_case("Fallout4") {
+            vec!["Fallout4 - Interface.ba2".to_owned()]
+        } else {
+            vec![
+                format!("{stem} - Main.ba2"),
+                format!("{stem} - Interface.ba2"),
+            ]
+        };
+        for ba2_name in ba2_names {
+            let Some(path) = loc_find_ci_file(&self.data_dir, &ba2_name) else {
+                continue;
+            };
+            if let Some(bytes) = loc_extract_ba2_file(&path, &target)
+                && let Some(table) = loc_parse_string_table(&bytes)
+            {
+                return Some(table);
+            }
+        }
+        None
+    }
+}
+
+fn loc_decode_text(bytes: &[u8]) -> String {
+    // Vanilla English tables are ASCII/CP1252; fall back lossily for UTF-8
+    // translations from loose string files.
+    String::from_utf8(bytes.to_vec())
+        .unwrap_or_else(|_| records::decode_bethesda_string(bytes))
+        .trim()
+        .to_owned()
+}
+
+fn loc_u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn loc_parse_string_table(bytes: &[u8]) -> Option<HashMap<u32, String>> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let count = loc_u32_at(bytes, 0)? as usize;
+    let data_size = loc_u32_at(bytes, 4)? as usize;
+    let table_end = 8usize.checked_add(count.checked_mul(8)?)?;
+    if table_end > bytes.len() || table_end.checked_add(data_size)? > bytes.len() {
+        return None;
+    }
+    let data = &bytes[table_end..table_end + data_size];
+    let mut out = HashMap::with_capacity(count.min(100_000));
+    for index in 0..count {
+        let base = 8 + index * 8;
+        let id = loc_u32_at(bytes, base)?;
+        let offset = loc_u32_at(bytes, base + 4)? as usize;
+        if offset >= data.len() {
+            continue;
+        }
+        let end = data[offset..]
+            .iter()
+            .position(|byte| *byte == 0)
+            .map(|pos| offset + pos)
+            .unwrap_or(data.len());
+        let value = loc_decode_text(&data[offset..end]);
+        if !value.is_empty() {
+            out.insert(id, value);
+        }
+    }
+    Some(out)
+}
+
+fn loc_find_ci_file(dir: &Path, wanted: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut fallback = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == wanted {
+            return Some(entry.path());
+        }
+        if fallback.is_none() && name.eq_ignore_ascii_case(wanted) {
+            fallback = Some(entry.path());
+        }
+    }
+    fallback
+}
+
+fn loc_find_ci_path_components(base: &Path, components: &[&str]) -> Option<PathBuf> {
+    let mut current = base.to_path_buf();
+    for component in components {
+        if !current.is_dir() {
+            return None;
+        }
+        let entries = std::fs::read_dir(&current).ok()?;
+        let mut chosen = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == *component {
+                chosen = Some(entry.path());
+                break;
+            }
+            if chosen.is_none() && name.eq_ignore_ascii_case(component) {
+                chosen = Some(entry.path());
+            }
+        }
+        current = chosen?;
+    }
+    Some(current)
+}
+
+fn loc_extract_ba2_file(ba2_path: &Path, target_lower: &str) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(ba2_path).ok()?;
+    let mut header = [0u8; 24];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"BTDX" || &header[8..12] != b"GNRL" {
+        return None;
+    }
+    let file_count = loc_u32_at(&header, 12)? as usize;
+    let name_table = u64::from_le_bytes([
+        header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+        header[23],
+    ]);
+    file.seek(SeekFrom::Start(name_table)).ok()?;
+    let mut target_index = None;
+    for index in 0..file_count {
+        let mut len_bytes = [0u8; 2];
+        file.read_exact(&mut len_bytes).ok()?;
+        let len = u16::from_le_bytes(len_bytes) as usize;
+        let mut name_bytes = vec![0u8; len];
+        file.read_exact(&mut name_bytes).ok()?;
+        let name = String::from_utf8_lossy(&name_bytes)
+            .trim_end_matches('\0')
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if name == target_lower {
+            target_index = Some(index);
+            break;
+        }
+    }
+    let index = target_index?;
+    let mut record_offset = 24u64;
+    for current in 0..=index {
+        file.seek(SeekFrom::Start(record_offset)).ok()?;
+        let mut record = [0u8; 16];
+        file.read_exact(&mut record).ok()?;
+        let chunk_count = record[13] as u64;
+        if current == index {
+            if chunk_count == 0 {
+                return Some(Vec::new());
+            }
+            let mut chunk = [0u8; 20];
+            file.read_exact(&mut chunk).ok()?;
+            let offset = u64::from_le_bytes(chunk[0..8].try_into().ok()?);
+            let packed = u32::from_le_bytes(chunk[8..12].try_into().ok()?);
+            let unpacked = u32::from_le_bytes(chunk[12..16].try_into().ok()?);
+            let stored = if packed > 0 { packed } else { unpacked } as usize;
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            let mut bytes = vec![0u8; stored];
+            file.read_exact(&mut bytes).ok()?;
+            if packed > 0 {
+                for candidate in [&bytes[..], bytes.get(4..).unwrap_or(&[])] {
+                    let mut decoder = ZlibDecoder::new(candidate);
+                    let mut out = Vec::new();
+                    if decoder.read_to_end(&mut out).is_ok() && !out.is_empty() {
+                        return Some(out);
+                    }
+                }
+                return None;
+            }
+            return Some(bytes);
+        }
+        record_offset = record_offset.checked_add(16 + chunk_count * 20)?;
+    }
+    None
 }
 
 fn fallback_tag(signature: &str) -> &'static str {
@@ -2797,7 +3091,35 @@ mod tests {
             order: 0,
             masters: header.masters,
             is_light: header.is_light,
+            localized: header.flags & 0x80 != 0,
         }
+    }
+
+    #[test]
+    fn localized_full_names_resolve_from_string_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let strings_dir = dir.path().join("Strings");
+        std::fs::create_dir_all(&strings_dir).unwrap();
+        // Minimal Fallout 4 .STRINGS table with one id -> "Stimpak".
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let text = b"Stimpak\0";
+        bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0x12345678u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(text);
+        std::fs::write(strings_dir.join("Fallout4_en.STRINGS"), bytes).unwrap();
+        let mut resolver = LocalizedStrings::new(dir.path());
+        let payload = 0x12345678u32.to_le_bytes();
+        assert_eq!(
+            resolver.resolve("Fallout4.esm", true, &payload).as_deref(),
+            Some("Stimpak")
+        );
+        // Non-localized literal names keep working.
+        assert_eq!(
+            resolver.resolve("Mod.esp", false, b"Mod Stimpak\0").as_deref(),
+            Some("Mod Stimpak")
+        );
     }
 
     #[test]
@@ -3002,7 +3324,7 @@ mod tests {
         let rules = Vec::new();
 
         // Mod.esp is active and owns a record; the base WEAP also wins.
-        let build = build_sorted_plugin(&sources, &rules, &tags, DEFAULT_PLUGIN_NAME).unwrap();
+        let build = build_sorted_plugin(&sources, &rules, &tags, DEFAULT_PLUGIN_NAME, dir.path()).unwrap();
         assert_eq!(build.items_tagged, 2);
         assert_eq!(build.masters, vec!["Base.esm", "Other.esm", "Mod.esp"]);
         assert_eq!(build.innr_removed, 2);
