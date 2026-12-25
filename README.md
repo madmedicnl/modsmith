@@ -8,7 +8,7 @@ Full operation, key bindings, workflows and limitations are documented in the **
 
 ### Mod management
 - **Fallout 4, Cyberpunk 2077 and Starfield:** install `.zip`/`.7z`/`.rar` mods, step-by-step FOMOD installer wizard with option descriptions, profiles, categories, load order, hardlink/copy deployment, purge, backups and DLL parking. Compact single-row toolbar with a **More...** menu, a **Tools** menu for Materials/Records/MenuMaker/Settlements/Item Sorter/MenuRepair, global minimum 12 px UI text, and search boxes with a clickable `[x]` clear button.
-- **Native Item Sorter (Fallout 4):** build an own FIS2 `[Tag]` item sorter ESP from the active load order, with built-in heuristics and user keyword rules; accessible in the GUI under **More... → Item Sorter...** and via `modsmith itemsort build`.
+- **Native Item Sorter (Fallout 4):** build an own FIS2 `[Tag]` item sorter ESP from the active load order, with built-in heuristics and user keyword rules; accessible in the GUI under **Tools → Item Sorter...** and via `modsmith itemsort build`. Requires **FIS - The NEW FallUI Item Sorter** (plus FallUI Inventory/Icon Library) enabled for icons/categories; use FIS **Light (No sorting plugins)** or disable only `FIS-Naming-Weap-Armo-EN.esp`, and keep the FIS main mod active.
 - **Fallout 4 plugin load order:** generates `Plugins.txt`/`UserDownloadedContent.txt`, supports plugin rules and optional LOOT sorting.
 - **Nexus Mods:** downloads with progress, `nxm://` links, collections, Update from Nexus and full Reinstall (with FOMOD choice), API key/usage display.
 - **Migration:** import MO2, Vortex and Wabbajack profiles; export/import standalone ModSmith profiles.
