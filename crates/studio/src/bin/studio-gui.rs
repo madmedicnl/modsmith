@@ -4269,22 +4269,103 @@ fn fomod_dialog_options(dialog: &FomodDialog) -> usize {
         .sum()
 }
 
-fn fomod_page_steps(dialog: &FomodDialog) -> Vec<usize> {
-    let pages: Vec<usize> = dialog
-        .steps
-        .iter()
-        .enumerate()
-        .filter(|(_, step)| {
-            step.groups
+fn fomod_dependencies_match(
+    deps: &modsmith_core::fomod::FomodDependencies,
+    flags: &[modsmith_core::fomod::FomodFlag],
+) -> bool {
+    if deps.flags.is_empty() {
+        return true;
+    }
+    let flag_matches = |dep: &modsmith_core::fomod::FomodFlag| {
+        if dep.value.is_empty() {
+            !flags
                 .iter()
-                .any(|group| !group.options.is_empty())
-        })
-        .map(|(index, _)| index)
-        .collect();
+                .any(|flag| flag.name == dep.name && !flag.value.is_empty())
+        } else {
+            flags
+                .iter()
+                .any(|flag| flag.name == dep.name && flag.value == dep.value)
+        }
+    };
+    if deps.operator.eq_ignore_ascii_case("or") {
+        deps.flags.iter().any(flag_matches)
+    } else {
+        deps.flags.iter().all(flag_matches)
+    }
+}
+
+fn fomod_page_steps(dialog: &FomodDialog) -> Vec<usize> {
+    let mut pages = Vec::new();
+    let mut flags: Vec<modsmith_core::fomod::FomodFlag> = Vec::new();
+    for (index, step) in dialog.steps.iter().enumerate() {
+        let visible = step
+            .visible
+            .as_ref()
+            .is_none_or(|deps| fomod_dependencies_match(deps, &flags));
+        if !visible {
+            continue;
+        }
+        if step.groups.iter().any(|group| !group.options.is_empty()) {
+            pages.push(index);
+        }
+        for (group_index, group) in step.groups.iter().enumerate() {
+            let kind = group.kind.to_ascii_lowercase();
+            for (option_index, option) in group.options.iter().enumerate() {
+                let selected = dialog
+                    .selected
+                    .get(index)
+                    .and_then(|groups| groups.get(group_index))
+                    .and_then(|options| options.get(option_index))
+                    .copied()
+                    .unwrap_or(false)
+                    || kind == "selectall";
+                if selected {
+                    flags.extend(option.flags.iter().cloned());
+                }
+            }
+        }
+    }
     if pages.is_empty() {
         (0..dialog.steps.len()).collect()
     } else {
         pages
+    }
+}
+
+fn fomod_flat_step(dialog: &FomodDialog, flat: usize) -> Option<usize> {
+    let mut current = 0usize;
+    for (index, step) in dialog.steps.iter().enumerate() {
+        for group in &step.groups {
+            for _ in &group.options {
+                if current == flat {
+                    return Some(index);
+                }
+                current += 1;
+            }
+        }
+    }
+    None
+}
+
+fn fomod_normalize_step(dialog: &mut FomodDialog) {
+    let pages = fomod_page_steps(dialog);
+    if pages.is_empty() {
+        return;
+    }
+    let cursor_step = fomod_flat_step(dialog, dialog.cursor);
+    if !pages.contains(&dialog.step_index) {
+        let next_step = pages
+            .iter()
+            .copied()
+            .find(|index| *index >= dialog.step_index)
+            .unwrap_or(*pages.last().unwrap_or(&pages[0]));
+        dialog.step_index = next_step;
+        dialog.cursor = fomod_first_option_flat(dialog, next_step).unwrap_or(0);
+        dialog.scroll = 0;
+        dialog.details_scroll = 0;
+    } else if cursor_step != Some(dialog.step_index) {
+        dialog.cursor = fomod_first_option_flat(dialog, dialog.step_index).unwrap_or(0);
+        dialog.details_scroll = 0;
     }
 }
 
@@ -21204,6 +21285,7 @@ impl App {
         dialog.message.clear();
         let cursor = dialog.cursor;
         fomod_toggle_selected(dialog, cursor);
+        fomod_normalize_step(dialog);
     }
 
     fn move_fomod_cursor(&mut self, state: &WindowState, down: bool) {
@@ -21297,6 +21379,7 @@ impl App {
                 dialog.cursor = flat;
                 dialog.message.clear();
                 fomod_toggle_selected(dialog, flat);
+                fomod_normalize_step(dialog);
             }
         }
     }
@@ -21350,7 +21433,7 @@ impl App {
                 .map(|reason| format!("; fallback defaults used: {reason}"))
                 .unwrap_or_default();
             Ok(format!(
-                "configured FOMOD '{}' ({}): {} file(s){}; deploy the profile to apply",
+                "configured FOMOD '{}' ({}): {} file(s){}",
                 record.name,
                 record.id,
                 record.files.len(),
@@ -21361,7 +21444,10 @@ impl App {
             Ok(message) => {
                 self.fomod_dialog = None;
                 self.refresh_mods();
-                self.mods_status = message;
+                self.mods_status = message.clone();
+                if let Some(profile_name) = self.mods_profile_name() {
+                    self.deploy_and_sync_after_fomod(&profile_name, &message);
+                }
             }
             Err(error) => {
                 let message = format!("FOMOD configure failed: {error}");
@@ -23022,6 +23108,67 @@ impl App {
             if let Ok(mut slot) = thread_result.lock() {
                 *slot = Some(outcome);
             }
+        });
+    }
+
+    fn deploy_and_sync_after_fomod(&mut self, profile_name: &str, prefix: &str) {
+        let profile_name = profile_name.to_owned();
+        let prefix = prefix.to_owned();
+        let loot_enabled = self.settings.loot_sort;
+        let label = format!("Applying FOMOD changes for '{profile_name}'");
+        self.start_mods_job(label, move |progress| {
+            (|| -> Result<String, String> {
+                let store = Store::open_default().map_err(|e| e.to_string())?;
+                let profile = store.load_profile(&profile_name).map_err(|e| e.to_string())?;
+                let mut callback = |p: deploy::OperationProgress| {
+                    progress(p.phase, p.done, p.total);
+                };
+                let report = deploy::deploy_with_progress(
+                    &store,
+                    &profile_name,
+                    deploy::DeployOptions {
+                        game_path: None,
+                        dry_run: false,
+                        force: false,
+                        yes: false,
+                    },
+                    &mut callback,
+                )
+                .map_err(|e| format!("auto-deploy failed: {e}"))?;
+                let mut synced = false;
+                if profile.game.eq_ignore_ascii_case("fo4")
+                    || profile.game.eq_ignore_ascii_case("starfield")
+                {
+                    progress("syncing plugins and writing Plugins.txt", 0, 0);
+                    core_plugins::sync_plugins_with_options(
+                        &store,
+                        &profile_name,
+                        None,
+                        None,
+                        false,
+                        &core_plugins::PluginsSyncOptions {
+                            loot: loot_enabled,
+                            loot_masterlist: None,
+                            loot_userlist: None,
+                        },
+                    )
+                    .map_err(|e| format!("auto plugin sync failed: {e}"))?;
+                    synced = true;
+                }
+                let skipped = if report.skipped_modified.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; {} user-modified file(s) left untouched",
+                        report.skipped_modified.len()
+                    )
+                };
+                Ok(format!(
+                    "{prefix}; auto-deployed{} for '{profile_name}'{}",
+                    if synced { " and synced plugins" } else { "" },
+                    skipped
+                ))
+            })()
         });
     }
 
@@ -38400,6 +38547,112 @@ mod tests {
         assert!(
             small.apply.0 >= small.x && small.cancel.0 + small.cancel.2 <= small.x + small.width
         );
+    }
+
+    #[test]
+    fn fomod_wizard_hides_steps_by_flag_visibility() {
+        use modsmith_core::fomod::{FomodDependencies, FomodFlag, FomodGroup, FomodOption};
+        let option = |name: &str, flags: Vec<(&str, &str)>| FomodOption {
+            name: name.to_owned(),
+            description: None,
+            default_type: None,
+            flags: flags
+                .into_iter()
+                .map(|(name, value)| FomodFlag {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                })
+                .collect(),
+            files: Vec::new(),
+        };
+        let steps = vec![
+            FomodStep {
+                name: "Options".to_owned(),
+                visible: None,
+                groups: vec![
+                    FomodGroup {
+                        name: "Main".to_owned(),
+                        kind: "SelectAny".to_owned(),
+                        options: vec![
+                            option("Core", vec![("flag_main", "selected")]),
+                            option("Settings", vec![("flag_settings", "selected")]),
+                        ],
+                    },
+                    FomodGroup {
+                        name: "Sorting".to_owned(),
+                        kind: "SelectExactlyOne".to_owned(),
+                        options: vec![
+                            option("Light", vec![("flag_light", "selected")]),
+                            option("Basic", vec![("flag_innr", "selected")]),
+                            option("Pro", vec![("flag_cs", "selected")]),
+                        ],
+                    },
+                ],
+            },
+            FomodStep {
+                name: "Basic language".to_owned(),
+                visible: Some(FomodDependencies {
+                    operator: "And".to_owned(),
+                    flags: vec![FomodFlag {
+                        name: "flag_innr".to_owned(),
+                        value: "selected".to_owned(),
+                    }],
+                }),
+                groups: vec![FomodGroup {
+                    name: "Language".to_owned(),
+                    kind: "SelectExactlyOne".to_owned(),
+                    options: vec![option("English", Vec::new())],
+                }],
+            },
+            FomodStep {
+                name: "Installation".to_owned(),
+                visible: Some(FomodDependencies {
+                    operator: "Or".to_owned(),
+                    flags: vec![FomodFlag {
+                        name: "flag_settings".to_owned(),
+                        value: String::new(),
+                    }],
+                }),
+                groups: vec![FomodGroup {
+                    name: "Done".to_owned(),
+                    kind: "SelectAny".to_owned(),
+                    options: vec![option("Install", Vec::new())],
+                }],
+            },
+        ];
+        let mut dialog = FomodDialog {
+            mod_id: "id".to_owned(),
+            mod_name: "FIS".to_owned(),
+            module_name: "FIS".to_owned(),
+            steps,
+            selected: vec![
+                vec![vec![true, true], vec![true, false, false]],
+                vec![vec![true]],
+                vec![vec![true]],
+            ],
+            cursor: 2,
+            scroll: 0,
+            step_index: 0,
+            details_scroll: 0,
+            details_max_scroll: std::cell::Cell::new(0),
+            message: String::new(),
+        };
+        // Light + Default settings: neither the Basic language step nor Installation is visible.
+        assert_eq!(fomod_page_steps(&dialog), vec![0]);
+        // Basic makes the language step visible.
+        dialog.selected[0][1] = vec![false, true, false];
+        assert_eq!(fomod_page_steps(&dialog), vec![0, 1]);
+        // Without Default settings the Installation step becomes visible in Light mode.
+        dialog.selected[0][1] = vec![true, false, false];
+        dialog.selected[0][0][1] = false;
+        assert_eq!(fomod_page_steps(&dialog), vec![0, 2]);
+        dialog.selected[0][0] = vec![true, true];
+        dialog.selected[0][1] = vec![false, true, false];
+        assert_eq!(fomod_page_steps(&dialog), vec![0, 1]);
+        dialog.selected[0][1] = vec![true, false, false];
+        dialog.step_index = 1;
+        fomod_normalize_step(&mut dialog);
+        assert_eq!(dialog.step_index, 0);
     }
 
     #[test]

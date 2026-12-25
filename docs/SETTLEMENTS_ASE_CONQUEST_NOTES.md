@@ -1,6 +1,6 @@
 # Settlements: All Settlements Extended and Conquest notes
 
-This note records the technical research behind ModSmith's 2.0.1 settlement extension-cell support.
+This note records the technical research behind ModSmith's 2.0.2 settlement extension-cell support.
 
 ## All Settlements Extended (Nexus 25316, tested 2.0.2)
 

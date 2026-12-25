@@ -34,8 +34,8 @@ The installer downloads the latest AppImage into `~/.local/share/ModSmith/`, ver
 Manual AppImage launch:
 
 ```sh
-chmod +x ModSmith-2.0.1-x86_64.AppImage
-./ModSmith-2.0.1-x86_64.AppImage
+chmod +x ModSmith-2.0.2-x86_64.AppImage
+./ModSmith-2.0.2-x86_64.AppImage
 ```
 
 No `--dir` or `--set` arguments are needed. If FUSE 2 is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`. For manual installation, troubleshooting, paths and game setup, see the [Manual](docs/MANUAL.md).
