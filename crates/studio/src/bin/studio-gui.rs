@@ -2505,6 +2505,7 @@ struct MaterialSlotUi {
 }
 
 struct MaterialSwapDialog {
+    return_workspace: Workspace,
     target_label: String,
     target_nif: PathBuf,
     mesh_path: String,
@@ -2616,6 +2617,15 @@ fn material_picker_layout(state_width: f32, state_height: f32) -> MaterialPicker
         rows,
         footer_y,
     }
+}
+
+fn material_picker_close_rect(layout: &MaterialPickerLayout) -> (f32, f32, f32, f32) {
+    (
+        layout.x + layout.width - 118.0,
+        layout.footer_y - 5.0,
+        118.0,
+        26.0,
+    )
 }
 
 fn prerequisites_layout(state_width: f32, state_height: f32) -> (f32, f32, f32, f32) {
@@ -4227,6 +4237,31 @@ fn dialog_close_button_rect(
 
 fn hit_rect(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
     x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
+}
+
+/// Right-aligned clear button inside a single-line search/filter field.
+fn field_clear_rect(rect: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = rect;
+    let cw = (h - 4.0).clamp(18.0, 28.0);
+    (x + w - cw - 2.0, y + 2.0, cw, (h - 4.0).max(12.0))
+}
+
+fn draw_field_clear(ui: &mut UiBuilder, rect: (f32, f32, f32, f32), screen: (f32, f32)) {
+    let (x, y, w, h) = field_clear_rect(rect);
+    ui.rect(x, y, w, h, [0.24, 0.17, 0.18], screen);
+    let tw = ui.text_width("[x]", 0.78);
+    ui.text(
+        "[x]",
+        x + ((w - tw) * 0.5).max(1.0),
+        y + ((h - 14.0) * 0.5).max(1.0),
+        0.78,
+        [0.98, 0.84, 0.76],
+        screen,
+    );
+}
+
+fn field_clear_hit(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
+    hit_rect(x, y, field_clear_rect(rect))
 }
 
 fn read_clipboard_text() -> Result<String, String> {
@@ -7602,7 +7637,7 @@ impl App {
             "  Materials tab: pick a slot (1), filter/pick a .bgsm/.bgem material (2); click = assign + live 3D preview,".to_owned(),
             "    toggle Workbench skin for a dynamic MSWP/OMOD plugin + craftable item (Armor Workbench slot) instead of static NIF rewrite;".to_owned(),
             "    E in Workbench mode overrides an existing ARMO (<plugin>[:<0xFormID|editor-id>]); blank clears; first-person sibling NIF is auto-detected.".to_owned(),
-            "    Enter on APPLY & INSTALL packages swapped NIF / MSWP plugin + material + textures as a new mod; Esc/CLEAR clears assignments.".to_owned(),
+            "    Enter on APPLY & INSTALL packages swapped NIF / MSWP plugin + material + textures as a new mod; Esc, CLOSE or BACK exits without applying.".to_owned(),
             "    Open it from Studio File > Material Swap... (Ctrl+M), or select a mod in Mods and click Materials...;".to_owned(),
             "    the swap runs in its own tab with its own preview and does not change the Studio preview.".to_owned(),
             "  Right-click in the 3D view (no drag): open/close LAYERS (shapes, mannequin, textures, alpha cutout)".to_owned(),
@@ -7613,7 +7648,7 @@ impl App {
             "    reorder load order (green drop line, Esc cancels); drag near the top/bottom of the window auto-scrolls the list;".to_owned(),
             "    right-click a mod > Rename mod... edits its display title; right-click > Set category... > + New category... adds".to_owned(),
             "    a custom category; hovering the mod list briefly shows the controls tooltip (2 seconds).".to_owned(),
-            "    buttons Refresh / Deploy / Purge (confirm) / Sync Plugins / Add Mod / New Profile / View / Collections / Nexus / Materials / Export / Import; (Export = ModSmith archive for Steam Deck; Import also accepts mo2:<instance>::<profile> and vortex:<state.json>::<profile>)".to_owned(),
+            "    Mods toolbar: Refresh / Deploy / Sync Plugins / Add Mod / More (Purge, New Profile, View, Collections, Nexus, Export, Import); Fallout 4 tools are under the topbar Tools menu (Materials, Records, MenuMaker, Settlements, Item Sorter, MenuRepair). Export = ModSmith archive for Steam Deck; Import also accepts mo2:<instance>::<profile> and vortex:<state.json>::<profile>.".to_owned(),
             "    Add Mod on an ambiguous archive opens Select Data folder (multiple candidate roots; Up/Down, Enter installs, Esc cancels);".to_owned(),
             "    CLI: mods roots <archive> lists candidates, mods add <archive> --data-root \"<path>\" picks one.".to_owned(),
             "    View: Load Order/Category toggles category grouping vs flat load-order view; #n = load order; F5 refresh, Tab -> Studio.".to_owned(),
@@ -8592,7 +8627,19 @@ impl App {
     }
 
     fn choose_material_target(&mut self, source: MaterialTargetSource) {
+        let origin = self
+            .material_picker
+            .as_ref()
+            .map(|picker| picker.origin)
+            .unwrap_or(Workspace::Mods);
         if self.open_material_swap_target(source) {
+            if let Some(dialog) = self.material_dialog.as_mut() {
+                dialog.return_workspace = if origin == Workspace::Materials {
+                    Workspace::Mods
+                } else {
+                    origin
+                };
+            }
             self.material_picker = None;
         } else if let Some(picker) = self.material_picker.as_mut() {
             picker.message = self.status.clone();
@@ -8810,6 +8857,7 @@ impl App {
                     .map(|profile| profile.name.clone())
             });
         let mut dialog = MaterialSwapDialog {
+            return_workspace: Workspace::Mods,
             target_label,
             target_nif,
             mesh_path,
@@ -8898,13 +8946,19 @@ impl App {
         self.material_preview_revision = self.material_preview_revision.wrapping_add(1).max(1);
     }
 
-    fn clear_material_assignments(&mut self) {
-        if let Some(dialog) = self.material_dialog.as_mut() {
-            for slot in &mut dialog.slots {
-                slot.replacement = None;
-                slot.replacement_preview = None;
-            }
-            dialog.message = "material swap assignments cleared".to_owned();
+    fn cancel_material_dialog(&mut self) {
+        let return_workspace = self
+            .material_dialog
+            .as_ref()
+            .map(|dialog| dialog.return_workspace)
+            .unwrap_or(Workspace::Mods);
+        self.material_dialog = None;
+        self.material_picker = None;
+        self.workspace = return_workspace;
+        let message = "Material Swap closed (no changes applied)".to_owned();
+        self.status = message.clone();
+        if return_workspace == Workspace::Mods {
+            self.mods_status = message;
         }
         self.material_preview_revision = self.material_preview_revision.wrapping_add(1).max(1);
     }
@@ -9622,8 +9676,39 @@ impl App {
         }
     }
 
+    fn close_material_picker(&mut self) {
+        let origin = self
+            .material_picker
+            .take()
+            .map(|picker| picker.origin)
+            .unwrap_or(Workspace::Studio);
+        self.workspace = if origin == Workspace::Materials {
+            Workspace::Mods
+        } else {
+            origin
+        };
+        self.status = "Materials target selection cancelled".to_owned();
+        if self.workspace == Workspace::Mods {
+            self.mods_status = self.status.clone();
+        }
+    }
+
     fn handle_material_picker_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
         let layout = material_picker_layout(state.width, state.height);
+        if hit_rect(x, y, material_picker_close_rect(&layout)) {
+            self.close_material_picker();
+            return;
+        }
+        if !self.material_picker.as_ref().is_some_and(|picker| picker.filter.is_empty())
+            && field_clear_hit(x, y, layout.filter_rect)
+        {
+            if let Some(picker) = self.material_picker.as_mut() {
+                picker.filter.clear();
+                picker.refresh_filter();
+                picker.message.clear();
+            }
+            return;
+        }
         let (lx, ly, lw, lh) = layout.list_rect;
         if x < lx || x > lx + lw || y < ly || y > ly + lh {
             return;
@@ -9710,20 +9795,7 @@ impl App {
             }
         }
         if close {
-            let origin = self
-                .material_picker
-                .take()
-                .map(|picker| picker.origin)
-                .unwrap_or(Workspace::Studio);
-            self.workspace = if origin == Workspace::Materials {
-                Workspace::Studio
-            } else {
-                origin
-            };
-            self.status = "Materials target selection cancelled".to_owned();
-            if self.workspace == Workspace::Mods {
-                self.mods_status = self.status.clone();
-            }
+            self.close_material_picker();
             return;
         }
         if let Some(source) = choose {
@@ -9749,6 +9821,13 @@ impl App {
             let Some(dialog) = self.material_dialog.as_mut() else {
                 return;
             };
+            if !dialog.filter.is_empty() && field_clear_hit(x, y, layout.filter_rect) {
+                dialog.filter.clear();
+                refresh_material_filter(dialog);
+                dialog.message.clear();
+                dialog.focus = MaterialFocus::Filter;
+                return;
+            }
             if in_rect(layout.filter_rect) {
                 dialog.focus = MaterialFocus::Filter;
                 return;
@@ -9795,7 +9874,7 @@ impl App {
         } else if apply {
             self.apply_material_dialog(state);
         } else if cancel {
-            self.clear_material_assignments();
+            self.cancel_material_dialog();
         }
     }
 
@@ -9817,7 +9896,15 @@ impl App {
                 MaterialFocus::Cancel => MaterialFocus::Slots,
             };
             match key {
-                Key::Named(NamedKey::Escape) => cancel = true,
+                Key::Named(NamedKey::Escape) => {
+                    if dialog.focus == MaterialFocus::Filter && !dialog.filter.is_empty() {
+                        dialog.filter.clear();
+                        refresh_material_filter(dialog);
+                        dialog.message.clear();
+                    } else {
+                        cancel = true;
+                    }
+                }
                 Key::Named(NamedKey::Tab) => dialog.focus = next_focus(dialog.focus),
                 Key::Named(NamedKey::Enter) => match dialog.focus {
                     MaterialFocus::Slots | MaterialFocus::Filter => {
@@ -9961,7 +10048,7 @@ impl App {
         } else if apply {
             self.apply_material_dialog(state);
         } else if cancel {
-            self.clear_material_assignments();
+            self.cancel_material_dialog();
         } else if open_armor_prompt {
             self.open_workbench_armor_prompt();
         }
@@ -11345,6 +11432,13 @@ impl App {
         let width = state.width;
         let height = state.height;
         let (sx, sy, sw, sh) = records_search_rect(width);
+        if !self.records_search.is_empty() && field_clear_hit(x, y, (sx, sy, sw, sh)) {
+            self.records_search.clear();
+            self.records_search_active = false;
+            self.refresh_records_filter();
+            self.records_status = "search cleared".to_owned();
+            return;
+        }
         if x >= sx && x <= sx + sw && y >= sy && y <= sy + sh {
             self.records_search_active = true;
             return;
@@ -11524,10 +11618,11 @@ impl App {
                 self.cycle_records_base_target();
             }
             Key::Named(NamedKey::Escape) => {
-                if self.records_search_active {
+                if self.records_search_active || !self.records_search.is_empty() {
                     self.records_search_active = false;
                     self.records_search.clear();
                     self.refresh_records_filter();
+                    self.records_status = "search cleared".to_owned();
                 } else if self.records_browse.is_some() {
                     self.close_plugin_browse();
                 } else if self.records_plugin_filter.is_some() {
@@ -12259,6 +12354,13 @@ impl App {
             return;
         }
         let layout = menu_workspace_layout(state.width, state.height);
+        if !self.menu_filter.is_empty() && field_clear_hit(x, y, layout.search) {
+            self.menu_filter.clear();
+            self.menu_search_active = false;
+            self.refresh_menu_filter();
+            self.menu_status = "search cleared".to_owned();
+            return;
+        }
         if hit_rect(x, y, layout.search) {
             self.menu_search_active = true;
             self.menu_status = "search workshop items (type; Enter/Esc leaves field)".to_owned();
@@ -12456,8 +12558,14 @@ impl App {
         if self.menu_search_active {
             match key {
                 Key::Named(NamedKey::Escape) => {
+                    if !self.menu_filter.is_empty() {
+                        self.menu_filter.clear();
+                        self.refresh_menu_filter();
+                        self.menu_status = "search cleared".to_owned();
+                    } else {
+                        self.menu_status = "search field closed".to_owned();
+                    }
                     self.menu_search_active = false;
-                    self.menu_status = "search field closed".to_owned();
                 }
                 Key::Named(NamedKey::Enter) => {
                     self.menu_search_active = false;
@@ -14590,6 +14698,7 @@ impl App {
                 text.push('_');
             }
             ui.text(&text, fx + 8.0, fy + 4.0, 0.86, [1.0, 0.94, 0.78], screen);
+            draw_field_clear(ui, layout.search, screen);
         }
 
         let (cx, cy, cw, ch, crows) = layout.catalog;
@@ -15115,6 +15224,9 @@ impl App {
             },
             screen,
         );
+        if !self.records_search.is_empty() {
+            draw_field_clear(ui, (sx, sy, sw, sh), screen);
+        }
         let (rx, ry, rw, rh) = records_refresh_rect(width);
         let refresh_hover = self.cursor.x as f32 >= rx
             && self.cursor.x as f32 <= rx + rw
@@ -18407,6 +18519,16 @@ impl App {
 
     fn handle_nexus_click(&mut self, x: f32, y: f32, state: &WindowState) {
         let layout = nexus_layout(state.width, state.height);
+        if self.nexus_dialog.as_ref().is_some_and(|dialog| !dialog.input.is_empty())
+            && field_clear_hit(x, y, layout.field)
+        {
+            if let Some(dialog) = self.nexus_dialog.as_mut() {
+                dialog.input.clear();
+                dialog.files.clear();
+                dialog.message.clear();
+            }
+            return;
+        }
         if hit_rect(x, y, layout.fetch) {
             self.start_nexus_fetch();
             return;
@@ -19220,6 +19342,12 @@ impl App {
         {
             return;
         }
+        if !self.collections_slug.is_empty() && field_clear_hit(x, y, layout.field) {
+            self.collections_slug.clear();
+            self.collections_input_focus = true;
+            self.collections_message = "collection input cleared".to_owned();
+            return;
+        }
         if hit_rect(x, y, layout.field) {
             self.collections_input_focus = true;
             self.collections_message.clear();
@@ -19846,6 +19974,13 @@ impl App {
             {
                 return;
             }
+            if !dialog.filter.is_empty() && field_clear_hit(x, y, layout.filter_rect) {
+                dialog.filter.clear();
+                dialog.focus = IniFocus::Filter;
+                dialog.refresh_filter();
+                dialog.message = "filter cleared".to_owned();
+                return;
+            }
             if hit_rect(x, y, layout.filter_rect) {
                 dialog.focus = IniFocus::Filter;
                 return;
@@ -20442,6 +20577,7 @@ impl App {
                 shown.push('_');
             }
             ui.text(&shown, fx + 7.0, fy + 5.0, 0.90, [1.0, 0.94, 0.78], screen);
+            draw_field_clear(ui, layout.filter_rect, screen);
         }
 
         let (ex, ey, ew, eh) = layout.entries_rect;
@@ -20925,6 +21061,13 @@ impl App {
                 dialog.focus = AssetMergeFocus::Name;
                 return;
             }
+            if !dialog.filter.is_empty() && field_clear_hit(x, y, layout.filter_rect) {
+                dialog.filter.clear();
+                dialog.focus = AssetMergeFocus::Filter;
+                dialog.refresh_filter();
+                dialog.message.clear();
+                return;
+            }
             if hit_rect(x, y, layout.filter_rect) {
                 dialog.focus = AssetMergeFocus::Filter;
                 return;
@@ -21277,6 +21420,7 @@ impl App {
                 shown.push('_');
             }
             ui.text(&shown, fx + 7.0, fy + 5.0, 0.90, [1.0, 0.94, 0.78], screen);
+            draw_field_clear(ui, l.filter_rect, screen);
         }
 
         let header = ui.fit_text(
@@ -25532,6 +25676,16 @@ impl App {
 
     fn handle_import_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
         let layout = import_layout(state.width, state.height);
+        if self.import_dialog.as_ref().is_some_and(|dialog| !dialog.filter.is_empty())
+            && field_clear_hit(x, y, layout.field)
+        {
+            if let Some(dialog) = self.import_dialog.as_mut() {
+                dialog.filter.clear();
+                refresh_import_filter(dialog);
+                dialog.message.clear();
+            }
+            return;
+        }
         if hit_rect(x, y, layout.import) {
             self.import_selected_from_dialog(state);
             return;
@@ -25797,6 +25951,16 @@ impl App {
 
     fn handle_set_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
         let layout = preset_layout(state.width, state.height);
+        if self.set_dialog.as_ref().is_some_and(|dialog| !dialog.filter.is_empty())
+            && field_clear_hit(x, y, layout.field)
+        {
+            if let Some(dialog) = self.set_dialog.as_mut() {
+                dialog.filter.clear();
+                refresh_set_filter(dialog);
+                dialog.message.clear();
+            }
+            return;
+        }
         if hit_rect(x, y, layout.load) {
             self.load_selected_set(state);
             return;
@@ -26014,6 +26178,16 @@ impl App {
 
     fn handle_preset_click(&mut self, x: f32, y: f32, state: &mut WindowState) {
         let layout = preset_layout(state.width, state.height);
+        if self.preset_dialog.as_ref().is_some_and(|dialog| !dialog.filter.is_empty())
+            && field_clear_hit(x, y, layout.field)
+        {
+            if let Some(dialog) = self.preset_dialog.as_mut() {
+                dialog.filter.clear();
+                refresh_preset_filter(dialog, &self.presets);
+                dialog.message.clear();
+            }
+            return;
+        }
         if hit_rect(x, y, layout.browse) {
             self.open_import_preset_prompt();
             return;
@@ -29395,6 +29569,7 @@ impl App {
                     .collect();
                 shown.push('_');
                 ui.text(&shown, fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
+                draw_field_clear(ui, layout.field, screen);
             }
             let (ox, oy, ow, oh) = layout.optional;
             ui.rect(
@@ -30406,6 +30581,7 @@ impl App {
                     .collect();
                 shown.push('_');
                 ui.text(&shown, fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
+                draw_field_clear(ui, layout.field, screen);
             }
             let max_scroll = dialog.files.len().saturating_sub(layout.max_rows);
             let start = dialog.scroll.min(max_scroll);
@@ -30779,6 +30955,9 @@ impl App {
                     },
                     screen,
                 );
+                if !picker.filter.is_empty() {
+                    draw_field_clear(ui, layout.filter_rect, screen);
+                }
                 let (lx, ly, lw, lh) = layout.list_rect;
                 ui.rect(lx, ly, lw, lh, [0.065, 0.08, 0.105], screen);
                 ui.rect(lx, ly, lw, 1.0, [0.36, 0.46, 0.58], screen);
@@ -30846,15 +31025,29 @@ impl App {
                         screen,
                     );
                 }
-                let footer = "Up/Down select   Enter/click open   type to filter   Backspace deletes   Esc close";
+                let footer = "Up/Down select   Enter/click open   type filter   Esc/Back";
                 ui.text(
-                    &fit(footer, layout.width, 0.82),
+                    &fit(footer, layout.width - 130.0, 0.82),
                     layout.x,
                     layout.footer_y,
                     0.82,
                     [0.56, 0.64, 0.72],
                     screen,
                 );
+                let (bx, by, bw, bh) = material_picker_close_rect(&layout);
+                let hovered = self.cursor.x as f32 >= bx
+                    && self.cursor.x as f32 <= bx + bw
+                    && self.cursor.y as f32 >= by
+                    && self.cursor.y as f32 <= by + bh;
+                ui.rect(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    if hovered { [0.30, 0.20, 0.20] } else { [0.20, 0.15, 0.16] },
+                    screen,
+                );
+                ui.text("BACK", bx + 12.0, by + 6.0, 0.90, [0.96, 0.88, 0.82], screen);
                 return;
             }
             ui.rect(
@@ -30868,7 +31061,7 @@ impl App {
             let lines = [
                 "No target selected yet.",
                 "",
-                "Open Materials (tab, Materials... button or Ctrl+M) and choose a Studio outfit or Fallout 4 mod.",
+                "Open Materials (Tools > Materials, Studio File > Material Swap or Ctrl+M) and choose a Studio outfit or Fallout 4 mod.",
                 "Pick a slot, click a material to preview + assign it, then press APPLY & INSTALL.",
             ];
             let mut y = MENU_HEIGHT + 28.0;
@@ -30904,7 +31097,7 @@ impl App {
             screen,
         );
         let subtitle = if dialog.message.is_empty() {
-            "Click a slot (1), then click a material (2) to assign + preview. Tab/arrows navigate; Enter assigns; E = existing ARMO override; Esc clears; Apply installs a new mod."
+            "Click a slot (1), then click a material (2) to assign + preview. Tab/arrows navigate; Enter assigns; E = existing ARMO override; Esc or CLOSE exits without applying; Apply installs a new mod."
                 .to_owned()
         } else {
             dialog.message.clone()
@@ -31111,6 +31304,9 @@ impl App {
             },
             screen,
         );
+        if !dialog.filter.is_empty() {
+            draw_field_clear(ui, layout.filter_rect, screen);
+        }
 
         let (lx, ly, lw, lh) = layout.library_rect;
         ui.rect(lx, ly, lw, lh, [0.065, 0.08, 0.105], screen);
@@ -31372,7 +31568,7 @@ impl App {
             screen,
         );
         ui.text(
-            "CLEAR",
+            "CLOSE",
             cx + 16.0,
             cy + 6.0,
             0.92,
@@ -33480,6 +33676,9 @@ impl App {
                 shown.push('_');
                 ui.text(&shown, fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
             }
+            if !dialog.filter.is_empty() {
+                draw_field_clear(ui, layout.field, screen);
+            }
             let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
             let start = dialog.scroll.min(max_scroll);
             if dialog.filtered.is_empty() {
@@ -33657,6 +33856,9 @@ impl App {
                 shown.push('_');
                 ui.text(&shown, fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
             }
+            if !dialog.filter.is_empty() {
+                draw_field_clear(ui, layout.field, screen);
+            }
             let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
             let start = dialog.scroll.min(max_scroll);
             if dialog.filtered.is_empty() {
@@ -33829,6 +34031,9 @@ impl App {
             } else {
                 let shown = ui.fit_text(&format!("{}_", dialog.filter), fw - 10.0, 1.0);
                 ui.text(&shown, fx + 5.0, fy + 5.0, 1.0, [1.0, 0.94, 0.78], screen);
+            }
+            if !dialog.filter.is_empty() {
+                draw_field_clear(ui, layout.field, screen);
             }
             let max_scroll = dialog.filtered.len().saturating_sub(layout.max_rows);
             let start = dialog.scroll.min(max_scroll);
@@ -35295,7 +35500,11 @@ impl App {
                             let tools_was_open = self.tools_menu_open;
                             self.tools_menu_open = false;
                             if x <= FILE_BUTTON_WIDTH {
-                                self.menu_open = !self.menu_open;
+                                let menu_available = matches!(
+                                    self.workspace,
+                                    Workspace::Mods | Workspace::Studio
+                                );
+                                self.menu_open = menu_available && !self.menu_open;
                             } else if self.studio_tools_available()
                                 && (STUDIO_TAB_X..STUDIO_TAB_X + STUDIO_TAB_W).contains(&x)
                             {
