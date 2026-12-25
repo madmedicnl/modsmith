@@ -11725,7 +11725,17 @@ impl App {
     }
 
     fn handle_records_click(&mut self, x: f32, y: f32, state: &WindowState) {
-        if self.records_navmesh_confirm.is_some() {
+        if let Some(plugin_order) = self.records_navmesh_confirm {
+            let (px, py, pw, ph) = navmesh_confirm_layout(state.width, state.height);
+            let (cancel, confirm) = confirm_button_rects(px, py, pw, ph);
+            if hit_rect(x, y, cancel) {
+                self.records_navmesh_confirm = None;
+                self.records_status =
+                    "clean cancelled; deleted NAVM records left untouched".to_owned();
+            } else if hit_rect(x, y, confirm) {
+                self.records_navmesh_confirm = None;
+                self.perform_clean_plugin_by_order(plugin_order, true);
+            }
             return;
         }
         let width = state.width;
@@ -18598,12 +18608,21 @@ impl App {
             ui.text(&line, x + 16.0, line_y, 0.88, [1.0, 0.58, 0.40], screen);
             line_y += 20.0;
         }
-        let hint = "Source plugin untouched. ENTER/Y = delete NAVM + clean   S = clean without NAVM   ESC/N = cancel";
-        let mut hint_y = (y + height - 58.0).max(line_y + 4.0);
+        let hint = "Source plugin untouched. ENTER/Y or CONFIRM = delete NAVM + clean   S = clean without NAVM   ESC/N = cancel";
+        let mut hint_y = (y + height - 78.0).max(line_y + 4.0);
         for line in ui.wrap_text(hint, width - 32.0, 0.86) {
             ui.text(&line, x + 16.0, hint_y, 0.86, [0.82, 0.90, 0.96], screen);
             hint_y += 19.0;
         }
+        draw_confirm_buttons(
+            ui,
+            x,
+            y,
+            width,
+            height,
+            screen,
+            (self.cursor.x as f32, self.cursor.y as f32),
+        );
         ui.font_scale = 1.0;
     }
 
@@ -20286,6 +20305,62 @@ impl App {
         state_width: f32,
         state_height: f32,
     ) {
+        if let Some(confirm) = self
+            .ini_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.confirm.clone())
+        {
+            let width = (state_width - 110.0)
+                .clamp(360.0, 540.0)
+                .min((state_width - 12.0).max(280.0));
+            let height = 144.0;
+            let px = (state_width - width) * 0.5;
+            let py = (state_height - height) * 0.5;
+            let (cancel, confirm_rect) = confirm_button_rects(px, py, width, height);
+            if hit_rect(x, y, cancel) {
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.confirm = None;
+                    dialog.message = "INI action cancelled".to_owned();
+                }
+                self.mods_status = "INI action cancelled".to_owned();
+            } else if hit_rect(x, y, confirm_rect) {
+                if let Some(dialog) = self.ini_dialog.as_mut() {
+                    dialog.confirm = None;
+                }
+                match confirm {
+                    IniConfirm::DeleteEntry { section, key } => {
+                        if let Some((path, _)) = self.ini_current_path() {
+                            let result =
+                                bethesda_ini::edit_value(&path, &section, &key, None, false, false);
+                            self.ini_finish_edit(&section, &key, result);
+                        }
+                    }
+                    IniConfirm::RestoreBackup { path, name } => {
+                        let result = bethesda_ini::restore_backup(&path, false);
+                        match result {
+                            Ok(report) => {
+                                self.ini_reload_current_document();
+                                let message = format!(
+                                    "restored {name} from backup {}",
+                                    report.backup_path.as_deref().unwrap_or("?")
+                                );
+                                if let Some(dialog) = self.ini_dialog.as_mut() {
+                                    dialog.message = message.clone();
+                                }
+                                self.mods_status = message;
+                            }
+                            Err(error) => {
+                                self.ini_set_message(format!("restore backup failed: {error}"));
+                            }
+                        }
+                    }
+                    IniConfirm::ApplyPreset {
+                        game, preset_id, ..
+                    } => self.ini_apply_preset_now(&game, &preset_id),
+                }
+            }
+            return;
+        }
         let layout = ini_editor_layout(state_width, state_height);
         let mut load_row = None;
         if let Some(dialog) = self.ini_dialog.as_mut() {
@@ -21185,8 +21260,17 @@ impl App {
             ui.text(&title, x + 16.0, y + 14.0, 1.2, [1.0, 0.92, 0.86], screen);
             let detail = ui.fit_text(&detail, width - 32.0, 0.92);
             ui.text(&detail, x + 16.0, y + 48.0, 0.92, [1.0, 0.76, 0.58], screen);
-            let hint = ui.fit_text("ENTER / Y = CONFIRM        ESC / N = CANCEL", width - 32.0, 0.92);
-            ui.text(&hint, x + 16.0, y + 94.0, 0.92, [0.86, 0.92, 0.96], screen);
+            let hint = ui.fit_text("ENTER / Y or CONFIRM        ESC / N or CANCEL", width - 32.0, 0.92);
+            ui.text(&hint, x + 16.0, y + 88.0, 0.92, [0.86, 0.92, 0.96], screen);
+            draw_confirm_buttons(
+                ui,
+                x,
+                y,
+                width,
+                height,
+                screen,
+                (self.cursor.x as f32, self.cursor.y as f32),
+            );
         }
     }
 
