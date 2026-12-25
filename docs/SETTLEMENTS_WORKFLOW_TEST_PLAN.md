@@ -1,6 +1,6 @@
 # ModSmith Settlements Workflow — Tester Checklist
 
-Practical checklist for validating the Fallout 4 **Settlements** workflow in ModSmith **1.6.5-beta** (local AppImage). It covers the optional in-game helper MCM dropdown, the scoped settlement patch, and GUI usability. No coding knowledge is needed; follow the steps in order and record what you see.
+Practical checklist for validating the Fallout 4 **Settlements** workflow in ModSmith **1.6.6-beta** (local AppImage). It covers the optional in-game helper MCM dropdown, the scoped settlement patch, and GUI usability. No coding knowledge is needed; follow the steps in order and record what you see.
 
 Use this document as the source of truth for expected behaviour. If something differs, that is a finding — report it.
 
@@ -15,8 +15,8 @@ Complete every item before testing.
    - Copy the whole `Saves` folder somewhere safe. ModSmith does not create save backups for you.
    - Do not save over your only good save during testing.
 2. **Close Fallout 4 completely** (and the launcher) before using ModSmith.
-3. **Start ModSmith 1.6.5-beta** from the local AppImage and select your Fallout 4 profile.
-   - If the AppImage will not start because FUSE 2 is missing, launch with `APPIMAGE_EXTRACT_AND_RUN=1 ./ModSmith-1.6.5-beta-x86_64.AppImage`.
+3. **Start ModSmith 1.6.6-beta** from the local AppImage and select your Fallout 4 profile.
+   - If the AppImage will not start because FUSE 2 is missing, launch with `APPIMAGE_EXTRACT_AND_RUN=1 ./ModSmith-1.6.6-beta-x86_64.AppImage`.
 4. **Helper prerequisites (only needed for Test A):**
    - **F4SE** installed and the game started through F4SE.
    - **Mod Configuration Menu (MCM)** installed and enabled for the profile.
@@ -91,7 +91,7 @@ Selecting a different option applies immediately via `SetSettlementState(markerF
 
 Additional expected behaviour:
 
-- **Live refresh must work both directions.** A marker you discover by walking/exploration must show `Discovered + fast travel` (or `Discovered only` if fast travel is off) the next time you open the pause menu/MCM, without using ModSmith. After loading an earlier save where a marker is undiscovered, it must show `Undiscovered` again. If dropdowns do not change after opening the pause menu, or all rows show the same option, report that as a failure (check `Papyrus.log` for `ModSmithSettlementStatus` errors).
+- **Live refresh must work both directions.** A marker you discover by walking/exploration must show `Discovered + fast travel` (or `Discovered only` if fast travel is off) the next time you open the pause menu/MCM, without using ModSmith; the helper also polls every 2 seconds so the setting updates automatically. After loading an earlier save where a marker is undiscovered, it must show `Undiscovered` again. If dropdowns do not change after opening the pause menu, wait a few seconds, or all rows show the same option, report that as a failure (check `Papyrus.log` for `ModSmithSettlementStatus` errors and `ModSmith Settlement Status: OnInit (...)` trace lines).
 - Selecting `Discovered only`, `Discovered + fast travel` or `Fast travel off` must update that row immediately after the action (`MCM.RefreshMenu`) even while the menu stays open.
 - Opening the MCM as the very first thing after game load should already show correct statuses (the quest refreshes on init, load and pause-menu open).
 - **Every row on every page** works the same way (spot-check at least one row on each of the four pages, and verify navigation to pages 2–4 works).
@@ -215,7 +215,7 @@ For every finding (and at least one pass record per test), include:
 4. **Screenshots** of the MCM pages/rows, map before and after, ModSmith Settlements workspace (header, details, audit summary, status bar), Mods list/load order, and in-game scrap result or visual problem.
 5. **Logs:** the relevant `Papyrus.log` lines (search for `ModSmithSettlementTools`, `Type mismatch`, and around the timestamp) and `f4se.log` if F4SE/MCM failed to load. Copy the lines into the report or attach the files with the timestamp noted.
 6. **Reproduction:** state whether the issue still happens after a full game restart, and after loading a save made **outside** the cell (for Test B). Say whether it also happens on a fresh clean save without `tmm 1`.
-7. **Environment:** ModSmith build (1.6.5-beta AppImage), Fallout 4 version, F4SE version, MCM version, whether helper is installed/enabled, and which relevant mods were active (Scrap Everything, Wastelander's Janitor Cart, All Settlements Extended, etc.).
+7. **Environment:** ModSmith build (1.6.6-beta AppImage), Fallout 4 version, F4SE version, MCM version, whether helper is installed/enabled, and which relevant mods were active (Scrap Everything, Wastelander's Janitor Cart, All Settlements Extended, etc.).
 
 ---
 
@@ -228,7 +228,7 @@ Copy this into your report and fill it in.
 
 - Tester:
 - Date/time:
-- ModSmith: 1.6.5-beta local AppImage
+- ModSmith: 1.6.6-beta local AppImage
 - Fallout 4 version / F4SE / MCM:
 - Profile:
 - Relevant mods (Scrap Everything / Wastelander's Janitor Cart / other settlement mods):
