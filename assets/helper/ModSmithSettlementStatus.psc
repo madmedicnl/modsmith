@@ -1,26 +1,21 @@
 Scriptname ModSmithSettlementStatus extends Quest
 
 Int[] Property MarkerIds Auto
-Float Property RefreshInterval = 2.0 Auto
 Bool bPlayerEventRegistered = false
 
 Event OnInit()
     Debug.Trace("ModSmith Settlement Status: OnInit (" + MarkerIds.Length + " markers)")
-    StartRefresh()
+    RegisterEvents()
 EndEvent
 
 Event Actor.OnPlayerLoadGame(Actor akSender)
-    Debug.Trace("ModSmith Settlement Status: OnPlayerLoadGame")
-    StartRefresh()
+    RegisterEvents()
 EndEvent
 
-Function StartRefresh()
+Function RegisterEvents()
     RegisterForMenuOpenCloseEvent("PauseMenu")
     RegisterForExternalEvent("OnMCMMenuOpen|ModSmithSettlementTools", "OnMCMMenuOpen")
     RegisterPlayerEvent()
-    SyncLiveStatus()
-    CancelTimer(1)
-    StartTimer(RefreshInterval, 1)
 EndFunction
 
 Function RegisterPlayerEvent()
@@ -74,13 +69,5 @@ EndFunction
 Event OnMenuOpenCloseEvent(string asMenuName, bool abOpening)
     if asMenuName == "PauseMenu" && abOpening
         SyncLiveStatus()
-    endif
-EndEvent
-
-Event OnTimer(int aiTimerID)
-    if aiTimerID == 1
-        RegisterPlayerEvent()
-        SyncLiveStatus()
-        StartTimer(RefreshInterval, 1)
     endif
 EndEvent
