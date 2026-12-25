@@ -69,6 +69,9 @@ const TOOLS_MENU_WIDTH: f32 = 240.0;
 const TOOLS_MENU_ITEM_H: f32 = 30.0;
 const MENU_TEXT_SCALE: f32 = 1.18;
 const MENU_HEADER_SCALE: f32 = 1.10;
+/// Absolute minimum GUI text size in logical pixels. UiBuilder clamps every
+/// drawn glyph and text width calculation to at least this size.
+const MIN_FONT_PX: f32 = 12.0;
 const WORKSPACE_TITLE_X: f32 = 620.0;
 const SETTLEMENTS_ROW_H: f32 = 54.0;
 const SETTLEMENTS_HEADER_H: f32 = 34.0;
@@ -1889,7 +1892,7 @@ impl Settings {
             return;
         }
         if offset == 4 {
-            self.mods_font_px = (self.mods_font_px + direction * 1.0).clamp(7.0, 24.0);
+            self.mods_font_px = (self.mods_font_px + direction * 1.0).clamp(MIN_FONT_PX, 24.0);
             return;
         }
         match offset {
@@ -3276,11 +3279,8 @@ enum ModsToolbarAction {
     ToggleView,
     Collections,
     Nexus,
-    Materials,
-    ItemSorter,
     Export,
     Import,
-    MenuRepair,
 }
 
 impl ModsToolbarAction {
@@ -3301,11 +3301,8 @@ impl ModsToolbarAction {
             }
             ModsToolbarAction::Collections => "Collections...",
             ModsToolbarAction::Nexus => "Nexus...",
-            ModsToolbarAction::Materials => "Materials...",
-            ModsToolbarAction::ItemSorter => "Item Sorter...",
             ModsToolbarAction::Export => "Export...",
             ModsToolbarAction::Import => "Import...",
-            ModsToolbarAction::MenuRepair => "MenuRepair...",
         }
     }
 }
@@ -3334,21 +3331,7 @@ fn mods_primary_button_rects(
         .collect()
 }
 
-fn mods_more_groups(is_fo4: bool) -> Vec<Vec<ModsToolbarAction>> {
-    let mut tools = vec![
-        ModsToolbarAction::Nexus,
-        ModsToolbarAction::Materials,
-    ];
-    if is_fo4 {
-        tools.push(ModsToolbarAction::ItemSorter);
-    }
-    tools.extend([
-        ModsToolbarAction::Export,
-        ModsToolbarAction::Import,
-    ]);
-    if is_fo4 {
-        tools.push(ModsToolbarAction::MenuRepair);
-    }
+fn mods_more_groups() -> Vec<Vec<ModsToolbarAction>> {
     vec![
         vec![ModsToolbarAction::Purge],
         vec![
@@ -3356,7 +3339,11 @@ fn mods_more_groups(is_fo4: bool) -> Vec<Vec<ModsToolbarAction>> {
             ModsToolbarAction::ToggleView,
             ModsToolbarAction::Collections,
         ],
-        tools,
+        vec![
+            ModsToolbarAction::Nexus,
+            ModsToolbarAction::Export,
+            ModsToolbarAction::Import,
+        ],
     ]
 }
 
@@ -3407,6 +3394,8 @@ enum ToolsMenuAction {
     Records,
     MenuMaker,
     Settlements,
+    ItemSorter,
+    MenuRepair,
 }
 
 impl ToolsMenuAction {
@@ -3416,6 +3405,8 @@ impl ToolsMenuAction {
             ToolsMenuAction::Records => "Records",
             ToolsMenuAction::MenuMaker => "MenuMaker",
             ToolsMenuAction::Settlements => "Settlements",
+            ToolsMenuAction::ItemSorter => "Item Sorter...",
+            ToolsMenuAction::MenuRepair => "MenuRepair...",
         }
     }
 }
@@ -5076,7 +5067,7 @@ impl<'a> UiBuilder<'a> {
     }
 
     fn char_advance(&self, ch: char, scale: f32) -> f32 {
-        let size_px = (scale * self.font_scale * 12.0).max(6.0);
+        let size_px = (scale * self.font_scale * 12.0).max(MIN_FONT_PX);
         let factor = size_px / BASE_PX;
         self.font
             .glyph(ch)
@@ -5173,7 +5164,7 @@ impl<'a> UiBuilder<'a> {
         color: [f32; 3],
         screen: (f32, f32),
     ) {
-        let size_px = (scale * self.font_scale * 12.0).max(6.0);
+        let size_px = (scale * self.font_scale * 12.0).max(MIN_FONT_PX);
         let factor = size_px / BASE_PX;
         let mut cursor = x;
         for ch in text.chars() {
@@ -10059,13 +10050,8 @@ impl App {
             }
             ModsToolbarAction::Collections => self.open_collections_dialog(),
             ModsToolbarAction::Nexus => self.open_nexus_dialog(),
-            ModsToolbarAction::Materials => {
-                self.open_material_swap_dialog();
-            }
             ModsToolbarAction::Export => self.open_export_profile_prompt(),
             ModsToolbarAction::Import => self.open_import_profile_prompt(),
-            ModsToolbarAction::ItemSorter => self.open_item_sorter_dialog(),
-            ModsToolbarAction::MenuRepair => self.open_menu_repair_dialog(),
         }
     }
 
@@ -27130,7 +27116,7 @@ impl App {
     }
 
     fn mods_more_groups(&self) -> Vec<Vec<ModsToolbarAction>> {
-        mods_more_groups(self.mods_game().eq_ignore_ascii_case("fo4"))
+        mods_more_groups()
     }
 
     fn mods_more_layout_for(
@@ -28123,6 +28109,10 @@ impl App {
         if self.settlements_profile_available() {
             items.push(ToolsMenuAction::Settlements);
         }
+        if self.mods_game().eq_ignore_ascii_case("fo4") {
+            items.push(ToolsMenuAction::ItemSorter);
+            items.push(ToolsMenuAction::MenuRepair);
+        }
         items
     }
 
@@ -28152,6 +28142,14 @@ impl App {
             ToolsMenuAction::Settlements => {
                 self.workspace = Workspace::Settlements;
                 self.open_settlements_workspace();
+            }
+            ToolsMenuAction::ItemSorter => {
+                self.workspace = Workspace::Mods;
+                self.open_item_sorter_dialog();
+            }
+            ToolsMenuAction::MenuRepair => {
+                self.workspace = Workspace::Mods;
+                self.open_menu_repair_dialog();
             }
         }
     }
@@ -28231,7 +28229,6 @@ impl App {
         };
         let groups = self.mods_more_groups();
         let collection_warning_count = self.collection_warning_lines().len();
-        let studio_available = self.studio_tools_available();
         let previous_scale = ui.font_scale;
         ui.font_scale = 1.0;
         ui.rect(mx, my, mw, mh, [0.10, 0.12, 0.16], screen);
@@ -28268,7 +28265,6 @@ impl App {
             row_y += group.len() as f32 * MODS_MORE_ITEM_H;
         }
         for (action, (rx, ry, rw, rh)) in items {
-            let disabled = action == ModsToolbarAction::Materials && !studio_available;
             let warning =
                 action == ModsToolbarAction::Collections && collection_warning_count > 0;
             let hovered = (self.cursor.x as f32) >= rx
@@ -28276,26 +28272,11 @@ impl App {
                 && (self.cursor.y as f32) >= ry
                 && (self.cursor.y as f32) <= ry + rh;
             if hovered {
-                ui.rect(
-                    rx,
-                    ry,
-                    rw,
-                    rh - 1.0,
-                    if disabled {
-                        [0.15, 0.17, 0.20]
-                    } else {
-                        [0.20, 0.26, 0.34]
-                    },
-                    screen,
-                );
+                ui.rect(rx, ry, rw, rh - 1.0, [0.20, 0.26, 0.34], screen);
             }
             let label = action.label(self.settings.mods_group_by_category);
-            let color = if disabled {
-                [0.45, 0.50, 0.55]
-            } else if warning {
+            let color = if warning {
                 [1.0, 0.86, 0.55]
-            } else if action == ModsToolbarAction::MenuRepair {
-                [0.82, 0.95, 0.88]
             } else {
                 [0.92, 0.94, 0.96]
             };
@@ -37123,7 +37104,7 @@ impl App {
                         }
                         "+" | "=" if self.workspace == Workspace::Mods => {
                             self.settings.mods_font_px =
-                                (self.settings.mods_font_px + 1.0).clamp(7.0, 24.0);
+                                (self.settings.mods_font_px + 1.0).clamp(MIN_FONT_PX, 24.0);
                             self.save_settings();
                             self.mods_status =
                                 format!("mods font size: {:.0}px", self.settings.mods_font_px);
@@ -37131,7 +37112,7 @@ impl App {
                         }
                         "-" | "_" if self.workspace == Workspace::Mods => {
                             self.settings.mods_font_px =
-                                (self.settings.mods_font_px - 1.0).clamp(7.0, 24.0);
+                                (self.settings.mods_font_px - 1.0).clamp(MIN_FONT_PX, 24.0);
                             self.save_settings();
                             self.mods_status =
                                 format!("mods font size: {:.0}px", self.settings.mods_font_px);
@@ -39372,7 +39353,7 @@ mod tests {
                 }
                 let more = rects[MODS_PRIMARY_BUTTON_COUNT - 1];
                 assert!(more.1 + more.3 <= width + 0.01);
-                let groups = mods_more_groups(true);
+                let groups = mods_more_groups();
                 let ((mx, my, mw, mh), items) = mods_more_layout(
                     width,
                     height,
@@ -39385,7 +39366,7 @@ mod tests {
                     my + mh <= height + 0.01,
                     "More menu overflow at {width}x{height} (sidebar {sidebar})"
                 );
-                assert_eq!(items.len(), 10);
+                assert_eq!(items.len(), 7);
                 let labels: Vec<&str> = items
                     .iter()
                     .map(|(action, _)| action.label(false))
@@ -39398,11 +39379,8 @@ mod tests {
                         "View: Category",
                         "Collections...",
                         "Nexus...",
-                        "Materials...",
-                        "Item Sorter...",
                         "Export...",
                         "Import...",
-                        "MenuRepair...",
                     ]
                 );
                 for (_, rect) in &items {
@@ -39411,14 +39389,15 @@ mod tests {
                 }
             }
         }
-        let non_fo4: Vec<ModsToolbarAction> =
-            mods_more_groups(false).into_iter().flatten().collect();
-        assert_eq!(non_fo4.len(), 8);
-        assert!(!non_fo4.contains(&ModsToolbarAction::MenuRepair));
         assert_eq!(
             ModsToolbarAction::ToggleView.label(true),
             "View: Load Order"
         );
+    }
+
+    #[test]
+    fn global_ui_font_minimum_is_12px() {
+        const { assert!(MIN_FONT_PX >= 12.0); }
     }
 
     #[test]
@@ -39432,6 +39411,8 @@ mod tests {
             ToolsMenuAction::Records,
             ToolsMenuAction::MenuMaker,
             ToolsMenuAction::Settlements,
+            ToolsMenuAction::ItemSorter,
+            ToolsMenuAction::MenuRepair,
         ];
         for (width, height) in [(640.0, 480.0), (1024.0, 600.0), (1280.0, 800.0)] {
             let ((mx, my, mw, mh), rects) = tools_menu_layout(width, height, &items);
