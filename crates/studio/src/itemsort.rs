@@ -47,7 +47,7 @@
 //! a known FIS2 tag name.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,6 +65,8 @@ use crate::{StudioError, plugin};
 pub const DEFAULT_MOD_NAME: &str = "ModSmith Item Sorter";
 /// Default output plugin filename inside `Data/`.
 pub const DEFAULT_PLUGIN_NAME: &str = "ModSmith_ItemSorter.esp";
+/// Own FallUI tag configuration XML filename (no FIS dependency).
+pub const OWN_FALLUI_XML: &str = "ModSmith Item Sorter.xml";
 
 const FLAG_COMPRESSED: u32 = 0x0004_0000;
 const BASE_GAME_PLUGINS: [&str; 8] = [
@@ -128,6 +130,9 @@ pub struct ItemSortOptions {
     /// Analyze and validate the generated plugin in a temporary directory, but
     /// never write to the store or change the profile.
     pub dry_run: bool,
+    /// Keep the existing FallUI item sorter config (for example FIS) instead of
+    /// generating and selecting ModSmith's own FallUI tag configuration.
+    pub keep_fis: bool,
     /// Explicit JSON rules file. When `None`, the default rule paths are
     /// checked if they exist.
     pub rules_path: Option<PathBuf>,
@@ -188,6 +193,8 @@ pub struct ItemSortReport {
     pub rules_source: Option<String>,
     /// `built-in` or `built-in + <path>` when an installed FIS XML was overlaid.
     pub fis_tags_source: String,
+    /// Own FallUI tag configuration installed/selected for this build.
+    pub fallui_config: Option<String>,
     pub limitations: Vec<String>,
 }
 
@@ -316,6 +323,7 @@ pub fn sort_profile(
         enabled: false,
         rules_source,
         fis_tags_source: tags.source.clone(),
+        fallui_config: None,
         limitations: limitations(),
     };
 
@@ -358,6 +366,23 @@ pub fn sort_profile(
         let mut source = std::fs::File::open(&temp_plugin)?;
         std::io::copy(&mut source, &mut writer)
             .map_err(|error| StudioError::Io(format!("zip error: {error}")))?;
+        if !options.keep_fis {
+            let (tag_xml, categories_xml) = own_fallui_xml();
+            for (path, contents) in [
+                (format!("Data/Interface/ItemSorter/{OWN_FALLUI_XML}"), tag_xml),
+                (
+                    "Data/Interface/ItemSorter/ModSmith/ModSmith Categories.xml".to_owned(),
+                    categories_xml,
+                ),
+            ] {
+                writer
+                    .start_file(path, zip_options)
+                    .map_err(|error| StudioError::Io(format!("zip error: {error}")))?;
+                writer
+                    .write_all(contents.as_bytes())
+                    .map_err(|error| StudioError::Io(format!("zip error: {error}")))?;
+            }
+        }
         writer
             .finish()
             .map_err(|error| StudioError::Io(format!("zip finish error: {error}")))?;
@@ -400,6 +425,30 @@ pub fn sort_profile(
                 .enable_mod_last(profile, &record.id)
                 .map_err(|error| StudioError::Invalid(error.to_string()))?;
             enabled = true;
+        }
+        let fallui_selected = if !options.keep_fis {
+            match select_own_fallui_config(&data_dir) {
+                Ok(Some(path)) => {
+                    report.fallui_config = Some(path);
+                    true
+                }
+                Ok(None) => {
+                    report.warnings.push(format!(
+                        "FallUI.ini not found under {}; own tag XML installed but not selected",
+                        data_dir.join("MCM/Settings").display()
+                    ));
+                    true
+                }
+                Err(error) => {
+                    report.warnings.push(format!("could not update FallUI.ini: {error}"));
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if fallui_selected && report.fallui_config.is_none() {
+            report.fallui_config = Some(format!("Data/Interface/ItemSorter/{OWN_FALLUI_XML}"));
         }
         Ok((build.bytes.len(), Some(record), enabled))
     })();
@@ -2996,6 +3045,191 @@ fn validate_output_plugin(
 // Tests
 // ---------------------------------------------------------------------------
 
+
+// ---------------------------------------------------------------------------
+// Own FallUI TagConfiguration XML (no FIS dependency)
+// ---------------------------------------------------------------------------
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn tag_icon_color(tag: &str) -> (&'static str, &'static str) {
+    match tag {
+        "Pistol" | "10mm" | "TheDeliverer" | "44P" | "InstitutePistol" | "PipeRevolver"
+        | "LaserPistol" | "PlasmaPistol" | "AlienGun" | "FlareGun" | "ThirstZapper"
+        | "AcidSoaker" | "Gamma" => ("M8r.Fo4Wpn.Pistol", "lightblue"),
+        "Shotgun" | "DoubleShotgun" => ("M8r.WpnShotguns.CombatShotgun", "gray75"),
+        "Ranged" | "Cryo" | "Syringer" | "PipeRifle" | "Leveraction" | "Rifle"
+        | "InstituteRifle" | "HuntingRifle" | "Railway" | "GaussRifle" | "LaserRifle"
+        | "PlasmaRifle" | "RadiumRifle" | "HarpoonGun" | "LaserMusket" | "HandmadeRifle"
+        | "CombatRifle" | "AssaultRifle" | "SMB" => ("M8r.Fo4Wpn.AK", "gray87"),
+        "Minigun" | "Gatling" | "JunkJet" | "Cannon" | "Flamethrower" | "Rocketlauncher"
+        | "Fatman" => ("M8r.WpnHeavy.Minigun", "lightred"),
+        "Unarmed" | "BoxingGlove" | "Gauntlet" | "PowerFist" | "Knuckles" | "Melee"
+        | "MeleeOneHand" | "MeleeTwoHand" | "BaseballBat" | "SuperSledge" | "TireIron"
+        | "WalkingCane" | "PoolCue" | "RollingPin" | "LeadPipe" | "Baton" | "PipeWrench"
+        | "Board" | "PaddleBall" | "CombatKnife" | "SwitchBlade" | "Shish" | "Sword"
+        | "RevDword" | "Machete" | "Ripper" | "Axe" | "PoleHook" => ("M8r.Fo4Wpn.Fist", "ocher"),
+        "Grenade" | "GrenadeCryo" | "GrenadePlasma" | "GrenadePulse" | "Molotov" | "Mine"
+        | "MineCryo" | "MinePlasma" | "MinePulse" | "MineBottlecap" | "Trap" => {
+            ("M8r.Fo4Wpn.Grenade", "orange")
+        }
+        "Armor" | "Helm" | "FullHelm" | "FullArmor" | "VaultSuit" | "Holster" | "ArmL"
+        | "ArmR" | "LegL" | "LegR" | "Torso" | "SetRaider" | "SetLeather" | "SetMetal"
+        | "SetMarine" | "SetCombat" | "SetSynth" | "SetDCGuard" | "SetCustom" | "SetRobot"
+        | "ProtectionSuit" => ("M8r.Repo.BulletProofVest", "gray75"),
+        "PowerArmor" | "PA_Raider" | "T45" | "T51" | "T60" | "X01" | "PowerHelm"
+        | "PowerTorso" | "PowerArmL" | "PowerArmR" | "PowerLegL" | "PowerLegR" | "Jetpack" => {
+            ("M8r.Made.PowerHelm", "lightgreen")
+        }
+        "Clothes" | "Hat" | "Cap" | "Bandana" | "Eyes" | "Mask" | "GasMask" | "FullGasMask"
+        | "Neck" | "Ring" | "Gloves" | "Underwear" | "FullOutfit" | "Dress" | "Pack" => {
+            ("M8r.Repo.Shirt", "purple")
+        }
+        "NonHuman" | "Dogs" | "SuperMutant" => ("M8r.Repo.Sack", "gray50"),
+        "Food" | "RadFood" | "Soup" | "Stew" | "Steak" | "FoodStick" | "Meat" | "Vegetables"
+        | "Leaf" | "Shroom" | "Cake" | "Boxed" | "Canned" => ("M8r.Repo.Sack", "green"),
+        "Drink" | "Nuka" | "Liquor" | "Beer" => ("M8r.Fo4Misc.BottleExtract", "blue"),
+        "Aid" | "Stimpak" | "MedSyringe" | "MedSyringeGreen" | "MedSyringeOrange"
+        | "MedInhalor" | "MedRobot" | "MedPills" | "MedPackRed" | "RadAway" | "RadX" => {
+            ("M8r.Made.MedPack", "red")
+        }
+        "Chem" | "DrugSyringe" | "DrugSyringeRed" | "DrugSyringeOrange" | "DrugSyringePurple"
+        | "DrugPills" | "DrugPillsBlue" | "DrugPillsPurple" | "DrugPillsOrange"
+        | "DrugInhalor" | "StealthBoy" | "SyringerDart" => ("M8r.Repo.MedPills", "purple"),
+        "Key" | "Password" | "Passcard" | "Lockpick" => ("M8r.Repo.Key", "gold"),
+        "Note" | "NoteMisc" | "NotePubOcc" => ("M8r.Repo.Paper2", "gray87"),
+        "Holotape" | "HolotapeP" | "HolotapeT" | "HolotapeV" | "Game" | "Settings" | "Device" => {
+            ("M8r.Made.Holotape", "cyan")
+        }
+        "Ammo" | "AmmoCaliber" | "AmmoShells" | "AmmoEnergy" | "AmmoCannon" | "AmmoMissile"
+        | "FusionCore" => ("M8r.Fo4Wpn.Ammo", "gold"),
+        "Resource" | "Scrap" | "Currency" => ("M8r.Repo.Ingot", "gold"),
+        "Trash" => ("M8r.Repo.Trash", "gray50"),
+        "PerkBobblehead" | "PerkMag" | "Collectible" | "Valuable" | "Unique" => {
+            ("M8r.Fo4Misc.Star", "gold")
+        }
+        "Mod" => ("M8r.Repo.Mod", "cyan"),
+        _ => ("M8r.Repo.Sack", "gray87"),
+    }
+}
+
+fn own_fallui_xml() -> (String, String) {
+    let mut tags = String::from(
+        "<?xml version=\"1.0\"?>\n<TagConfiguration>\n  <config author=\"ModSmith\" title=\"ModSmith Item Sorter\" tagWrapper=\"SQUARE_BRACKET\" subtitleMarker=\"PIPE\" />\n  <uses>\n    <tagCategories path=\"ItemSorter/ModSmith/ModSmith Categories.xml\" />\n  </uses>\n  <tags iconLibraryFile=\"FallUI_IconLib.swf\">\n",
+    );
+    for tag in FIS2_TAGS {
+        let (icon, color) = tag_icon_color(tag);
+        tags.push_str(&format!(
+            "    <tag keyword=\"{}\" icon=\"{}\" colorname=\"{}\" />\n",
+            xml_escape(tag), icon, color
+        ));
+    }
+    tags.push_str("  </tags>\n</TagConfiguration>\n");
+
+    let groups: [(&str, &str, &str, &str); 29] = [
+        ("all", "Pack", "All", ""),
+        ("melee", "Unarmed", "Melee", "Unarmed,Melee,MeleeOneHand,MeleeTwoHand,BoxingGlove,Gauntlet,PowerFist,Knuckles,BaseballBat,SuperSledge,TireIron,WalkingCane,PoolCue,RollingPin,LeadPipe,Baton,PipeWrench,Board,PaddleBall,CombatKnife,SwitchBlade,Shish,Sword,RevDword,Machete,Ripper,Axe,PoleHook"),
+        ("pistols", "Pistol", "Pistols", "Pistol,10mm,TheDeliverer,44P,InstitutePistol,PipeRevolver,LaserPistol,PlasmaPistol,AlienGun,FlareGun,ThirstZapper,AcidSoaker,Gamma"),
+        ("shotguns", "Shotgun", "Shotguns", "Shotgun,DoubleShotgun"),
+        ("rifles", "Rifle", "Rifles", "Ranged,Cryo,Syringer,PipeRifle,Leveraction,Rifle,InstituteRifle,HuntingRifle,Railway,GaussRifle,LaserRifle,PlasmaRifle,RadiumRifle,HarpoonGun,LaserMusket,HandmadeRifle,CombatRifle,AssaultRifle,SMB"),
+        ("heavies", "Minigun", "Heavy", "Minigun,Gatling,Flamethrower,JunkJet,Cannon,Rocketlauncher,Fatman"),
+        ("explosives", "Grenade", "Explosives", "Grenade,GrenadeCryo,GrenadePlasma,GrenadePulse,Molotov,Mine,MineCryo,MinePlasma,MinePulse,MineBottlecap,Trap"),
+        ("clothes", "Clothes", "Clothing", "Clothes,Hat,Cap,Bandana,Eyes,Mask,GasMask,FullGasMask,Neck,Ring,Gloves,Underwear,FullOutfit,Dress,ProtectionSuit,Pack"),
+        ("armors", "Armor", "Armor", "Armor,Helm,FullHelm,FullArmor,VaultSuit,Holster,ArmL,ArmR,LegL,LegR,Torso,SetRaider,SetLeather,SetMetal,SetMarine,SetCombat,SetSynth,SetDCGuard,SetCustom,SetRobot"),
+        ("powerarmors", "PowerArmor", "Power Armor", "PowerArmor,PA_Raider,T45,T51,T60,X01,PowerHelm,PowerTorso,PowerArmL,PowerArmR,PowerLegL,PowerLegR,Jetpack"),
+        ("nonhuman", "NonHuman", "Non-human", "NonHuman,SuperMutant"),
+        ("meds", "Aid", "Medicine", "Aid,Stimpak,MedSyringe,MedSyringeGreen,MedSyringeOrange,MedInhalor,MedRobot,MedPills,MedPackRed,RadAway,RadX"),
+        ("drugs", "Chem", "Drugs", "Chem,DrugSyringe,DrugSyringeRed,DrugSyringeOrange,DrugSyringePurple,DrugPills,DrugPillsBlue,DrugPillsPurple,DrugPillsOrange,DrugInhalor,StealthBoy,SyringerDart"),
+        ("foods", "Food", "Food", "Food,RadFood,Soup,Stew,Steak,FoodStick,Meat,Vegetables,Leaf,Shroom,Cake,Boxed,Canned"),
+        ("drinks", "Drink", "Drinks", "Drink,Nuka,Liquor,Beer"),
+        ("valuables", "Collectible", "Valuables", "Unique,Collectible,Valuable,Currency"),
+        ("bobbleheads", "PerkBobblehead", "Bobbleheads", "PerkBobblehead"),
+        ("mags", "PerkMag", "Magazines", "PerkMag"),
+        ("ammo", "Ammo", "Ammo", "Ammo,AmmoCaliber,AmmoShells,AmmoEnergy,AmmoCannon,AmmoMissile,FusionCore"),
+        ("keys", "Key", "Keys", "Key,Password,Passcard,Lockpick"),
+        ("notes", "Note", "Notes", "Note,NoteMisc,NotePubOcc"),
+        ("holos", "Holotape", "Holotapes", "Holotape,HolotapeP,HolotapeT,HolotapeV,Game"),
+        ("trash", "Trash", "Trash", "Trash"),
+        ("misc_other", "Other", "Misc", "Other,OtherALCH,Bottle,Mod,Settings,Device"),
+        ("resources", "Resource", "Resources", "Resource"),
+        ("scraps", "Scrap", "Scrap", "Scrap"),
+        ("fusioncores", "Ammo", "Fusion cores", "FusionCore"),
+        ("ammo_caliber", "AmmoCaliber", "Ammo calibers", "AmmoCaliber"),
+        ("ammo_shells", "Ammo", "Shells", "AmmoShells"),
+    ];
+    let mut cats = String::from(
+        "<?xml version=\"1.0\"?>\n<TagCategories>\n  <taggroups>\n",
+    );
+    for (id, icontag, name, tags) in groups {
+        cats.push_str(&format!(
+            "    <taggroup id=\"{}\" icontag=\"{}\" name=\"{}\" tags=\"{}\" />\n",
+            xml_escape(id), xml_escape(icontag), xml_escape(name), xml_escape(tags)
+        ));
+    }
+    cats.push_str(
+        "  </taggroups>\n  <pipboy>\n    <tab id=\"pip_weapons\" tab=\"WEAPONS\" src=\"WEAPONS\" taggroups=\"melee,pistols,shotguns,rifles,heavies,explosives\" />\n    <tab id=\"pip_apparel\" tab=\"APPAREL\" src=\"APPAREL\" taggroups=\"clothes,armors,powerarmors,nonhuman\" />\n    <tab id=\"pip_aid\" tab=\"AID\" src=\"AID\" taggroups=\"meds,drugs,foods,drinks\" />\n    <tab id=\"pip_misc\" tab=\"MISC\" src=\"MISC\" taggroups=\"valuables,bobbleheads,mags,ammo,keys,notes,holos,trash,misc_other\" />\n    <tab id=\"pip_junk\" tab=\"JUNK\" src=\"JUNK\" taggroups=\"resources,scraps,misc_other\" />\n    <tab id=\"pip_ammo\" tab=\"AMMO\" src=\"AMMO\" taggroups=\"fusioncores,ammo_caliber,ammo_shells,ammo_energy,ammo_cannon,ammo_missiles,ammo_other\" />\n  </pipboy>\n  <container>\n    <tab id=\"con_all\" src=\"ALL\" icontag=\"Pack\" name=\"Inventory\" />\n    <tab id=\"con_favs\" src=\"FAVS\" icontag=\"Unique\" name=\"Favorites\" />\n    <tab id=\"con_weapons\" src=\"WEAPONS\" icontag=\"Ranged\" name=\"Weapons\" taggroups=\"melee,pistols,shotguns,rifles,heavies,explosives\" />\n    <tab id=\"con_apparel\" src=\"APPAREL\" icontag=\"Clothes\" name=\"Apparel\" taggroups=\"clothes,armors,powerarmors,nonhuman\" />\n    <tab id=\"con_aid\" src=\"AID\" icontag=\"Aid\" name=\"Aid\" taggroups=\"meds,drugs,foods,drinks\" />\n    <tab id=\"con_misc\" src=\"MISC\" icontag=\"Other\" name=\"Misc\" taggroups=\"valuables,bobbleheads,mags,ammo,keys,notes,holos,trash,misc_other\" />\n    <tab id=\"con_junk\" src=\"JUNK\" icontag=\"Scrap\" name=\"Junk\" taggroups=\"resources,scraps,misc_other\" />\n    <tab id=\"con_mods\" src=\"MODS\" icontag=\"Mod\" name=\"Mods\" />\n    <tab id=\"con_ammo\" src=\"AMMO\" icontag=\"AmmoCaliber\" name=\"Ammo\" taggroups=\"fusioncores,ammo_caliber,ammo_shells,ammo_energy,ammo_cannon,ammo_missiles,ammo_other\" />\n  </container>\n</TagCategories>\n",
+    );
+    // Add remaining ammo groups via a second pass for readability is unnecessary;
+    // append the ammo subgroup definitions before closing taggroups.
+    let extra = "    <taggroup id=\"ammo_energy\" icontag=\"AmmoEnergy\" name=\"Energy ammo\" tags=\"AmmoEnergy\" />\n    <taggroup id=\"ammo_cannon\" icontag=\"AmmoCannon\" name=\"Cannon ammo\" tags=\"AmmoCannon\" />\n    <taggroup id=\"ammo_missiles\" icontag=\"AmmoMissile\" name=\"Missiles\" tags=\"AmmoMissile\" />\n    <taggroup id=\"ammo_other\" icontag=\"Ammo\" name=\"Other ammo\" tags=\"Ammo\" />\n";
+    cats = cats.replacen("  </taggroups>\n", &format!("{extra}  </taggroups>\n"), 1);
+    (tags, cats)
+}
+
+fn select_own_fallui_config(data_dir: &Path) -> Result<Option<String>, StudioError> {
+    let path = data_dir.join("MCM/Settings/FallUI.ini");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("sItemSorterTagConfig=")
+            || trimmed.starts_with(";sItemSorterTagConfig=")
+        {
+            if !found {
+                lines.push(format!("sItemSorterTagConfig={OWN_FALLUI_XML}"));
+                found = true;
+            }
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    if !found {
+        if lines.iter().any(|line| line.trim() == "[ItemSorter]") {
+            let mut out = Vec::new();
+            for line in lines {
+                out.push(line.clone());
+                if line.trim() == "[ItemSorter]" {
+                    out.push(format!("sItemSorterTagConfig={OWN_FALLUI_XML}"));
+                }
+            }
+            lines = out;
+        } else {
+            lines.push(format!("[ItemSorter]\nsItemSorterTagConfig={OWN_FALLUI_XML}"));
+        }
+    }
+    let backup = path.with_file_name(format!(
+        "FallUI.ini.bak-modsmith-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::copy(&path, &backup);
+    let mut out = lines.join("\n");
+    out.push('\n');
+    std::fs::write(&path, out)?;
+    Ok(Some(path.display().to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3422,6 +3656,7 @@ mod tests {
         std::fs::write(appdata.join("Plugins.txt"), "*Fallout4.esm\n").unwrap();
 
         let options = ItemSortOptions {
+            keep_fis: true,
             dry_run: false,
             rules_path: None,
             install_mod: true,
@@ -3445,5 +3680,38 @@ mod tests {
         assert_eq!(record.category.as_deref(), Some("PATCHES"));
         let profile = store.load_profile("test").unwrap();
         assert_eq!(profile.mods.last().map(String::as_str), Some(mod_id.as_str()));
+    }
+
+    #[test]
+    fn own_fallui_xml_has_complete_tags_and_categories() {
+        let (tags, cats) = super::own_fallui_xml();
+        assert!(tags.starts_with("<?xml version=\"1.0\"?>\n<TagConfiguration>"));
+        assert!(tags.ends_with("</TagConfiguration>\n"));
+        assert!(cats.starts_with("<?xml version=\"1.0\"?>\n<TagCategories>"));
+        assert!(cats.ends_with("</TagCategories>\n"));
+        for tag in super::FIS2_TAGS {
+            assert!(tags.contains(&format!("keyword=\"{tag}\"")), "missing tag {tag}");
+        }
+        for required in [
+            "tagCategories path=\"ItemSorter/ModSmith/ModSmith Categories.xml\"",
+            "id=\"pip_weapons\"",
+            "id=\"pip_apparel\"",
+            "id=\"pip_ammo\"",
+            "id=\"con_weapons\"",
+            "name=\"Holotapes\"",
+        ] {
+            assert!(cats.contains(required) || tags.contains(required), "missing {required}");
+        }
+        let icontags: Vec<&str> = cats
+            .split("icontag=\"")
+            .skip(1)
+            .map(|part| part.split('"').next().unwrap_or(""))
+            .collect();
+        for icontag in icontags {
+            assert!(
+                tags.contains(&format!("keyword=\"{icontag}\"")),
+                "icontag {icontag} has no tag definition"
+            );
+        }
     }
 }

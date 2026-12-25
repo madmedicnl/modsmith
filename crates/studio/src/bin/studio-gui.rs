@@ -22629,6 +22629,7 @@ impl App {
             }
         };
         let options = itemsort::ItemSortOptions {
+            keep_fis: false,
             dry_run,
             rules_path: None,
             install_mod: !dry_run,

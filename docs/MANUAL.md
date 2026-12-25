@@ -379,11 +379,12 @@ At the top of the GUI there are tabs for **Mods** (default on open), **Studio**,
 
 `Tools → Item Sorter...` opens the Item Sorter dialog for the selected Fallout 4 profile.
 
-**Required companion mods (keep enabled):** the native Item Sorter writes FIS2 tags into item names (`ModSmith_ItemSorter.esp`), but it does **not** draw icons or categories itself. To actually see icons, categories and FallUI grouping in the Pipboy/Pause menu, you need **FIS - The NEW FallUI Item Sorter** installed, enabled and working together with **FallUI - Inventory** and **FallUI - Icon Library**:
-- `FIS - The NEW FallUI Item Sorter` supplies `Interface/ItemSorter/FIS (FallUI Item Sorter).xml`, `FIS/FIS Categories.xml`, AutoTags and the FIS MCM settings. Do **not** disable the FIS main mod when using ModSmith Item Sorter.
-- Choose FIS's **Light (No sorting plugins)** FOMOD option, or disable only its optional naming plugin **`FIS-Naming-Weap-Armo-EN.esp`**. ModSmith's sorter is then your single tag/naming source; FIS Basic would otherwise provide fallback names for items ModSmith skipped (for example ESL/light-plugin winners). Leave unrelated plugins such as `BusMod-FIS.esp` alone.
-- In-game MCM checklist: **FallUI - Inventory → Lists → Item sorter** = `FIS (FallUI Item Sorter).xml`; **FIS** auto-tagging enabled. If FallUI Inventory is not configured for FIS, the `[Tag]` text exists in names but no icons/categories appear.
-- Load order: leave FIS in its normal early `UI / HUD` position; keep `ModSmith_ItemSorter.esp` late in **PATCHES**, after all item mods. The sorter captures the winning records at build time, so after changing the load order rebuild the sorter and run **Deploy + Sync Plugins**.
+**Own FallUI configuration (FIS no longer required):** the native Item Sorter writes FIS2-style `[Tag]` names into item records (`ModSmith_ItemSorter.esp`) and also generates its own FallUI configuration inside the `ModSmith Item Sorter` mod:
+- `Data/Interface/ItemSorter/ModSmith Item Sorter.xml` — own TagConfiguration listing all supported tag keywords with FallUI Icon Library mappings;
+- `Data/Interface/ItemSorter/ModSmith/ModSmith Categories.xml` — own tag groups and Pipboy/container tabs (Weapons, Apparel, Aid, Misc/Junk, Ammo with subcategories such as Pistols, Rifles, Melee, Explosives, Armors, Power Armor, Medicine, Drugs, Food, Drinks, Holotapes, Keys, Notes, Ammo types, Resources, Scrap).
+On install (non-dry-run) ModSmith writes `sItemSorterTagConfig=ModSmith Item Sorter.xml` into `Data/MCM/Settings/FallUI.ini` (with a timestamped backup) so FallUI Inventory uses the ModSmith tag config. FIS - The NEW FallUI Item Sorter is then not needed; it may stay installed but is unused. Only **FallUI - Inventory** and **FallUI - Icon Library** are required for the item list, icons and subcategory display. Pass `--keep-fis` to keep an existing FIS config instead of generating/selecting the own config.
+- In-game MCM checklist: **FallUI - Inventory → Lists → Item sorter** = `ModSmith Item Sorter.xml`; **FallUI - Inventory → Itemlist** subcategories enabled (`bSubcategoriesEnabled=1`); `bIconsEnabled=1`. In `FallUI.ini`, `sItemSorterTagConfig` can also be checked there.
+- Load order: keep `ModSmith_ItemSorter.esp` late in **PATCHES**, after all item mods. The sorter captures the winning records at build time, so after changing the load order rebuild the sorter and run **Deploy + Sync Plugins**.
 
 Dialog and CLI behaviour:
 

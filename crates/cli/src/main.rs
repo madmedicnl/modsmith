@@ -916,6 +916,9 @@ enum ItemsortCommand {
         /// Enable the installed patch mod last in the profile
         #[arg(long)]
         enable: bool,
+        /// Keep the existing FallUI item sorter config instead of generating and selecting ModSmith's own
+        #[arg(long)]
+        keep_fis: bool,
         /// Override the Fallout 4 install directory (or its Data directory)
         #[arg(long)]
         game_path: Option<PathBuf>,
@@ -4171,11 +4174,13 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                     install_mod,
                     no_install,
                     enable,
+                    keep_fis,
                     game_path,
                     prefix_path,
                 } => {
                     let store = Store::open_default()?;
                     let options = itemsort::ItemSortOptions {
+                        keep_fis: *keep_fis,
                         dry_run: *dry_run,
                         rules_path: rules.clone(),
                         install_mod: !*dry_run && !*no_install,
