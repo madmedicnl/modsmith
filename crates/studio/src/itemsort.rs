@@ -1559,6 +1559,41 @@ fn build_sorted_plugin(
                 if remap_failed.is_some() {
                     break;
                 }
+            } else if field.signature == "OBTS" {
+                // OBTS entries are 7-byte records starting at byte 18:
+                // u32 mod FormID followed by 3 bytes of template metadata.
+                // A generic aligned 4-byte scan misses most entries and corrupts
+                // Object Template mod references when master indices change.
+                if data.len() < 18 {
+                    remap_failed = Some("malformed_object_template");
+                    break;
+                }
+                let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+                let Some(end) = 18usize.checked_add(count.saturating_mul(7)) else {
+                    remap_failed = Some("malformed_object_template");
+                    break;
+                };
+                if end > data.len() {
+                    remap_failed = Some("malformed_object_template");
+                    break;
+                }
+                for changed in &source_plan.changed {
+                    let Some(ids) = &changed.form_ids else {
+                        continue;
+                    };
+                    for index in 0..count {
+                        let offset = 18 + index * 7;
+                        let value =
+                            u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+                        if ((value >> 24) as u8) == changed.old_slot
+                            && ids.contains(&(value & 0x00FF_FFFF))
+                        {
+                            let new_value =
+                                ((changed.new_slot as u32) << 24) | (value & 0x00FF_FFFF);
+                            data[offset..offset + 4].copy_from_slice(&new_value.to_le_bytes());
+                        }
+                    }
+                }
             } else if !matches!(field.signature.as_str(), "EDID" | "FULL")
                 && data.len() >= 4
             {
