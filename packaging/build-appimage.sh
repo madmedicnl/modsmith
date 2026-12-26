@@ -50,6 +50,7 @@ docker run --rm -v "$TARGET_DIR/target:/target:ro" -v "$LIB_DIR:/libs" "$RUST_IM
             ;;
     esac
 done
+cp -L /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 /libs/libxkbcommon-x11.so.0
 '
 
 APPDIR="$WORK_DIR/ModSmith.AppDir"
