@@ -1560,39 +1560,9 @@ fn build_sorted_plugin(
                     break;
                 }
             } else if field.signature == "OBTS" {
-                // OBTS entries are 7-byte records starting at byte 18:
-                // u32 mod FormID followed by 3 bytes of template metadata.
-                // A generic aligned 4-byte scan misses most entries and corrupts
-                // Object Template mod references when master indices change.
-                if data.len() < 18 {
+                if !remap_obts_form_ids(&mut data, &source_plan.changed) {
                     remap_failed = Some("malformed_object_template");
                     break;
-                }
-                let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
-                let Some(end) = 18usize.checked_add(count.saturating_mul(7)) else {
-                    remap_failed = Some("malformed_object_template");
-                    break;
-                };
-                if end > data.len() {
-                    remap_failed = Some("malformed_object_template");
-                    break;
-                }
-                for changed in &source_plan.changed {
-                    let Some(ids) = &changed.form_ids else {
-                        continue;
-                    };
-                    for index in 0..count {
-                        let offset = 18 + index * 7;
-                        let value =
-                            u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-                        if ((value >> 24) as u8) == changed.old_slot
-                            && ids.contains(&(value & 0x00FF_FFFF))
-                        {
-                            let new_value =
-                                ((changed.new_slot as u32) << 24) | (value & 0x00FF_FFFF);
-                            data[offset..offset + 4].copy_from_slice(&new_value.to_le_bytes());
-                        }
-                    }
                 }
             } else if !matches!(field.signature.as_str(), "EDID" | "FULL")
                 && data.len() >= 4
@@ -2695,6 +2665,39 @@ struct SourceSlotPlan {
     changed: Vec<ChangedSlot>,
 }
 
+/// Object Template (`OBTS`) records contain 7-byte entries starting at byte
+/// 18: a little-endian u32 FormID followed by three metadata bytes. Only the
+/// FormID is remapped; a generic 4-byte scan misses unaligned entries and
+/// breaks mod-added weapon templates.
+fn remap_obts_form_ids(data: &mut [u8], changed: &[ChangedSlot]) -> bool {
+    if data.len() < 18 {
+        return false;
+    }
+    let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let Some(end) = 18usize.checked_add(count.saturating_mul(7)) else {
+        return false;
+    };
+    if end > data.len() {
+        return false;
+    }
+    for change in changed {
+        let Some(ids) = &change.form_ids else {
+            continue;
+        };
+        for index in 0..count {
+            let offset = 18 + index * 7;
+            let value = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+            if ((value >> 24) as u8) == change.old_slot
+                && ids.contains(&(value & 0x00FF_FFFF))
+            {
+                let new_value = ((change.new_slot as u32) << 24) | (value & 0x00FF_FFFF);
+                data[offset..offset + 4].copy_from_slice(&new_value.to_le_bytes());
+            }
+        }
+    }
+    true
+}
+
 struct MasterPlan {
     masters: Vec<String>,
     source_plans: HashMap<usize, SourceSlotPlan>,
@@ -3767,4 +3770,28 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn obts_remaps_all_seven_byte_entries_and_preserves_tail_bytes() {
+        let mut data = vec![0u8; 18 + 2 * 7];
+        data[0..4].copy_from_slice(&2u32.to_le_bytes());
+        data[18..22].copy_from_slice(&0x01000F9Du32.to_le_bytes());
+        data[22..25].copy_from_slice(&[0x00, 0x00, 0x01]);
+        data[25..29].copy_from_slice(&0x01000FA1u32.to_le_bytes());
+        data[29..32].copy_from_slice(&[0x00, 0x00, 0x01]);
+        let ids: HashSet<u32> = [0x000F9D, 0x000FA1].into_iter().collect();
+        let changed = vec![ChangedSlot {
+            old_slot: 1,
+            new_slot: 0x32,
+            form_ids: Some(ids),
+        }];
+        assert!(remap_obts_form_ids(&mut data, &changed));
+        assert_eq!(&data[18..22], &0x32000F9Du32.to_le_bytes());
+        assert_eq!(&data[22..25], &[0x00, 0x00, 0x01]);
+        assert_eq!(&data[25..29], &0x32000FA1u32.to_le_bytes());
+        assert_eq!(&data[29..32], &[0x00, 0x00, 0x01]);
+        let mut truncated = vec![0u8; 18];
+        truncated[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(!remap_obts_form_ids(&mut truncated, &changed));
+    }
+
 }

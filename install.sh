@@ -13,7 +13,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/madmedicnl/modsmith/master/install.sh | bash
 #
 # Optional environment overrides:
-#   MODSMITH_VERSION=2.1.1      install a specific GitHub release version
+#   MODSMITH_VERSION=2.1.2      install a specific GitHub release version
 #   MODSMITH_INSTALL_DIR=/path        AppImage install directory
 #   MODSMITH_BIN_DIR=/path            wrapper scripts directory
 #   MODSMITH_APP_DIR=/path            .desktop applications directory
@@ -21,7 +21,7 @@
 set -euo pipefail
 
 REPO="madmedicnl/modsmith"
-DEFAULT_VERSION="2.1.1"
+DEFAULT_VERSION="2.1.2"
 VERSION="${MODSMITH_VERSION:-}"
 INSTALL_DIR="${MODSMITH_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ModSmith}"
 BIN_DIR="${MODSMITH_BIN_DIR:-$HOME/.local/bin}"
@@ -86,7 +86,7 @@ trap cleanup EXIT
 say "Downloading $ASSET..."
 if ! curl -fL --retry 3 --connect-timeout 20 "$BASE_URL/$ASSET" -o "$TMP_DIR/$ASSET"; then
     die "Download failed: $BASE_URL/$ASSET
-Set MODSMITH_VERSION to an existing release version (for example: MODSMITH_VERSION=2.1.1) and retry."
+Set MODSMITH_VERSION to an existing release version (for example: MODSMITH_VERSION=2.1.2) and retry."
 fi
 
 say "Verifying SHA-256 checksum..."
