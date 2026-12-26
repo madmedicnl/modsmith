@@ -3,11 +3,11 @@
 #
 # Usage: packaging/build-appimage.sh
 # Environment overrides:
-#   VERSION=2.1.3  OUT_DIR=dist  WORK_DIR=target/appimage-work
+#   VERSION=2.1.4  OUT_DIR=dist  WORK_DIR=target/appimage-work
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-2.1.3}"
+VERSION="${VERSION:-2.1.4}"
 ARCH="x86_64"
 OUT_DIR="${OUT_DIR:-$ROOT/dist}"
 WORK_DIR="${WORK_DIR:-$ROOT/target/appimage-work}"
@@ -33,9 +33,14 @@ LIB_DIR="$WORK_DIR/libs"
 rm -rf "$LIB_DIR"
 mkdir -p "$LIB_DIR"
 docker run --rm -v "$TARGET_DIR/target:/target:ro" -v "$LIB_DIR:/libs" "$RUST_IMAGE" sh -eu -c '
-for bin in studio-gui modsmith nifview; do
-    ldd "/target/release/$bin"
-done | awk "/=> \\/.*lib/ {print \$3} /^\\// {print \$1}" | sort -u | while read -r lib; do
+{
+    for bin in studio-gui modsmith nifview; do
+        ldd "/target/release/$bin"
+    done
+    for extra in /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 /usr/lib/x86_64-linux-gnu/libxkbcommon.so.0; do
+        [ -e "$extra" ] && ldd "$extra"
+    done
+} | awk "/=> \\/.*lib/ {print \$3} /^\\// {print \$1}" | sort -u | while read -r lib; do
     base="$(basename "$lib")"
     case "$base" in
         libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|ld-linux*.so.*)
