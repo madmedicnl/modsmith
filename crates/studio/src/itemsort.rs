@@ -374,6 +374,10 @@ pub fn sort_profile(
                     "Data/Interface/ItemSorter/ModSmith/ModSmith Categories.xml".to_owned(),
                     categories_xml,
                 ),
+                (
+                    "Data/Interface/ItemSorter/ModSmith/Translation/ModSmithCategories_en.txt".to_owned(),
+                    "$ModSmithItemSorter\tModSmith Item Sorter\n".to_owned(),
+                ),
             ] {
                 writer
                     .start_file(path, zip_options)
@@ -3106,8 +3110,13 @@ fn tag_icon_color(tag: &str) -> (&'static str, &'static str) {
         "Holotape" | "HolotapeP" | "HolotapeT" | "HolotapeV" | "Game" | "Settings" | "Device" => {
             ("M8r.Made.Holotape", "cyan")
         }
-        "Ammo" | "AmmoCaliber" | "AmmoShells" | "AmmoEnergy" | "AmmoCannon" | "AmmoMissile"
-        | "FusionCore" => ("M8r.Fo4Wpn.Ammo", "gold"),
+        "AmmoCaliber" => ("M8r.Repo.Bullets", "gold"),
+        "AmmoShells" => ("M8r.Fo4Wpn.AmmoShells", "gold"),
+        "AmmoEnergy" => ("M8r.Repo.Battery", "gold"),
+        "AmmoCannon" => ("M8r.Fo4Wpn.CannonBall", "gold"),
+        "AmmoMissile" => ("M8r.Fo4Wpn.Missile", "gold"),
+        "FusionCore" => ("M8r.Made.Core", "gold"),
+        "Ammo" => ("M8r.Fo4Wpn.Ammo", "gold"),
         "Resource" | "Scrap" | "Currency" => ("M8r.Repo.Ingot", "gold"),
         "Trash" => ("M8r.Repo.Trash", "gray50"),
         "PerkBobblehead" | "PerkMag" | "Collectible" | "Valuable" | "Unique" => {
@@ -3120,7 +3129,7 @@ fn tag_icon_color(tag: &str) -> (&'static str, &'static str) {
 
 fn own_fallui_xml() -> (String, String) {
     let mut tags = String::from(
-        "<?xml version=\"1.0\"?>\n<TagConfiguration>\n  <config author=\"ModSmith\" title=\"ModSmith Item Sorter\" tagWrapper=\"SQUARE_BRACKET\" subtitleMarker=\"PIPE\" />\n  <uses>\n    <tagCategories path=\"ItemSorter/ModSmith/ModSmith Categories.xml\" />\n  </uses>\n  <tags iconLibraryFile=\"FallUI_IconLib.swf\">\n",
+        "<?xml version=\"1.0\"?>\n<TagConfiguration>\n  <config author=\"ModSmith\" title=\"ModSmith Item Sorter\" tagWrapper=\"SQUARE_BRACKET\" subtitleMarker=\"PIPE\" />\n  <uses>\n    <tagCategories path=\"ItemSorter/ModSmith/ModSmith Categories.xml\" translation=\"ItemSorter/ModSmith/Translation/ModSmithCategories_${LANGUAGE_CODE}.txt\" />\n  </uses>\n  <tags iconLibraryFile=\"FallUI_IconLib.swf\">\n",
     );
     for tag in FIS2_TAGS {
         let (icon, color) = tag_icon_color(tag);
@@ -3131,7 +3140,7 @@ fn own_fallui_xml() -> (String, String) {
     }
     tags.push_str("  </tags>\n</TagConfiguration>\n");
 
-    let groups: [(&str, &str, &str, &str); 29] = [
+    let groups: [(&str, &str, &str, &str); 31] = [
         ("all", "Pack", "All", ""),
         ("melee", "Unarmed", "Melee", "Unarmed,Melee,MeleeOneHand,MeleeTwoHand,BoxingGlove,Gauntlet,PowerFist,Knuckles,BaseballBat,SuperSledge,TireIron,WalkingCane,PoolCue,RollingPin,LeadPipe,Baton,PipeWrench,Board,PaddleBall,CombatKnife,SwitchBlade,Shish,Sword,RevDword,Machete,Ripper,Axe,PoleHook"),
         ("pistols", "Pistol", "Pistols", "Pistol,10mm,TheDeliverer,44P,InstitutePistol,PipeRevolver,LaserPistol,PlasmaPistol,AlienGun,FlareGun,ThirstZapper,AcidSoaker,Gamma"),
@@ -3147,7 +3156,7 @@ fn own_fallui_xml() -> (String, String) {
         ("drugs", "Chem", "Drugs", "Chem,DrugSyringe,DrugSyringeRed,DrugSyringeOrange,DrugSyringePurple,DrugPills,DrugPillsBlue,DrugPillsPurple,DrugPillsOrange,DrugInhalor,StealthBoy,SyringerDart"),
         ("foods", "Food", "Food", "Food,RadFood,Soup,Stew,Steak,FoodStick,Meat,Vegetables,Leaf,Shroom,Cake,Boxed,Canned"),
         ("drinks", "Drink", "Drinks", "Drink,Nuka,Liquor,Beer"),
-        ("valuables", "Collectible", "Valuables", "Unique,Collectible,Valuable,Currency"),
+        ("valuables", "Collectible", "Valuables", "Unique,Collectible,Valuable"),
         ("bobbleheads", "PerkBobblehead", "Bobbleheads", "PerkBobblehead"),
         ("mags", "PerkMag", "Magazines", "PerkMag"),
         ("ammo", "Ammo", "Ammo", "Ammo,AmmoCaliber,AmmoShells,AmmoEnergy,AmmoCannon,AmmoMissile,FusionCore"),
@@ -3155,7 +3164,9 @@ fn own_fallui_xml() -> (String, String) {
         ("notes", "Note", "Notes", "Note,NoteMisc,NotePubOcc"),
         ("holos", "Holotape", "Holotapes", "Holotape,HolotapeP,HolotapeT,HolotapeV,Game"),
         ("trash", "Trash", "Trash", "Trash"),
-        ("misc_other", "Other", "Misc", "Other,OtherALCH,Bottle,Mod,Settings,Device"),
+        ("misc_other", "Other", "Misc", "Other,OtherALCH,Mod,Settings,Device"),
+        ("junk_bottles", "Bottle", "Bottles", "Bottle"),
+        ("junk_currency", "Currency", "Currency", "Currency"),
         ("resources", "Resource", "Resources", "Resource"),
         ("scraps", "Scrap", "Scrap", "Scrap"),
         ("fusioncores", "Ammo", "Fusion cores", "FusionCore"),
@@ -3163,16 +3174,23 @@ fn own_fallui_xml() -> (String, String) {
         ("ammo_shells", "Ammo", "Shells", "AmmoShells"),
     ];
     let mut cats = String::from(
-        "<?xml version=\"1.0\"?>\n<TagCategories>\n  <taggroups>\n",
+        "<?xml version=\"1.0\"?>\n<TagCategories>\n  <uses>\n    <mcmIni modName=\"FallUI\" />\n  </uses>\n  <taggroups>\n",
     );
     for (id, icontag, name, tags) in groups {
-        cats.push_str(&format!(
-            "    <taggroup id=\"{}\" icontag=\"{}\" name=\"{}\" tags=\"{}\" />\n",
-            xml_escape(id), xml_escape(icontag), xml_escape(name), xml_escape(tags)
-        ));
+        if id == "all" {
+            cats.push_str(&format!(
+                "    <taggroup id=\"all\" icontag=\"Pack\" name=\"«{}»\" />\n",
+                xml_escape(name)
+            ));
+        } else {
+            cats.push_str(&format!(
+                "    <taggroup id=\"{}\" icontag=\"{}\" name=\"«{}»\" tags=\"{}\" />\n",
+                xml_escape(id), xml_escape(icontag), xml_escape(name), xml_escape(tags)
+            ));
+        }
     }
     cats.push_str(
-        "  </taggroups>\n  <pipboy>\n    <tab id=\"pip_weapons\" tab=\"WEAPONS\" src=\"WEAPONS\" taggroups=\"melee,pistols,shotguns,rifles,heavies,explosives\" />\n    <tab id=\"pip_apparel\" tab=\"APPAREL\" src=\"APPAREL\" taggroups=\"clothes,armors,powerarmors,nonhuman\" />\n    <tab id=\"pip_aid\" tab=\"AID\" src=\"AID\" taggroups=\"meds,drugs,foods,drinks\" />\n    <tab id=\"pip_misc\" tab=\"MISC\" src=\"MISC\" taggroups=\"valuables,bobbleheads,mags,ammo,keys,notes,holos,trash,misc_other\" />\n    <tab id=\"pip_junk\" tab=\"JUNK\" src=\"JUNK\" taggroups=\"resources,scraps,misc_other\" />\n    <tab id=\"pip_ammo\" tab=\"AMMO\" src=\"AMMO\" taggroups=\"fusioncores,ammo_caliber,ammo_shells,ammo_energy,ammo_cannon,ammo_missiles,ammo_other\" />\n  </pipboy>\n  <container>\n    <tab id=\"con_all\" src=\"ALL\" icontag=\"Pack\" name=\"Inventory\" />\n    <tab id=\"con_favs\" src=\"FAVS\" icontag=\"Unique\" name=\"Favorites\" />\n    <tab id=\"con_weapons\" src=\"WEAPONS\" icontag=\"Ranged\" name=\"Weapons\" taggroups=\"melee,pistols,shotguns,rifles,heavies,explosives\" />\n    <tab id=\"con_apparel\" src=\"APPAREL\" icontag=\"Clothes\" name=\"Apparel\" taggroups=\"clothes,armors,powerarmors,nonhuman\" />\n    <tab id=\"con_aid\" src=\"AID\" icontag=\"Aid\" name=\"Aid\" taggroups=\"meds,drugs,foods,drinks\" />\n    <tab id=\"con_misc\" src=\"MISC\" icontag=\"Other\" name=\"Misc\" taggroups=\"valuables,bobbleheads,mags,ammo,keys,notes,holos,trash,misc_other\" />\n    <tab id=\"con_junk\" src=\"JUNK\" icontag=\"Scrap\" name=\"Junk\" taggroups=\"resources,scraps,misc_other\" />\n    <tab id=\"con_mods\" src=\"MODS\" icontag=\"Mod\" name=\"Mods\" />\n    <tab id=\"con_ammo\" src=\"AMMO\" icontag=\"AmmoCaliber\" name=\"Ammo\" taggroups=\"fusioncores,ammo_caliber,ammo_shells,ammo_energy,ammo_cannon,ammo_missiles,ammo_other\" />\n  </container>\n</TagCategories>\n",
+        "  </taggroups>\n  <pipboy>\n    <tab id=\"pip_weapons\" tab=\"WEAPONS\" src=\"WEAPONS\" taggroups=\"all,melee,pistols,shotguns,rifles,heavies,explosives\" />\n    <tab id=\"pip_apparel\" tab=\"APPAREL\" src=\"APPAREL\" taggroups=\"all,clothes,armors,powerarmors,nonhuman\" />\n    <tab id=\"pip_aid\" tab=\"AID\" src=\"AID\" taggroups=\"all,meds,drugs,foods,drinks\" />\n    <tab id=\"pip_misc\" tab=\"MISC\" src=\"MISC\" taggroups=\"all,valuables,bobbleheads,mags,keys,notes,holos,trash,misc_other\" />\n    <tab id=\"pip_junk\" tab=\"JUNK\" src=\"JUNK\" taggroups=\"all,resources,scraps,junk_bottles,junk_currency,misc_other\" />\n    <tab id=\"pip_ammo\" tab=\"AMMO\" src=\"AMMO\" taggroups=\"all,fusioncores,ammo_caliber,ammo_shells,ammo_energy,ammo_cannon,ammo_missiles,ammo_other\" />\n  </pipboy>\n  <container>\n    <tab id=\"con_all\" src=\"ALL\" icontag=\"Pack\" name=\"Inventory\" />\n    <tab id=\"con_favs\" src=\"FAVS\" icontag=\"Unique\" name=\"Favorites\" />\n    <tab id=\"con_weapons\" src=\"WEAPONS\" icontag=\"Ranged\" name=\"Weapons\" taggroups=\"melee,pistols,shotguns,rifles,heavies,explosives\" />\n    <tab id=\"con_apparel\" src=\"APPAREL\" icontag=\"Clothes\" name=\"Apparel\" taggroups=\"clothes,armors,powerarmors,nonhuman\" />\n    <tab id=\"con_aid\" src=\"AID\" icontag=\"Aid\" name=\"Aid\" taggroups=\"meds,drugs,foods,drinks\" />\n    <tab id=\"con_misc\" src=\"MISC\" icontag=\"Other\" name=\"Misc\" taggroups=\"valuables,bobbleheads,mags,ammo,keys,notes,holos,trash,misc_other\" />\n    <tab id=\"con_junk\" src=\"JUNK\" icontag=\"Scrap\" name=\"Junk\" taggroups=\"resources,scraps,junk_bottles,junk_currency,misc_other\" />\n    <tab id=\"con_mods\" src=\"MODS\" icontag=\"Mod\" name=\"Mods\" />\n    <tab id=\"con_ammo\" src=\"AMMO\" icontag=\"AmmoCaliber\" name=\"Ammo\" taggroups=\"fusioncores,ammo_caliber,ammo_shells,ammo_energy,ammo_cannon,ammo_missiles,ammo_other\" />\n  </container>\n</TagCategories>\n",
     );
     // Add remaining ammo groups via a second pass for readability is unnecessary;
     // append the ammo subgroup definitions before closing taggroups.
@@ -3698,7 +3716,7 @@ mod tests {
             "id=\"pip_apparel\"",
             "id=\"pip_ammo\"",
             "id=\"con_weapons\"",
-            "name=\"Holotapes\"",
+            "name=\"«Holotapes»\"",
         ] {
             assert!(cats.contains(required) || tags.contains(required), "missing {required}");
         }
