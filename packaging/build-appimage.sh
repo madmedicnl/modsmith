@@ -3,11 +3,11 @@
 #
 # Usage: packaging/build-appimage.sh
 # Environment overrides:
-#   VERSION=2.1.2  OUT_DIR=dist  WORK_DIR=target/appimage-work
+#   VERSION=2.1.3  OUT_DIR=dist  WORK_DIR=target/appimage-work
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-2.1.2}"
+VERSION="${VERSION:-2.1.3}"
 ARCH="x86_64"
 OUT_DIR="${OUT_DIR:-$ROOT/dist}"
 WORK_DIR="${WORK_DIR:-$ROOT/target/appimage-work}"
