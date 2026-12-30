@@ -50,7 +50,7 @@ enum Command {
         #[command(subcommand)]
         command: GamesCommand,
     },
-    /// Persistent game paths (Fallout 4 install/prefix/launch command)
+    /// Persistent game paths, launch command and downloads folder preference
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
@@ -1027,7 +1027,7 @@ enum NexusCommand {
 enum ConfigCommand {
     /// Show configured game paths and environment overrides
     Show,
-    /// Update persisted Fallout 4 paths (stored in <config>/game_paths.json)
+    /// Update persisted paths and downloads folder preference (stored in <config>/game_paths.json)
     Set {
         /// Fallout 4 install directory or its Data directory (empty flag leaves unchanged)
         #[arg(long)]
@@ -1038,6 +1038,9 @@ enum ConfigCommand {
         /// Custom launch command (run through sh -c); empty = Steam launch
         #[arg(long)]
         fo4_launch_command: Option<String>,
+        /// Custom downloads directory for Nexus/collection archives
+        #[arg(long)]
+        downloads_dir: Option<PathBuf>,
         /// Remove the configured Fallout 4 install path (back to auto-detect)
         #[arg(long)]
         clear_fo4_game_path: bool,
@@ -1047,6 +1050,9 @@ enum ConfigCommand {
         /// Remove the custom launch command
         #[arg(long)]
         clear_fo4_launch_command: bool,
+        /// Restore the default downloads directory (<data>/downloads)
+        #[arg(long)]
+        clear_downloads_dir: bool,
     },
 }
 
@@ -3080,6 +3086,16 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 } else {
                     human.push_str("\nFallout 4 launch command: (Steam default)");
                 }
+                if let Some(path) = paths.configured_downloads_dir() {
+                    human.push_str(&format!("\nDownloads directory: {}", path.display()));
+                } else if let Some(dir) = modsmith_core::config::data_dir() {
+                    human.push_str(&format!(
+                        "\nDownloads directory: {} (default)",
+                        dir.join("downloads").display()
+                    ));
+                } else {
+                    human.push_str("\nDownloads directory: (default)");
+                }
                 if let Ok(Some(install)) = games::detect_fo4(None) {
                     human.push_str(&format!(
                         "\ndetected: {} (data: {}, prefix: {}, source: {})",
@@ -3111,6 +3127,10 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 let mut out = json_output(&serde_json::json!({
                     "config_path": config_path,
                     "paths": paths,
+                    "effective_downloads_dir": paths
+                        .configured_downloads_dir()
+                        .or_else(|| modsmith_core::config::data_dir().map(|dir| dir.join("downloads")))
+                        .map(|path| path.display().to_string()),
                     "env": {
                         "MODSMITH_FO4_PATH": std::env::var("MODSMITH_FO4_PATH").ok(),
                         "MODSMITH_FO4_PREFIX": std::env::var("MODSMITH_FO4_PREFIX").ok(),
@@ -3123,9 +3143,11 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 fo4_game_path,
                 fo4_prefix_path,
                 fo4_launch_command,
+                downloads_dir,
                 clear_fo4_game_path,
                 clear_fo4_prefix_path,
                 clear_fo4_launch_command,
+                clear_downloads_dir,
             } => {
                 let mut paths = modsmith_core::config::load_game_paths();
                 if *clear_fo4_game_path {
@@ -3136,6 +3158,20 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 }
                 if *clear_fo4_launch_command {
                     paths.fo4_launch_command = None;
+                }
+                if *clear_downloads_dir {
+                    paths.downloads_dir = None;
+                }
+                if let Some(path) = downloads_dir {
+                    if !path.is_dir() {
+                        return Err(CoreError::Invalid(format!(
+                            "downloads directory is not a directory: {}",
+                            path.display()
+                        ))
+                        .into());
+                    }
+                    let absolute = std::fs::canonicalize(path).map_err(CoreError::from)?;
+                    paths.downloads_dir = Some(absolute.display().to_string());
                 }
                 if let Some(path) = fo4_game_path {
                     if !path.is_dir() {
@@ -3168,18 +3204,27 @@ fn run(cli: &Cli) -> Result<Output, AppError> {
                 let config_path = modsmith_core::config::game_paths_path()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default();
+                let downloads_effective = paths
+                    .configured_downloads_dir()
+                    .or_else(|| modsmith_core::config::data_dir().map(|dir| dir.join("downloads")));
                 let human = format!(
-                    "saved game paths to {config_path}: game={} prefix={} launch_command={}",
+                    "saved game paths to {config_path}: game={} prefix={} launch_command={} downloads={}",
                     paths.fo4_game_path.as_deref().unwrap_or("(auto)"),
                     paths.fo4_prefix_path.as_deref().unwrap_or("(auto)"),
                     paths
                         .fo4_launch_command
                         .as_deref()
-                        .unwrap_or("(Steam default)")
+                        .unwrap_or("(Steam default)"),
+                    downloads_effective
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "(default)".to_owned())
                 );
                 let mut out = json_output(&serde_json::json!({
                     "config_path": config_path,
                     "paths": paths,
+                    "effective_downloads_dir": downloads_effective
+                        .map(|path| path.display().to_string()),
                 }))?;
                 out.human = human;
                 Ok(out)

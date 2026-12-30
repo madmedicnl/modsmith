@@ -1626,7 +1626,7 @@ fn download_and_extract_collection(
     domain: &str,
 ) -> Result<(CollectionManifest, PathBuf)> {
     let archive_path = store
-        .downloads_dir()
+        .ensure_downloads_dir()?
         .join(domain)
         .join("collections")
         .join(format!(
@@ -1634,6 +1634,9 @@ fn download_and_extract_collection(
             revision.revision_number, revision.id
         ));
     if !archive_path.is_file() {
+        if let Some(parent) = archive_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         client
             .download_collection_archive(revision, &archive_path)
             .map_err(map_nexus_error)?;
@@ -1895,6 +1898,7 @@ pub fn install_collection(
 
     let ini_tweaks = collect_ini_tweaks(&extract_dir);
     let outcome = (|| -> Result<()> {
+        let downloads_root = store.ensure_downloads_dir()?;
         let mut indexed: Vec<(usize, &CollectionMod)> =
             manifest.mods.iter().enumerate().collect();
         indexed.sort_by_key(|(index, m)| (m.phase.unwrap_or(0), *index));
@@ -1982,8 +1986,7 @@ pub fn install_collection(
                             .push(format!("{} (bundle payload not found in archive)", item.name));
                         continue;
                     };
-                    let zip_path = store
-                        .downloads_dir()
+                    let zip_path = downloads_root
                         .join(&domain)
                         .join("collections")
                         .join(format!("{slug}-r{}", rev.revision_number))

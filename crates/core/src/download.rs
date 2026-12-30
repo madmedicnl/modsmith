@@ -126,7 +126,10 @@ where
         .map(str::to_owned)
         .or_else(|| info.md5.clone())
         .map(|m| m.to_ascii_lowercase());
-    let dir = store.downloads_dir().join(domain).join(mod_id.to_string());
+    let dir = store
+        .ensure_downloads_dir()?
+        .join(domain)
+        .join(mod_id.to_string());
     let dest = dir.join(&file_name);
 
     let matches_existing = |path: &PathBuf| -> bool {

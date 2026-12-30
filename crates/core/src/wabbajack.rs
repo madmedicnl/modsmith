@@ -1351,7 +1351,10 @@ fn ensure_wabbajack_archive(
         .nexus
         .ok_or_else(|| Error::Invalid(format!("archive '{}' is not a Nexus archive", archive.name)))?;
     let file_name = sanitize_filename(&archive.name);
-    let dir = store.downloads_dir().join(domain).join(mod_id.to_string());
+    let dir = store
+        .ensure_downloads_dir()?
+        .join(domain)
+        .join(mod_id.to_string());
     let dest = dir.join(&file_name);
     if dest
         .metadata()

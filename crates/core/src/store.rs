@@ -179,6 +179,7 @@ pub struct Profile {
 
 pub struct Store {
     root: PathBuf,
+    honor_downloads_preference: bool,
 }
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -208,22 +209,30 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 
 impl Store {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let store = Store { root: root.into() };
+        let store = Store {
+            root: root.into(),
+            honor_downloads_preference: false,
+        };
+        store.initialize()?;
+        Ok(store)
+    }
+
+    fn initialize(&self) -> Result<()> {
         for dir in [
-            store.mods_dir(),
-            store.profiles_dir(),
-            store.deploy_dir(),
-            store.backups_dir(),
-            store.downloads_dir(),
-            store.collections_dir(),
-            store.plugins_dir(),
-            store.tmp_dir(),
+            self.mods_dir(),
+            self.profiles_dir(),
+            self.deploy_dir(),
+            self.backups_dir(),
+            self.collections_dir(),
+            self.plugins_dir(),
+            self.tmp_dir(),
         ] {
             std::fs::create_dir_all(dir)?;
         }
-        let _ = store.backfill_mod_games();
-        let _ = store.backfill_nexus_categories();
-        Ok(store)
+        std::fs::create_dir_all(self.default_downloads_dir())?;
+        let _ = self.backfill_mod_games();
+        let _ = self.backfill_nexus_categories();
+        Ok(())
     }
 
     fn backfill_mod_games(&self) -> Result<()> {
@@ -341,7 +350,12 @@ impl Store {
     pub fn open_default() -> Result<Self> {
         let root = config::data_dir()
             .ok_or_else(|| Error::Invalid("cannot determine data directory".to_owned()))?;
-        Self::open(root)
+        let store = Store {
+            root,
+            honor_downloads_preference: true,
+        };
+        store.initialize()?;
+        Ok(store)
     }
 
     pub fn root(&self) -> &Path {
@@ -364,8 +378,34 @@ impl Store {
         self.root.join("backups")
     }
 
-    pub fn downloads_dir(&self) -> PathBuf {
+    fn default_downloads_dir(&self) -> PathBuf {
         self.root.join("downloads")
+    }
+
+    /// Effective downloads directory: the user-configured preference for the
+    /// default store when set, otherwise the default `<data>/downloads`.
+    /// Explicit stores opened with `Store::open(root)` stay isolated at `root/downloads`.
+    pub fn downloads_dir(&self) -> PathBuf {
+        if self.honor_downloads_preference {
+            crate::config::load_game_paths()
+                .configured_downloads_dir()
+                .unwrap_or_else(|| self.default_downloads_dir())
+        } else {
+            self.default_downloads_dir()
+        }
+    }
+
+    /// Resolve the downloads directory for writing, refusing a missing external
+    /// preference instead of creating folders on an unmounted drive.
+    pub fn ensure_downloads_dir(&self) -> Result<PathBuf> {
+        let dir = self.downloads_dir();
+        if !dir.is_dir() {
+            return Err(Error::Invalid(format!(
+                "downloads directory is not available: {}",
+                dir.display()
+            )));
+        }
+        Ok(dir)
     }
 
     pub fn collections_dir(&self) -> PathBuf {

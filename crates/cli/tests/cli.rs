@@ -816,6 +816,88 @@ fn cli_games_add_disable_enable_and_detect() {
     assert_eq!(v["error"]["code"], "invalid_input");
 }
 
+#[test]
+fn cli_config_downloads_dir_preference() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let config = tmp.path().join("config");
+    let downloads = tmp.path().join("external-downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let downloads_canonical = std::fs::canonicalize(&downloads).unwrap();
+    let missing = tmp.path().join("does-not-exist");
+    let run_cfg = |args: &[&str]| -> (i32, Value) {
+        let output = Command::new(bin())
+            .arg("--json")
+            .args(args)
+            .env("MODSMITH_DATA_DIR", &store)
+            .env("MODSMITH_CONFIG_DIR", &config)
+            .env_remove("MODSMITH_FO4_PATH")
+            .env_remove("MODSMITH_NEXUS_KEY")
+            .output()
+            .unwrap();
+        let code = output.status.code().unwrap_or(-1);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON from {args:?}: {e}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (code, value)
+    };
+
+    let (code, v) = run_cfg(&[
+        "config",
+        "set",
+        "--downloads-dir",
+        downloads_canonical.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["data"]["paths"]["downloads_dir"],
+        downloads_canonical.to_str().unwrap()
+    );
+    assert_eq!(
+        v["data"]["effective_downloads_dir"],
+        downloads_canonical.to_str().unwrap()
+    );
+
+    let (code, v) = run_cfg(&["config", "show"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["data"]["paths"]["downloads_dir"],
+        downloads_canonical.to_str().unwrap()
+    );
+    assert_eq!(
+        v["data"]["effective_downloads_dir"],
+        downloads_canonical.to_str().unwrap()
+    );
+
+    let (code, v) = run_cfg(&[
+        "config",
+        "set",
+        "--downloads-dir",
+        missing.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_input");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("downloads directory is not a directory"),
+        "{v}"
+    );
+
+    let (code, v) = run_cfg(&["config", "set", "--clear-downloads-dir"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(v["data"]["paths"].get("downloads_dir").is_none() || v["data"]["paths"]["downloads_dir"].is_null());
+    assert_eq!(
+        v["data"]["effective_downloads_dir"],
+        store.join("downloads").display().to_string()
+    );
+}
+
 fn run_with_fo4(store: &Path, game: &Path, args: &[&str]) -> (i32, Value) {
     let output = Command::new(bin())
         .arg("--json")

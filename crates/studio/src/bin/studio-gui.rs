@@ -1822,7 +1822,7 @@ impl Settings {
     }
 
     fn row_count() -> usize {
-        ACTION_COUNT + 16
+        ACTION_COUNT + 17
     }
 
     fn row_label(index: usize) -> String {
@@ -1845,7 +1845,8 @@ impl Settings {
                 12 => "Plugins: sort with LOOT masterlist (Sync Plugins)".to_owned(),
                 13 => "Steam launch options: apply for selected profile game (Enter)".to_owned(),
                 14 => "Game prerequisites: F4SE / REDmod / SFSE (Enter)".to_owned(),
-                _ => "Precombines Baker: status, settings & audit (Enter)".to_owned(),
+                15 => "Precombines Baker: status, settings & audit (Enter)".to_owned(),
+                _ => "Downloads folder (Enter to set)".to_owned(),
             }
         }
     }
@@ -2174,6 +2175,7 @@ enum PromptAction {
     SetFo4GamePath,
     SetFo4PrefixPath,
     SetFo4LaunchCommand,
+    SetDownloadsDir,
     SetCp2077GamePath,
     SetStarfieldGamePath,
     NewCategory,
@@ -7870,6 +7872,15 @@ impl App {
                     self.settings_open = false;
                     self.save_settings();
                     self.open_precombines_dialog();
+                } else if self.settings_selected == ACTION_COUNT + 16 {
+                    self.settings_open = false;
+                    self.prompt = Some(Prompt {
+                        title: "Downloads folder".to_owned(),
+                        hint: "Existing folder for Nexus/collection archives; Enter saves, empty = default, Esc cancels".to_owned(),
+                        value: self.game_paths.downloads_dir.clone().unwrap_or_default(),
+                        action: PromptAction::SetDownloadsDir,
+                        secret: false,
+                    });
                 }
     }
 
@@ -19043,6 +19054,36 @@ impl App {
         self.set_games_message(message);
     }
 
+    fn apply_downloads_dir_prompt(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        let result = if trimmed.is_empty() {
+            modsmith_core::config::set_downloads_dir(None)
+        } else {
+            modsmith_core::config::set_downloads_dir(Some(&expand_path(trimmed)))
+        };
+        match result {
+            Ok(paths) => {
+                self.game_paths = paths;
+                let effective = self
+                    .game_paths
+                    .configured_downloads_dir()
+                    .or_else(|| modsmith_core::config::data_dir().map(|dir| dir.join("downloads")));
+                self.status = format!(
+                    "Downloads folder: {}",
+                    effective
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "(default)".to_owned())
+                );
+            }
+            Err(error) => {
+                self.status = format!("Downloads folder error: {error}");
+                self.settings_open = true;
+                self.settings_selected = ACTION_COUNT + 16;
+            }
+        }
+    }
+
     fn apply_game_path_prompt(&mut self, game: &str, raw: &str) {
         let trimmed = raw.trim();
         let result = if trimmed.is_empty() {
@@ -27159,6 +27200,7 @@ impl App {
                     | PromptAction::SetFo4GamePath
                     | PromptAction::SetFo4PrefixPath
                     | PromptAction::SetFo4LaunchCommand
+                    | PromptAction::SetDownloadsDir
                     | PromptAction::SetCp2077GamePath
                     | PromptAction::SetStarfieldGamePath
                     | PromptAction::SetWorkbenchArmor
@@ -27287,6 +27329,7 @@ impl App {
                     Err(error) => self.status = format!("save game paths failed: {error}"),
                 }
             }
+            PromptAction::SetDownloadsDir => self.apply_downloads_dir_prompt(&value),
             PromptAction::ItemSorterAddRule => {
                 self.apply_item_sorter_add_rule(&value);
             }
@@ -30109,8 +30152,19 @@ impl App {
                     );
                 }
             }
+            let downloads_root = self
+                .game_paths
+                .configured_downloads_dir()
+                .or_else(|| modsmith_core::config::data_dir().map(|dir| dir.join("downloads")))
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|| "<data>/downloads".to_owned());
+            let downloads_header = format!("DOWNLOADS (stored under {downloads_root})");
+            let downloads_header: String = downloads_header
+                .chars()
+                .take(text_chars(width - 20.0, 1.0))
+                .collect();
             ui.text(
-                "DOWNLOADS (stored under <data>/downloads)",
+                &downloads_header,
                 x + 16.0,
                 layout.downloads_header_y,
                 1.0,
@@ -33208,6 +33262,11 @@ impl App {
                         .unwrap_or_else(|| "(Steam default)".to_owned())
                 } else if index == ACTION_COUNT + 11 {
                     "(Enter opens)".to_owned()
+                } else if index == ACTION_COUNT + 16 {
+                    self.game_paths
+                        .downloads_dir
+                        .clone()
+                        .unwrap_or_else(|| "(default)".to_owned())
                 } else {
                     self.settings.row_value(index)
                 };
@@ -33227,7 +33286,8 @@ impl App {
                     ((180.0 / (1.05 * DIALOG_FONT_SCALE * 6.3)).floor() as usize).max(8);
                 let truncated_tail = if (index == ACTION_COUNT + 8
                     || index == ACTION_COUNT + 9
-                    || index == ACTION_COUNT + 10)
+                    || index == ACTION_COUNT + 10
+                    || index == ACTION_COUNT + 16)
                     && value.chars().count() > value_chars
                 {
                     let tail: String = value
@@ -37714,6 +37774,15 @@ impl App {
                                 self.settings_open = false;
                                 self.save_settings();
                                 self.open_precombines_dialog();
+                            } else if self.settings_selected == ACTION_COUNT + 16 {
+                                self.settings_open = false;
+                                self.prompt = Some(Prompt {
+                                    title: "Downloads folder".to_owned(),
+                                    hint: "Existing folder for Nexus/collection archives; Enter saves, empty = default, Esc cancels".to_owned(),
+                                    value: self.game_paths.downloads_dir.clone().unwrap_or_default(),
+                                    action: PromptAction::SetDownloadsDir,
+                                    secret: false,
+                                });
                             }
                         }
                         Key::Named(NamedKey::ArrowLeft) => {
@@ -39431,10 +39500,11 @@ mod tests {
 
     #[test]
     fn settings_has_steam_launch_options_helper_row() {
-        assert_eq!(Settings::row_count(), ACTION_COUNT + 16);
+        assert_eq!(Settings::row_count(), ACTION_COUNT + 17);
         assert!(Settings::row_label(ACTION_COUNT + 13).contains("Steam launch options"));
         assert!(Settings::row_label(ACTION_COUNT + 14).contains("Game prerequisites"));
         assert!(Settings::row_label(ACTION_COUNT + 15).contains("Precombines Baker"));
+        assert!(Settings::row_label(ACTION_COUNT + 16).contains("Downloads folder"));
         assert!(Settings::row_label(ACTION_COUNT + 12).contains("LOOT"));
     }
 

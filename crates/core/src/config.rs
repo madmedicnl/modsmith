@@ -88,6 +88,10 @@ pub struct GamePaths {
     /// Managed-game flags and manual paths for Fallout 4, Cyberpunk 2077 and Starfield.
     #[serde(default)]
     pub games: BTreeMap<String, GameConfig>,
+    /// Optional custom downloads directory for Nexus/collection archives.
+    /// Empty/absent uses `<data>/downloads`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads_dir: Option<String>,
 }
 
 impl GamePaths {
@@ -151,6 +155,15 @@ impl GamePaths {
         } else {
             generic
         }
+    }
+
+    /// User-configured downloads directory, if set and non-empty.
+    pub fn configured_downloads_dir(&self) -> Option<PathBuf> {
+        self.downloads_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
     }
 }
 
@@ -223,6 +236,17 @@ pub fn set_game_ini_dir(game: &str, dir: Option<&Path>) -> Result<GamePaths> {
     Ok(paths)
 }
 
+/// Set or clear the custom downloads directory. Passing `None` restores `<data>/downloads`.
+pub fn set_downloads_dir(dir: Option<&Path>) -> Result<GamePaths> {
+    let mut paths = load_game_paths();
+    paths.downloads_dir = match dir {
+        Some(path) => Some(store_canonical_path(path, "downloads directory")?),
+        None => None,
+    };
+    save_game_paths(&paths)?;
+    Ok(paths)
+}
+
 pub fn game_paths_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("game_paths.json"))
 }
@@ -262,4 +286,27 @@ pub fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_downloads_dir_ignores_blank_values() {
+        let paths = GamePaths {
+            downloads_dir: Some("  /mnt/Reserve/modsmith-downloads  ".to_owned()),
+            ..GamePaths::default()
+        };
+        assert_eq!(
+            paths.configured_downloads_dir(),
+            Some(PathBuf::from("/mnt/Reserve/modsmith-downloads"))
+        );
+        let blank = GamePaths {
+            downloads_dir: Some("   ".to_owned()),
+            ..GamePaths::default()
+        };
+        assert_eq!(blank.configured_downloads_dir(), None);
+        assert_eq!(GamePaths::default().configured_downloads_dir(), None);
+    }
 }
