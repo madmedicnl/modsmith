@@ -144,10 +144,21 @@ fn write_string(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(&bytes[..len]);
 }
 
+fn has_nonzero_offsets(morph: &TriMorph) -> bool {
+    morph
+        .offsets
+        .iter()
+        .any(|(_, v)| v.x != 0.0 || v.y != 0.0 || v.z != 0.0)
+}
+
 fn write_section(out: &mut Vec<u8>, shapes: &[TriShape], uv: bool) -> Result<(), StudioError> {
+    // BodySlide .osp files occasionally contain a slider whose .osd offsets are
+    // all zero for an outfit shape. Such a morph has no visual effect and cannot
+    // be quantized (the scale factor would be zero); omit it instead of failing
+    // the whole outfit build.
     let non_empty: Vec<&TriShape> = shapes
         .iter()
-        .filter(|shape| shape.morphs.iter().any(|m| !m.offsets.is_empty()))
+        .filter(|shape| shape.morphs.iter().any(has_nonzero_offsets))
         .collect();
     out.extend_from_slice(&(non_empty.len() as u16).to_le_bytes());
     for shape in non_empty {
@@ -155,7 +166,7 @@ fn write_section(out: &mut Vec<u8>, shapes: &[TriShape], uv: bool) -> Result<(),
         let morphs: Vec<&TriMorph> = shape
             .morphs
             .iter()
-            .filter(|m| !m.offsets.is_empty())
+            .filter(|m| has_nonzero_offsets(m))
             .collect();
         out.extend_from_slice(&(morphs.len() as u16).to_le_bytes());
         for morph in morphs {
@@ -165,12 +176,6 @@ fn write_section(out: &mut Vec<u8>, shapes: &[TriShape], uv: bool) -> Result<(),
                 mult = mult.max(v.x.abs()).max(v.y.abs()).max(v.z.abs());
             }
             mult /= 32767.0;
-            if mult == 0.0 {
-                return Err(StudioError::Invalid(format!(
-                    "morph '{}' has zero offsets",
-                    morph.name
-                )));
-            }
             out.extend_from_slice(&mult.to_le_bytes());
             out.extend_from_slice(&(morph.offsets.len() as u16).to_le_bytes());
             for (id, v) in &morph.offsets {

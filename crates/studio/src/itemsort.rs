@@ -230,6 +230,10 @@ pub struct ItemSortRule {
 pub struct ItemSortRulesFile {
     #[serde(default)]
     pub rules: Vec<ItemSortRule>,
+    /// Plugin filenames whose winning item records must not be overridden by
+    /// the sorter (for example script-heavy workshop mods such as cVc).
+    #[serde(default)]
+    pub excluded_plugins: Vec<String>,
 }
 
 /// List FIS2 tags known to the sorter (built-ins plus installed FIS XML tags).
@@ -290,9 +294,17 @@ pub fn sort_profile(
 
     let tags = FisTags::load(Some(&data_dir));
     warnings.extend(tags.warnings.iter().cloned());
-    let (rules, rules_source) = load_rules(store, options.rules_path.as_deref(), &tags)?;
+    let (rules, excluded_plugins, rules_source) =
+        load_rules(store, options.rules_path.as_deref(), &tags)?;
 
-    let build = build_sorted_plugin(&sources, &rules, &tags, DEFAULT_PLUGIN_NAME, &data_dir)?;
+    let build = build_sorted_plugin(
+        &sources,
+        &rules,
+        &excluded_plugins,
+        &tags,
+        DEFAULT_PLUGIN_NAME,
+        &data_dir,
+    )?;
     warnings.extend(build.warnings.iter().cloned());
 
     let mod_name = options
@@ -702,11 +714,13 @@ pub fn add_user_rule(store: &Store, rule: ItemSortRule) -> Result<(PathBuf, usiz
     Ok((path, file.rules.len()))
 }
 
+type LoadedRules = (Vec<ItemSortRule>, Vec<String>, Option<String>);
+
 fn load_rules(
     store: &Store,
     explicit: Option<&Path>,
     tags: &FisTags,
-) -> Result<(Vec<ItemSortRule>, Option<String>), StudioError> {
+) -> Result<LoadedRules, StudioError> {
     let selected = match explicit {
         Some(path) => Some((path.to_path_buf(), true)),
         None => default_rules_candidates(store)
@@ -715,7 +729,7 @@ fn load_rules(
             .map(|path| (path, false)),
     };
     let Some((path, required)) = selected else {
-        return Ok((Vec::new(), None));
+        return Ok((Vec::new(), Vec::new(), None));
     };
     if required && !path.is_file() {
         return Err(StudioError::Invalid(format!(
@@ -733,7 +747,18 @@ fn load_rules(
         ))
     })?;
     let rules = validate_rules(parsed.rules, tags, &path.display().to_string())?;
-    Ok((rules, Some(path.display().to_string())))
+    let mut excluded_plugins = Vec::new();
+    for plugin in parsed.excluded_plugins {
+        let plugin = plugin.trim();
+        if !plugin.is_empty()
+            && !excluded_plugins
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(plugin))
+        {
+            excluded_plugins.push(plugin.to_owned());
+        }
+    }
+    Ok((rules, excluded_plugins, Some(path.display().to_string())))
 }
 
 fn clean_rule_entries(
@@ -1175,9 +1200,16 @@ fn skip_winner(
     );
 }
 
+fn plugin_excluded(name: &str, excluded_plugins: &[String]) -> bool {
+    excluded_plugins
+        .iter()
+        .any(|plugin| plugin.eq_ignore_ascii_case(name))
+}
+
 fn build_sorted_plugin(
     sources: &[ActiveSource],
     rules: &[ItemSortRule],
+    excluded_plugins: &[String],
     tags: &FisTags,
     output_plugin: &str,
     data_dir: &Path,
@@ -1281,8 +1313,28 @@ fn build_sorted_plugin(
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut light_owner_warned = false;
 
+    let mut excluded_warned = false;
     for winner in item_map.values() {
         let source = &sources[winner.source_index];
+        if plugin_excluded(&source.name, excluded_plugins)
+            || plugin_excluded(&winner.owner, excluded_plugins)
+        {
+            if !excluded_warned {
+                warnings.push(format!(
+                    "winning item records from excluded plugin(s) are left untouched: {}",
+                    excluded_plugins.join(", ")
+                ));
+                excluded_warned = true;
+            }
+            skip_winner(
+                &mut skipped,
+                &mut unmatched_examples,
+                winner,
+                "excluded_plugin",
+                winner.full_name.as_deref(),
+            );
+            continue;
+        }
         if source.is_light {
             skip_winner(
                 &mut skipped,
@@ -3614,7 +3666,15 @@ mod tests {
         let rules = Vec::new();
 
         // Mod.esp is active and owns a record; the base WEAP also wins.
-        let build = build_sorted_plugin(&sources, &rules, &tags, DEFAULT_PLUGIN_NAME, dir.path()).unwrap();
+        let build = build_sorted_plugin(
+            &sources,
+            &rules,
+            &[],
+            &tags,
+            DEFAULT_PLUGIN_NAME,
+            dir.path(),
+        )
+        .unwrap();
         assert_eq!(build.items_tagged, 2);
         assert_eq!(build.masters, vec!["Base.esm", "Other.esm", "Mod.esp"]);
         assert_eq!(build.innr_removed, 2);
@@ -3665,6 +3725,21 @@ mod tests {
             .find(|field| field.signature == "FULL")
             .unwrap();
         assert_eq!(field_text(&weap_full.data), "[Pistol] Test Pistol");
+
+        // Excluded source plugins are left untouched instead of being overridden.
+        let excluded = build_sorted_plugin(
+            &sources,
+            &rules,
+            &["Mod.esp".to_owned()],
+            &tags,
+            DEFAULT_PLUGIN_NAME,
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(excluded.items_tagged, 1);
+        assert_eq!(excluded.skipped.get("excluded_plugin"), Some(&1));
+        assert_eq!(excluded.tags.get("Pistol"), Some(&1));
+        assert!(!excluded.tags.contains_key("PowerHelm"));
 
         // Re-running against sources that include an already tagged winner skips it.
         sources.push(write_source(dir.path(), "Tagged.esp", &plugin_bytes(
