@@ -46,6 +46,8 @@ pub struct FomodGroup {
 pub struct FomodOption {
     pub name: String,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub default_type: Option<String>,
     pub flags: Vec<FomodFlag>,
     pub files: Vec<FomodEntry>,
@@ -287,6 +289,18 @@ pub fn parse_config(xml: &str) -> Result<FomodConfig> {
                                 .and_then(|d| d.text())
                                 .map(|t| t.trim().to_owned())
                                 .filter(|t| !t.is_empty());
+                            let image = child(plugin_node, "image")
+                                .and_then(|node| attr(node, "path"))
+                                .and_then(clean_rel)
+                                .map(|path| {
+                                    path.components()
+                                        .map(|component| {
+                                            component.as_os_str().to_string_lossy()
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("/")
+                                })
+                                .filter(|path| !path.is_empty());
                             let files = child(plugin_node, "files")
                                 .map(parse_entries)
                                 .unwrap_or_default();
@@ -309,6 +323,7 @@ pub fn parse_config(xml: &str) -> Result<FomodConfig> {
                             options.push(FomodOption {
                                 name,
                                 description,
+                                image,
                                 default_type,
                                 flags,
                                 files,
@@ -706,6 +721,37 @@ fn resolve_source_ci(data_root: &Path, relative: &str) -> Option<PathBuf> {
     Some(current)
 }
 
+/// Resolve an option image path from a FOMOD config. Some packages store
+/// `<image path="fomod\images\x.jpg">` relative to the data root, others use
+/// `images\x.jpg` relative to the `fomod` folder; try both (and the raw root)
+/// case-insensitively and only return existing files.
+pub fn resolve_image_path(
+    raw_root: &Path,
+    config_path: &str,
+    image_path: &str,
+) -> Option<PathBuf> {
+    let relative = clean_rel(image_path)?;
+    let relative = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if relative.is_empty() {
+        return None;
+    }
+    let config_file = resolve_source_ci(raw_root, config_path)?;
+    let fomod_dir = config_file.parent()?;
+    let data_root = fomod_dir.parent()?;
+    for base in [data_root, fomod_dir, raw_root] {
+        if let Some(found) = resolve_source_ci(base, &relative)
+            && found.is_file()
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn copy_entry(data_root: &Path, dest_root: &Path, entry: &FomodEntry) -> Result<()> {
     match entry.kind.as_str() {
         "folder" => {
@@ -1081,5 +1127,38 @@ mod tests {
             </plugins></group></optionalFileGroups></installStep></installSteps></config>"#;
         let config = parse_config(xml).unwrap();
         assert!(config.steps[0].groups[0].options[0].files.is_empty());
+    }
+
+    #[test]
+    fn parses_and_resolves_option_images_case_insensitively() {
+        let xml = r#"<config><moduleName>Images</moduleName><installSteps><installStep name="S">
+            <optionalFileGroups><group name="G" type="SelectExactlyOne"><plugins>
+            <plugin name="A"><image path="fomod\images\preview.JPG"/><files/></plugin>
+            <plugin name="B"><image path="../escape.png"/><files/></plugin>
+            </plugins></group></optionalFileGroups></installStep></installSteps></config>"#;
+        let config = parse_config(xml).unwrap();
+        assert_eq!(
+            config.steps[0].groups[0].options[0].image.as_deref(),
+            Some("fomod/images/preview.JPG")
+        );
+        assert_eq!(config.steps[0].groups[0].options[1].image, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("raw");
+        std::fs::create_dir_all(raw.join("fomod/images")).unwrap();
+        std::fs::write(raw.join("fomod/ModuleConfig.xml"), b"<config/>").unwrap();
+        std::fs::write(raw.join("fomod/images/preview.jpg"), b"jpg").unwrap();
+        std::fs::write(raw.join("fomod/images/second.png"), b"png").unwrap();
+
+        let first =
+            resolve_image_path(&raw, "fomod/ModuleConfig.xml", "fomod\\images\\PREVIEW.JPG")
+                .unwrap();
+        assert_eq!(first, raw.join("fomod/images/preview.jpg"));
+        // Also accept paths relative to the fomod folder itself.
+        let second = resolve_image_path(&raw, "fomod/ModuleConfig.xml", "images/second.png")
+            .unwrap();
+        assert_eq!(second, raw.join("fomod/images/second.png"));
+        assert!(resolve_image_path(&raw, "fomod/ModuleConfig.xml", "../escape.png").is_none());
+        assert!(resolve_image_path(&raw, "fomod/ModuleConfig.xml", "images/missing.png").is_none());
     }
 }

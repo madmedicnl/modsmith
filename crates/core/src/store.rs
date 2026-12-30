@@ -1128,7 +1128,7 @@ impl Store {
                 "mod {mod_id} has no FOMOD configuration"
             )));
         };
-        let Some(config) = applied.config.clone() else {
+        let Some(stored_config) = applied.config.clone() else {
             return Err(Error::Invalid(format!(
                 "mod {mod_id}'s FOMOD config could not be parsed; re-import the archive"
             )));
@@ -1139,6 +1139,9 @@ impl Store {
                 "raw FOMOD tree for mod {mod_id} not found; re-import the archive"
             )));
         }
+        let config = fomod::read_xml_file(&raw_root.join(&applied.config_path))
+            .and_then(|xml| fomod::parse_config(&xml))
+            .unwrap_or(stored_config);
         let config_file = raw_root.join(&applied.config_path);
         let data_root = config_file
             .parent()

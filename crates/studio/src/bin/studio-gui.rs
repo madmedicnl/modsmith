@@ -4486,6 +4486,39 @@ impl FomodOptionKind {
     }
 }
 
+const FOMOD_IMAGE_TEX_SIZE: u32 = 512;
+
+struct FomodImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+fn decode_fomod_image(path: &Path) -> Option<FomodImage> {
+    let bytes = std::fs::read(path).ok()?;
+    let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (original_w, original_h) = decoded.dimensions();
+    if original_w == 0 || original_h == 0 {
+        return None;
+    }
+    let scale = (FOMOD_IMAGE_TEX_SIZE as f32 / original_w as f32)
+        .min(FOMOD_IMAGE_TEX_SIZE as f32 / original_h as f32)
+        .min(1.0);
+    let width = ((original_w as f32 * scale).round() as u32).max(1);
+    let height = ((original_h as f32 * scale).round() as u32).max(1);
+    let rgba = if width != original_w || height != original_h {
+        image::imageops::resize(&decoded, width, height, image::imageops::FilterType::Triangle)
+            .into_raw()
+    } else {
+        decoded.into_raw()
+    };
+    Some(FomodImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
 struct FomodDialog {
     mod_id: String,
     mod_name: String,
@@ -4493,6 +4526,8 @@ struct FomodDialog {
     steps: Vec<FomodStep>,
     /// `selected[step][group][option]`
     selected: Vec<Vec<Vec<bool>>>,
+    /// Decoded option images, keyed by the FOMOD `<image path="...">` value.
+    images: HashMap<String, Option<FomodImage>>,
     cursor: usize,
     scroll: usize,
     step_index: usize,
@@ -4747,8 +4782,7 @@ fn fomod_option_at(
     None
 }
 
-fn fomod_clean_text(raw: &str) -> String {
-    let mut out = String::new();
+fn fomod_clean_text(raw: &str) -> String {    let mut out = String::new();
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '<' {
@@ -5122,6 +5156,11 @@ impl<'a> UiBuilder<'a> {
         );
     }
 
+    /// Draw the current FOMOD option image (uploaded into the shared 512x512 texture).
+    fn fomod_image(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], screen: (f32, f32)) {
+        self.quad_kind(x, y, x + w, y + h, uv, [1.0, 1.0, 1.0], screen, 3.0);
+    }
+
     /// Draw a thin 2D line segment in screen pixels (used for selection outlines).
     #[allow(clippy::too_many_arguments)]
     fn line(
@@ -5293,6 +5332,7 @@ struct GpuUi {
     buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     preview_texture: wgpu::Texture,
+    fomod_texture: wgpu::Texture,
 }
 
 struct Gpu {
@@ -5395,6 +5435,8 @@ struct VsOut {
 @group(0) @binding(3) var logo_sampler: sampler;
 @group(0) @binding(4) var preview_tex: texture_2d<f32>;
 @group(0) @binding(5) var preview_sampler: sampler;
+@group(0) @binding(6) var fomod_tex: texture_2d<f32>;
+@group(0) @binding(7) var fomod_sampler: sampler;
 @vertex fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip = vec4<f32>(in.position, 0.0, 1.0);
@@ -5407,8 +5449,12 @@ struct VsOut {
     let coverage = textureSample(font_tex, font_sampler, in.uv).r;
     let logo = textureSample(logo_tex, logo_sampler, in.uv);
     let preview = textureSample(preview_tex, preview_sampler, in.uv);
+    let fomod = textureSample(fomod_tex, fomod_sampler, in.uv);
     let font_rgba = vec4<f32>(in.color, coverage);
     let logo_rgba = vec4<f32>(logo.rgb * in.color, logo.a);
+    if in.kind > 2.5 {
+        return fomod;
+    }
     if in.kind > 1.5 {
         return preview;
     }
@@ -5813,6 +5859,22 @@ fn create_gpu(
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
     });
     let ui_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -5967,6 +6029,48 @@ fn create_gpu(
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
+    let ui_fomod_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("fomod option image texture"),
+        size: wgpu::Extent3d {
+            width: FOMOD_IMAGE_TEX_SIZE,
+            height: FOMOD_IMAGE_TEX_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &ui_fomod_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &vec![0u8; (FOMOD_IMAGE_TEX_SIZE * FOMOD_IMAGE_TEX_SIZE * 4) as usize],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(FOMOD_IMAGE_TEX_SIZE * 4),
+            rows_per_image: Some(FOMOD_IMAGE_TEX_SIZE),
+        },
+        wgpu::Extent3d {
+            width: FOMOD_IMAGE_TEX_SIZE,
+            height: FOMOD_IMAGE_TEX_SIZE,
+            depth_or_array_layers: 1,
+        },
+    );
+    let ui_fomod_view = ui_fomod_texture.create_view(&Default::default());
+    let ui_fomod_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("fomod image sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
     let ui_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("studio ui bind group"),
         layout: &ui_bind_layout,
@@ -5995,6 +6099,14 @@ fn create_gpu(
                 binding: 5,
                 resource: wgpu::BindingResource::Sampler(&ui_preview_sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&ui_fomod_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(&ui_fomod_sampler),
+            },
         ],
     });
 
@@ -6019,6 +6131,7 @@ fn create_gpu(
             buffer: ui_buffer,
             bind_group: ui_bind_group,
             preview_texture: ui_preview_texture,
+            fomod_texture: ui_fomod_texture,
         },
     }
 }
@@ -6916,6 +7029,7 @@ struct App {
     collection_tool_result: std::sync::Arc<Mutex<Option<Result<String, String>>>>,
     games_dialog: Option<GamesDialog>,
     fomod_dialog: Option<FomodDialog>,
+    fomod_image_uploaded: Option<String>,
     asset_merge_dialog: Option<AssetMergeDialog>,
     asset_merge_result: std::sync::Arc<Mutex<Option<Result<AssetMergeReport, String>>>>,
     ini_dialog: Option<IniEditorDialog>,
@@ -22137,7 +22251,14 @@ impl App {
 
     fn open_fomod_dialog(&mut self, mod_id: &str) {
         self.workspace = Workspace::Mods;
-        let record = match Store::open_default().and_then(|store| store.load_mod(mod_id)) {
+        let store = match Store::open_default() {
+            Ok(store) => store,
+            Err(error) => {
+                self.mods_status = format!("could not open mod store: {error}");
+                return;
+            }
+        };
+        let record = match store.load_mod(mod_id) {
             Ok(record) => record,
             Err(error) => {
                 self.mods_status = format!("could not load mod {mod_id}: {error}");
@@ -22148,7 +22269,14 @@ impl App {
             self.mods_status = format!("mod '{}' has no FOMOD installer", record.name);
             return;
         };
-        let Some(config) = fomod.config.as_ref() else {
+        let raw_root = store.root().join("mods").join(mod_id).join("raw");
+        // Re-parse the stored ModuleConfig.xml so older mod records (whose saved
+        // config JSON predates option images) still get images and current data.
+        let fresh_config = modsmith_core::fomod::read_xml_file(&raw_root.join(&fomod.config_path))
+            .and_then(|xml| modsmith_core::fomod::parse_config(&xml))
+            .ok();
+        let config = fresh_config.as_ref().or(fomod.config.as_ref());
+        let Some(config) = config else {
             self.mods_status = format!(
                 "mod '{}' has no parsed FOMOD config (re-import the archive to configure it)",
                 record.name
@@ -22193,12 +22321,34 @@ impl App {
             .flat_map(|step| step.groups.iter())
             .map(|group| group.options.len())
             .sum::<usize>();
+        let mut images: HashMap<String, Option<FomodImage>> = HashMap::new();
+        for step in &steps {
+            for group in &step.groups {
+                for option in &group.options {
+                    let Some(image_path) = option.image.as_deref() else {
+                        continue;
+                    };
+                    if images.contains_key(image_path) {
+                        continue;
+                    }
+                    let decoded =
+                        modsmith_core::fomod::resolve_image_path(
+                            &raw_root,
+                            &fomod.config_path,
+                            image_path,
+                        )
+                        .and_then(|path| decode_fomod_image(&path));
+                    images.insert(image_path.to_owned(), decoded);
+                }
+            }
+        }
         let mut dialog = FomodDialog {
             mod_id: record.id.clone(),
             mod_name: record.name.clone(),
             module_name: fomod.module_name.clone(),
             steps,
             selected,
+            images,
             cursor: 0,
             scroll: 0,
             step_index: 0,
@@ -22212,6 +22362,7 @@ impl App {
             dialog.cursor = fomod_first_option_flat(&dialog, first_step).unwrap_or(0);
         }
         self.fomod_dialog = Some(dialog);
+        self.fomod_image_uploaded = None;
         self.menu_open = false;
         self.mods_status = format!(
             "FOMOD configure '{}' ({} option(s)): Up/Down select, Space toggle, Enter apply, Esc cancel",
@@ -30870,6 +31021,38 @@ impl App {
                         ui.text(&meta2, inner_x, detail_y, 0.82, [0.66, 0.74, 0.80], screen);
                         detail_y += 17.0;
                     }
+                    if let Some(image) = option
+                        .image
+                        .as_deref()
+                        .and_then(|key| dialog.images.get(key))
+                        .and_then(|image| image.as_ref())
+                    {
+                        let available = ((dy + dh - 22.0) - detail_y - 40.0).max(0.0);
+                        let max_img_h = available.min((dh * 0.42).clamp(60.0, 220.0));
+                        if max_img_h >= 48.0 {
+                            let scale = (inner_w / image.width as f32)
+                                .min(max_img_h / image.height as f32);
+                            let img_w = (image.width as f32 * scale).max(1.0);
+                            let img_h = (image.height as f32 * scale).max(1.0);
+                            let img_x = inner_x + ((inner_w - img_w) * 0.5).max(0.0);
+                            ui.rect(
+                                img_x - 1.0,
+                                detail_y - 1.0,
+                                img_w + 2.0,
+                                img_h + 2.0,
+                                [0.18, 0.22, 0.28],
+                                screen,
+                            );
+                            let uv = [
+                                0.0,
+                                0.0,
+                                image.width as f32 / FOMOD_IMAGE_TEX_SIZE as f32,
+                                image.height as f32 / FOMOD_IMAGE_TEX_SIZE as f32,
+                            ];
+                            ui.fomod_image(img_x, detail_y, img_w, img_h, uv, screen);
+                            detail_y += img_h + 8.0;
+                        }
+                    }
                     detail_y += 4.0;
                     ui.rect(inner_x, detail_y, inner_w, 1.0, [0.24, 0.29, 0.35], screen);
                     let desc_top = detail_y + 10.0;
@@ -35211,6 +35394,44 @@ impl App {
         }
     }
 
+    fn upload_fomod_image(&mut self, state: &mut WindowState) {
+        let key = self.fomod_dialog.as_ref().and_then(|dialog| {
+            fomod_option_at(dialog, dialog.cursor)
+                .and_then(|(option, _, _)| option.image.clone())
+        });
+        if self.fomod_image_uploaded == key {
+            return;
+        }
+        if let Some(image) = key.as_deref().and_then(|key| {
+            self.fomod_dialog
+                .as_ref()?
+                .images
+                .get(key)?
+                .as_ref()
+        }) {
+            state.gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &state.gpu.ui.fomod_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &image.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(image.width * 4),
+                    rows_per_image: Some(image.height),
+                },
+                wgpu::Extent3d {
+                    width: image.width,
+                    height: image.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.fomod_image_uploaded = key;
+    }
+
     fn render(&mut self, state: &mut WindowState) {
         self.enforce_workspace_for_profile();
         if self.workspace == Workspace::Menu
@@ -35247,6 +35468,7 @@ impl App {
             self.menu_preview_uploaded = self.menu_preview_revision;
         }
         self.ensure_material_dialog_swatches(state);
+        self.upload_fomod_image(state);
         let preview = self.prepare_material_preview(state);
         let (mvp, model) = if let Some(preview) = &preview {
             (preview.mvp, preview.model)
@@ -39046,6 +39268,7 @@ fn main() {
         collection_tool_result: std::sync::Arc::new(Mutex::new(None)),
         games_dialog: None,
         fomod_dialog: None,
+        fomod_image_uploaded: None,
         asset_merge_dialog: None,
         asset_merge_result: std::sync::Arc::new(Mutex::new(None)),
         ini_dialog: None,
@@ -40356,6 +40579,7 @@ mod tests {
         let option = |name: &str| FomodOption {
             name: name.to_owned(),
             description: None,
+            image: None,
             default_type: None,
             flags: Vec::new(),
             files: Vec::new(),
@@ -40397,6 +40621,7 @@ mod tests {
                 vec![true, false],
                 vec![true],
             ]],
+            images: HashMap::new(),
             cursor: 0,
             scroll: 0,
             step_index: 0,
@@ -40452,6 +40677,7 @@ mod tests {
         let option = |name: &str, flags: Vec<(&str, &str)>| FomodOption {
             name: name.to_owned(),
             description: None,
+            image: None,
             default_type: None,
             flags: flags
                 .into_iter()
@@ -40527,6 +40753,7 @@ mod tests {
                 vec![vec![true]],
                 vec![vec![true]],
             ],
+            images: HashMap::new(),
             cursor: 2,
             scroll: 0,
             step_index: 0,
@@ -40553,6 +40780,23 @@ mod tests {
     }
 
     #[test]
+    fn fomod_option_image_decodes_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("option.png");
+        std::fs::write(&path, LOGO_PNG).unwrap();
+        let image = decode_fomod_image(&path).expect("PNG option image should decode");
+        assert!(image.width > 0 && image.height > 0);
+        assert!(image.width <= FOMOD_IMAGE_TEX_SIZE && image.height <= FOMOD_IMAGE_TEX_SIZE);
+        assert_eq!(
+            image.rgba.len(),
+            (image.width * image.height * 4) as usize
+        );
+        assert!(decode_fomod_image(&dir.path().join("missing.png")).is_none());
+        std::fs::write(&path, b"not an image").unwrap();
+        assert!(decode_fomod_image(&path).is_none());
+    }
+
+    #[test]
     fn fomod_clean_text_strips_html_and_keeps_paragraphs() {
         let cleaned = fomod_clean_text(
             "Hello<br />World&nbsp;&amp; friends\r\n\r\n<ul><li>One</li><li>Two</li></ul>",
@@ -40569,6 +40813,7 @@ mod tests {
         let option = |name: &str| FomodOption {
             name: name.to_owned(),
             description: Some(format!("{name} description")),
+            image: None,
             default_type: Some("Recommended".to_owned()),
             flags: Vec::new(),
             files: Vec::new(),
@@ -40599,6 +40844,7 @@ mod tests {
             module_name: "Module".to_owned(),
             steps,
             selected: vec![vec![vec![true, false]], vec![vec![false]]],
+            images: HashMap::new(),
             cursor: 0,
             scroll: 0,
             step_index: 0,

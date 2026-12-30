@@ -11,6 +11,7 @@ Full operation, key bindings, workflows and limitations are documented in the **
 - **Native Item Sorter (Fallout 4):** build your own Fallout 4 item sorter ESP and own FallUI TagConfiguration/Categories XML from the active load order, with built-in heuristics and custom keyword rules; no FIS or Complex Sorter needed. Only FallUI Inventory + Icon Library are required for display/icons. Accessible under **Tools → Item Sorter...** and `modsmith itemsort build` (use `--keep-fis` to keep an existing FIS config). Rebuilds reuse the existing sorter mod and resolve localized string tables.
 - **Fallout 4 plugin load order:** generates `Plugins.txt`/`UserDownloadedContent.txt`, supports plugin rules and optional LOOT sorting.
 - **Nexus Mods:** downloads with progress, `nxm://` links, collections, Update from Nexus and full Reinstall (with FOMOD choice), API key/usage display, and a configurable downloads folder preference (e.g. on a backup drive).
+- **FOMOD wizard:** option images from `<image path="...">` in ModuleConfig.xml (JPG/PNG/BMP/GIF) are shown in the Option Details panel.
 - **Migration:** import MO2, Vortex and Wabbajack profiles; export/import standalone ModSmith profiles.
 - **Bethesda INI editor** and game prerequisite checks (F4SE, REDmod, SFSE) with Steam launch-options helper.
 
@@ -35,8 +36,8 @@ The installer downloads the latest AppImage into `~/.local/share/ModSmith/`, ver
 Manual AppImage launch:
 
 ```sh
-chmod +x ModSmith-2.1.5-x86_64.AppImage
-./ModSmith-2.1.5-x86_64.AppImage
+chmod +x ModSmith-2.1.6-x86_64.AppImage
+./ModSmith-2.1.6-x86_64.AppImage
 ```
 
 No `--dir` or `--set` arguments are needed. If FUSE 2 is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`. For manual installation, troubleshooting, paths and game setup, see the [Manual](docs/MANUAL.md).
